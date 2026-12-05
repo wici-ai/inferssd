@@ -7,6 +7,7 @@
 #include <cstring>
 #include <climits>
 #include <stdexcept>
+#include <system_error>
 #include <cerrno>
 #include <algorithm>
 #include <cstdlib>
@@ -142,6 +143,14 @@ struct llama_file::impl {
         }
     }
 
+    void read_raw_at(void * ptr, size_t offset, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
+    }
+
     uint32_t read_u32() {
         uint32_t val;
         read_raw(&val, sizeof(val));
@@ -173,6 +182,10 @@ struct llama_file::impl {
         return true;
     }
 
+    bool supports_concurrent_read() const {
+        return false;
+    }
+
     ~impl() {
         if (fp && owns_fp) {
             std::fclose(fp);
@@ -180,7 +193,7 @@ struct llama_file::impl {
     }
 #else
     impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         // Try unbuffered I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
             if (init_fd()) {
@@ -193,7 +206,7 @@ struct llama_file::impl {
         init_fp(mode);
     }
 
-#ifdef __linux__
+#if defined(__linux__)
     bool init_fd() {
         fd = open(fname.c_str(), O_RDONLY | O_DIRECT);
 
@@ -208,6 +221,31 @@ struct llama_file::impl {
             if (ret == -1) {
                 throw std::runtime_error(format("seek error: %s", strerror(errno)));
             }
+            return true;
+        }
+        return false;
+    }
+#elif defined(__APPLE__)
+    bool init_fd() {
+        fd = open(fname.c_str(), O_RDONLY);
+        if (fd != -1) {
+            if (fcntl(fd, F_NOCACHE, 1) == -1) {
+                const int err = errno;
+                close(fd);
+                fd = -1;
+                errno = err;
+                return false;
+            }
+            struct stat file_stats{};
+            if (fstat(fd, &file_stats) != 0) {
+                const int err = errno;
+                close(fd);
+                fd = -1;
+                errno = err;
+                return false;
+            }
+            size = file_stats.st_size;
+            alignment = 1; // F_NOCACHE has no alignment requirement
             return true;
         }
         return false;
@@ -279,7 +317,7 @@ struct llama_file::impl {
         } else {
             size_t bytes_read = 0;
             while (bytes_read < len) {
-                const size_t to_read = len - bytes_read;
+                const size_t to_read = std::min<size_t>(len - bytes_read, 64 * 1024 * 1024);
                 ssize_t ret = ::read(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read);
 
                 if (ret == -1) {
@@ -340,11 +378,42 @@ struct llama_file::impl {
     }
 
     void read_raw(void * ptr, size_t len) {
-        if (has_direct_io()) {
+        if (has_direct_io() && alignment > 1) {
             read_aligned_chunk(ptr, len);
         } else {
             read_raw_unsafe(ptr, len);
         }
+    }
+
+    void read_raw_at(void * ptr, size_t offset, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        if (offset > size || len > size - offset) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        if (fd != -1 && alignment == 1) {
+            size_t bytes_read = 0;
+            while (bytes_read < len) {
+                const size_t to_read = std::min<size_t>(len - bytes_read, 64 * 1024 * 1024);
+                const off_t pos = static_cast<off_t>(offset + bytes_read);
+                const ssize_t ret = ::pread(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read, pos);
+                if (ret == -1) {
+                    const int err = errno;
+                    if (err == EINTR) {
+                        continue;
+                    }
+                    throw std::runtime_error(format("pread error: %s", std::system_category().message(err).c_str()));
+                }
+                if (ret == 0) {
+                    throw std::runtime_error("unexpectedly reached end of file");
+                }
+                bytes_read += static_cast<size_t>(ret);
+            }
+            return;
+        }
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
     }
 
     uint32_t read_u32() {
@@ -369,7 +438,15 @@ struct llama_file::impl {
     }
 
     bool has_direct_io() const {
+#ifdef __APPLE__
+        return fd != -1;
+#else
         return fd != -1 && alignment > 1;
+#endif
+    }
+
+    bool supports_concurrent_read() const {
+        return fd != -1 && alignment == 1;
     }
 
     ~impl() {
@@ -406,6 +483,7 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+bool llama_file::supports_concurrent_read() const { return pimpl->supports_concurrent_read(); }
 
 int llama_file::file_id() const {
 #ifdef _WIN32
@@ -429,6 +507,7 @@ void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw(ptr, 
 #else
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 #endif
+void llama_file::read_raw_at(void * ptr, size_t offset, size_t len) { pimpl->read_raw_at(ptr, offset, len); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
@@ -551,13 +630,12 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last >= first);
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__)
         bool ok = true;
         if (madvise((uint8_t *) addr + first, len, MADV_DONTNEED)) {
             LLAMA_LOG_WARN("warning: madvise(..., MADV_DONTNEED) failed: %s\n", strerror(errno));
             ok = false;
         }
-#ifdef __linux__
         if (fadvise_fd != -1) {
             const int rc = posix_fadvise(fadvise_fd, (off_t) first, (off_t) len, POSIX_FADV_DONTNEED);
             if (rc != 0) {
@@ -565,8 +643,19 @@ struct llama_mmap::impl {
                 ok = false;
             }
         }
-#endif
         return ok;
+#elif defined(__APPLE__)
+        // On Darwin, madvise(MADV_DONTNEED) only deactivates file-backed pages without
+        // evicting them from the unified buffer cache; below vm_page_filecache_min those
+        // clean pages stay unavailable to the host ledger. msync(MS_ASYNC | MS_INVALIDATE)
+        // evicts clean read-only file-backed pages immediately, matching Linux posix_fadvise.
+        if (msync((uint8_t *) addr + first, len, MS_ASYNC | MS_INVALIDATE)) {
+            const int err = errno;
+            LLAMA_LOG_WARN("warning: msync(..., MS_ASYNC | MS_INVALIDATE) failed: %s\n", strerror(err));
+            errno = err;
+            return false;
+        }
+        return true;
 #endif
         return true;
     }

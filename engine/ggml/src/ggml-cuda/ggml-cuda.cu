@@ -94,11 +94,13 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -7129,8 +7131,629 @@ static size_t ggml_backend_cuda_buffer_get_committed(ggml_backend_buffer_t buffe
     return ctx->growable ? ctx->growable->committed() : ggml_backend_buffer_get_size(buffer);
 }
 
+struct ggml_cuda_kv_copy_pool {
+    static constexpr int kMaxHelpers = 7; // + caller thread = up to 8 threads total
+
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    bool initialized = false;
+    bool shutdown    = false;
+
+    uint64_t job_gen     = 0;
+    uint8_t * dst        = nullptr;
+    const uint8_t * src  = nullptr;
+    size_t total_bytes   = 0;
+    int n_participants   = 1;
+    int helpers_done     = 0;
+
+    void ensure_init() {
+        if (initialized) {
+            return;
+        }
+        initialized = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw < 4) {
+            return;
+        }
+        const int total_threads = std::min<int>(8, std::max<int>(2, static_cast<int>(hw / 4)));
+        const int n_helpers = std::min<int>(kMaxHelpers, total_threads - 1);
+        threads.reserve(static_cast<size_t>(n_helpers));
+        for (int tid = 1; tid <= n_helpers; ++tid) {
+            threads.emplace_back([this, tid]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    uint8_t * local_dst = nullptr;
+                    const uint8_t * local_src = nullptr;
+                    size_t local_total = 0;
+                    int local_parts = 1;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_work.wait(lock, [&]() { return shutdown || job_gen != seen; });
+                        if (shutdown) {
+                            return;
+                        }
+                        seen        = job_gen;
+                        local_dst   = dst;
+                        local_src   = src;
+                        local_total = total_bytes;
+                        local_parts = n_participants;
+                    }
+                    if (tid < local_parts) {
+                        const size_t begin = (local_total * static_cast<size_t>(tid)) / static_cast<size_t>(local_parts);
+                        const size_t end   = (local_total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(local_parts);
+                        if (end > begin) {
+                            memcpy(local_dst + begin, local_src + begin, end - begin);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        helpers_done++;
+                        if (helpers_done == static_cast<int>(threads.size())) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void copy(void * dst_ptr, const void * src_ptr, size_t nbytes) {
+        if (nbytes < (4ULL << 20)) {
+            memcpy(dst_ptr, src_ptr, nbytes);
+            return;
+        }
+        ensure_init();
+        const int n_helpers = static_cast<int>(threads.size());
+        if (n_helpers <= 0) {
+            memcpy(dst_ptr, src_ptr, nbytes);
+            return;
+        }
+        const int parts = n_helpers + 1;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            dst            = static_cast<uint8_t *>(dst_ptr);
+            src            = static_cast<const uint8_t *>(src_ptr);
+            total_bytes    = nbytes;
+            n_participants = parts;
+            helpers_done   = 0;
+            job_gen++;
+        }
+        cv_work.notify_all();
+
+        const size_t end0 = nbytes / static_cast<size_t>(parts);
+        if (end0 > 0) {
+            memcpy(dst_ptr, src_ptr, end0);
+        }
+
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [&]() { return helpers_done == n_helpers; });
+    }
+
+    ~ggml_cuda_kv_copy_pool() {
+        if (threads.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            shutdown = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+};
+
+struct ggml_cuda_kv_stream {
+    static constexpr uint32_t kEventPoolSize    = 256;
+    static constexpr uint32_t kCopyBounceSlots  = 4;
+    static constexpr size_t   kCopyBounceBytes  = 16ULL << 20;
+    static constexpr uint32_t kPatchChunks      = 16;
+    static constexpr size_t   kPatchChunkBytes  = 512ULL << 10;
+
+    int device = -1;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t release_events[kEventPoolSize] = {};
+    cudaEvent_t ready_events[kEventPoolSize]   = {};
+    std::atomic<bool> ready_needs_host_sync[kEventPoolSize] = {};
+    bool pending_zero_copy_in_batch = false;
+    uint64_t next_release_token = 1;
+    uint64_t next_ready_token   = 1;
+
+    // Lazy pinned host bounce ring for worker copy_h2d (copy_stream).
+    bool   copy_bounce_tried = false;
+    size_t copy_bounce_size  = 0;
+    uint32_t copy_bounce_cursor = 0;
+    void * copy_bounce[kCopyBounceSlots] = {};
+    cudaEvent_t copy_bounce_ev[kCopyBounceSlots] = {};
+    bool copy_bounce_in_flight[kCopyBounceSlots] = {};
+    ggml_cuda_kv_copy_pool copy_pool;
+
+    // Lazy pinned host bump-ring for main-thread patch_h2d (compute_stream).
+    bool   patch_bounce_tried = false;
+    size_t patch_chunk_size   = 0;
+    uint32_t patch_chunk_idx  = 0;
+    size_t patch_chunk_used   = 0;
+    uint8_t * patch_bounce_base = nullptr;
+    cudaEvent_t patch_chunk_ev[kPatchChunks] = {};
+    bool patch_chunk_in_flight[kPatchChunks] = {};
+};
+
+static void ggml_cuda_kv_stream_ensure_copy_bounce(ggml_cuda_kv_stream * s) {
+    if (s->copy_bounce_tried) {
+        return;
+    }
+    s->copy_bounce_tried = true;
+    const size_t candidates[] = { ggml_cuda_kv_stream::kCopyBounceBytes, 4ULL << 20, 1ULL << 20 };
+    for (size_t sz : candidates) {
+        bool ok = true;
+        for (uint32_t i = 0; i < ggml_cuda_kv_stream::kCopyBounceSlots; ++i) {
+            if (cudaMallocHost(&s->copy_bounce[i], sz) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+            if (cudaEventCreateWithFlags(&s->copy_bounce_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            s->copy_bounce_size = sz;
+            return;
+        }
+        for (uint32_t i = 0; i < ggml_cuda_kv_stream::kCopyBounceSlots; ++i) {
+            if (s->copy_bounce_ev[i]) {
+                (void) cudaEventDestroy(s->copy_bounce_ev[i]);
+                s->copy_bounce_ev[i] = nullptr;
+            }
+            if (s->copy_bounce[i]) {
+                (void) cudaFreeHost(s->copy_bounce[i]);
+                s->copy_bounce[i] = nullptr;
+            }
+        }
+    }
+}
+
+static void ggml_cuda_kv_stream_ensure_patch_bounce(ggml_cuda_kv_stream * s) {
+    if (s->patch_bounce_tried) {
+        return;
+    }
+    s->patch_bounce_tried = true;
+    const size_t candidates[] = { ggml_cuda_kv_stream::kPatchChunkBytes, 128ULL << 10 };
+    for (size_t chunk_sz : candidates) {
+        void * base = nullptr;
+        if (cudaMallocHost(&base, chunk_sz * ggml_cuda_kv_stream::kPatchChunks) != cudaSuccess) {
+            continue;
+        }
+        bool ok = true;
+        for (uint32_t i = 0; i < ggml_cuda_kv_stream::kPatchChunks; ++i) {
+            if (cudaEventCreateWithFlags(&s->patch_chunk_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            s->patch_bounce_base = static_cast<uint8_t *>(base);
+            s->patch_chunk_size  = chunk_sz;
+            return;
+        }
+        for (uint32_t i = 0; i < ggml_cuda_kv_stream::kPatchChunks; ++i) {
+            if (s->patch_chunk_ev[i]) {
+                (void) cudaEventDestroy(s->patch_chunk_ev[i]);
+                s->patch_chunk_ev[i] = nullptr;
+            }
+        }
+        (void) cudaFreeHost(base);
+    }
+}
+
+static void ggml_backend_cuda_kv_stream_destroy(void * stream_ctx) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s) {
+        return;
+    }
+    if (s->device >= 0) {
+        (void) cudaSetDevice(s->device);
+    }
+    if (s->copy_stream) {
+        (void) cudaStreamSynchronize(s->copy_stream);
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kCopyBounceSlots; ++i) {
+        if (s->copy_bounce_ev[i]) {
+            (void) cudaEventDestroy(s->copy_bounce_ev[i]);
+        }
+        if (s->copy_bounce[i]) {
+            (void) cudaFreeHost(s->copy_bounce[i]);
+        }
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kPatchChunks; ++i) {
+        if (s->patch_chunk_ev[i]) {
+            (void) cudaEventDestroy(s->patch_chunk_ev[i]);
+        }
+    }
+    if (s->patch_bounce_base) {
+        (void) cudaFreeHost(s->patch_bounce_base);
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kEventPoolSize; ++i) {
+        if (s->release_events[i]) {
+            (void) cudaEventDestroy(s->release_events[i]);
+        }
+        if (s->ready_events[i]) {
+            (void) cudaEventDestroy(s->ready_events[i]);
+        }
+    }
+    if (s->copy_stream) {
+        (void) cudaStreamDestroy(s->copy_stream);
+    }
+    delete s;
+}
+
+static void * ggml_backend_cuda_kv_stream_create(ggml_backend_t compute_backend, ggml_backend_buffer_type_t buft) {
+    if (!compute_backend || !buft || !ggml_backend_is_cuda(compute_backend)) {
+        return nullptr;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(compute_backend->context);
+    if (!cuda_ctx || cuda_ctx->device < 0) {
+        return nullptr;
+    }
+    if (buft != ggml_backend_cuda_buffer_type(cuda_ctx->device)) {
+        return nullptr;
+    }
+    auto * s = new (std::nothrow) ggml_cuda_kv_stream();
+    if (!s) {
+        return nullptr;
+    }
+    s->device = cuda_ctx->device;
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        delete s;
+        return nullptr;
+    }
+    if (cudaStreamCreateWithFlags(&s->copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        ggml_backend_cuda_kv_stream_destroy(s);
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kEventPoolSize; ++i) {
+        if (cudaEventCreateWithFlags(&s->release_events[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s->ready_events[i],   cudaEventDisableTiming) != cudaSuccess) {
+            ggml_backend_cuda_kv_stream_destroy(s);
+            return nullptr;
+        }
+    }
+    return s;
+}
+
+static uint64_t ggml_backend_cuda_kv_stream_record_release(void * stream_ctx, ggml_backend_t compute_backend) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || !compute_backend || !ggml_backend_is_cuda(compute_backend)) {
+        return 0;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(compute_backend->context);
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return 0;
+    }
+    const uint64_t tok = s->next_release_token++;
+    const uint32_t idx = static_cast<uint32_t>(tok & (ggml_cuda_kv_stream::kEventPoolSize - 1));
+    if (tok > ggml_cuda_kv_stream::kEventPoolSize) {
+        if (cudaEventSynchronize(s->release_events[idx]) != cudaSuccess) {
+            return 0;
+        }
+    }
+    if (cudaEventRecord(s->release_events[idx], cuda_ctx->stream()) != cudaSuccess) {
+        return 0;
+    }
+    return tok;
+}
+
+static bool ggml_backend_cuda_kv_stream_wait_release(void * stream_ctx, uint64_t release_token) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || release_token == 0) {
+        return true;
+    }
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return false;
+    }
+    const uint32_t idx = static_cast<uint32_t>(release_token & (ggml_cuda_kv_stream::kEventPoolSize - 1));
+    return cudaStreamWaitEvent(s->copy_stream, s->release_events[idx], 0) == cudaSuccess;
+}
+
+static bool ggml_backend_cuda_kv_stream_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t dst_off,
+        const void * src, size_t nbytes) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || !dst || !dst->buffer || !ggml_backend_buffer_is_cuda(dst->buffer) || !dst->data) {
+        return false;
+    }
+    if (nbytes == 0) {
+        return true;
+    }
+    if (!src) {
+        return false;
+    }
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return false;
+    }
+
+    uint8_t * dst_base = static_cast<uint8_t *>(dst->data) + dst_off;
+    const uint8_t * src_base = static_cast<const uint8_t *>(src);
+
+#if (CUDART_VERSION >= 11010 || defined(GGML_USE_HIP)) && !defined(GGML_USE_MUSA)
+    // Zero-copy direct async DMA when the entire [src, src + nbytes) span is already pinned
+    // (e.g., registered Tier-2 host KV buffers): eliminates 3x host DRAM bounce amplification.
+    {
+        cudaPointerAttributes attr_lo{};
+        if (cudaPointerGetAttributes(&attr_lo, src_base) == cudaSuccess &&
+            attr_lo.type == cudaMemoryTypeHost) {
+            cudaPointerAttributes attr_hi{};
+            if (cudaPointerGetAttributes(&attr_hi, src_base + nbytes - 1) == cudaSuccess &&
+                attr_hi.type == cudaMemoryTypeHost) {
+                if (cudaMemcpyAsync(dst_base, src_base, nbytes, cudaMemcpyHostToDevice, s->copy_stream) != cudaSuccess) {
+                    return false;
+                }
+                s->pending_zero_copy_in_batch = true;
+                return true;
+            }
+        }
+        (void) cudaGetLastError();
+    }
+#endif
+
+    ggml_cuda_kv_stream_ensure_copy_bounce(s);
+
+    if (s->copy_bounce_size > 0) {
+        size_t off = 0;
+        while (off < nbytes) {
+            const size_t chunk = std::min(s->copy_bounce_size, nbytes - off);
+            const uint32_t slot = s->copy_bounce_cursor++ % ggml_cuda_kv_stream::kCopyBounceSlots;
+            if (s->copy_bounce_in_flight[slot]) {
+                if (cudaEventSynchronize(s->copy_bounce_ev[slot]) != cudaSuccess) {
+                    return false;
+                }
+                s->copy_bounce_in_flight[slot] = false;
+            }
+            s->copy_pool.copy(s->copy_bounce[slot], src_base + off, chunk);
+            if (cudaMemcpyAsync(dst_base + off, s->copy_bounce[slot], chunk, cudaMemcpyHostToDevice, s->copy_stream) != cudaSuccess) {
+                return false;
+            }
+            if (cudaEventRecord(s->copy_bounce_ev[slot], s->copy_stream) != cudaSuccess) {
+                return false;
+            }
+            s->copy_bounce_in_flight[slot] = true;
+            off += chunk;
+        }
+        return true;
+    }
+
+    // Fallback when pinned host memory cannot be allocated: keep src safe before returning.
+    if (cudaMemcpyAsync(dst_base, src_base, nbytes, cudaMemcpyHostToDevice, s->copy_stream) != cudaSuccess) {
+        return false;
+    }
+    return cudaStreamSynchronize(s->copy_stream) == cudaSuccess;
+}
+
+static uint64_t ggml_backend_cuda_kv_stream_record_ready(void * stream_ctx) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s) {
+        return 0;
+    }
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return 0;
+    }
+    const uint64_t tok = s->next_ready_token++;
+    const uint32_t idx = static_cast<uint32_t>(tok & (ggml_cuda_kv_stream::kEventPoolSize - 1));
+    if (tok > ggml_cuda_kv_stream::kEventPoolSize) {
+        if (cudaEventSynchronize(s->ready_events[idx]) != cudaSuccess) {
+            return 0;
+        }
+    }
+    if (cudaEventRecord(s->ready_events[idx], s->copy_stream) != cudaSuccess) {
+        return 0;
+    }
+    s->ready_needs_host_sync[idx].store(s->pending_zero_copy_in_batch, std::memory_order_release);
+    s->pending_zero_copy_in_batch = false;
+    return tok;
+}
+
+static bool ggml_backend_cuda_kv_stream_wait_host_read(void * stream_ctx, uint64_t ready_token) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || ready_token == 0) {
+        return true;
+    }
+    const uint32_t idx = static_cast<uint32_t>(ready_token & (ggml_cuda_kv_stream::kEventPoolSize - 1));
+    if (!s->ready_needs_host_sync[idx].load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return false;
+    }
+    return cudaEventSynchronize(s->ready_events[idx]) == cudaSuccess;
+}
+
+static bool ggml_backend_cuda_kv_stream_wait_ready(void * stream_ctx, ggml_backend_t compute_backend, uint64_t ready_token) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || ready_token == 0) {
+        return true;
+    }
+    if (!compute_backend || !ggml_backend_is_cuda(compute_backend)) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(compute_backend->context);
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return false;
+    }
+    const uint32_t idx = static_cast<uint32_t>(ready_token & (ggml_cuda_kv_stream::kEventPoolSize - 1));
+    return cudaStreamWaitEvent(cuda_ctx->stream(), s->ready_events[idx], 0) == cudaSuccess;
+}
+
+static bool ggml_backend_cuda_kv_stream_patch_h2d(void * stream_ctx, ggml_backend_t compute_backend,
+        struct ggml_tensor * dst, size_t dst_off, const void * src, size_t nbytes) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s || !compute_backend || !ggml_backend_is_cuda(compute_backend) ||
+        !dst || !dst->buffer || !ggml_backend_buffer_is_cuda(dst->buffer) || !dst->data) {
+        return false;
+    }
+    if (nbytes == 0) {
+        return true;
+    }
+    if (!src) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(compute_backend->context);
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        return false;
+    }
+    cudaStream_t compute_stream = cuda_ctx->stream();
+    ggml_cuda_kv_stream_ensure_patch_bounce(s);
+
+    uint8_t * dst_base = static_cast<uint8_t *>(dst->data) + dst_off;
+    const uint8_t * src_base = static_cast<const uint8_t *>(src);
+
+    if (s->patch_bounce_base && s->patch_chunk_size > 0) {
+        size_t off = 0;
+        while (off < nbytes) {
+            const size_t chunk = std::min(s->patch_chunk_size, nbytes - off);
+            if (s->patch_chunk_used > 0 && s->patch_chunk_used + chunk > s->patch_chunk_size) {
+                if (cudaEventRecord(s->patch_chunk_ev[s->patch_chunk_idx], compute_stream) != cudaSuccess) {
+                    return false;
+                }
+                s->patch_chunk_in_flight[s->patch_chunk_idx] = true;
+                s->patch_chunk_idx = (s->patch_chunk_idx + 1) % ggml_cuda_kv_stream::kPatchChunks;
+                s->patch_chunk_used = 0;
+            }
+            if (s->patch_chunk_used == 0 && s->patch_chunk_in_flight[s->patch_chunk_idx]) {
+                if (cudaEventSynchronize(s->patch_chunk_ev[s->patch_chunk_idx]) != cudaSuccess) {
+                    return false;
+                }
+                s->patch_chunk_in_flight[s->patch_chunk_idx] = false;
+            }
+            uint8_t * staged = s->patch_bounce_base + s->patch_chunk_idx * s->patch_chunk_size + s->patch_chunk_used;
+            memcpy(staged, src_base + off, chunk);
+            if (cudaMemcpyAsync(dst_base + off, staged, chunk, cudaMemcpyHostToDevice, compute_stream) != cudaSuccess) {
+                return false;
+            }
+            const size_t advance = (chunk + 255u) & ~size_t(255u);
+            s->patch_chunk_used += advance;
+            if (s->patch_chunk_used >= s->patch_chunk_size) {
+                if (cudaEventRecord(s->patch_chunk_ev[s->patch_chunk_idx], compute_stream) != cudaSuccess) {
+                    return false;
+                }
+                s->patch_chunk_in_flight[s->patch_chunk_idx] = true;
+                s->patch_chunk_idx = (s->patch_chunk_idx + 1) % ggml_cuda_kv_stream::kPatchChunks;
+                s->patch_chunk_used = 0;
+            }
+            off += chunk;
+        }
+        return true;
+    }
+
+    if (cudaMemcpyAsync(dst_base, src_base, nbytes, cudaMemcpyHostToDevice, compute_stream) != cudaSuccess) {
+        return false;
+    }
+    return cudaStreamSynchronize(compute_stream) == cudaSuccess;
+}
+
+static void ggml_backend_cuda_kv_stream_synchronize(void * stream_ctx) {
+    auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
+    if (!s) {
+        return;
+    }
+    if (s->device >= 0 && cudaSetDevice(s->device) == cudaSuccess && s->copy_stream) {
+        (void) cudaStreamSynchronize(s->copy_stream);
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kCopyBounceSlots; ++i) {
+        s->copy_bounce_in_flight[i] = false;
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kPatchChunks; ++i) {
+        s->patch_chunk_in_flight[i] = false;
+    }
+    for (uint32_t i = 0; i < ggml_cuda_kv_stream::kEventPoolSize; ++i) {
+        s->ready_needs_host_sync[i].store(false, std::memory_order_relaxed);
+    }
+    s->pending_zero_copy_in_batch = false;
+    s->patch_chunk_used = 0;
+    s->next_release_token = 1;
+    s->next_ready_token   = 1;
+}
+
+static bool ggml_backend_cuda_kv_pin_host_rw(ggml_backend_dev_t dev, void * buffer, size_t size) {
+#if (CUDART_VERSION >= 11010 || defined(GGML_USE_HIP)) && !defined(GGML_USE_MUSA)
+    if (!buffer || size == 0) {
+        return false;
+    }
+    if (dev && dev->context) {
+        const int device = ((ggml_backend_cuda_device_context *) dev->context)->device;
+        if (device >= 0) {
+            (void) cudaSetDevice(device);
+        }
+    }
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterDefault);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(dev);
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+static void ggml_backend_cuda_kv_unpin_host_rw(ggml_backend_dev_t dev, void * buffer) {
+#if (CUDART_VERSION >= 11010 || defined(GGML_USE_HIP)) && !defined(GGML_USE_MUSA)
+    if (!buffer) {
+        return;
+    }
+    if (dev && dev->context) {
+        const int device = ((ggml_backend_cuda_device_context *) dev->context)->device;
+        if (device >= 0 && cudaSetDevice(device) == cudaSuccess) {
+            // Ensure no in-flight async copy_stream DMA is still reading this host range
+            // before unregistering (e.g. when a host-spilled KV cache grows between ubatches).
+            (void) cudaDeviceSynchronize();
+        }
+    }
+    if (cudaHostUnregister(buffer) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+#else
+    GGML_UNUSED(dev);
+    GGML_UNUSED(buffer);
+#endif
+}
+
+static const struct ggml_backend_kv_stream_i * ggml_backend_cuda_kv_stream_v1(void) {
+    static const struct ggml_backend_kv_stream_i api = {
+        /* .version        = */ GGML_BACKEND_KV_STREAM_VERSION,
+        /* .size           = */ sizeof(struct ggml_backend_kv_stream_i),
+        /* .flags          = */ 0,
+        /* .create         = */ ggml_backend_cuda_kv_stream_create,
+        /* .destroy        = */ ggml_backend_cuda_kv_stream_destroy,
+        /* .record_release = */ ggml_backend_cuda_kv_stream_record_release,
+        /* .wait_release   = */ ggml_backend_cuda_kv_stream_wait_release,
+        /* .copy_h2d       = */ ggml_backend_cuda_kv_stream_copy_h2d,
+        /* .record_ready   = */ ggml_backend_cuda_kv_stream_record_ready,
+        /* .wait_ready     = */ ggml_backend_cuda_kv_stream_wait_ready,
+        /* .wait_host_read = */ ggml_backend_cuda_kv_stream_wait_host_read,
+        /* .patch_h2d      = */ ggml_backend_cuda_kv_stream_patch_h2d,
+        /* .synchronize    = */ ggml_backend_cuda_kv_stream_synchronize,
+    };
+    return &api;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_kv_stream_v1;
+    }
+    if (strcmp(name, GGML_BACKEND_KV_PIN_HOST_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_kv_pin_host_rw;
+    }
+    if (strcmp(name, GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_kv_unpin_host_rw;
+    }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_cuda_device_buffer_type_growable;
     }

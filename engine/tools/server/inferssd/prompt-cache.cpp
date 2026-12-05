@@ -278,7 +278,30 @@ size_t server_prompt_cache::n_tokens() const {
 static constexpr uint32_t SERVER_PROMPT_FILE_MAGIC   = 0x4643504c; // "LPCF"
 static constexpr uint32_t SERVER_PROMPT_FILE_VERSION = 1;
 static constexpr char SERVER_PROMPT_ADAPTER_TAG[] = "|lora=";
+static constexpr char SERVER_PROMPT_MTP_TAG[] = "|mtp=";
 static constexpr char SERVER_PROMPT_BASE_PROVENANCE[] = "|adapter-cache=1";
+
+// Portable prefix caches record optional MTP state as |mtp=<id> between the base model description
+// and the build string: <base>[|mtp=<id>]|<build>|adapter-cache=1.
+// A server without MTP accepts files with or without |mtp= (the engine skips the trailing MTP state).
+// A server with MTP requires |mtp= in the file, matching any quantization of the head for the same base model.
+static bool server_prompt_prefix_fingerprint_matches(const std::string & fp, const std::string & fingerprint) {
+    const size_t srv_mtp = fingerprint.rfind(SERVER_PROMPT_MTP_TAG);
+    const bool server_has_mtp = srv_mtp != std::string::npos &&
+        fingerprint.find('|', srv_mtp + 1) == std::string::npos;
+    const std::string base = server_has_mtp ? fingerprint.substr(0, srv_mtp) : fingerprint;
+
+    if (fp == base) {
+        return !server_has_mtp;
+    }
+    if (fp.size() <= base.size() + 1 || fp.compare(0, base.size(), base) != 0 || fp[base.size()] != '|') {
+        return false;
+    }
+    const std::string_view rest(fp.data() + base.size() + 1, fp.size() - base.size() - 1);
+    const bool file_has_mtp = rest.size() > 4 && rest.substr(0, 4) == "mtp=" &&
+        rest.find('|', 4) != std::string_view::npos && rest[4] != '|';
+    return !server_has_mtp || file_has_mtp;
+}
 static void server_fnv1a(uint64_t & hash, const char * data, size_t size);
 
 static bool server_prompt_fwrite(FILE * f, const void * src, size_t size) {
@@ -416,7 +439,7 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
         prompt.adapter_key = key;
         fp.resize(adapter);
     }
-    const bool same = prefix ? fp == fingerprint || fp.compare(0, fingerprint.size() + 1, fingerprint + "|") == 0
+    const bool same = prefix ? server_prompt_prefix_fingerprint_matches(fp, fingerprint)
                              : fp == fingerprint;
     if (!same || (prefix && !string_ends_with(fp, SERVER_PROMPT_BASE_PROVENANCE) &&
                   !server_prompt_is_published_legacy(f, file_size))) {

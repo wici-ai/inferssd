@@ -91,21 +91,27 @@ history through request two, a second-request TTFT increase beyond 5% and
 allocation and the third to retain and later reuse weights. Use a device
 with enough headroom for the chosen explicit budget and context.
 
+On a discrete GPU with growable host buffers, context fitting admits a larger logical
+window using available host RAM even when `kv.spill_directory` is empty: the cache starts
+resident in VRAM and spills only the overflow layers to host RAM as context grows, staging
+their attention inputs back to the layer's GPU and restoring them when context shrinks.
+
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
 has room for the cache and the original devices can stage the active layers. The
-cache starts resident. Crossing the fitted resident boundary backs it with private
-temporary storage and stages attention inputs to their existing devices. Existing
+cache starts resident. As it grows past what VRAM and host RAM hold, only the overflow
+layers move to private temporary storage while the remaining layers stay resident in
+memory, staging spilled attention inputs back to their existing devices. Existing
 backends that cannot grow their cache keep their normal fitted context.
 
 ```sh
 inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'
 ```
 
-Dense attention can read the entire active KV on each decode token, so generation
-throughput after spill depends on how much of the mapping stays cached in memory.
-The temporary file is released when the engine exits or the remaining cache fits
-back in resident memory.
+Dense attention can read the entire active KV of spilled layers on each decode token, so
+generation throughput after spill depends on how many layers stay resident in VRAM/host
+memory and how much of the SSD mapping stays cached in memory. The temporary file is
+released when the engine exits or no layer remains on SSD.
 
 `vram.reserve_mib` is VRAM that prefill and decode leave free for other processes.
 On a discrete GPU it is kept against what this process holds, not against what the

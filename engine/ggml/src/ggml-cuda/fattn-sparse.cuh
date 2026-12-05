@@ -15,7 +15,7 @@ static inline int32_t ggml_cuda_flash_attn_sparse_n_kv_max(const ggml_tensor * d
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t kv       = K->ne[1];
-    if (n_kv_max <= 0 || kv < 64 || (int64_t) n_kv_max * 2 > kv) {
+    if (n_kv_max <= 0 || kv < ggml_flash_attn_sparse_min_kv(n_kv_max)) {
         return 0;
     }
     const int64_t sp_stride = GGML_PAD((int64_t) n_kv_max, 128);

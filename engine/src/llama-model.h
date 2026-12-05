@@ -566,6 +566,17 @@ struct llama_layer {
     // gemma4 layer output scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // DFlash2 local block convolutions and per-layer context mixing
+    struct ggml_tensor * dflash_attn_conv_base  = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj  = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base   = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj   = nullptr;
+    struct ggml_tensor * dflash_ctx_mix         = nullptr;
+    struct ggml_tensor * dflash_ctx_norm        = nullptr;
+    struct ggml_tensor * dflash_wk_ctx          = nullptr;
+    struct ggml_tensor * dflash_wv_ctx          = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -618,12 +629,22 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
-    // DFlash/DSpark feature fusion and semi-autoregressive heads.
-    struct ggml_tensor * fc                 = nullptr;
-    struct ggml_tensor * dspark_markov_w1   = nullptr;
-    struct ggml_tensor * dspark_markov_w2   = nullptr;
-    struct ggml_tensor * dspark_conf_proj   = nullptr;
-    struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    // DFlash/DFlash2/DSpark feature fusion, selector, and semi-autoregressive heads.
+    struct ggml_tensor * fc                      = nullptr;
+    struct ggml_tensor * d2t                     = nullptr;
+    struct ggml_tensor * dflash_selector_prev    = nullptr;
+    struct ggml_tensor * dflash_selector_next    = nullptr;
+    struct ggml_tensor * dflash_selector_hidden  = nullptr;
+    struct ggml_tensor * dspark_markov_w1        = nullptr;
+    struct ggml_tensor * dspark_markov_w2        = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b      = nullptr;
+    struct ggml_tensor * dspark_conf_proj        = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b      = nullptr;
+    struct ggml_tensor * dspark_mask_embd        = nullptr;
+    struct ggml_tensor * dspark_joint_proj       = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b     = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix   = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
 
     // Target-model hidden-state indices consumed by a paired draft model.
     std::vector<int32_t> target_layer_ids;

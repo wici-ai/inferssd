@@ -3,29 +3,58 @@
 #include "common.cuh"
 
 #include <cstdint>
+#include <cstring>
 
+template <bool stream = false, typename T>
+static __device__ __forceinline__ T ggml_cuda_ld_weight(const T * ptr) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    if constexpr (stream) {
+        if constexpr (sizeof(T) == 1) {
+            const uint8_t raw = __ldcs(reinterpret_cast<const uint8_t *>(ptr));
+            T val;
+            memcpy(&val, &raw, sizeof(T));
+            return val;
+        } else if constexpr (sizeof(T) == 2) {
+            const uint16_t raw = __ldcs(reinterpret_cast<const uint16_t *>(ptr));
+            T val;
+            memcpy(&val, &raw, sizeof(T));
+            return val;
+        } else if constexpr (sizeof(T) == 4) {
+            const uint32_t raw = __ldcs(reinterpret_cast<const uint32_t *>(ptr));
+            T val;
+            memcpy(&val, &raw, sizeof(T));
+            return val;
+        }
+    }
+#endif
+    return *ptr;
+}
+
+template <bool stream = false>
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
     const uint8_t * x8 = (const uint8_t *) x;
 
-    int x32  = x8[4*i32 + 0] <<  0;
-    x32     |= x8[4*i32 + 1] <<  8;
-    x32     |= x8[4*i32 + 2] << 16;
-    x32     |= x8[4*i32 + 3] << 24;
+    int x32  = ggml_cuda_ld_weight<stream>(&x8[4*i32 + 0]) <<  0;
+    x32     |= ggml_cuda_ld_weight<stream>(&x8[4*i32 + 1]) <<  8;
+    x32     |= ggml_cuda_ld_weight<stream>(&x8[4*i32 + 2]) << 16;
+    x32     |= ggml_cuda_ld_weight<stream>(&x8[4*i32 + 3]) << 24;
 
     return x32;
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
     const uint16_t * x16 = (const uint16_t *) x; // assume at least 2 byte alignment
 
-    int x32  = x16[2*i32 + 0] <<  0;
-    x32     |= x16[2*i32 + 1] << 16;
+    int x32  = ggml_cuda_ld_weight<stream>(&x16[2*i32 + 0]) <<  0;
+    x32     |= ggml_cuda_ld_weight<stream>(&x16[2*i32 + 1]) << 16;
 
     return x32;
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {
-    return ((const int *) x)[i32]; // assume at least 4 byte alignment
+    return ggml_cuda_ld_weight<stream>(&((const int *) x)[i32]); // assume at least 4 byte alignment
 }
 
 // q4 contains 8 indices with 4 bit each.
@@ -307,6 +336,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 #define VDR_MXFP4_Q8_1_MMVQ 4
 #define VDR_MXFP4_Q8_1_MMQ  4
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -317,20 +347,21 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
-        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int aux_q4 = get_int_b1<stream>(bq4->qs, iqs + l);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
 
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
 
-    const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
+    const float d = ggml_cuda_e8m0_to_fp32(ggml_cuda_ld_weight<stream>(&bq4->e)) * 0.5f * __low2float(bq8_1->ds);
     return d * sumi;
 }
 
 #define VDR_NVFP4_Q8_1_MMVQ 4
 #define VDR_NVFP4_Q8_1_MMQ  8
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
                                         const block_q8_1 * __restrict__ bq8_1,
@@ -344,8 +375,8 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         const int32_t iqs0 = iqs + 2*i;
         const int32_t iqs1 = iqs0 + 1;
         const int32_t is = iqs0 >> 1;
-        const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
-        const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+        const int2 v0 = get_int_from_table_16(get_int_b4<stream>(bq4->qs, iqs0), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(get_int_b4<stream>(bq4->qs, iqs1), kvalues_mxfp4);
         const block_q8_1 * bq8 = bq8_1 + (is >> 1);
         const int32_t i8 = ((is & 1) << 2);
 
@@ -354,7 +385,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
 
-        const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
+        const float d = ggml_cuda_ue4m3_to_fp32(ggml_cuda_ld_weight<stream>(&bq4->d[is])) * __low2float(bq8->ds);
         sum += d * float(sumi);
     }
 
@@ -364,6 +395,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 #define VDR_Q2_K_Q8_1_MMQ  4
 
 // contiguous v/x values
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
     const int & v, const int * __restrict__ u, const uint8_t * __restrict__ scales,
     const half2 & dm2, const float * __restrict__ d8) {
@@ -373,7 +405,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
 
 #pragma unroll
     for (int i = 0; i < QR2_K; ++i) {
-        const int sc = scales[2*i];
+        const int sc = ggml_cuda_ld_weight<stream>(&scales[2*i]);
 
         const int vi = (v >> (2*i)) & 0x03030303;
 
@@ -447,6 +479,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
 #define VDR_Q3_K_Q8_1_MMQ  2
 
 // contiguous v/x values
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
     const int & vl, const int & vh, const int * __restrict__ u, const uint8_t * __restrict__ scales,
     const int & scale_offset, const float & d3, const float * __restrict__ d8) {
@@ -459,11 +492,11 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
 
         const int isc_low = isc % (QK_K/32);
         const int sc_shift_low = 4 * (isc / (QK_K/32));
-        const int sc_low  = (scales[isc_low] >> sc_shift_low) & 0xF;
+        const int sc_low  = (ggml_cuda_ld_weight<stream>(&scales[isc_low]) >> sc_shift_low) & 0xF;
 
         const int isc_high = isc % (QK_K/64);
         const int sc_shift_high = 2 * (isc / (QK_K/64));
-        const int sc_high = ((scales[(QK_K/32) + isc_high] >> sc_shift_high) & 3) << 4;
+        const int sc_high = ((ggml_cuda_ld_weight<stream>(&scales[(QK_K/32) + isc_high]) >> sc_shift_high) & 3) << 4;
 
         const int sc = (sc_low | sc_high) - 32;
 
@@ -624,6 +657,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int & vl, const int & vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
     const float & d, const float * __restrict__ d8) {
@@ -632,7 +666,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
 #pragma unroll
     for (int i = 0; i < QR6_K; ++i) {
-        const int sc = scales[4*i];
+        const int sc = ggml_cuda_ld_weight<stream>(&scales[4*i]);
 
         const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
 
@@ -675,6 +709,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
     return d6 * sumf_d;
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -684,15 +719,15 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     // Q8_1: 32 elements per block with individual scales
     // iqs selects which of the 4 chunks of 32 elements to process (0-3)
 
-    const float d1 = bq1_0->d;
+    const float d1 = ggml_cuda_ld_weight<stream>(&bq1_0->d);
 
     // Process only the chunk specified by iqs
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
     // Load 32 bits (4 bytes) for this chunk from Q1_0
     const int offset = iqs * 4;
-    const int v = bq1_0->qs[offset + 0] | (bq1_0->qs[offset + 1] << 8) |
-                  (bq1_0->qs[offset + 2] << 16) | (bq1_0->qs[offset + 3] << 24);
+    const int v = ggml_cuda_ld_weight<stream>(&bq1_0->qs[offset + 0]) | (ggml_cuda_ld_weight<stream>(&bq1_0->qs[offset + 1]) << 8) |
+                  (ggml_cuda_ld_weight<stream>(&bq1_0->qs[offset + 2]) << 16) | (ggml_cuda_ld_weight<stream>(&bq1_0->qs[offset + 3]) << 24);
 
     // Unpack 32 bits into 32 signed values (-1 or +1)
     int vi_bytes[8];
@@ -720,6 +755,7 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -729,17 +765,17 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     // Q8_1: 32 elements per block with individual scales
     // iqs selects which of the 2 chunks of 32 elements to process (0-1)
 
-    const float d2 = bq2_0->d;
+    const float d2 = ggml_cuda_ld_weight<stream>(&bq2_0->d);
 
     // Process only the chunk specified by iqs
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
     // Load 64 bits (8 bytes) for this chunk from Q2_0: bytes [8*iqs, 8*iqs+8)
     const int offset = iqs * 8;
-    const int v0 = bq2_0->qs[offset + 0] | (bq2_0->qs[offset + 1] << 8) |
-                   (bq2_0->qs[offset + 2] << 16) | (bq2_0->qs[offset + 3] << 24);
-    const int v1 = bq2_0->qs[offset + 4] | (bq2_0->qs[offset + 5] << 8) |
-                   (bq2_0->qs[offset + 6] << 16) | (bq2_0->qs[offset + 7] << 24);
+    const int v0 = ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 0]) | (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 1]) << 8) |
+                   (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 2]) << 16) | (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 3]) << 24);
+    const int v1 = ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 4]) | (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 5]) << 8) |
+                   (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 6]) << 16) | (ggml_cuda_ld_weight<stream>(&bq2_0->qs[offset + 7]) << 24);
 
     // Unpack 32 2-bit codes into 8 int32s, each holding 4 signed int8 symbols in {-1,0,1,2}.
     // Stored code c in {0,1,2,3} -> symbol s = c - 1.
@@ -778,6 +814,7 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     return d2 * d8 * sumi;
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -788,15 +825,16 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
 
 #pragma unroll
     for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
-        v[i]     = get_int_b2(bq4_0->qs, iqs + i);
+        v[i]     = get_int_b2<stream>(bq4_0->qs, iqs + i);
         u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
     }
 
-    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
+    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, ggml_cuda_ld_weight<stream>(&bq4_0->d), bq8_1->ds);
 }
 
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -807,14 +845,15 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
 
 #pragma unroll
     for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
-        v[i]     = get_int_b4(bq4_1->qs, iqs + i);
+        v[i]     = get_int_b4<stream>(bq4_1->qs, iqs + i);
         u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
     }
 
-    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, ggml_cuda_ld_weight<stream>(&bq4_1->dm), bq8_1->ds);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -826,15 +865,16 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
 
 #pragma unroll
     for (int i = 0; i < VDR_Q5_0_Q8_1_MMVQ; ++i) {
-        vl[i]    = get_int_b2(bq5_0->qs, iqs + i);
-        vh[i]    = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
+        vl[i]    = get_int_b2<stream>(bq5_0->qs, iqs + i);
+        vh[i]    = get_int_b2<stream>(bq5_0->qh, 0) >> (4 * (iqs + i));
         u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
     }
 
-    return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
+    return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, ggml_cuda_ld_weight<stream>(&bq5_0->d), bq8_1->ds);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -846,15 +886,16 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
 
 #pragma unroll
     for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
-        vl[i]    = get_int_b4(bq5_1->qs, iqs + i);
-        vh[i]    = get_int_b4(bq5_1->qh, 0) >> (4 * (iqs + i));
+        vl[i]    = get_int_b4<stream>(bq5_1->qs, iqs + i);
+        vh[i]    = get_int_b4<stream>(bq5_1->qh, 0) >> (4 * (iqs + i));
         u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
     }
 
-    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, ggml_cuda_ld_weight<stream>(&bq5_1->dm), bq8_1->ds);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -865,14 +906,15 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
 
 #pragma unroll
     for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
-        v[i] = get_int_b2(bq8_0->qs, iqs + i);
+        v[i] = get_int_b2<stream>(bq8_0->qs, iqs + i);
         u[i] = get_int_b4(bq8_1->qs, iqs + i);
     }
 
-    return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
+    return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, ggml_cuda_ld_weight<stream>(&bq8_0->d), __low2half(bq8_1->ds));
 }
 
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -883,7 +925,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 
     const uint8_t * scales = bq2_K->scales + scale_offset;
 
-    const int v = get_int_b4(bq2_K->qs, iqs);
+    const int v = get_int_b4<stream>(bq2_K->qs, iqs);
     int    u[QR2_K];
     float d8[QR2_K];
 
@@ -893,9 +935,10 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
-    return vec_dot_q2_K_q8_1_impl_mmvq(v, u, scales, bq2_K->dm, d8);
+    return vec_dot_q2_K_q8_1_impl_mmvq<stream>(v, u, scales, ggml_cuda_ld_weight<stream>(&bq2_K->dm), d8);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -904,12 +947,12 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
     const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
 
-    const float d = bq3_K->d;
+    const float d = ggml_cuda_ld_weight<stream>(&bq3_K->d);
 
-    const int vl = get_int_b2(bq3_K->qs, iqs);
+    const int vl = get_int_b2<stream>(bq3_K->qs, iqs);
 
     // invert the mask with ~ so that a 0/1 results in 4/0 being subtracted
-    const int vh = ~get_int_b2(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
+    const int vh = ~get_int_b2<stream>(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
 
     int    u[QR3_K];
     float d8[QR3_K];
@@ -920,9 +963,10 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
-    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
+    return vec_dot_q3_K_q8_1_impl_mmvq<stream>(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -941,18 +985,18 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
     const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
-    v[0] = q4[0];
-    v[1] = q4[4];
+    v[0] = ggml_cuda_ld_weight<stream>(&q4[0]);
+    v[1] = ggml_cuda_ld_weight<stream>(&q4[4]);
 
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;
     uint16_t aux[2];
     const int j = bq8_offset/2;
     if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
+        aux[0] = ggml_cuda_ld_weight<stream>(&scales[j+0]) & 0x3f3f;
+        aux[1] = ggml_cuda_ld_weight<stream>(&scales[j+2]) & 0x3f3f;
     } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+        aux[0] = ((ggml_cuda_ld_weight<stream>(&scales[j+2]) >> 0) & 0x0f0f) | ((ggml_cuda_ld_weight<stream>(&scales[j-2]) & 0xc0c0) >> 2);
+        aux[1] = ((ggml_cuda_ld_weight<stream>(&scales[j+2]) >> 4) & 0x0f0f) | ((ggml_cuda_ld_weight<stream>(&scales[j-0]) & 0xc0c0) >> 2);
     }
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
@@ -966,9 +1010,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, ggml_cuda_ld_weight<stream>(&bq4_K->dm), d8);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -983,21 +1028,21 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
     const int * qh = (const int *)(bq5_K->qh + 4 * ((iqs/2)%4));
 
-    vl[0] = ql[0];
-    vl[1] = ql[4];
+    vl[0] = ggml_cuda_ld_weight<stream>(&ql[0]);
+    vl[1] = ggml_cuda_ld_weight<stream>(&ql[4]);
 
-    vh[0] = qh[0] >> bq8_offset;
-    vh[1] = qh[4] >> bq8_offset;
+    vh[0] = ggml_cuda_ld_weight<stream>(&qh[0]) >> bq8_offset;
+    vh[1] = ggml_cuda_ld_weight<stream>(&qh[4]) >> bq8_offset;
 
     const uint16_t * scales = (const uint16_t *)bq5_K->scales;
     uint16_t aux[2];
     const int j = bq8_offset/2;
     if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
+        aux[0] = ggml_cuda_ld_weight<stream>(&scales[j+0]) & 0x3f3f;
+        aux[1] = ggml_cuda_ld_weight<stream>(&scales[j+2]) & 0x3f3f;
     } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+        aux[0] = ((ggml_cuda_ld_weight<stream>(&scales[j+2]) >> 0) & 0x0f0f) | ((ggml_cuda_ld_weight<stream>(&scales[j-2]) & 0xc0c0) >> 2);
+        aux[1] = ((ggml_cuda_ld_weight<stream>(&scales[j+2]) >> 4) & 0x0f0f) | ((ggml_cuda_ld_weight<stream>(&scales[j-0]) & 0xc0c0) >> 2);
     }
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
@@ -1012,9 +1057,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, ggml_cuda_ld_weight<stream>(&bq5_K->dm), d8);
 }
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1024,8 +1070,8 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
     const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 
-    const int vl = get_int_b2(bq6_K->ql, iqs);
-    const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+    const int vl = get_int_b2<stream>(bq6_K->ql, iqs);
+    const int vh = get_int_b2<stream>(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
@@ -1038,20 +1084,21 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
     }
 
-    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+    return vec_dot_q6_K_q8_1_impl_mmvq<stream>(vl, vh, u, scales, ggml_cuda_ld_weight<stream>(&bq6_K->d), d8);
 }
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
 
-    const int q2 = get_int_b2(bq2->qs, iqs);
+    const int q2 = get_int_b2<stream>(bq2->qs, iqs);
     const uint8_t * aux8 = (const uint8_t *) &q2;
-    const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+    const uint32_t aux32 = get_int_b2<stream>(bq2->qs, iqs + 1);
 
     int sumi = 0;
 #pragma unroll
@@ -1072,22 +1119,24 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
     sumi = sumi * ls / 8;           // (sumi * scale + sumi / 2) / 4
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq2->d)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
 #define VDR_IQ2_XS_Q8_1_MMQ  2
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
 
-    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+    const int2 q2_packed = make_int2(get_int_b2<stream>(bq2->qs, iqs + 0), get_int_b2<stream>(bq2->qs, iqs + 1));
     const uint16_t * q2 = (const uint16_t *) &q2_packed;
-    const int ls0 = bq2->scales[iqs/2] & 0x0F;
-    const int ls1 = bq2->scales[iqs/2] >> 4;
+    const uint8_t sc_byte = ggml_cuda_ld_weight<stream>(&bq2->scales[iqs/2]);
+    const int ls0 = sc_byte & 0x0F;
+    const int ls1 = sc_byte >> 4;
 
     int sumi0 = 0;
     int sumi1 = 0;
@@ -1113,28 +1162,30 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
         }
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq2->d)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 
 #define VDR_IQ2_S_Q8_1_MMVQ 2
 #define VDR_IQ2_S_Q8_1_MMQ  2
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
 
-    const int       qs_packed = get_int_b2(bq2->qs, iqs/2);
+    const int       qs_packed = get_int_b2<stream>(bq2->qs, iqs/2);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    const int qh = bq2->qh[iqs/2];
+    const int qh = ggml_cuda_ld_weight<stream>(&bq2->qh[iqs/2]);
 
-    const int       signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iqs/2);
+    const int       signs_packed_32 = get_int_b2<stream>(bq2->qs, QK_K/32 + iqs/2);
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
-    const int ls0 = bq2->scales[iqs/2] & 0x0F;
-    const int ls1 = bq2->scales[iqs/2] >> 4;
+    const uint8_t sc_byte = ggml_cuda_ld_weight<stream>(&bq2->scales[iqs/2]);
+    const int ls0 = sc_byte & 0x0F;
+    const int ls1 = sc_byte >> 4;
 
     int sumi0 = 0;
     int sumi1 = 0;
@@ -1161,21 +1212,22 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
 
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq2->d)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 
 #define VDR_IQ3_XXS_Q8_1_MMVQ 2
 #define VDR_IQ3_XXS_Q8_1_MMQ  2
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
 
-    const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs+1));
+    const int2 q3_packed = make_int2(get_int_b2<stream>(bq3->qs, iqs), get_int_b2<stream>(bq3->qs, iqs+1));
     const uint8_t * q3 = (const uint8_t *) &q3_packed;
-    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iqs/2);
+    const uint32_t aux32 = get_int_b2<stream>(bq3->qs, QK_K/16 + iqs/2);
 
     int sumi = 0;
 #pragma unroll
@@ -1199,7 +1251,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
     const int ls = aux32 >> 28;
     sumi = (ls*sumi + sumi/2)/2;
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq3->d)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 
@@ -1207,17 +1259,18 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #define VDR_IQ3_S_Q8_1_MMQ  2
 
 // TODO: don't use lookup table for signs
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
 
-    const int2      qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+    const int2      qs_packed = make_int2(get_int_b2<stream>(bq3->qs, iqs + 0), get_int_b2<stream>(bq3->qs, iqs + 1));
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    const int qh = bq3->qh[iqs/2];
+    const int qh = ggml_cuda_ld_weight<stream>(&bq3->qh[iqs/2]);
 
-    const int       signs_packed_32 = get_int_b2(bq3->signs, iqs/2);
+    const int       signs_packed_32 = get_int_b2<stream>(bq3->signs, iqs/2);
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
     int sumi = 0;
@@ -1240,23 +1293,24 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
 
-    sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi *= 1 + 2*((ggml_cuda_ld_weight<stream>(&bq3->scales[iqs/4]) >> ((iqs << 1) & 0x04)) & 0x0F);
 
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq3->d)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 
 #define VDR_IQ1_S_Q8_1_MMVQ 1
 #define VDR_IQ1_S_Q8_1_MMQ  1
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     const block_iq1_s * bq1 = (const block_iq1_s *) vbq + kbx;
 
-    const int       qs_packed = get_int_b2(bq1->qs, iqs);
+    const int       qs_packed = get_int_b2<stream>(bq1->qs, iqs);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    const int qh = bq1->qh[iqs];
+    const int qh = ggml_cuda_ld_weight<stream>(&bq1->qh[iqs]);
 
     int sumi = 0;
 #pragma unroll
@@ -1273,7 +1327,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
 
-    const float  d1q   = __half2float(bq1->d) * (((qh >> 11) & 0x0E) + 1);
+    const float  d1q   = __half2float(ggml_cuda_ld_weight<stream>(&bq1->d)) * (((qh >> 11) & 0x0E) + 1);
     const float  delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
     const float2 ds    = __half22float2(bq8_1[iqs].ds);
     return d1q * (ds.x*sumi + ds.y*delta);
@@ -1282,19 +1336,20 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
 #define VDR_IQ1_M_Q8_1_MMVQ 1
 #define VDR_IQ1_M_Q8_1_MMQ  1
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq1_m * bq1 = (const block_iq1_m *) vbq + kbx;
 
-    const int       qs_packed = get_int_b4(bq1->qs, iqs);
+    const int       qs_packed = get_int_b4<stream>(bq1->qs, iqs);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
     int   sumi[2] = {0};
     float sumf[2] = {0.0f};
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int qhl = bq1->qh[2*iqs + l0/4] >> (4 * ((l0/2) % 2));
+        const int qhl = ggml_cuda_ld_weight<stream>(&bq1->qh[2*iqs + l0/4]) >> (4 * ((l0/2) % 2));
 
         const int grid = iq1s_grid_gpu[qs[l0/2] | ((qhl & 0x07) << 8)];
 
@@ -1315,12 +1370,16 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     }
 
     const uint16_t * sc = (const uint16_t *) bq1->scales;
+    const uint16_t sc_0 = ggml_cuda_ld_weight<stream>(&sc[0]);
+    const uint16_t sc_1 = ggml_cuda_ld_weight<stream>(&sc[1]);
+    const uint16_t sc_2 = ggml_cuda_ld_weight<stream>(&sc[2]);
+    const uint16_t sc_3 = ggml_cuda_ld_weight<stream>(&sc[3]);
 
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    scale.u16 = (sc_0 >> 12) | ((sc_1 >> 8) & 0x00F0) | ((sc_2 >> 4) & 0x0F00) | (sc_3 & 0xF000);
     const float d = __half2float(scale.f16) * __low2float(bq8_1[iqs].ds);
 
-    const int tmp = sc[iqs/2] >> (6*(iqs%2));
+    const int tmp = ggml_cuda_ld_weight<stream>(&sc[iqs/2]) >> (6*(iqs%2));
     const int sc0 = 2*((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2*((tmp >> 3) & 0x07) + 1;
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
@@ -1329,6 +1388,7 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 #define VDR_IQ4_NL_Q8_1_MMVQ 2
 #define VDR_IQ4_NL_Q8_1_MMQ  4
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1339,20 +1399,21 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
-        const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
+        const int aux_q4 = get_int_b2<stream>(bq4->qs, iqs + l);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
 
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
 
-    const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq4->d)) * __low2float(bq8_1->ds);
     return d * sumi;
 }
 
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 #define VDR_IQ4_XS_Q8_1_MMQ  4
 
+template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1361,7 +1422,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        const int aux_q4 = get_int_b4<stream>(bq4->qs, iqs + j);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
 
         const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
@@ -1371,9 +1432,9 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
         sumi = ggml_cuda_dp4a(v.y, u1, sumi);
     }
 
-    const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
+    const int ls = ((ggml_cuda_ld_weight<stream>(&bq4->scales_l[iqs/8]) >> (iqs & 0x04)) & 0x0F) | (((ggml_cuda_ld_weight<stream>(&bq4->scales_h) >> (iqs/2)) & 0x03) << 4);
     sumi *= ls - 32;
 
-    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
+    const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq4->d)) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
 }

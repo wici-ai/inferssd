@@ -972,6 +972,66 @@ static void test_settings_identity() {
     }
 }
 
+static void test_prefix_dir_mtp_compatibility() {
+    const auto dir = fresh_dir("inferssd-test-prefix-dir-mtp");
+    const std::string base = "prefix-cache 1|100:aaaaaaaaaaaaaaaa|qwen4exp 35B Q4_K";
+    const std::string mtp_a = base + "|mtp=200:bbbbbbbbbbbbbbbb";
+    const std::string mtp_b = base + "|mtp=300:cccccccccccccccc";
+
+    write_prompt_file((dir / "base.prompt").string(), base + "|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4 }, 64);
+    write_prompt_file((dir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5, 6 }, 64);
+    write_prompt_file((dir / "other.prompt").string(),
+                      "prefix-cache 1|999:dddddddddddddddd|qwen4exp 35B Q4_K|mtp=200:bbbbbbbbbbbbbbbb|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5, 6, 7 }, 64);
+    write_prompt_file((dir / "empty_mtp.prompt").string(), base + "|mtp=|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5 }, 64);
+
+    // Base server (no MTP) accepts both base-only and MTP prefix caches for the same base model.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), base);
+        bool saw_base = false, saw_mtp = false, saw_other = false;
+        for (const auto & s : cache.states) {
+            saw_base  |= s.file == (dir / "base.prompt").string();
+            saw_mtp   |= s.file == (dir / "mtp_a.prompt").string();
+            saw_other |= s.file == (dir / "other.prompt").string();
+        }
+        require(saw_base && saw_mtp && !saw_other,
+                "non-MTP server accepts both base and MTP prefix caches of its model only");
+    }
+
+    // MTP server with same MTP file accepts MTP prefix cache and rejects non-MTP and malformed files.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), mtp_a);
+        require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a.prompt").string(),
+                "MTP server accepts matching MTP prefix cache and rejects non-MTP files");
+    }
+
+    // MTP server with a different MTP quantization for the same base model also reuses the MTP prefix cache.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), mtp_b);
+        require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a.prompt").string(),
+                "MTP server accepts MTP prefix cache made with another MTP quant of the same base model");
+    }
+
+    // Writable prompt cache stays strict on the exact MTP head and build.
+    {
+        const auto wdir = fresh_dir("inferssd-test-writable-mtp");
+        write_prompt_file((wdir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(wdir.string(), mtp_b + "|build 1|adapter-cache=1");
+        require(cache.states.empty(), "writable cache requires exact MTP fingerprint match");
+        std::filesystem::remove_all(wdir);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 static void test_moved_rows_are_not_saved() {
     server_prompt moved = make_prompt({ 1, 2, 3, 4 });
     moved.n_in_place = 2;
@@ -1022,6 +1082,7 @@ int main() {
     test_full_removal_reuses_longer_checkpoint_for_shorter_prompt();
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
     test_settings_identity();
+    test_prefix_dir_mtp_compatibility();
     test_moved_rows_are_not_saved();
 
     return 0;

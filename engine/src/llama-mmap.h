@@ -27,6 +27,8 @@ struct llama_file {
 
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
+    // Positional read; thread-safe across disjoint spans when supports_concurrent_read() is true.
+    void read_raw_at(void * ptr, size_t offset, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 
@@ -35,6 +37,7 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+    bool supports_concurrent_read() const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

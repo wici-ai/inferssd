@@ -258,10 +258,17 @@ class LiveArtifacts:
                 args[2:],
             )
         if name == "draft_model_facts":
-            # The engine's facts of the model ARGS[1] with its shards ARGS[3:] and the MTP head
-            # ARGS[2] loaded, as the server ARGS[0] would load them. Where the engine reads none,
-            # the launch leaves the head out, and the engine's error says why.
+            # With (BINARY, COMPANION), the standalone companion's facts from --ssd-model-facts;
+            # with (BINARY, MODEL, HEAD, *SHARDS), the target model's facts with its MTP head.
+            # Where the engine reads none, the launch leaves the candidate out, and the error says
+            # why.
             try:
+                if len(args) == 2:
+                    return model_facts(
+                        args[0],
+                        args[1],
+                        lambda argv: host.command(argv, timeout=engine_model.TIMEOUT_S),
+                    )
                 return model_facts(
                     args[0],
                     args[1],

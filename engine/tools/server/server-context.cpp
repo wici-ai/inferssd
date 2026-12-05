@@ -13,6 +13,7 @@
 #include "common.h"
 #include "ggml-cpu.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -606,11 +607,7 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
-        int n_draft_max = get_n_draft_max();
-        if (n_draft_max > 0 && spec_adaptive && spec_draft.empty()) {
-            n_draft_max = spec_adapt.choose(common_speculative_n_min(spec.get(), task->params.speculative), n_draft_max);
-        }
-        spec_draft_len = n_draft_max;
+        const int n_draft_max = get_n_draft_max();
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
 
@@ -630,19 +627,20 @@ struct server_slot {
                 GGML_ASSERT(spec_i_batch.empty());
 
                 // generate a new draft
+                spec_draft_len = n_draft_max;
                 t_spec_step_start_us = ggml_time_us();
                 if (spec_adaptive) {
-                    // the head drafts no more than the length chosen
-                    auto params_len = params_spec;
-                    params_len.draft.n_max = n_draft_max;
-                    spec_draft = common_speculative_draft(spec.get(), params_len, tokens, sampled);
+                    int chosen_len = -1;
+                    spec_draft = common_speculative_draft(
+                            spec.get(), params_spec, tokens, sampled,
+                            &spec_adapt, n_draft_max, &chosen_len);
+                    spec_draft_len = chosen_len >= 0 ? chosen_len : (int) spec_draft.size();
                 } else {
-                    spec_draft = common_speculative_draft(spec.get(), params_spec, tokens, sampled);
+                    spec_draft = common_speculative_draft(
+                            spec.get(), params_spec, tokens, sampled,
+                            nullptr, n_draft_max);
                 }
                 t_spec_draft_ms = (ggml_time_us() - t_spec_step_start_us) / 1e3;
-                if (spec_adaptive && spec_draft.empty()) {
-                    spec_adapt.on_empty(n_draft_max, t_spec_draft_ms);
-                }
 
                 if (spec_draft.size() > (size_t) n_draft_max) {
                     SLT_WRN(*this, "draft size %d exceeds max %d, truncating\n", (int) spec_draft.size(), n_draft_max);
@@ -665,6 +663,8 @@ struct server_slot {
             }
 
             GGML_ASSERT(spec_draft.size() <= (size_t) n_draft_max);
+        } else {
+            spec_draft_len = 0;
         }
 
         if (spec_draft.empty()) {
@@ -1153,14 +1153,29 @@ private:
     // What a prefix cache that another server made depends on besides its tokens: the model, by the sizes and
     // headers of its files, not where they are or when they were written, plus any non-default runtime settings.
     // Not the build: a prefix cache is published for the builds that compute it the same, up to rounding.
+    // An optional MTP head is recorded separately (|mtp=<id>) after the model description so a non-MTP server
+    // can reuse an MTP prefix cache by skipping the trailing MTP state, and an MTP server can reuse an MTP
+    // prefix cache made with any quantization of the head for the same base model.
     std::string prefix_cache_fingerprint() const {
-        const std::string files = server_model_files_identity(params_base.model.get_paths());
+        const std::string files = server_model_files_identity(params_base.model.get_base_paths());
         if (files.empty()) {
             return "";
         }
         char desc[256];
         llama_model_desc(model, desc, sizeof(desc));
-        return "prefix-cache 1|" + prompt_cache_settings() + files + "|" + desc;
+        std::string fp = "prefix-cache 1|" + prompt_cache_settings() + files + "|" + desc;
+        if (llama_model_has_mtp(model)) {
+            if (!params_base.model.mtp_path.empty()) {
+                const std::string mtp = server_model_files_identity({ params_base.model.mtp_path });
+                if (mtp.empty()) {
+                    return "";
+                }
+                fp += "|mtp=" + mtp;
+            } else {
+                fp += "|mtp=embedded";
+            }
+        }
+        return fp;
     }
 
     void slot_save_and_clear(server_slot & slot) {
@@ -1266,6 +1281,18 @@ private:
 
             auto params_dft = params_base;
 
+            // Draft models are standalone dense models: never inherit the target's SSD runtime,
+            // sharded/MTP target files, KV overrides, LoRA adapters, or recursive speculative config.
+            params_dft.ssd_enabled = false;
+            params_dft.ssd_options.reset();
+            params_dft.ssd_overrides.clear();
+            params_dft.ssd_settings_file.clear();
+            params_dft.ssd_telemetry_file.clear();
+            params_dft.kv_overrides.clear();
+            params_dft.lora_adapters.clear();
+            params_dft.control_vectors.clear();
+            params_dft.speculative = {};
+
             params_dft.n_parallel   = 1;
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
             params_dft.n_batch      = llama_n_ctx_seq(ctx);
@@ -1290,8 +1317,26 @@ private:
                 return false;
             }
 
-            params_base.speculative.draft.model = model_dft.get();
+            const common_speculative_type paired_type = common_speculative_paired_type(model_dft.get());
+            if (paired_type != COMMON_SPECULATIVE_TYPE_NONE) {
+                const int32_t block_size = std::max<int32_t>(2, (int32_t) llama_model_dflash_block_size(model_dft.get()));
+                // Keep DFlash/DFlash2/DSpark draft ubatch compact so injection buffers and SWA KV stay small
+                // even when the target uses one-pass prefill with a context-sized ubatch.
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ctx, std::max<int32_t>(512, block_size));
+                params_dft.n_batch  = params_dft.n_ubatch;
+
+                if (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_NONE ||
+                        params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT ||
+                        params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                    params_base.speculative.type = paired_type;
+                }
+            } else {
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_batch, std::max<int32_t>(1, params_dft.n_ubatch));
+            }
+
+            params_base.speculative.draft.model   = model_dft.get();
             params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
+            params_base.speculative.draft.cparams.ctx_other = ctx;
         }
 
         std::string & mmproj_path = params_base.mmproj.path;
@@ -1391,7 +1436,6 @@ private:
             slot.n_ctx = n_ctx_slot;
 
             slot.ctx_seq_rm_type   = ctx_seq_rm_type;
-            slot.spec_adaptive     = params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             // a state that rolls back only a draft's rows caches prompts as one that removes no tail does
             slot.cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
                 ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
@@ -1400,13 +1444,24 @@ private:
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             // try speculative decoding
+            const bool require_paired = common_speculative_is_paired(params_base.speculative.type) ||
+                    common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
             if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
                 slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 
                 if (slot.spec) {
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
+                } else if (require_paired) {
+                    SRV_ERR("failed to initialize paired speculative decoding (%s)\n",
+                            common_speculative_type_to_str(params_base.speculative.type).c_str());
+                    return false;
                 }
+            } else if (require_paired) {
+                SRV_ERR("target context does not support speculative rollback required by %s\n",
+                        common_speculative_type_to_str(params_base.speculative.type).c_str());
+                return false;
             }
+            slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -1527,6 +1582,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        params.speculative = params_base.speculative;
 
         if (!is_resume) {
             return init();
@@ -4255,7 +4312,7 @@ private:
                 slot.n_spec_blocks++;
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
-                if (slot.spec_adaptive) {
+                if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
                     slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, spec_step_ms - spec_recompute_ms);
                     if (slot.n_spec_blocks % 16 == 0) {
                         std::string rates;
@@ -4381,6 +4438,21 @@ void server_context::keep_states() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx;
+}
+
+common_speculative * server_context::get_speculative(int slot_id) const {
+    if (slot_id < 0 || slot_id >= (int) impl->slots.size()) {
+        return nullptr;
+    }
+    return impl->slots[slot_id].spec.get();
+}
+
+const common_speculative_adapt * server_context::get_speculative_adapt(int slot_id) const {
+    if (slot_id < 0 || slot_id >= (int) impl->slots.size()) {
+        return nullptr;
+    }
+    const auto & slot = impl->slots[slot_id];
+    return slot.spec_adaptive ? &slot.spec_adapt : nullptr;
 }
 
 server_response_reader server_context::get_response_reader() {

@@ -1414,15 +1414,18 @@ std::string common_get_model_endpoint() {
 // The longest draft the configured speculative decoding verifies (each implementation's n_max): what a recurrent state
 // must be able to roll back by.
 uint32_t common_speculative_draft_bound(const common_params_speculative & params) {
+    const uint32_t draft_bound = params.has_dft() ? (uint32_t) std::max(0, params.draft.n_max) : 0;
+    uint32_t type_bound = 0;
     switch (params.type) {
-        case COMMON_SPECULATIVE_TYPE_NONE:          return 0;
-        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return params.ngram_simple.size_m;
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return params.ngram_map_k.size_m;
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return params.ngram_map_k4v.size_m;
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return (uint32_t) std::max(0, params.ngram_mod.n_max);
-        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return 8;
-        default:                                    return (uint32_t) std::max(0, params.draft.n_max);
+        case COMMON_SPECULATIVE_TYPE_NONE:          type_bound = 0; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  type_bound = params.ngram_simple.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   type_bound = params.ngram_map_k.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: type_bound = params.ngram_map_k4v.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     type_bound = (uint32_t) std::max(0, params.ngram_mod.n_max); break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   type_bound = 8; break;
+        default:                                    type_bound = (uint32_t) std::max(0, params.draft.n_max); break;
     }
+    return std::max(type_bound, draft_bound);
 }
 
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {

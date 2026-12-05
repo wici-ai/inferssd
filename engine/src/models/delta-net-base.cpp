@@ -504,7 +504,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
                 size * row_size, row_size, head * row_size);
         ggml_tensor * output = ggml_gated_delta_net_planes(ctx0, q, k, v, g, b, s, planes);
         ggml_backend_buffer_t buf = states_all->buffer;
-        if (buf && ggml_backend_dev_supports_op(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)), output)) {
+        ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+        if (dev && ggml_backend_dev_supports_op(dev, output)) {
             cb(output, LLAMA_TENSOR_NAME_FGDN_CH, il);
             return { ggml_reshape_4d(ctx0, output, S_v, H_v, n, n_seqs), nullptr };
         }

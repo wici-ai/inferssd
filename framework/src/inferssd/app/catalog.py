@@ -196,12 +196,13 @@ MODELS: tuple[Model, ...] = (
     Model(
         "unsloth/Qwen4-35B-A3B-GGUF",
         "UD-Q4_K_M",
-        "742bc191ff171a5678cc369d5d82436612426e23",
+        "85a51187d937d87d799be9a10fa30732ee31432c",
         model_facts_from(
             {
                 "paths": _shards("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M", 2),
                 "architecture": "qwen4exp",
                 "dense_bytes": 14430257664,
+                "embedded_draft_layers": 1,
                 "layer_format_bytes": [
                     ["Q8_0", 1856389120],
                     ["F32", 90919424],
