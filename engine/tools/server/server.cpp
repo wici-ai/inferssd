@@ -193,6 +193,7 @@ int main(int argc, char ** argv) {
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     if (!is_router_server) {
         ctx_http.post("/prewarm",              ex_wrapper(routes.post_prewarm));
+        ctx_http.post("/prewarm/control",      ex_wrapper(routes.post_prewarm_control));
     }
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
