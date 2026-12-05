@@ -470,6 +470,10 @@ struct llama_memory_hybrid_idx::kpool_layout {
     std::array<seq, LLAMA_MAX_SEQ> seqs;
 
     uint32_t n_pool_real = 0;
+
+    // scratch generation-tagged rep occupancy table for large pad_cell fallbacks in set_input_kpool
+    mutable std::vector<uint32_t> pad_rep_gen;
+    mutable uint32_t              pad_gen = 0;
 };
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
@@ -877,7 +881,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     };
 
     // sequences present in this ubatch, pools of absent sequences must fall on the scatter sentinel row
-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+    std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
     for (uint32_t i = 0; i < n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             seq_in_ub[ubatch->seq_id[i][k]] = 1;
@@ -910,7 +914,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const int32_t sentinel = (int32_t) n_kv;
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
+    std::array<uint32_t, LLAMA_MAX_SEQ> seq_pool_start{};
     uint32_t n_pool_real = 0;
 
     int32_t * pcell = (int32_t *) pool_cells->data;
@@ -920,6 +924,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     int32_t * npos  = (int32_t *) new_pool_pos->data;
 
     std::fill(npos, npos + 4*n_new_g, 0);
+
+    // Track which low cell indices [0, 64) are live pool reps so padded decode entries find free cells in O(1).
+    uint64_t used_low = 0;
 
     uint32_t i_new = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -934,8 +941,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             GGML_ASSERT(ip + 1 < n_pool);
 
             // the pooled key lives in the last member's row
-            const uint32_t rep = sq.cells[j + kpool - 1].second;
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            const uint32_t rep   = sq.cells[j + kpool - 1].second;
+            const int64_t  rep_g = gcell(sq, rep);
+            pcell[ip] = (int32_t) rep_g;
+            if ((uint64_t) rep_g < 64u) {
+                used_low |= (uint64_t(1) << rep_g);
+            }
 
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = inert ? sentinel : (int32_t) sq.cells[j + k].second;
@@ -946,7 +957,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
-                nrep[i_new] = gcell(sq, rep);
+                nrep[i_new] = rep_g;
                 // a pooled key is rotated to the M-RoPE position of its first member
                 const uint32_t c = sq.cells[j].second;
                 const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
@@ -963,19 +974,42 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
     if (n_new_g > n_new) {
-        std::vector<int64_t> reps(pcell, pcell + n_pool_real);
-        std::sort(reps.begin(), reps.end());
-
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (std::binary_search(reps.begin(), reps.end(), pad_cell)) {
-                ++pad_cell;
+        const int64_t total_cells = (int64_t) kv_size * n_stream_kv;
+        const int64_t low_limit   = std::min<int64_t>(64, total_cells);
+        uint32_t i = n_new;
+        for (int64_t pad_cell = 0; pad_cell < low_limit && i < n_new_g; ++pad_cell) {
+            if ((used_low & (uint64_t(1) << pad_cell)) == 0) {
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                }
+                nrep[i] = pad_cell;
+                ++i;
             }
-            GGML_ASSERT(pad_cell < (int64_t) kv_size*n_stream_kv);
-            for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+        }
+        if (i < n_new_g) {
+            // Fallback for large n_new_g - n_new or dense low cells: O(n_pool_real) generation-tagged table, no sort.
+            if (lay.pad_rep_gen.size() < (size_t) total_cells) {
+                lay.pad_rep_gen.resize((size_t) total_cells, 0);
             }
-            nrep[i] = pad_cell;
+            if (++lay.pad_gen == 0) {
+                std::fill(lay.pad_rep_gen.begin(), lay.pad_rep_gen.end(), 0);
+                lay.pad_gen = 1;
+            }
+            const uint32_t pgen = lay.pad_gen;
+            for (uint32_t ip = 0; ip < n_pool_real; ++ip) {
+                lay.pad_rep_gen[(size_t) pcell[ip]] = pgen;
+            }
+            int64_t pad_cell = low_limit;
+            for (; i < n_new_g; ++i, ++pad_cell) {
+                while (pad_cell < total_cells && lay.pad_rep_gen[(size_t) pad_cell] == pgen) {
+                    ++pad_cell;
+                }
+                GGML_ASSERT(pad_cell < total_cells);
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                }
+                nrep[i] = pad_cell;
+            }
         }
     }
 

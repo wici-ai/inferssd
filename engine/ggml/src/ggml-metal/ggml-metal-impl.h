@@ -51,7 +51,7 @@
 #define N_R0_Q4_K 2
 #define N_SG_Q4_K 2
 
-#define N_R0_Q5_K 1
+#define N_R0_Q5_K 2
 #define N_SG_Q5_K 2
 
 #define N_R0_Q6_K 2
@@ -250,7 +250,7 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     uint64_t offs;
-    uint64_t o1[8];
+    uint64_t o1[12];
 } ggml_metal_kargs_bin;
 
 typedef struct {
@@ -1295,12 +1295,15 @@ typedef struct {
     uint64_t nbw2;
     uint64_t nbd0;
     uint64_t nbd1;
+     int32_t vec4;
+     int32_t _pad;
 } ggml_metal_kargs_dsv4_hc_pre;
 
 typedef struct {
      int32_t n_embd;
      int32_t hc;
      int32_t has_comb;
+     int32_t vec4;
     uint64_t nbx0;
     uint64_t nbx1;
     uint64_t nbr0;
