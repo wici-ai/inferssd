@@ -84,6 +84,7 @@ struct llama_context {
     // Request-scoped scheduler/cache exchange used by the default-off K3
     // grouped-prefill capacity ladder.
     bool moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens);
+    uint32_t ssd_prefill_batch_limit() const;
     // The first ubatch of a prompt whose own graph does not fit: a smaller ubatch for the batch's next split.
     bool prefill_refit();
     // at load, after the load's passes: the expert caches filled from the drive (llama_ssd_preload)
