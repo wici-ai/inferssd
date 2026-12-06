@@ -61,7 +61,6 @@ jobs:
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
-      SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -116,10 +115,10 @@ jobs:
           $jobs = if ('${{ matrix.backend }}' -eq 'cuda') { [math]::Max(1, [math]::Min($cores, [math]::Floor($gib / 3))) } else { 2 }
           "BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
           Write-Host "$cores logical processors, $gib GiB of memory: $jobs build jobs"
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Set up Windows compiler cache
+        uses: ./.github/actions/windows-compiler-cache
         with:
-          version: v0.21.0
+          backend: package-${{ matrix.backend }}
       - name: Build the relocatable engine package
         shell: cmd
         env:

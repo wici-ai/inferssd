@@ -17,6 +17,7 @@ The CI and CUDA workflows accept the optional repository Actions variables
 `INFERSSD_LINUX_CI_RUNNER`, `INFERSSD_WINDOWS_CI_RUNNER`, and
 `INFERSSD_MACOS_CI_RUNNER` for compatible GitHub-hosted larger runners.
 The native build jobs use sccache and report cache statistics at the end of each job.
+On Windows, Actions archives the local compiler cache in one upload per job.
 
 The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2
 build environments. A run from `main` also publishes the images to GHCR and
