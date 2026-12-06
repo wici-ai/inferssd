@@ -41,9 +41,7 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 75
-    container:
-      image: ${{ matrix.image }}
-      credentials: ${{ matrix.prebuilt != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(github.actor), toJSON(github.token))) || null }}
+    container: ${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
@@ -89,9 +87,7 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 90
-    container:
-      image: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
-      credentials: ${{ vars.INFERSSD_ROCM_CI_IMAGE != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(github.actor), toJSON(github.token))) || null }}
+    container: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
     steps:
       - name: Install tools in the upstream image
         if: vars.INFERSSD_ROCM_CI_IMAGE == ''
