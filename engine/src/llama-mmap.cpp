@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <climits>
+#include <cstdint>
 #include <stdexcept>
 #include <system_error>
 #include <cerrno>
@@ -904,6 +905,25 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 // Waits until no advice of llama_prefetch_rows is pending (below): a mapping goes only after that.
 static void llama_prefetch_drain();
 
+#if defined(_WIN32) || defined(_POSIX_MAPPED_FILES)
+static size_t llama_mmap_page_size() {
+#if defined(_WIN32)
+    static const size_t page = []() {
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        return size_t(system.dwPageSize);
+    }();
+    return page;
+#else
+    static const size_t page = []() {
+        const long query = sysconf(_SC_PAGESIZE);
+        return query > 0 ? size_t(query) : size_t(0);
+    }();
+    return page;
+#endif
+}
+#endif
+
 struct llama_mmap::impl {
     static void align_range(size_t * first, size_t * last, size_t page_size) {
         size_t offset_in_page = *first & (page_size - 1);
@@ -975,12 +995,11 @@ struct llama_mmap::impl {
             return true;
         }
 
-        const long page_size_long = sysconf(_SC_PAGESIZE);
-        if (page_size_long <= 0) {
+        const size_t page_size = llama_mmap_page_size();
+        if (page_size == 0) {
             LLAMA_LOG_WARN("warning: sysconf(_SC_PAGESIZE) failed before POSIX_MADV_RANDOM\n");
             return false;
         }
-        const size_t page_size = (size_t) page_size_long;
         first -= first % page_size;
         const size_t tail = last % page_size;
         if (tail != 0) {
@@ -1000,7 +1019,7 @@ struct llama_mmap::impl {
     }
 
     bool dontneed_fragment(size_t first, size_t last, size_t * len_out) {
-        int page_size = sysconf(_SC_PAGESIZE);
+        const size_t page_size = llama_mmap_page_size();
         align_range(&first, &last, page_size);
         size_t len = last - first;
         if (len_out) {
@@ -1046,7 +1065,7 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        int page_size = sysconf(_SC_PAGESIZE);
+        const size_t page_size = llama_mmap_page_size();
         align_range(&first, &last, page_size);
         size_t len = last - first;
 
@@ -1143,9 +1162,11 @@ struct llama_mmap::impl {
     }
 
     bool dontneed_fragment(size_t first, size_t last, size_t * len_out) {
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        align_range(&first, &last, system.dwPageSize);
+        const size_t page_size = llama_mmap_page_size();
+        if (page_size == 0) {
+            return false;
+        }
+        align_range(&first, &last, page_size);
         const size_t len = last - first;
         if (len_out) {
             *len_out = len;
@@ -1413,15 +1434,31 @@ void llama_advise_runs(const llama_page_runs & runs);
 // The advice llama_prefetch_rows queues, given by one thread in the order asked. It lives as long as
 // the process (never destroyed, its thread detached), so no unload waits on a thread.
 struct llama_prefetch_queue {
+    static constexpr size_t k_max_spare_cap = 1024;
+
     std::mutex mutex;
     std::condition_variable wake, idle;
     std::deque<llama_page_runs> jobs;
+    llama_page_runs spare;
     bool busy = false;
     bool started = false;
 
     void push(llama_page_runs runs) {
         std::lock_guard<std::mutex> lock(mutex);
         jobs.push_back(std::move(runs));
+        start_and_wake_locked();
+    }
+
+    void push_copy(const std::pair<uintptr_t, size_t> * data, size_t count) {
+        std::lock_guard<std::mutex> lock(mutex);
+        llama_page_runs runs = std::move(spare);
+        spare.clear();
+        runs.assign(data, data + count);
+        jobs.push_back(std::move(runs));
+        start_and_wake_locked();
+    }
+
+    void start_and_wake_locked() {
         if (!started) {
             started = true;
             std::thread([this] { run(); }).detach();
@@ -1445,6 +1482,10 @@ struct llama_prefetch_queue {
             lock.unlock();
             llama_advise_runs(runs);
             lock.lock();
+            if (runs.capacity() <= k_max_spare_cap && runs.capacity() > spare.capacity()) {
+                runs.clear();
+                spare = std::move(runs);
+            }
             busy = false;
             if (jobs.empty()) { idle.notify_all(); }
         }
@@ -1463,39 +1504,69 @@ static void llama_prefetch_drain() {
 }
 
 bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, const int32_t * rows, size_t count) {
-#if defined(_WIN32)
-    SYSTEM_INFO system{};
-    GetSystemInfo(&system);
-    const size_t page = system.dwPageSize;
-#elif defined(_POSIX_MAPPED_FILES)
-    const long query = sysconf(_SC_PAGESIZE);
-    if (query <= 0) { return false; }
-    const size_t page = size_t(query);
-#else
-    (void) table; (void) row_bytes; (void) n_rows; (void) rows; (void) count;
-    return false;
-#endif
 #if defined(_WIN32) || defined(_POSIX_MAPPED_FILES)
+    const size_t page = llama_mmap_page_size();
+    if (page == 0) { return false; }
     if (!table || !row_bytes) { return false; }
+    if (count == 0) { return true; }
+    if (!rows) { return false; }
     // The pages under the rows, in order, then merged into runs of adjacent pages.
     const uintptr_t base = reinterpret_cast<uintptr_t>(table);
-    std::vector<uintptr_t> pages;
-    pages.reserve(count * (2 + row_bytes / page));
+    const bool pow2_page = (page & (page - 1)) == 0;
+    const uintptr_t page_mask = pow2_page ? ~(uintptr_t(page) - 1) : 0;
+    const auto align_down = [page, pow2_page, page_mask](uintptr_t addr) -> uintptr_t {
+        return pow2_page ? (addr & page_mask) : (addr - addr % page);
+    };
+
+    constexpr size_t k_stack_pages = 128;
+    uintptr_t stack_pages[k_stack_pages];
+    size_t n_pages = 0;
+    std::vector<uintptr_t> heap_pages;
+    bool use_heap = false;
+    const size_t per_row_bound = 2 + row_bytes / page;
+    const auto push_page = [&](uintptr_t p) {
+        if (!use_heap) {
+            if (n_pages < k_stack_pages) {
+                stack_pages[n_pages++] = p;
+                return;
+            }
+            const size_t min_cap = k_stack_pages * 2;
+            const size_t want_cap = count <= (SIZE_MAX / per_row_bound)
+                ? std::max(min_cap, count * per_row_bound)
+                : min_cap;
+            heap_pages.reserve(want_cap);
+            heap_pages.assign(stack_pages, stack_pages + n_pages);
+            use_heap = true;
+        }
+        heap_pages.push_back(p);
+    };
+
     for (size_t i = 0; i < count; ++i) {
         if (rows[i] < 0 || rows[i] >= n_rows) { continue; }
-        const uintptr_t first = base + size_t(rows[i]) * row_bytes, last = first + row_bytes - 1;
-        for (uintptr_t p = first - first % page; p <= last - last % page; p += page) { pages.push_back(p); }
+        const uintptr_t first = base + size_t(rows[i]) * row_bytes;
+        const uintptr_t last  = first + row_bytes - 1;
+        const uintptr_t p_end = align_down(last);
+        for (uintptr_t p = align_down(first); ; p += page) {
+            push_page(p);
+            if (p >= p_end) { break; }
+        }
     }
-    std::sort(pages.begin(), pages.end());
-    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-    std::vector<std::pair<uintptr_t, size_t>> runs;
-    for (size_t i = 0; i < pages.size();) {
-        size_t j = i + 1;
-        while (j < pages.size() && pages[j] == pages[j - 1] + page) { ++j; }
-        runs.emplace_back(pages[i], (j - i) * page);
-        i = j;
+
+    uintptr_t * pages_ptr = use_heap ? heap_pages.data() : stack_pages;
+    if (use_heap) {
+        n_pages = heap_pages.size();
     }
-    if (runs.empty()) { return true; }
+    if (n_pages == 0) { return true; }
+
+    std::sort(pages_ptr, pages_ptr + n_pages);
+    n_pages = size_t(std::unique(pages_ptr, pages_ptr + n_pages) - pages_ptr);
+
+    size_t n_runs = 1;
+    for (size_t i = 1; i < n_pages; ++i) {
+        if (pages_ptr[i] != pages_ptr[i - 1] + page) {
+            ++n_runs;
+        }
+    }
 #if defined(__APPLE__)
     // On Darwin/XNU, each madvise(MADV_WILLNEED) call acquires vm_map locks on a single background
     // thread. During large scattered prefills (e.g. 7,000-42,000 disjoint PLE hash rows), thousands
@@ -1504,7 +1575,7 @@ bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, c
     // NVMe queue depth via concurrent faults. Keep prefetch active for small decode / speculative
     // batches and coalesced contiguous runs.
     constexpr size_t k_darwin_max_madvise_runs = 256;
-    if (runs.size() > k_darwin_max_madvise_runs) {
+    if (n_runs > k_darwin_max_madvise_runs) {
         return true;
     }
 #endif
@@ -1514,9 +1585,33 @@ bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, c
 #if defined(_WIN32)
     if (!llama_windows_prefetch()) { return false; }
 #endif
-    llama_prefetch_jobs().push(std::move(runs));
+    constexpr size_t k_stack_runs = 128;
+    if (n_runs <= k_stack_runs) {
+        std::pair<uintptr_t, size_t> stack_runs[k_stack_runs];
+        size_t r = 0;
+        for (size_t i = 0; i < n_pages;) {
+            size_t j = i + 1;
+            while (j < n_pages && pages_ptr[j] == pages_ptr[j - 1] + page) { ++j; }
+            stack_runs[r++] = { pages_ptr[i], (j - i) * page };
+            i = j;
+        }
+        llama_prefetch_jobs().push_copy(stack_runs, r);
+    } else {
+        llama_page_runs runs;
+        runs.reserve(n_runs);
+        for (size_t i = 0; i < n_pages;) {
+            size_t j = i + 1;
+            while (j < n_pages && pages_ptr[j] == pages_ptr[j - 1] + page) { ++j; }
+            runs.emplace_back(pages_ptr[i], (j - i) * page);
+            i = j;
+        }
+        llama_prefetch_jobs().push(std::move(runs));
+    }
     return true;
 #endif
+#else
+    (void) table; (void) row_bytes; (void) n_rows; (void) rows; (void) count;
+    return false;
 #endif
 }
 
@@ -1527,10 +1622,18 @@ void llama_advise_runs(const llama_page_runs & runs) {
 #if _WIN32_WINNT >= 0x602
     const auto prefetch = llama_windows_prefetch();
     if (!prefetch) { return; }
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-    ranges.reserve(runs.size());
-    for (const auto & [start, bytes] : runs) { ranges.push_back({ reinterpret_cast<void *>(start), SIZE_T(bytes) }); }
-    (void) prefetch(GetCurrentProcess(), ULONG_PTR(ranges.size()), ranges.data(), 0);
+    constexpr size_t k_stack_ranges = 64;
+    WIN32_MEMORY_RANGE_ENTRY stack_ranges[k_stack_ranges];
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> heap_ranges;
+    WIN32_MEMORY_RANGE_ENTRY * range_ptr = stack_ranges;
+    if (runs.size() > k_stack_ranges) {
+        heap_ranges.resize(runs.size());
+        range_ptr = heap_ranges.data();
+    }
+    for (size_t i = 0; i < runs.size(); ++i) {
+        range_ptr[i] = { reinterpret_cast<void *>(runs[i].first), SIZE_T(runs[i].second) };
+    }
+    (void) prefetch(GetCurrentProcess(), ULONG_PTR(runs.size()), range_ptr, 0);
 #else
     (void) runs;
 #endif

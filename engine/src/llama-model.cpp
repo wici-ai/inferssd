@@ -11418,35 +11418,33 @@ void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
             if (warm_begin == 0 && warm_end >= bytes) {
                 return;
             }
-            bool has_cold = false;
+            constexpr size_t k_stack_cold = 64;
+            int32_t stack_cold[k_stack_cold];
+            size_t n_cold = 0;
+            std::vector<int32_t> heap_cold;
             for (size_t i = 0; i < count; ++i) {
                 const int32_t r = rows[i];
                 if (r < 0 || r >= n_rows) { continue; }
                 const uint64_t r_start = uint64_t(r) * row_bytes;
                 const uint64_t r_end   = r_start + row_bytes;
                 if (r_start < warm_begin || r_end > warm_end) {
-                    has_cold = true;
-                    break;
+                    if (heap_cold.empty()) {
+                        if (n_cold < k_stack_cold) {
+                            stack_cold[n_cold++] = r;
+                            continue;
+                        }
+                        heap_cold.reserve(count);
+                        heap_cold.assign(stack_cold, stack_cold + n_cold);
+                    }
+                    heap_cold.push_back(r);
                 }
             }
-            if (!has_cold) {
+            const int32_t * cold_ptr = heap_cold.empty() ? stack_cold : heap_cold.data();
+            const size_t cold_count  = heap_cold.empty() ? n_cold : heap_cold.size();
+            if (cold_count == 0) {
                 return;
             }
-            std::vector<int32_t> cold_rows;
-            cold_rows.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                const int32_t r = rows[i];
-                if (r < 0 || r >= n_rows) { continue; }
-                const uint64_t r_start = uint64_t(r) * row_bytes;
-                const uint64_t r_end   = r_start + row_bytes;
-                if (r_start < warm_begin || r_end > warm_end) {
-                    cold_rows.push_back(r);
-                }
-            }
-            if (cold_rows.empty()) {
-                return;
-            }
-            if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, cold_rows.data(), cold_rows.size())) {
+            if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, cold_ptr, cold_count)) {
                 LLAMA_LOG_WARN("PLE exact-page prefetch failed\n");
             }
             return;
