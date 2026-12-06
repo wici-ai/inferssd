@@ -133,7 +133,7 @@ jobs:
         env:
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
-          CMAKE_CUDA_COMPILER_LAUNCHER: sccache
+          INFERSSD_CUDA_COMPILER_LAUNCHER: sccache
           INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
