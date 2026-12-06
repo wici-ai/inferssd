@@ -583,6 +583,7 @@ static const ggml_backend_buffer_i ggml_backend_cpu_growable_i = {
     /* .cpy_tensor    = */ ggml_backend_cpu_growable_cpy_tensor,
     /* .clear         = */ ggml_backend_cpu_growable_clear,
     /* .reset         = */ NULL,
+    /* .set_usage     = */ NULL,
 };
 
 static const char * ggml_backend_cpu_growable_type_get_name(ggml_backend_buffer_type_t buft) {

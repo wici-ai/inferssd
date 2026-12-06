@@ -673,6 +673,7 @@ struct mock_rot_gpu {
             /* .cpy_tensor    = */ buf_cpy,
             /* .clear         = */ buf_clear,
             /* .reset         = */ nullptr,
+            /* .set_usage     = */ nullptr,
         };
         return ggml_backend_buffer_init(bt, iface, mem, sz);
     }

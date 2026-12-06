@@ -3276,6 +3276,7 @@ static ggml_backend_buffer_i ggml_backend_webgpu_buffer_interface = {
     /* .clear           = */ ggml_backend_webgpu_buffer_clear,
     /* .reset           = */ NULL,  // TODO: optional, think it coordinates with
                                     // .init_tensor
+    /* .set_usage       = */ NULL,
 };
 
 /* End GGML Backend Buffer Interface */

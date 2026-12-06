@@ -282,6 +282,7 @@ ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, size_t si
         mock_buf_cpy,
         mock_buf_clear,
         nullptr,
+        nullptr,
     };
     return ggml_backend_buffer_init(buft, iface, data, alloc_size);
 }

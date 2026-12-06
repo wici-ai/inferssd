@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
+#include "graph-cache.h"
 
 #include <cstdint>
 #include <memory>
@@ -1213,33 +1214,6 @@ struct ggml_tensor_extra_gpu {
 #define USE_CUDA_GRAPH
 #endif
 
-struct ggml_cuda_graph_key {
-    const void * first_node_ptr = nullptr;
-    uint64_t topology_hash_lo = 0;
-    uint64_t topology_hash_hi = 0;
-    uint64_t topology_ordinal = 0;
-    int phase = 0;
-
-    bool operator==(const ggml_cuda_graph_key & other) const {
-        return first_node_ptr == other.first_node_ptr &&
-            topology_hash_lo == other.topology_hash_lo &&
-            topology_hash_hi == other.topology_hash_hi &&
-            topology_ordinal == other.topology_ordinal &&
-            phase == other.phase;
-    }
-};
-
-struct ggml_cuda_graph_key_hash {
-    size_t operator()(const ggml_cuda_graph_key & key) const {
-        size_t hash = (size_t) key.first_node_ptr;
-        hash ^= (size_t) key.topology_hash_lo + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-        hash ^= (size_t) key.topology_hash_hi + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-        hash ^= (size_t) key.topology_ordinal + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-        hash ^= (size_t) key.phase + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-        return hash;
-    }
-};
-
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
@@ -1249,16 +1223,13 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
-
-
-
-
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t pool_end = 0; // how far into the memory pool the captured kernels reach
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
+    bool gpu_arch_checked = false;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     // after an out-of-memory instantiate/launch the graph runs eagerly for oom_skip_calls calls;
@@ -1267,15 +1238,17 @@ struct ggml_cuda_graph {
     uint32_t oom_backoff = 0;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    uint64_t use_seq = 0;
     uint64_t last_phase_generation = 0;
     uint64_t last_cgraph_uid = 0;
-    struct node_properties {
-        ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-    };
+    using node_properties = ggml_cuda_graph_node_properties;
     std::vector<node_properties> node_props;
+    ggml_cuda_graph_ptr_hashes ptr_hashes;
+    bool ptr_hashes_valid = false;
+
+    bool has_instance() const {
+        return instance != nullptr;
+    }
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1459,15 +1432,17 @@ struct ggml_backend_cuda_context {
     // The default key remains first_node_ptr.  Phase-managed schedulers use a
     // stable topology key so their executable graphs can survive graph metadata
     // and scheduler reconstruction.
-    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
-    std::unordered_map<uint64_t, ggml_cuda_graph_key> cuda_graph_keys_by_uid;
+    using cuda_graph_map =
+        std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash>;
+    cuda_graph_map cuda_graphs;
+    ggml_cuda_graph_ordinals_map graph_ordinals_by_sig;
+    ggml_cuda_graph_uid_map cuda_graph_keys_by_uid;
 
     int64_t last_graph_eviction_sweep = 0;
 
     int graph_cache_phase = 0;
     uint64_t graph_cache_generation = 0;
-    uint64_t graph_cache_next_ordinal = 0;
-    bool graph_cache_phase_swept = false;
+    uint64_t graph_cache_use_seq = 0;
     bool graph_cache_phase_seen = false;
 
     uint64_t graph_cache_topology_new = 0;
@@ -1499,6 +1474,53 @@ struct ggml_backend_cuda_context {
     uint64_t graph_fallback_changed    = 0;
 
 
+    cuda_graph_map::iterator erase_cuda_graph(cuda_graph_map::iterator it) {
+        return ggml_cuda_graph_erase_entry(
+            cuda_graphs, graph_ordinals_by_sig, cuda_graph_keys_by_uid, it);
+    }
+
+    void sync_active_stream_for_graph_destroy() {
+        cudaStream_t active_stream = streams[device][curr_stream_no];
+        if (active_stream != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamSynchronize(active_stream));
+        }
+    }
+
+    static void destroy_cuda_graph_instance(ggml_cuda_graph & graph) {
+        if (graph.instance != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(graph.instance));
+            graph.instance = nullptr;
+            graph.pool_end = 0;
+        }
+    }
+
+    size_t evict_phase_graph_entries(const ggml_cuda_graph_key & active_key) {
+        return ggml_cuda_graph_evict_phase_entries(
+            cuda_graphs, graph_ordinals_by_sig, cuda_graph_keys_by_uid,
+            active_key, graph_cache_generation,
+            GGML_CUDA_GRAPH_CACHE_MAX_PHASE_ENTRIES,
+            [this]() { sync_active_stream_for_graph_destroy(); },
+            graph_cache_topology_invalidated);
+    }
+
+    size_t evict_phase_graph_instances_for_new(const ggml_cuda_graph_key & active_key) {
+        return ggml_cuda_graph_evict_phase_instances(
+            cuda_graphs, cuda_graph_keys_by_uid,
+            active_key, graph_cache_generation,
+            GGML_CUDA_GRAPH_CACHE_MAX_PHASE_INSTANCES,
+            [this]() { sync_active_stream_for_graph_destroy(); },
+            [](ggml_cuda_graph & g) { ggml_backend_cuda_context::destroy_cuda_graph_instance(g); });
+    }
+
+    size_t evict_idle_graph_instances_for_oom(const ggml_cuda_graph_key & active_key, bool evict_all) {
+        return ggml_cuda_graph_evict_idle_instances_oom(
+            cuda_graphs, cuda_graph_keys_by_uid,
+            active_key, graph_cache_phase, graph_cache_generation, evict_all,
+            [this]() { sync_active_stream_for_graph_destroy(); },
+            [](ggml_cuda_graph & g) { ggml_backend_cuda_context::destroy_cuda_graph_instance(g); });
+    }
+
     ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key) {
         const int64_t time_now = ggml_time_us();
 
@@ -1510,7 +1532,7 @@ struct ggml_backend_cuda_context {
                 // decode graphs must remain pinned during a long prefill phase.
                 if (it->first.phase == 0 &&
                         time_now - it->second->last_used_time >= 10'000'000) {
-                    it = cuda_graphs.erase(it);
+                    it = erase_cuda_graph(it);
                 } else {
                     ++it;
                 }
@@ -1520,6 +1542,7 @@ struct ggml_backend_cuda_context {
         auto it = cuda_graphs.find(key);
         if (it == cuda_graphs.end()) {
             it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
+            ggml_cuda_graph_sig_insert_ordinal(graph_ordinals_by_sig, key);
         }
         it->second->last_used_time = time_now;
         return it->second.get();
@@ -1533,36 +1556,25 @@ struct ggml_backend_cuda_context {
 
     graph_lookup cuda_graph_begin(const ggml_cuda_graph_key & key, uint64_t cgraph_uid) {
         ggml_cuda_graph * graph = cuda_graph(key);
+        graph->use_seq = ++graph_cache_use_seq;
         graph_lookup result = { graph, false, graph->instance != nullptr };
 
         if (key.phase == 0) {
             return result;
         }
 
-        graph_cache_phase_seen = true;
-        if (graph->last_phase_generation == 0) {
-            graph_cache_topology_new++;
-        } else if (graph->last_phase_generation != graph_cache_generation) {
-            graph_cache_topology_matched++;
-            result.phase_reentry = true;
-        } else if (graph->last_cgraph_uid == cgraph_uid && !graph_cache_phase_swept) {
-            // Seeing the first split for a second time means one complete phase
-            // topology has been observed.  Entries not seen in this generation
-            // represent topology that disappeared during reconstruction.
-            for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (it->first.phase == key.phase &&
-                        it->second->last_phase_generation != graph_cache_generation) {
-                    it = cuda_graphs.erase(it);
-                    graph_cache_topology_invalidated++;
-                } else {
-                    ++it;
-                }
-            }
-            graph_cache_phase_swept = true;
-        }
-
-        graph->last_phase_generation = graph_cache_generation;
-        graph->last_cgraph_uid = cgraph_uid;
+        // Stale cross-phase entries are retired by end_phase() rather than mid-phase on the
+        // first repeated cgraph_uid, so retained verify graphs survive repeated draft steps.
+        result.phase_reentry = ggml_cuda_graph_begin_phase_entry(
+            cuda_graphs, graph_ordinals_by_sig, cuda_graph_keys_by_uid,
+            key, *graph, cgraph_uid, graph_cache_generation,
+            GGML_CUDA_GRAPH_CACHE_MAX_PHASE_ENTRIES,
+            GGML_CUDA_GRAPH_CACHE_MAX_UID_MAP_ENTRIES,
+            graph_cache_phase_seen,
+            graph_cache_topology_new,
+            graph_cache_topology_matched,
+            graph_cache_topology_invalidated,
+            [this]() { sync_active_stream_for_graph_destroy(); });
         return result;
     }
 
