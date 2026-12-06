@@ -103,6 +103,7 @@
 #define FC_GATED_DELTA_NET             1600
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOPK_MOE                    2400
+#define FC_MUL_MV_GLU                  2500
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -155,6 +156,14 @@
 #define OP_TOPK_MOE_NORM_NONE            0
 #define OP_TOPK_MOE_NORM_CLAMP           1
 #define OP_TOPK_MOE_NORM_SCALE_BIAS      2
+
+#define OP_GLU_NUM_REGLU                 0
+#define OP_GLU_NUM_GEGLU                 1
+#define OP_GLU_NUM_SWIGLU                2
+#define OP_GLU_NUM_SWIGLU_OAI            3
+#define OP_GLU_NUM_GEGLU_ERF             4
+#define OP_GLU_NUM_GEGLU_QUICK           5
+#define OP_GLU_NUM_SWIGLU_CLAMP          6
 
 // kernel argument structs
 //
@@ -627,6 +636,7 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     float    eps;
+    float    scale;
     int32_t  nef1[3];
     int32_t  nef2[3];
     int32_t  nef3[3];
@@ -1375,5 +1385,17 @@ typedef struct {
     float    norm_param;
     float    scale_val;
 } ggml_metal_kargs_topk_moe;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne11;
+    int32_t  _pad;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nb1;
+    float    alpha;
+    float    limit;
+} ggml_metal_kargs_mul_mv_glu;
 
 #endif // GGML_METAL_IMPL

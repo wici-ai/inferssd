@@ -929,7 +929,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 32;
                     nr1 = 1;
                     suffix = "_short";
-                } else if (tsrc0 == GGML_TYPE_BF16 && tsrc1 == GGML_TYPE_F32 && ne00 % 4 == 0) {
+                } else if ((tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_F32) && tsrc1 == GGML_TYPE_F32 && ne00 % 4 == 0) {
                     nsg = 2;
                     nr0 = 2;
                     nr1 = 1;
@@ -970,9 +970,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
-                nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                nsg  = 2;
+                nr0  = 2;
+                nr1  = 1;
+                smem = 0;
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1081,6 +1082,47 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     res.nr1  = nr1;
     res.nsg  = nsg;
     res.smem = smem;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_glu(
+        ggml_metal_library_t lib, ggml_type tsrc0, ggml_glu_op glu_op, int nsg, int r1) {
+    int glu_num = -1;
+    switch (glu_op) {
+        case GGML_GLU_OP_REGLU:        glu_num = OP_GLU_NUM_REGLU;        break;
+        case GGML_GLU_OP_GEGLU:        glu_num = OP_GLU_NUM_GEGLU;        break;
+        case GGML_GLU_OP_SWIGLU:       glu_num = OP_GLU_NUM_SWIGLU;       break;
+        case GGML_GLU_OP_SWIGLU_OAI:   glu_num = OP_GLU_NUM_SWIGLU_OAI;   break;
+        case GGML_GLU_OP_GEGLU_ERF:    glu_num = OP_GLU_NUM_GEGLU_ERF;    break;
+        case GGML_GLU_OP_GEGLU_QUICK:  glu_num = OP_GLU_NUM_GEGLU_QUICK;  break;
+        case GGML_GLU_OP_SWIGLU_CLAMP: glu_num = OP_GLU_NUM_SWIGLU_CLAMP; break;
+        default: GGML_ABORT("fatal error");
+    }
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, sizeof(base), "kernel_mul_mv_glu_%s_f32", ggml_type_name(tsrc0));
+    snprintf(name, sizeof(name), "%s_op=%d_nsg=%d_r1=%d", base, glu_num, nsg, r1);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) glu_num, FC_MUL_MV_GLU + 0);
+        ggml_metal_cv_set_int16(cv, (int16_t) nsg,     FC_MUL_MV_GLU + 1);
+        ggml_metal_cv_set_int16(cv, (int16_t) r1,      FC_MUL_MV_GLU + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 1;
+    res.nr1  = r1;
+    res.nsg  = nsg;
+    res.smem = 0;
 
     return res;
 }

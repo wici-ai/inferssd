@@ -100,7 +100,8 @@ static void equal_room(const room & a, const room & b) {
     require(int(a.cgroup) == int(b.cgroup) && a.cgroup_shortage == b.cgroup_shortage &&
         a.cgroup_surplus == b.cgroup_surplus && a.system == b.system && a.available == b.available &&
         a.floor == b.floor && a.system_shortage == b.system_shortage && a.system_surplus == b.system_surplus &&
-        a.boost_headroom == b.boost_headroom && a.fits() == b.fits() && a.surplus() == b.surplus(), "one-client equation changed");
+        a.boost_headroom == b.boost_headroom && a.reclaimable_file == b.reclaimable_file &&
+        a.fits() == b.fits() && a.surplus() == b.surplus(), "one-client equation changed");
 }
 // One client measures what the ledger measures over the same files, with the open prefill's pages, the file
 // reserve and the margin the client set.
@@ -1310,6 +1311,202 @@ static void ple_warmer_self_accounting_reclaim_and_stop() {
     require(count_resident(0, n_pages) == 0, "ple_warmer: pages stayed resident after stop()");
 }
 
+static void reclaimable_file_accounting_and_ple_warmer() {
+    const size_t total_bytes = 24 * MiB;
+    char path[64] = "/tmp/test-ple-reclaim-XXXXXX";
+    const int fd = mkstemp(path);
+    require(fd >= 0, "reclaimable_file: mkstemp failed");
+    struct temp_guard {
+        const char * p;
+        int f;
+        ~temp_guard() {
+            if (f >= 0) { close(f); }
+            unlink(p);
+        }
+    } guard{ path, fd };
+
+    std::vector<uint8_t> data(total_bytes, 0x5Au);
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t n = write(fd, data.data() + written, data.size() - written);
+        require(n > 0, "reclaimable_file: fixture write failed");
+        written += size_t(n);
+    }
+
+    // 1. reclaimable_file == 0 (macOS below vm_page_filecache_min): warming drops `available` 1:1
+    //    (free pages move into protected file cache). ple_warmer must NOT double-count cur_warmed_total,
+    //    and arbiter trim_page_cache() must NOT spuriously evict held pages when surplus > 0.
+    {
+        std::atomic<uint64_t> avail_bytes{ 1 * GiB + 512 * MiB + 12 * MiB }; // initial surplus = 1 GiB + 12 MiB
+        std::atomic<uint64_t> active_file{ 0 };
+        std::atomic<uint64_t> inactive_file{ 0 };
+        auto reader = [&](const std::string & p, std::string & text) -> bool {
+            if (p == "/proc/self/cgroup") { text = "0::/fixture\n"; return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.max") { text = std::to_string(16 * GiB); return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.current") { text = std::to_string(1 * GiB); return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.stat") {
+                text = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                return true;
+            }
+            if (p == "/proc/meminfo") {
+                text = "MemAvailable: " + std::to_string(avail_bytes.load() / 1024) + " kB\n"
+                       "Active(file): " + std::to_string(active_file.load() / 1024) + " kB\n"
+                       "Inactive(file): " + std::to_string(inactive_file.load() / 1024) + " kB\n";
+                return true;
+            }
+            return false;
+        };
+
+        auto owner = std::make_shared<test_owner>(reader);
+        auto c = owner->make_client();
+        c->configure(config(true));
+
+        const room r0 = c->measure(0, true);
+        require(r0.reclaimable_file == 0, "reclaimable_file: expected 0 when Active/Inactive(file) are 0");
+
+        std::atomic<uint64_t> prev_warmed{ 0 };
+        ssd::ple_warmer_options opts;
+        opts.chunk_bytes = 2 * MiB;
+        opts.min_target_bytes = 4 * MiB;
+        opts.min_safety_margin_bytes = 1 * GiB;
+        opts.reclaim_cooldown = std::chrono::milliseconds(10);
+
+        ssd::ple_warmer warmer(
+            { { path, 0, total_bytes } },
+            c->raw.get(),
+            [&](size_t, size_t, size_t len) {
+                // Dropping clean file pages below filecache_min returns them to free -> available rises 1:1.
+                avail_bytes.fetch_add(len);
+                return true;
+            },
+            [&](size_t, uint64_t new_warmed) {
+                const uint64_t old_w = prev_warmed.exchange(new_warmed);
+                if (new_warmed > old_w) {
+                    // Warming below filecache_min reduces available 1:1.
+                    avail_bytes.fetch_sub(new_warmed - old_w);
+                }
+            },
+            {},
+            opts);
+
+        checked(c->raw->set_page_cache_reclaimer([&](uint64_t bytes) {
+            return warmer.reclaim(bytes);
+        }));
+
+        warmer.start();
+        require(warmer.wait_idle(std::chrono::seconds(5)), "reclaimable_file==0: warmer did not reach idle");
+        // Without double-counting, all 12 MiB above safety_margin is warmed (old bug stopped at 6 MiB!).
+        require(warmer.warmed_bytes() == 12 * MiB,
+            "reclaimable_file==0: warmer double-counted warmed pages below filecache_min");
+        require(c->state().page_cache_held == 12 * MiB,
+            "reclaimable_file==0: page_cache_held mismatch");
+
+        // A fitting allocation leaving real surplus = 4 MiB (< 12 MiB held) must NOT proactively evict
+        // when reclaimable_file == 0, because the 12 MiB is already deducted from surplus()!
+        {
+            auto t = c->take(1 * GiB - 4 * MiB);
+            require(bool(t), "reclaimable_file==0: fitting take failed");
+            require(warmer.warmed_bytes() == 12 * MiB,
+                "reclaimable_file==0: proactive trim spuriously evicted PLE when reclaimable_file == 0");
+            t.cancel();
+        }
+
+        // Partial reclaimable_file (8 MiB out of 12 MiB held is counted in surplus):
+        // fitting take leaving surplus = 4 MiB trims exact excess 8 - 4 = 4 MiB (leaving 8 MiB warmed).
+        {
+            active_file.store(4 * MiB);
+            inactive_file.store(4 * MiB);
+            const room r_part = c->measure(0, true);
+            require(r_part.reclaimable_file == 8 * MiB, "reclaimable_file: expected 8 MiB sum");
+            auto t = c->take(1 * GiB - 4 * MiB);
+            require(bool(t), "reclaimable_file partial: fitting take failed");
+            require(warmer.warmed_bytes() == 8 * MiB,
+                "reclaimable_file partial: proactive trim did not trim exact (min(held, reclaimable_file) - surplus)");
+            t.cancel();
+        }
+
+        // Actual shortage (!fits()) STILL runs Step 0 and evicts PLE even when reclaimable_file == 0!
+        {
+            active_file.store(0);
+            inactive_file.store(0);
+            avail_bytes.store(512 * MiB + 2 * MiB); // surplus = 2 MiB; requesting 6 MiB triggers Step 0 reclaim!
+            auto t = c->take(6 * MiB, 0, requester::ram_cache, false, allocation_class::tracked);
+            require(bool(t), "reclaimable_file==0: Step 0 reclaim did not free held PLE under shortage");
+            require(warmer.warmed_bytes() == 0, "reclaimable_file==0: Step 0 did not evict PLE");
+            t.cancel();
+        }
+
+        c->raw->clear_page_cache_reclaimer();
+        warmer.stop();
+    }
+
+    // 2. reclaimable_file >= warmed (Linux / macOS above vm_page_filecache_min):
+    //    available stays invariant while warming, so full self-accounting caps warmed_bytes at surplus - safety_margin.
+    {
+        std::atomic<uint64_t> avail_bytes{ 1 * GiB + 512 * MiB + 10 * MiB }; // surplus = 1 GiB + 10 MiB
+        std::atomic<uint64_t> active_file{ 128 * MiB };
+        std::atomic<uint64_t> inactive_file{ 128 * MiB };
+        auto reader = [&](const std::string & p, std::string & text) -> bool {
+            if (p == "/proc/self/cgroup") { text = "0::/fixture\n"; return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.max") { text = std::to_string(16 * GiB); return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.current") { text = std::to_string(1 * GiB); return true; }
+            if (p == "/sys/fs/cgroup/fixture/memory.stat") {
+                text = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                return true;
+            }
+            if (p == "/proc/meminfo") {
+                text = "MemAvailable: " + std::to_string(avail_bytes.load() / 1024) + " kB\n"
+                       "Active(file): " + std::to_string(active_file.load() / 1024) + " kB\n"
+                       "Inactive(file): " + std::to_string(inactive_file.load() / 1024) + " kB\n";
+                return true;
+            }
+            return false;
+        };
+
+        auto owner = std::make_shared<test_owner>(reader);
+        auto c = owner->make_client();
+        c->configure(config(true));
+
+        const room r0 = c->measure(0, true);
+        require(r0.reclaimable_file == 256 * MiB, "reclaimable_file>=warmed: expected 256 MiB from meminfo");
+
+        ssd::ple_warmer_options opts;
+        opts.chunk_bytes = 2 * MiB;
+        opts.min_target_bytes = 4 * MiB;
+        opts.min_safety_margin_bytes = 1 * GiB;
+        opts.reclaim_cooldown = std::chrono::milliseconds(10);
+
+        ssd::ple_warmer warmer(
+            { { path, 0, total_bytes } },
+            c->raw.get(),
+            [](size_t, size_t, size_t) { return true; },
+            {},
+            {},
+            opts);
+
+        checked(c->raw->set_page_cache_reclaimer([&](uint64_t bytes) {
+            return warmer.reclaim(bytes);
+        }));
+
+        warmer.start();
+        require(warmer.wait_idle(std::chrono::seconds(5)), "reclaimable_file>=warmed: warmer did not reach idle");
+        require(warmer.warmed_bytes() == 10 * MiB,
+            "reclaimable_file>=warmed: full self-accounting did not stop at surplus - safety_margin (10 MiB)");
+
+        // Fitting take leaving surplus = 4 MiB (< 10 MiB held <= 256 MiB reclaimable_file) trims exact 6 MiB.
+        {
+            auto t = c->take(1 * GiB + 6 * MiB);
+            require(bool(t), "reclaimable_file>=warmed: fitting take failed");
+            require(warmer.warmed_bytes() == 4 * MiB,
+                "reclaimable_file>=warmed: proactive trim did not peel exact 6 MiB excess");
+            t.cancel();
+        }
+
+        c->raw->clear_page_cache_reclaimer();
+        warmer.stop();
+    }
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -1318,7 +1515,7 @@ int main() {
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
         discrete_cma_and_boost_oom_guard(); gpus_in_use(); homes_device_held_and_reclaimer();
         envelope_surplus_terms(); page_cache_reclaimer_step0_and_lifecycle(); page_cache_proactive_trim();
-        ple_warmer_self_accounting_reclaim_and_stop();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, and PLE warmer passed\n";
+        ple_warmer_self_accounting_reclaim_and_stop(); reclaimable_file_accounting_and_ple_warmer();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, and reclaimable_file accounting passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

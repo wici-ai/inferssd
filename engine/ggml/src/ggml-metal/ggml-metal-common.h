@@ -51,6 +51,9 @@ bool ggml_mem_ranges_check_src_range(ggml_mem_ranges_t mrs, uint64_t pb, uint64_
 //       if it proves to work well, we can start using it for other backends in the future
 void ggml_graph_optimize(struct ggml_cgraph * gf);
 
+// whether two allocated tensors overlap in the same backend buffer
+bool ggml_metal_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b);
+
 // few-row MMA mat-mul (ported from llama.cpp a3a1c4747 and 988190680)
 
 // whether the few-row MMA kernels take mat-mul op: 2..16 src1 rows, from the per-type row count at which they beat mat-vec
@@ -160,6 +163,18 @@ bool ggml_metal_match_mul_mat_id_mul(
         const struct ggml_cgraph * gf,
         int raw_idx,
         struct ggml_metal_mul_mat_id_mul_match * match);
+
+struct ggml_metal_mul_mat_glu_match {
+    int raw_start;
+    struct ggml_tensor * mm_gate;
+    struct ggml_tensor * mm_up;
+    struct ggml_tensor * glu;
+};
+
+bool ggml_metal_match_mul_mat_glu(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_glu_match * match);
 
 #ifdef __cplusplus
 }

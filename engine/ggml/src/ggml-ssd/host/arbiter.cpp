@@ -181,10 +181,11 @@ struct process_arbiter::impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-            if (!state->page_cache_reclaimer || state->page_cache_held == 0 || surplus >= state->page_cache_held) {
+            const uint64_t held_in_surplus = std::min(state->page_cache_held, observed.reclaimable_file);
+            if (!state->page_cache_reclaimer || held_in_surplus == 0 || surplus >= held_in_surplus) {
                 return passed(false);
             }
-            trim_bytes = state->page_cache_held - surplus;
+            trim_bytes = held_in_surplus - surplus;
             page_cache_registered = state->page_cache_reclaimer;
             ++state->page_cache_reclaims;
         }

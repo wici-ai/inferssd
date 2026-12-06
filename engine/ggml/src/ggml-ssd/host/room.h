@@ -30,6 +30,9 @@ struct room {
     bool system = false; // the available memory was read
     // available: what a new allocation may take, less boost_headroom when measured at the full watermark boost
     uint64_t available = 0, floor = 0, system_shortage = 0, system_surplus = 0, boost_headroom = 0;
+    // File-cache bytes currently counted inside `available` (macOS: max(0, file - filecache_min) * page_size;
+    // Linux: Active(file) + Inactive(file) from /proc/meminfo; Windows: UINT64_MAX for standby list).
+    uint64_t reclaimable_file = 0;
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.

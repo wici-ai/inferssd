@@ -3796,8 +3796,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
+    // assign the input layer (default to CPU; elastically promoted to dev_layer[0] below when GPU headroom allows)
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
@@ -3839,6 +3838,137 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     if (ml.map_deferred_experts) {
         LLAMA_LOG_INFO("%s: keeping deferred expert tensors in mapped CPU buffers (arch=%s name='%s')\n",
                 __func__, llm_arch_name(arch), name.c_str());
+    }
+
+    // Elastic GPU placement for input embeddings (tok_embd) when layer 0 is on a GPU, the device supports
+    // GGML_OP_GET_ROWS for tok_embd's quant type, no explicit user override targets token_embd, and the GPU
+    // has comfortable memory headroom (or output is already tied to token_embd on the same device).
+    // Keeps PLE/Engram tables on CPU and never starves layers or KV cache on tight-VRAM GPUs.
+    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0 && !ml.home_layer_matrices) {
+        ggml_backend_dev_t dev0 = pimpl->dev_layer[0].dev;
+        const enum ggml_backend_dev_type dev0_type = ggml_backend_dev_type(dev0);
+        if (dev0_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev0_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const std::string tok_name = LLM_TN(arch)(LLM_TENSOR_TOKEN_EMBD, "weight").str();
+            const std::string out_name = LLM_TN(arch)(LLM_TENSOR_OUTPUT,     "weight").str();
+
+            bool tok_overridden = false;
+            if (ml.tensor_buft_overrides) {
+                for (const auto * ov = ml.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                    if (std::regex_search(tok_name, std::regex(ov->pattern))) {
+                        tok_overridden = true;
+                        break;
+                    }
+                }
+            }
+
+            ggml_type tok_type   = GGML_TYPE_COUNT;
+            int64_t   tok_ne0    = 0;
+            int64_t   tok_ne1    = 0;
+            size_t    tok_bytes  = 0;
+            bool      has_output = false;
+
+            if (!ml.files.empty()) {
+                if (const auto * tok_w = ml.get_weight(tok_name.c_str())) {
+                    tok_type  = tok_w->tensor->type;
+                    tok_ne0   = tok_w->tensor->ne[0];
+                    tok_ne1   = tok_w->tensor->ne[1];
+                    tok_bytes = ggml_nbytes(tok_w->tensor);
+                }
+                has_output = ml.get_weight(out_name.c_str()) != nullptr;
+            } else if (ml.metadata) {
+                const int64_t tid = gguf_find_tensor(ml.metadata, tok_name.c_str());
+                if (tid != -1) {
+                    tok_type  = gguf_get_tensor_type(ml.metadata, tid);
+                    tok_ne0   = hparams.n_embd;
+                    tok_ne1   = vocab.n_tokens();
+                    tok_bytes = gguf_get_tensor_size(ml.metadata, tid);
+                }
+                has_output = gguf_find_tensor(ml.metadata, out_name.c_str()) != -1;
+            }
+
+            if (!tok_overridden && tok_type != GGML_TYPE_COUNT && tok_ne0 > 0 && tok_ne1 > 0 && tok_bytes > 0) {
+                ggml_backend_buffer_type_t dev0_buft = ggml_backend_dev_buffer_type(dev0);
+                bool get_rows_ok = false;
+                if (dev0_buft != nullptr) {
+                    ggml_init_params probe_p = {
+                        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr probe_ctx { ggml_init(probe_p) };
+                    if (probe_ctx) {
+                        ggml_tensor * w = ggml_new_tensor_2d(probe_ctx.get(), tok_type, tok_ne0, tok_ne1);
+                        ggml_tensor * b = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, 1);
+                        ggml_tensor * op = ggml_get_rows(probe_ctx.get(), w, b);
+                        w->buffer = ggml_backend_buft_alloc_buffer(dev0_buft, 0);
+                        if (w->buffer) {
+                            get_rows_ok = ggml_backend_dev_supports_op(dev0, op);
+                            ggml_backend_buffer_free(w->buffer);
+                            w->buffer = nullptr;
+                        }
+                    }
+                }
+
+                if (get_rows_ok) {
+                    size_t dev_free  = 0;
+                    size_t dev_total = 0;
+                    ggml_backend_dev_memory(dev0, &dev_free, &dev_total);
+
+                    const bool tied_on_dev0 = !has_output && pimpl->dev_output.dev == dev0;
+
+                    auto is_host_only_table = [](const std::string & tname) {
+                        return tname == "per_layer_token_embd.weight" ||
+                               tname.find(".engram_embd.weight") != std::string::npos;
+                    };
+
+                    // Count all non-host-only weights (including deferred routed experts that UMA homing
+                    // or expert caching will place in GPU-accessible memory) so input embeddings are only
+                    // promoted when the whole model fits with comfortable headroom for KV and prefill graphs.
+                    uint64_t resident_bytes = 0;
+                    if (!ml.files.empty()) {
+                        for (const auto & kv : ml.weights_map) {
+                            if (is_host_only_table(kv.first)) {
+                                continue;
+                            }
+                            resident_bytes += ggml_nbytes(kv.second.tensor);
+                        }
+                    } else if (ml.metadata) {
+                        const int64_t n_meta = gguf_get_n_tensors(ml.metadata);
+                        for (int64_t i = 0; i < n_meta; ++i) {
+                            const std::string tname = gguf_get_tensor_name(ml.metadata, i);
+                            if (is_host_only_table(tname)) {
+                                continue;
+                            }
+                            resident_bytes += gguf_get_tensor_size(ml.metadata, i);
+                        }
+                    }
+
+                    size_t dev0_layers = 0;
+                    for (int il = 0; il < n_layer; ++il) {
+                        if (pimpl->dev_layer[il].dev == dev0) {
+                            ++dev0_layers;
+                        }
+                    }
+                    const uint64_t dev0_resident = n_devices() > 1
+                        ? (uint64_t) (resident_bytes * (double) dev0_layers / (double) n_layer) + tok_bytes
+                        : resident_bytes;
+
+                    constexpr uint64_t kInputOffloadMinSpare = 4ull << 30;
+                    const uint64_t spare_req = std::max<uint64_t>(kInputOffloadMinSpare, (uint64_t) tok_bytes * 4);
+
+                    const bool fits_budget = tied_on_dev0
+                        ? (dev_free > 0 && dev_total > 0)
+                        : (dev_free > dev0_resident && (dev_free - dev0_resident) >= spare_req);
+
+                    if (fits_budget) {
+                        pimpl->dev_input = pimpl->dev_layer[0];
+                        LLAMA_LOG_INFO("%s: placing input embeddings (%.2f MiB %s) on %s%s\n",
+                                __func__, tok_bytes / 1024.0 / 1024.0, ggml_type_name(tok_type),
+                                ggml_backend_dev_name(dev0), tied_on_dev0 ? " (tied with output)" : "");
+                    }
+                }
+            }
+        }
     }
 
     // DeepSeek-V4.1 engram tables are about 100 GB each and a token reads only a few rows. Pin them

@@ -1311,7 +1311,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list;
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
-                buft_list = buft_list_input;
+                // Per-layer token embedding tables (Gemma 3n/4, DeepSeek-V4.1, Qwen4exp) are large row-gather
+                // tables meant to stay host/mmap-backed even when token_embd is offloaded to GPU.
+                buft_list = (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ? buft_list_cpu : buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;
@@ -1466,6 +1468,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             if (weight_op == GGML_OP_MUL_MAT) {
                 mul_mat_weights.insert(t);
             }
+            return t;
+        }
+    } else if (tn.tensor == LLM_TENSOR_TOKEN_EMBD) {
+        // Some models create tied `output` with TENSOR_DUPLICATED before `tok_embd`. When both resolve to the
+        // same buffer type context, reuse that allocation and move creation/size accounting to the primary tensor.
+        ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
+        if (t) {
+            const size_t nbytes = ggml_nbytes(t);
+            if (size_data >= nbytes) {
+                size_data -= nbytes;
+            }
+            n_created++;
+            created_tensor_names.insert(ggml_get_name(t));
             return t;
         }
     }

@@ -361,7 +361,7 @@ struct node_info {
     }
 };
 
-static bool ggml_metal_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+bool ggml_metal_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a || !b) {
         return false;
     }
@@ -1372,6 +1372,151 @@ bool ggml_metal_match_mul_mat_id_mul(
     return true;
 }
 
+bool ggml_metal_match_mul_mat_glu(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_glu_match * match) {
+    if (!gf || raw_idx < 0 || raw_idx + 2 >= gf->n_nodes) {
+        return false;
+    }
+
+    ggml_tensor * m0  = gf->nodes[raw_idx + 0];
+    ggml_tensor * m1  = gf->nodes[raw_idx + 1];
+    ggml_tensor * glu = gf->nodes[raw_idx + 2];
+
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+
+    if (glu->src[0] == nullptr || glu->src[1] == nullptr) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+
+    ggml_tensor * mm_gate = nullptr;
+    ggml_tensor * mm_up   = nullptr;
+    if (glu->src[0] == m0 && glu->src[1] == m1) {
+        mm_gate = m0;
+        mm_up   = m1;
+    } else if (glu->src[0] == m1 && glu->src[1] == m0) {
+        mm_gate = m1;
+        mm_up   = m0;
+    } else {
+        return false;
+    }
+
+    if (glu->type != GGML_TYPE_F32 || m0->type != GGML_TYPE_F32 || m1->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (glu->view_src != nullptr || m0->view_src != nullptr || m1->view_src != nullptr) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(glu) || !ggml_is_contiguous(m0) || !ggml_is_contiguous(m1)) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(m0, m1) || !ggml_are_same_shape(m0, glu)) {
+        return false;
+    }
+
+    switch (ggml_get_glu_op(glu)) {
+        case GGML_GLU_OP_REGLU:
+        case GGML_GLU_OP_GEGLU:
+        case GGML_GLU_OP_SWIGLU:
+        case GGML_GLU_OP_SWIGLU_OAI:
+        case GGML_GLU_OP_GEGLU_ERF:
+        case GGML_GLU_OP_GEGLU_QUICK:
+        case GGML_GLU_OP_SWIGLU_CLAMP:
+            break;
+        default:
+            return false;
+    }
+
+    ggml_tensor * x  = mm_gate->src[1];
+    ggml_tensor * wg = mm_gate->src[0];
+    ggml_tensor * wu = mm_up->src[0];
+
+    if (!x || mm_up->src[1] != x || !wg || !wu) {
+        return false;
+    }
+
+    if (x->type != GGML_TYPE_F32 || ggml_is_transposed(x) || x->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if (x->ne[2] != 1 || x->ne[3] != 1 || x->ne[1] < 1 || x->ne[1] > 4) {
+        return false;
+    }
+
+    if (x->ne[1] > 1 && x->nb[1] % 16 != 0) {
+        return false;
+    }
+
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu)) {
+        return false;
+    }
+
+    if (wg->ne[2] != 1 || wg->ne[3] != 1 || wg->ne[0] != x->ne[0]) {
+        return false;
+    }
+
+    if (ggml_is_transposed(wg) || ggml_is_transposed(wu) ||
+        wg->nb[0] != ggml_type_size(wg->type) || wu->nb[0] != ggml_type_size(wu->type) ||
+        wg->nb[1] != wu->nb[1]) {
+        return false;
+    }
+
+    int64_t ne00_div = 0;
+    size_t  w_align  = 0;
+    switch (wg->type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+            ne00_div = 32;  w_align = 2;  break;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            ne00_div = 256; w_align = 4;  break;
+        case GGML_TYPE_Q6_K:
+            ne00_div = 256; w_align = 2;  break;
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F16:
+            ne00_div = 4;   w_align = 8;  break;
+        case GGML_TYPE_F32:
+            ne00_div = 4;   w_align = 16; break;
+        default:
+            return false;
+    }
+
+    if (wg->ne[0] % ne00_div != 0 || wg->nb[1] % w_align != 0) {
+        return false;
+    }
+
+    const ggml_op fops[3]     = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+    const int     out_nodes[1] = { raw_idx + 2 };
+    if (!ggml_can_fuse_subgraph(gf, raw_idx, 3, fops, out_nodes, 1)) {
+        return false;
+    }
+
+    if (ggml_metal_tensors_overlap(glu, x)  ||
+        ggml_metal_tensors_overlap(glu, wg) ||
+        ggml_metal_tensors_overlap(glu, wu)) {
+        return false;
+    }
+
+    if (match) {
+        match->raw_start = raw_idx;
+        match->mm_gate   = mm_gate;
+        match->mm_up     = mm_up;
+        match->glu       = glu;
+    }
+
+    return true;
+}
+
 static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
@@ -1602,6 +1747,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
         node_info node = {
             /*.node =*/ gf->nodes[i],
             /*.fused =*/ {},
+            /*.extra_dsts =*/ {},
         };
 
         // fuse only ops that start with these operations
@@ -1611,6 +1757,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
         ggml_metal_mul_mat_id_glu_match gm_id;
         ggml_metal_mul_mat_id_reduce_match rm_id;
         ggml_metal_mul_mat_id_mul_match mm_id;
+        ggml_metal_mul_mat_glu_match mmg;
 
         if ((node.op() == GGML_OP_SOFT_MAX ||
              node.op() == GGML_OP_UNARY ||
@@ -1641,38 +1788,68 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             while (i < rm.raw_end) {
                 node.add_fused(gf->nodes[++i]);
             }
+        } else if (node.op() == GGML_OP_MUL_MAT &&
+                   ggml_metal_match_mul_mat_glu(gf, i, &mmg)) {
+            node.add_fused(gf->nodes[++i]);
+            node.add_fused(gf->nodes[++i]);
+            node.add_extra_dst(mmg.mm_gate);
+            node.add_extra_dst(mmg.mm_up);
         } else if (node.op() == GGML_OP_ADD ||
             node.op() == GGML_OP_NORM ||
             node.op() == GGML_OP_RMS_NORM) {
-            ops[0] = node.op();
-
-            int f = i + 1;
-            while (f < n && f < i + MAX_FUSE) {
-                // conservatively allow fusing only these ops
-                // can be expanded when needed
-                if (gf->nodes[f]->op != GGML_OP_ADD &&
-                    gf->nodes[f]->op != GGML_OP_MUL &&
-                    gf->nodes[f]->op != GGML_OP_NORM &&
-                    gf->nodes[f]->op != GGML_OP_RMS_NORM) {
-                    break;
+            bool fused_rms_scale = false;
+            if (node.op() == GGML_OP_RMS_NORM && i + 1 < n && gf->nodes[i + 1]->op == GGML_OP_SCALE) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                const ggml_op fops_rs[2] = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+                const int     out_rs[1]  = { i + 1 };
+                const size_t  req_align  = (node.node->ne[0] % 4 == 0) ? 16 : 4;
+                if (f1->src[0] == node.node &&
+                    f1->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(node.node, f1) &&
+                    ggml_is_contiguous_rows(f1) &&
+                    f1->nb[1] % req_align == 0 &&
+                    f1->nb[2] % req_align == 0 &&
+                    f1->nb[3] % req_align == 0 &&
+                    ggml_get_op_params_f32(f1, 1) == 0.0f &&
+                    !ggml_metal_tensors_overlap(f1, node.node->src[0]) &&
+                    ggml_can_fuse_subgraph(gf, i, 2, fops_rs, out_rs, 1)) {
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_extra_dst(node.node);
+                    fused_rms_scale = true;
                 }
-                ops[f - i] = gf->nodes[f]->op;
-                f++;
             }
 
-            f -= i;
-            for (; f > 1; f--) {
-                if (ggml_can_fuse(gf, i, ops, f)) {
-                    break;
+            if (!fused_rms_scale) {
+                ops[0] = node.op();
+
+                int f = i + 1;
+                while (f < n && f < i + MAX_FUSE) {
+                    // conservatively allow fusing only these ops
+                    // can be expanded when needed
+                    if (gf->nodes[f]->op != GGML_OP_ADD &&
+                        gf->nodes[f]->op != GGML_OP_MUL &&
+                        gf->nodes[f]->op != GGML_OP_NORM &&
+                        gf->nodes[f]->op != GGML_OP_RMS_NORM) {
+                        break;
+                    }
+                    ops[f - i] = gf->nodes[f]->op;
+                    f++;
                 }
-            }
 
-            // add the fused tensors into the node info so we can unfuse them later
-            for (int k = 1; k < f; k++) {
-                ++i;
+                f -= i;
+                for (; f > 1; f--) {
+                    if (ggml_can_fuse(gf, i, ops, f)) {
+                        break;
+                    }
+                }
 
-                // the .dst() becomes the last fused tensor
-                node.add_fused(gf->nodes[i]);
+                // add the fused tensors into the node info so we can unfuse them later
+                for (int k = 1; k < f; k++) {
+                    ++i;
+
+                    // the .dst() becomes the last fused tensor
+                    node.add_fused(gf->nodes[i]);
+                }
             }
         } else if (node.op() == GGML_OP_SSM_CONV && i + 1 < n &&
                    gf->nodes[i + 1]->op == GGML_OP_UNARY &&

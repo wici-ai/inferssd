@@ -161,18 +161,30 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         bytes -= std::min(bytes, cma);
         return true;
     }
+    // File-cache bytes counted in MemAvailable (Active(file) + Inactive(file)). Falls back to
+    // UINT64_MAX conservatively if those lines are absent from /proc/meminfo.
+    static uint64_t meminfo_reclaimable_file(const std::string & text) {
+        uint64_t active = 0, inactive = 0;
+        if (field(text, "Active(file)", active) && field(text, "Inactive(file)", inactive)) {
+            return ssd::host::add(active, inactive);
+        }
+        return UINT64_MAX;
+    }
     // MemAvailable less CmaFree from /proc/meminfo.
-    bool memory_available(uint64_t & bytes) const {
+    bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
         std::string text;
-        return get("/proc/meminfo", text) && usable_memory_available(text, bytes);
+        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
+        return true;
     }
     // MemAvailable less CmaFree as it reads at every zone's largest watermark boost (including boosted min-watermark
     // excess above unboosted WMARK_HIGH), from the same /proc/meminfo, and what that keeps back (headroom). Applies
     // on both unified and discrete Linux hosts. An unreadable /proc/zoneinfo or boost factor keeps nothing extra back.
-    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom) const {
+    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
         std::string text, zones, factor;
         headroom = 0;
         if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
         if (get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
             const uint64_t drop = ssd_memory_boost::headroom(text, zones, factor, page_size);
             const uint64_t excess = ssd_memory_boost::min_watermark_excess(text, zones, factor, page_size);
@@ -234,9 +246,11 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     room measure(uint64_t extra, bool full_boost = false) const {
         room r;
         cgroup_term(extra, r);
-        uint64_t available = 0, headroom = 0;
-        if (full_boost ? memory_available_at_full_boost(available, headroom) : memory_available(available)) {
+        uint64_t available = 0, headroom = 0, reclaimable = 0;
+        if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable)
+                       : memory_available(available, &reclaimable)) {
             system_term(available, headroom, extra, r);
+            r.reclaimable_file = reclaimable;
         }
         return r;
     }

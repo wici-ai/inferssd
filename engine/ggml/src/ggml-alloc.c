@@ -1317,6 +1317,38 @@ static bool ggml_gallocr_match_mul_mat_id_reduce(
     return false;
 }
 
+static bool ggml_gallocr_match_mul_mat_glu(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w0,
+        struct ggml_tensor ** out_w1,
+        struct ggml_tensor ** out_x,
+        int * out_end_idx) {
+    if (start + 2 >= graph->n_nodes) {
+        return false;
+    }
+    struct ggml_tensor * m0  = graph->nodes[start + 0];
+    struct ggml_tensor * m1  = graph->nodes[start + 1];
+    struct ggml_tensor * glu = graph->nodes[start + 2];
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (m0->src[1] == NULL || m0->src[1] != m1->src[1] ||
+        m0->src[1]->ne[1] < 1 || m0->src[1]->ne[1] > 4 ||
+        m0->src[1]->ne[2] != 1 || m0->src[1]->ne[3] != 1) {
+        return false;
+    }
+    if ((glu->src[0] == m0 && glu->src[1] == m1) ||
+        (glu->src[0] == m1 && glu->src[1] == m0)) {
+        *out_w0 = m0->src[0];
+        *out_w1 = m1->src[0];
+        *out_x  = m0->src[1];
+        *out_end_idx = start + 2;
+        return true;
+    }
+    return false;
+}
+
 static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
@@ -1402,6 +1434,11 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
             ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
             ggml_gallocr_pin_tensor_until(galloc, t3, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_glu(graph, i, &t0, &t1, &t2, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
             i = end_idx;
         }
     }

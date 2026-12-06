@@ -376,20 +376,25 @@ void ple_warmer::worker_loop() {
 
             // Step 4: compute safety_margin and self-accounting target.
             uint64_t target = 0;
+            uint64_t counted = 0;
             if (measured && measured.value.fits()) {
                 const uint64_t safety_margin = std::max<uint64_t>(options_.min_safety_margin_bytes, measured.value.floor);
                 const uint64_t surplus = measured.value.surplus();
+                counted = std::min<uint64_t>(cur_warmed_total, measured.value.reclaimable_file);
                 if (surplus > safety_margin) {
                     target = surplus - safety_margin;
                 }
             }
 
-            // Step 5: compare our own warmed_bytes + chunk against target (since clean file
-            // page-cache pages keep surplus() invariant across macOS/Linux/Windows).
+            // Step 5: compare only the portion of our warmed_bytes still counted inside surplus()
+            // (`counted = min(cur_warmed_total, reclaimable_file)`) plus `chunk` against `target`.
+            // When clean file pages sit below macOS vm_page_filecache_min (reclaimable_file == 0),
+            // warming already dropped surplus() 1:1, so counted == 0 avoids double-counting.
             const uint64_t remaining_in_region = region_warmable - region_warmed;
             const uint64_t chunk = std::min<uint64_t>(chunk_bytes_, remaining_in_region);
             const bool below_min_start = (cur_warmed_total == 0 && target < options_.min_target_bytes);
-            const bool exceeds_target = (cur_warmed_total >= target) || (chunk > target - cur_warmed_total);
+            const bool exceeds_target = (counted >= target) || (chunk > target - counted);
+            const uint64_t effective_target = host::add(cur_warmed_total - counted, target);
 
             if (below_min_start || exceeds_target) {
                 release_resources();
@@ -411,7 +416,7 @@ void ple_warmer::worker_loop() {
                         GGML_LOG_INFO("[ssd_ple_warmer] state=paused warmed_bytes=%" PRIu64
                                       " total_bytes=%" PRIu64 " target_bytes=%" PRIu64
                                       " elapsed_ms=%" PRId64 "\n",
-                                      w, total_warmable_bytes_, target, elapsed_ms);
+                                      w, total_warmable_bytes_, effective_target, elapsed_ms);
                         lock.lock();
                         if (stop_) {
                             break;
