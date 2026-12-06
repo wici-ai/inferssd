@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-attn-spill.h"
 #include "llama-node-name.h"
 
 #include "ggml.h"
@@ -32,8 +33,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 //
@@ -4931,6 +4934,79 @@ llm_graph_params llama_context::graph_params(
     return params;
 }
 
+static void llama_log_spilled_kv_cpu_decode_attn(
+        const void * ctx_key,
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend_cpu,
+        ggml_cgraph * gf) {
+    if (!gf || !sched || !backend_cpu) {
+        return;
+    }
+    struct log_state {
+        uint64_t last_uid      = 0;
+        int      last_cpu_fa   = -1;
+        int      last_total_fa = -1;
+        size_t   last_bytes    = 0;
+    };
+    static std::mutex mtx;
+    static std::unordered_map<const void *, log_state> states;
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = states.find(ctx_key);
+        if (it != states.end() && gf->uid != 0 && it->second.last_uid == gf->uid) {
+            return;
+        }
+    }
+
+    int n_spilled_fa = 0;
+    int n_cpu_fa     = 0;
+    size_t avoided_bytes = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!node || node->op != GGML_OP_FLASH_ATTN_EXT) {
+            continue;
+        }
+        const bool is_spilled =
+            (node->src[1] && ggml_backend_tensor_is_ssd_kv(node->src[1])) &&
+            (node->src[2] && ggml_backend_tensor_is_ssd_kv(node->src[2]));
+        if (!is_spilled) {
+            continue;
+        }
+        ++n_spilled_fa;
+        if (ggml_backend_sched_get_tensor_backend(sched, node) == backend_cpu) {
+            ++n_cpu_fa;
+            avoided_bytes += llm_spilled_kv_active_bytes_fa(node);
+        }
+    }
+
+    bool should_log = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (states.size() > 64 && states.find(ctx_key) == states.end()) {
+            states.clear();
+        }
+        auto & st = states[ctx_key];
+        st.last_uid = gf->uid;
+        const size_t delta = avoided_bytes > st.last_bytes ? avoided_bytes - st.last_bytes : st.last_bytes - avoided_bytes;
+        if (n_cpu_fa > 0 && (n_cpu_fa != st.last_cpu_fa || n_spilled_fa != st.last_total_fa ||
+                st.last_bytes == 0 || avoided_bytes >= st.last_bytes * 2 || delta >= (64ULL << 20))) {
+            st.last_cpu_fa   = n_cpu_fa;
+            st.last_total_fa = n_spilled_fa;
+            st.last_bytes    = avoided_bytes;
+            should_log       = true;
+        } else if (n_cpu_fa == 0 && st.last_cpu_fa > 0) {
+            st.last_cpu_fa   = 0;
+            st.last_total_fa = n_spilled_fa;
+            st.last_bytes    = 0;
+        }
+    }
+    if (should_log) {
+        LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok\n",
+            n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0);
+    }
+}
+
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched,
@@ -4970,6 +5046,9 @@ ggml_status llama_context::graph_compute(
         LLAMA_LOG_ERROR("%s: context telemetry previously failed\n", __func__);
         return GGML_STATUS_FAILED;
     }
+    if (kv_spilled_layers && !batched && backend_cpu != nullptr && sched != nullptr) {
+        llama_log_spilled_kv_cpu_decode_attn(this, sched.get(), backend_cpu, gf);
+    }
     const bool graph_profile = ssd_runtime && ssd_runtime->diagnostics.profile_enabled();
     const int64_t t_submit_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), batched ? 1 : 2);
@@ -5004,24 +5083,33 @@ llm_graph_cb llama_context::graph_get_cb() const {
 
         // Spilled tensors live in host mappings. Stage their readers back to the
         // model layer's original device instead of moving attention to the CPU, while
-        // leaving shrinking SSD_KV row gathers un-preassigned so the scheduler keeps them on host.
+        // leaving shrinking SSD_KV row gathers and CPU-native 1-token decode FlashAttention
+        // on the host.
         if (kv_spilled_layers && cparams.offload_kqv && il >= 0 && !cur->view_src &&
                 !llama_is_spilled_kv_gather(cur)) {
-            const auto reads_spilled_src = [](const ggml_tensor * src) {
-                if (ggml_backend_tensor_is_ssd_kv(src)) {
-                    return true;
-                }
-                const ggml_tensor * base = src && src->view_src ? src->view_src : src;
-                return base && base->op == GGML_OP_CUSTOM &&
-                    std::any_of(std::begin(base->src), std::end(base->src), ggml_backend_tensor_is_ssd_kv);
-            };
-            const bool reads_spill = std::any_of(std::begin(cur->src), std::end(cur->src), reads_spilled_src);
-            if (reads_spill) {
-                for (const auto & backend : backends) {
-                    if (ggml_backend_get_device(backend.get()) == model.dev_layer(il) &&
-                            ggml_backend_supports_op(backend.get(), cur)) {
-                        ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
-                        break;
+            const bool keep_cpu_spilled_attn =
+                (cur->op == GGML_OP_FLASH_ATTN_EXT || cur->op == GGML_OP_CPY) &&
+                backend_cpu != nullptr &&
+                ggml_backend_sched_get_tensor_backend(sched.get(), cur) == backend_cpu &&
+                model.dev_layer(il) != nullptr &&
+                !ssd::gpu::shares_host_memory(model.dev_layer(il));
+            if (!keep_cpu_spilled_attn) {
+                const auto reads_spilled_src = [](const ggml_tensor * src) {
+                    if (ggml_backend_tensor_is_ssd_kv(src)) {
+                        return true;
+                    }
+                    const ggml_tensor * base = src && src->view_src ? src->view_src : src;
+                    return base && base->op == GGML_OP_CUSTOM &&
+                        std::any_of(std::begin(base->src), std::end(base->src), ggml_backend_tensor_is_ssd_kv);
+                };
+                const bool reads_spill = std::any_of(std::begin(cur->src), std::end(cur->src), reads_spilled_src);
+                if (reads_spill) {
+                    for (const auto & backend : backends) {
+                        if (ggml_backend_get_device(backend.get()) == model.dev_layer(il) &&
+                                ggml_backend_supports_op(backend.get(), cur)) {
+                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            break;
+                        }
                     }
                 }
             }

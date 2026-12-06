@@ -2837,7 +2837,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-    if (use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+    bool has_unified_gpu = false;
+    const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
+        llm_spilled_kv_should_use_cpu_decode(
+            sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu);
+    if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
@@ -2865,24 +2869,34 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_transpose(ctx0, v);
         }
 
+        // CPU FlashAttention reads F32 K/V natively; skip F32->F16 cast when running
+        // 1-token spilled-KV decode directly on CPU (unless a unified GPU in a mixed
+        // scheduler could still reclaim this layer in graph_get_cb).
+        const bool skip_f32_kv_cast = cpu_spilled_decode && !has_unified_gpu;
+
         // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
-        if (k->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && k->type == GGML_TYPE_F32) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(k->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, k, backend_cpu);
+                }
                 cb(k, "ssd_kv_cast_k", il);
             }
         }
 
-        if (v->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && v->type == GGML_TYPE_F32) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(v->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, v, backend_cpu);
+                }
                 cb(v, "ssd_kv_cast_v", il);
             }
         }
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (n_kv_max > 0) {
@@ -2893,6 +2907,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
+
+        if (cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur)) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         if (v_mla) {
 #if 0
