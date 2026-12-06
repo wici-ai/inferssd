@@ -870,6 +870,7 @@ struct ggml_backend_sched {
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_stage_h2d_fn stage_h2d[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
     // hash map of the nodes in the graph
@@ -4117,6 +4118,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+                ggml_backend_buffer_t in_buf = input->view_src ? input->view_src->buffer : input->buffer;
+                if (sched->stage_h2d[split_backend_id] != NULL &&
+                    in_buf != NULL && ggml_backend_buffer_is_host(in_buf) &&
+                    input->data != NULL && input_cpy->data != NULL &&
+                    ggml_are_same_layout(input, input_cpy)) {
+                    if (input_backend != NULL) {
+                        ggml_backend_synchronize(input_backend);
+                    }
+                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                    }
+                    if (sched->stage_h2d[split_backend_id](split_backend, input_cpy, 0, input->data, ggml_nbytes(input))) {
+                        continue;
+                    }
+                }
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                 } else {
@@ -4184,6 +4200,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) &&
                     node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID;
+
+                // Fast eager-staged H2D copy for small host->device split transfers (e.g. CPU->GPU
+                // embedding/activation handoffs) ordered directly on split_backend's compute stream.
+                if (!is_moe_expert_copy && sched->stage_h2d[split_backend_id] != NULL) {
+                    ggml_backend_buffer_t in_buf = input->view_src ? input->view_src->buffer : input->buffer;
+                    if (in_buf != NULL && ggml_backend_buffer_is_host(in_buf) &&
+                        input->data != NULL && input_cpy->data != NULL &&
+                        ggml_are_same_layout(input, input_cpy)) {
+                        if (input_backend != NULL) {
+                            ggml_backend_synchronize(input_backend);
+                        }
+                        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                        }
+                        if (sched->stage_h2d[split_backend_id](split_backend, input_cpy, 0, input->data, ggml_nbytes(input))) {
+                            continue;
+                        }
+                    }
+                }
 
                 // Non-ring fast H2D copy for discrete GPU backends (e.g., packed sparse KV rows):
                 // uses compute-stream pinned-bounce DMA without draining the GPU.
@@ -4533,6 +4568,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->backends[b] = backends[b];
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
+        sched->stage_h2d[b] = NULL;
+        if (backends[b]->device != NULL && backends[b]->device->reg != NULL &&
+            !ggml_backend_buft_is_host(sched->bufts[b])) {
+            sched->stage_h2d[b] = (ggml_backend_stage_h2d_fn)
+                ggml_backend_reg_get_proc_address(backends[b]->device->reg, GGML_BACKEND_STAGE_H2D_PROC_NAME);
+        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

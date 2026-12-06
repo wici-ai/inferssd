@@ -35,6 +35,8 @@ enum ggml_backend_buffer_usage mock_buffer_usage(ggml_backend_buffer_t buf) {
 
 struct mock_graph_entry {
     uint64_t uid                   = 0;
+    uint64_t compat_uid            = 0;
+    bool     compat_result         = false;
     uint64_t use_seq               = 0;
     uint64_t last_phase_generation = 0;
     uint64_t last_cgraph_uid       = 0;
@@ -736,6 +738,84 @@ void test_lru_entry_instance_caps_and_oom() {
     cache.assert_invariants();
 }
 
+void test_compat_check_caching() {
+    ggml_backend_buffer w_buf{};
+    w_buf.usage = GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    ggml_backend_buffer c_buf{};
+    c_buf.usage = GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+
+    mock_graph_cache cache;
+    cache.begin_phase(2);
+
+    uint64_t scans = 0;
+    auto check_with = [&](mock_graph_entry & entry, const ggml_cgraph * cg, bool result) {
+        return ggml_cuda_graph_check_compat_cached(entry, cg, [&](const ggml_cgraph *) {
+            ++scans;
+            return result;
+        });
+    };
+
+    mock_split s1;
+    s1.init("dec-compat", 1, &w_buf, fake_ptr(0x1000),
+            nullptr, nullptr, &c_buf, fake_ptr(0x2000), fake_ptr(0x3000), 101);
+
+    const auto key1 = ggml_cuda_graph_resolve_phase_key(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        cache.phase, cache.generation, &s1.cg, cache.max_ordinal,
+        mock_buffer_usage, cache.signature_collisions);
+    auto & entry1 = *cache.graphs.emplace(key1, std::make_unique<mock_graph_entry>()).first->second;
+    ggml_cuda_graph_sig_insert_ordinal(cache.ordinals_by_sig, key1);
+
+    ggml_cuda_graph_begin_phase_entry(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        key1, entry1, s1.cg.uid, cache.generation,
+        cache.max_phase_entries, cache.max_uid_entries,
+        cache.phase_seen, cache.topology_new, cache.topology_matched, cache.topology_invalidated,
+        [&]() { cache.sync_calls++; });
+
+    // First call scans; repeated call with same uid reuses cached true result.
+    require(check_with(entry1, &s1.cg, true), "first compat check should return true");
+    require(scans == 1, "first compat check must invoke scanner once");
+    require(check_with(entry1, &s1.cg, false), "uid hit must reuse cached compat_result");
+    require(scans == 1, "uid hit must skip rescanning graph nodes");
+
+    // Re-entering the same phase entry with a new uid invalidates compat cache.
+    s1.cg.uid = 102;
+    ggml_cuda_graph_begin_phase_entry(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        key1, entry1, s1.cg.uid, cache.generation,
+        cache.max_phase_entries, cache.max_uid_entries,
+        cache.phase_seen, cache.topology_new, cache.topology_matched, cache.topology_invalidated,
+        [&]() { cache.sync_calls++; });
+    require(entry1.compat_uid == 0, "new cgraph uid must reset compat_uid");
+    require(!check_with(entry1, &s1.cg, false), "changed uid must re-run compat check");
+    require(scans == 2, "changed uid must invoke scanner");
+    require(!check_with(entry1, &s1.cg, true), "cached false compat_result must be reused for same uid");
+    require(scans == 2, "ineligible uid hit must skip rescanning");
+
+    // Phase re-entry invalidates compat cache even when cgraph->uid is unchanged.
+    cache.end_phase(2, /*retain=*/true);
+    cache.begin_phase(2);
+    const bool reentry = ggml_cuda_graph_begin_phase_entry(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        key1, entry1, s1.cg.uid, cache.generation,
+        cache.max_phase_entries, cache.max_uid_entries,
+        cache.phase_seen, cache.topology_new, cache.topology_matched, cache.topology_invalidated,
+        [&]() { cache.sync_calls++; });
+    require(reentry, "expected phase_reentry on retained entry");
+    require(entry1.compat_uid == 0, "phase_reentry must reset compat_uid");
+    require(check_with(entry1, &s1.cg, true), "phase_reentry must re-run compat check");
+    require(scans == 3, "phase_reentry must invoke scanner");
+
+    // uid == 0 must never be cached.
+    s1.cg.uid = 0;
+    require(check_with(entry1, &s1.cg, true), "uid==0 first check");
+    require(!check_with(entry1, &s1.cg, false), "uid==0 second check must not reuse cache");
+    require(scans == 5, "uid==0 must always invoke scanner");
+
+    cache.assert_invariants();
+}
+
 } // namespace
 
 int main() {
@@ -744,6 +824,7 @@ int main() {
     test_identical_unnamed_layers_and_affinity();
     test_cross_phase_retention_no_premature_sweep();
     test_lru_entry_instance_caps_and_oom();
+    test_compat_check_caching();
     std::fprintf(stderr, "test-cuda-graph-cache: ALL PASSED\n");
     return 0;
 }

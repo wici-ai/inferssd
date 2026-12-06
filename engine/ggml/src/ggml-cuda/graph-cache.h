@@ -280,6 +280,20 @@ inline bool ggml_cuda_graph_node_props_match(
     return true;
 }
 
+template <typename Entry, typename CheckFn>
+inline bool ggml_cuda_graph_check_compat_cached(
+        Entry & entry,
+        const ggml_cgraph * cgraph,
+        CheckFn && check_fn) {
+    if (cgraph->uid != 0 && entry.compat_uid == cgraph->uid) {
+        return entry.compat_result;
+    }
+    const bool ok = check_fn(cgraph);
+    entry.compat_uid    = cgraph->uid;
+    entry.compat_result = ok;
+    return ok;
+}
+
 template <typename Entry, typename BufferUsageFn>
 inline bool ggml_cuda_graph_update_entry_props(
         Entry & entry,
@@ -731,10 +745,12 @@ inline bool ggml_cuda_graph_begin_phase_entry(
 
     if (phase_reentry) {
         entry.uid = 0;
+        entry.compat_uid = 0;
     }
     if (entry.last_cgraph_uid != cgraph_uid) {
         ggml_cuda_graph_uid_erase_for_key(keys_by_uid, entry.last_cgraph_uid, key);
         entry.uid = 0;
+        entry.compat_uid = 0;
     }
     entry.last_phase_generation = generation;
     entry.last_cgraph_uid = cgraph_uid;

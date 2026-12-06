@@ -648,9 +648,10 @@ static __global__ void mul_mat_vec_q(
 }
 
 // Dedicated MoE multi-token kernel.
-// Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
-// Block: (warp_size, ncols_dst) - each warp handles one token independently.
-// No shared memory reduction needed since each warp works alone.
+// Grid: (ceil(nrows_x / (c_rows_per_block * blockDim.z)), nchannels_dst)
+// Block: (warp_size, ncols_dst, row_warps) - each warp handles one (token, row-group) independently.
+// Packing multiple row-groups per block when ncols_dst is small avoids max-blocks-per-SM
+// occupancy limits while still needing no shared memory reduction or block barrier.
 template <ggml_type type, int c_rows_per_block>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
@@ -668,16 +669,17 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<false>(type);
 
-    const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const uint32_t token_idx        = threadIdx.y;
+    const uint32_t row0_u           = (uint32_t) c_rows_per_block * (blockIdx.x * blockDim.z + threadIdx.z);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
     const uint32_t channel_dst = blockIdx.y;
 
-    if (token_idx >= ncols_dst) {
+    if (token_idx >= ncols_dst || row0_u >= nrows_x) {
         return;
     }
+    const int row0 = (int) row0_u;
 
     const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
@@ -694,7 +696,9 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            if (i == 0 || row0_u + (uint32_t) i < nrows_x) {
+                tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            }
         }
     }
 
@@ -705,8 +709,14 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     // Write results
-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = tmp[threadIdx.x];
+    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0_u + threadIdx.x < nrows_x)) {
+        float result;
+        if constexpr (c_rows_per_block == 2) {
+            result = threadIdx.x == 0 ? tmp[0] : tmp[1];
+        } else {
+            result = tmp[threadIdx.x];
+        }
+        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
     }
 }
 
@@ -775,14 +785,25 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+        const int cc, const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst);
-    const dim3 block_dims(warp_size, ncols_dst);
+    constexpr int rows_per_warp = 2; // 2 gives best perf based on tuning
+    // get_mmvq_mmid_max_batch* is >= 4 for every supported arch and quant type,
+    // so packing up to 4 warps/block always respects __launch_bounds__.
+    const int max_warps = get_mmvq_mmid_max_batch(type, cc);
+    const int64_t total_row_warps = ((int64_t) nrows_x + rows_per_warp - 1) / rows_per_warp * nchannels_dst;
+    uint32_t row_warps = 1;
+    if (ncols_dst > 0 && ncols_dst <= 2 && total_row_warps >= 512) {
+        const uint32_t target_warps = (uint32_t) (max_warps < 4 ? max_warps : 4);
+        const uint32_t q = target_warps / ncols_dst;
+        row_warps = q > 1u ? q : 1u;
+    }
+    const int64_t rows_per_block = (int64_t) rows_per_warp * row_warps;
+    const int64_t nblocks_rows = ((int64_t) nrows_x + rows_per_block - 1) / rows_per_block;
+    const dim3 block_nums((unsigned int) nblocks_rows, (unsigned int) nchannels_dst, 1);
+    const dim3 block_dims((unsigned int) warp_size, (unsigned int) ncols_dst, (unsigned int) row_warps);
 
-    mul_mat_vec_q_moe<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
+    mul_mat_vec_q_moe<type, rows_per_warp><<<block_nums, block_dims, 0, stream>>>(
         vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
         stride_row_x, stride_col_y, stride_col_dst,
         stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -864,7 +885,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             vx, vy, ids, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, cc, warp_size, nchannels_dst, stream);
         return;
     }
 

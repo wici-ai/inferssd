@@ -1237,6 +1237,8 @@ struct ggml_cuda_graph {
     uint32_t oom_skip_calls = 0;
     uint32_t oom_backoff = 0;
     uint64_t uid = 0;
+    uint64_t compat_uid = 0;
+    bool compat_result = false;
     int64_t last_used_time = 0;
     uint64_t use_seq = 0;
     uint64_t last_phase_generation = 0;
@@ -1422,6 +1424,43 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
 
     int curr_stream_no = 0;
+    bool stream_capturing = false;
+
+    // Lazy event-fenced pinned host ring for small eager-staged async H2D copies
+    // ordered on the context's compute stream (avoids per-tensor cudaStreamSynchronize).
+    static constexpr uint32_t kH2dStageChunks     = 4;
+    static constexpr size_t   kH2dStageChunkBytes = 256ULL << 10; // 4 x 256 KiB = 1 MiB
+    bool         h2d_stage_tried                    = false;
+    uint8_t *    h2d_stage_base                     = nullptr;
+    size_t       h2d_stage_chunk_size               = 0;
+    uint32_t     h2d_stage_chunk_idx                = 0;
+    size_t       h2d_stage_chunk_used               = 0;
+    cudaStream_t h2d_stage_last_stream              = nullptr;
+    cudaEvent_t  h2d_stage_ev[kH2dStageChunks]      = { nullptr };
+    cudaStream_t h2d_stage_ev_stream[kH2dStageChunks] = { nullptr };
+    bool         h2d_stage_in_flight[kH2dStageChunks] = { false };
+
+    void on_stream_synchronized(cudaStream_t synced_stream) {
+        if (h2d_stage_base == nullptr || synced_stream == nullptr) {
+            return;
+        }
+        bool any_in_flight = false;
+        for (uint32_t i = 0; i < kH2dStageChunks; ++i) {
+            if (h2d_stage_in_flight[i]) {
+                if (h2d_stage_ev_stream[i] == synced_stream) {
+                    h2d_stage_in_flight[i] = false;
+                    h2d_stage_ev_stream[i] = nullptr;
+                } else {
+                    any_in_flight = true;
+                }
+            }
+        }
+        if (!any_in_flight && (h2d_stage_chunk_used == 0 || h2d_stage_last_stream == synced_stream)) {
+            h2d_stage_chunk_idx   = 0;
+            h2d_stage_chunk_used  = 0;
+            h2d_stage_last_stream = nullptr;
+        }
+    }
 
     // the largest memory pool need that ggml_backend_cuda_graph_reserve has logged
     size_t pool_reserve_logged = 0;

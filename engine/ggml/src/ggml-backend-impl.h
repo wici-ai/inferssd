@@ -293,6 +293,16 @@ extern "C" {
     typedef bool (*ggml_backend_kv_pin_host_fn)(ggml_backend_dev_t dev, void * buffer, size_t size);
     typedef void (*ggml_backend_kv_unpin_host_fn)(ggml_backend_dev_t dev, void * buffer);
 
+    // Optional eager host-staged async H2D copy ordered on backend's compute stream.
+    // Implementations must copy [src, src + nbytes) out before returning true so the caller may
+    // immediately overwrite or free src, and must order the device write on backend's compute
+    // stream after prior work and before subsequent work. Returns false without modifying dst if
+    // the backend declines the transfer (e.g. size exceeds staging cap or unsupported buffer).
+    #define GGML_BACKEND_STAGE_H2D_PROC_NAME "ggml_backend_stage_h2d"
+    typedef bool (*ggml_backend_stage_h2d_fn)(
+        ggml_backend_t backend, struct ggml_tensor * dst, size_t dst_off,
+        const void * src, size_t nbytes);
+
     // Internal helper implemented by ggml-backend-meta.cpp for querying tensor limits on meta devices.
     bool ggml_backend_meta_dev_shader_tensor_limit(ggml_backend_dev_t device, size_t * limit);
 
