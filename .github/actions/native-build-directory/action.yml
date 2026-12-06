@@ -19,12 +19,7 @@ runs:
         PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'engine/cmake/**') }}
       run: |
         set -euo pipefail
-        build_dir="$PWD/build-$PRESET"
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-          # Checkout cleans the source tree. Keep Ninja state outside it and key it
-          # by source location, preset, and the actual toolchain on this runner.
-          cache_root=${RUNNER_TOOL_CACHE:?}
-          fingerprint=$({
+        toolchain_identity() {
             printf '%s\n' "$GITHUB_REPOSITORY" "$PWD" "$PRESET_INPUTS" "$TOOLCHAIN_IMAGE"
             cmake --version
             ninja --version
@@ -42,7 +37,13 @@ runs:
               macOS) xcodebuild -version; xcrun --show-sdk-path; xcrun --show-sdk-version; clang --version ;;
               Linux) cc --version; c++ --version ;;
             esac
-          } | git hash-object --stdin)
+        }
+        build_dir="$PWD/build-$PRESET"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          # Checkout cleans the source tree. Keep Ninja state outside it and key it
+          # by source location, preset, and the actual toolchain on this runner.
+          cache_root=${RUNNER_TOOL_CACHE:?}
+          fingerprint=$(toolchain_identity | git hash-object --stdin)
           build_dir="$cache_root/inferssd-build/$PRESET-$fingerprint"
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
