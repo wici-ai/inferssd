@@ -9,6 +9,11 @@
 // 7. Shared spill budget across two sub-caches (hot indexer + bulky attention) and teardown accounting.
 // 8. Real discrete GPU hardware path (when a growable non-host GPU backend such as CUDA is present).
 // 9. End-to-end fit_context SSD spill admission when transient system surplus is 0 (!fits(8192)).
+// 10. DeepSeek-V4 / V4.1 llama_kv_cache_dsv4 3-tier KV spill and fit_context admission.
+// 11. ssd::kv_backing Direct I/O (O_DIRECT / F_NOCACHE), mixed mmap + Direct I/O coherency,
+//     partial head/tail RMW preservation, and OS page-cache eviction via mincore().
+// 12. llama_kv_cache disjoint OS-page SSD slot layout, Direct I/O spill/update/evict/restore,
+//     clear(true) zeroing, and budget-wide SSD page eviction.
 
 #include "llama-context.h"
 #include "llama-kv-cache.h"
@@ -17,6 +22,7 @@
 #include "llama-model-saver.h"
 #include "llama-ssd.h"
 #include "llama.h"
+#include "ssd/kv-backing.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -24,6 +30,8 @@
 #include "ggml-cpu.h"
 #include "gguf.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +40,14 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 
 namespace {
 
@@ -1410,6 +1426,453 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
     return ok;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+bool count_resident_pages(const void * base, size_t bytes, size_t page, size_t & resident_out) {
+    const size_t n_pages = (bytes + page - 1) / page;
+    std::vector<uint8_t> vec(n_pages, 0);
+#if defined(__APPLE__)
+    if (mincore(reinterpret_cast<caddr_t>(const_cast<void *>(base)), bytes,
+                reinterpret_cast<char *>(vec.data())) != 0) {
+        return false;
+    }
+#else
+    if (mincore(const_cast<void *>(base), bytes, vec.data()) != 0) {
+        return false;
+    }
+#endif
+    size_t cnt = 0;
+    for (uint8_t state : vec) {
+#if defined(__APPLE__)
+        if ((state & MINCORE_INCORE) != 0) { ++cnt; }
+#else
+        if ((state & 1u) != 0) { ++cnt; }
+#endif
+    }
+    resident_out = cnt;
+    return true;
+}
+#endif
+
+#if defined(__linux__)
+bool is_linux_ram_fs(const std::filesystem::path & dir) {
+    struct statfs sf{};
+    if (statfs(dir.c_str(), &sf) != 0) {
+        return false;
+    }
+    // TMPFS_MAGIC = 0x01021994, RAMFS_MAGIC = 0x858458f6
+    return sf.f_type == 0x01021994L || sf.f_type == 0x858458f6L;
+}
+#endif
+
+// Test 11: ssd::kv_backing Direct I/O, mixed mmap + Direct I/O coherency, partial RMW, and mincore() eviction.
+bool test_kv_backing_direct_io_and_coherency(const std::filesystem::path & directory, const char * tag) {
+    bool ok = true;
+    const size_t align = ssd::kv_backing::alignment();
+#if defined(__linux__) || defined(__APPLE__)
+    const long ps_long = sysconf(_SC_PAGESIZE);
+    ok = require(ps_long > 0 && align >= size_t(ps_long) && align >= 4096,
+                 "11: kv_backing::alignment >= OS page size and 4096") && ok;
+#else
+    ok = require(align >= 4096 && (align & (align - 1)) == 0,
+                 "11: kv_backing::alignment is power-of-two >= 4096") && ok;
+#endif
+
+    // Use 2 MiB-aligned blocks so Linux 6.x large page-cache folios (up to 2 MiB) evict cleanly.
+    const size_t block = std::max<size_t>(size_t(2) << 20, align);
+    // Intentionally add an unaligned tail (+ 12345 B) to verify backing file padding & bounds checks.
+    const size_t total_bytes = 3 * block + 12345;
+    ssd::kv_backing backing(directory, total_bytes);
+    const size_t ps = backing.page_alignment();
+
+    ok = require(backing.data() != nullptr && backing.size() == total_bytes, "11: backing created with exact logical size") && ok;
+    ok = require(ps >= align && (ps & (ps - 1)) == 0, "11: page_alignment is power-of-two >= alignment") && ok;
+
+    std::printf("kv_backing[%s]: direct_io=%d nocache=%d page_align=%zu\n",
+                tag, backing.is_direct_io() ? 1 : 0, backing.is_nocache() ? 1 : 0, ps);
+
+#if defined(__APPLE__)
+    ok = require(backing.is_nocache() && backing.is_direct_io(),
+                 "11: macOS kv_backing enables F_NOCACHE direct I/O") && ok;
+#elif defined(__linux__)
+    const bool on_ram_fs = is_linux_ram_fs(directory);
+    if (!on_ram_fs) {
+        ok = require(backing.is_direct_io() && backing.is_nocache(),
+                     "11: Linux disk kv_backing enables O_DIRECT") && ok;
+    }
+#endif
+
+    // 11a: write_direct (unaligned source pointer) -> mincore() residency == 0 -> mmap read-back -> evict -> read_direct.
+    {
+        std::vector<uint8_t> src_storage(block + 64);
+        uint8_t * src = src_storage.data() + 13; // intentionally unaligned src pointer
+        for (size_t i = 0; i < block; ++i) {
+            src[i] = uint8_t((i * 131 + (i >> 8) * 17 + 7) & 0xFF);
+        }
+        ok = require(backing.write_direct(0, src, block), "11a: write_direct(0, 2 MiB) succeeded") && ok;
+
+#if defined(__APPLE__)
+        size_t res_write = 999;
+        ok = require(count_resident_pages(backing.data(), block, size_t(ps_long), res_write) && res_write == 0,
+                     "11a: macOS write_direct bypassed UBC (0 resident pages)") && ok;
+#elif defined(__linux__)
+        size_t res_write = 999;
+        if (backing.is_direct_io()) {
+            ok = require(count_resident_pages(backing.data(), block, size_t(ps_long), res_write) && res_write == 0,
+                         "11a: Linux O_DIRECT write_direct bypassed page cache (0 resident pages)") && ok;
+        }
+#endif
+
+        // Read back through mmap view -> must match write_direct byte-for-byte.
+        ok = require(std::memcmp(backing.data(), src, block) == 0,
+                     "11a: mmap read-back matches write_direct byte-for-byte") && ok;
+
+#if defined(__linux__) || defined(__APPLE__)
+        size_t res_before = 0;
+        size_t res_after = 999;
+        {
+            const size_t os_ps = size_t(ps_long);
+            ok = require(count_resident_pages(backing.data(), block, os_ps, res_before) && res_before > 0,
+                         "11a: mmap read faulted pages into OS cache") && ok;
+            backing.evict_pages(0, block, /*dirty=*/false);
+#if defined(__APPLE__)
+            ok = require(count_resident_pages(backing.data(), block, os_ps, res_after) && res_after == 0,
+                         "11a: macOS evict_pages dropped UBC residency to 0") && ok;
+#elif defined(__linux__)
+            if (!on_ram_fs) {
+                ok = require(count_resident_pages(backing.data(), block, os_ps, res_after) && res_after == 0,
+                             "11a: Linux evict_pages dropped page-cache residency to 0") && ok;
+            }
+#endif
+        }
+#endif
+
+        // Direct read back into unaligned destination buffer must match byte-for-byte without repopulating cache.
+        std::vector<uint8_t> dst_storage(block + 64, 0xA5);
+        uint8_t * dst = dst_storage.data() + 19;
+        ok = require(backing.read_direct(0, dst, block), "11a: read_direct(0, 2 MiB) succeeded") && ok;
+        ok = require(std::memcmp(dst, src, block) == 0, "11a: read_direct matches write_direct byte-for-byte") && ok;
+#if defined(__APPLE__)
+        {
+            size_t res_read = 999;
+            ok = require(count_resident_pages(backing.data(), block, size_t(ps_long), res_read) && res_read == 0,
+                         "11a: macOS read_direct kept UBC residency at 0") && ok;
+            std::printf("kv_backing[%s] mincore(2MiB/%zuB): after_write=%zu after_mmap=%zu after_evict=%zu after_read=%zu\n",
+                        tag, size_t(ps_long), res_write, res_before, res_after, res_read);
+        }
+#elif defined(__linux__)
+        if (backing.is_direct_io()) {
+            size_t res_read = 999;
+            ok = require(count_resident_pages(backing.data(), block, size_t(ps_long), res_read) && res_read == 0,
+                         "11a: Linux O_DIRECT read_direct kept page-cache residency at 0") && ok;
+            std::printf("kv_backing[%s] mincore(2MiB/%zuB): after_write=%zu after_mmap=%zu after_evict=%zu after_read=%zu\n",
+                        tag, size_t(ps_long), res_write, res_before, res_after, res_read);
+        }
+#endif
+    }
+
+    // 11b: CRITICAL mixed mmap-write + read_direct coherency (simulating single-token KV append on SSD layer).
+    {
+        const size_t off = block;
+        std::vector<uint8_t> expected(block);
+        for (size_t i = 0; i < block; ++i) {
+            expected[i] = uint8_t((i * 29 + 3) & 0xFF);
+        }
+        ok = require(backing.write_direct(off, expected.data(), block), "11b: initial write_direct succeeded") && ok;
+
+        // Mutate scattered rows directly through mmap (making those pages DIRTY in OS page cache).
+        auto * mapped = static_cast<uint8_t *>(backing.data()) + off;
+        for (size_t k = 0; k < 64; ++k) {
+            const size_t pos = (k * 31337) % (block - 256);
+            for (size_t j = 0; j < 256; ++j) {
+                const uint8_t v = uint8_t((k * 19 + j * 7 + 113) & 0xFF);
+                mapped[pos + j]   = v;
+                expected[pos + j] = v;
+            }
+        }
+
+        // evict_pages(..., dirty=false) MUST NEVER discard dirty mmap writes!
+        backing.evict_pages(off, block, /*dirty=*/false);
+
+        // read_direct MUST flush dirty mmap pages first and return the exact latest bytes!
+        std::vector<uint8_t> got_storage(block + 64, 0x5A);
+        uint8_t * got = got_storage.data() + 17;
+        ok = require(backing.read_direct(off, got, block), "11b: read_direct after mmap writes succeeded") && ok;
+        ok = require(std::memcmp(got, expected.data(), block) == 0,
+                     "11b: read_direct sees all recent in-place mmap writes coherently") && ok;
+
+        // Overwrite entire block via mmap again (dirty), then evict_pages(..., dirty=true):
+        // must flush cleanly, drop OS page cache to 0, and preserve every byte for both read_direct and mmap!
+        for (size_t i = 0; i < block; ++i) {
+            const uint8_t v = uint8_t((i * 73 + (i >> 10) * 11 + 41) & 0xFF);
+            mapped[i]   = v;
+            expected[i] = v;
+        }
+        backing.evict_pages(off, block, /*dirty=*/true);
+#if defined(__APPLE__)
+        {
+            size_t res = 999;
+            ok = require(count_resident_pages(mapped, block, size_t(ps_long), res) && res == 0,
+                         "11b: macOS evict_pages(dirty=true) flushed and evicted UBC to 0") && ok;
+        }
+#elif defined(__linux__)
+        if (!on_ram_fs) {
+            size_t res = 999;
+            ok = require(count_resident_pages(mapped, block, size_t(ps_long), res) && res == 0,
+                         "11b: Linux evict_pages(dirty=true) flushed and evicted page cache to 0") && ok;
+        }
+#endif
+        std::fill(got, got + block, 0);
+        ok = require(backing.read_direct(off, got, block) && std::memcmp(got, expected.data(), block) == 0,
+                     "11b: read_direct after evict_pages(dirty=true) matches byte-for-byte") && ok;
+        ok = require(std::memcmp(mapped, expected.data(), block) == 0,
+                     "11b: mmap read-back after evict_pages(dirty=true) matches byte-for-byte") && ok;
+    }
+
+    // 11c: Partial head/tail unaligned write_direct & read_direct RMW preservation + tail bounds checks.
+    {
+        const size_t base_off = 2 * block;
+        const size_t span     = 4 * ps;
+        std::vector<uint8_t> expected(span);
+        auto * mapped = static_cast<uint8_t *>(backing.data()) + base_off;
+        // Seed via mmap (dirty!) so partial-block RMW must also preserve dirty untouched neighbor bytes!
+        for (size_t i = 0; i < span; ++i) {
+            expected[i] = uint8_t((i * 17 + 99) & 0xFF);
+            mapped[i]   = expected[i];
+        }
+
+        // Cross-page unaligned write starting mid-page 0 and ending mid-page 2.
+        const size_t patch_off = 137;
+        const size_t patch_len = 2 * ps - 311;
+        std::vector<uint8_t> patch(patch_len);
+        for (size_t i = 0; i < patch_len; ++i) {
+            patch[i] = uint8_t((i * 53 + 21) & 0xFF);
+            expected[patch_off + i] = patch[i];
+        }
+        ok = require(backing.write_direct(base_off + patch_off, patch.data(), patch_len),
+                     "11c: cross-page unaligned write_direct succeeded") && ok;
+
+        // Tiny intra-page unaligned write inside page 3 (both head and tail in same block).
+        const size_t tiny_off = 3 * ps + 500;
+        const size_t tiny_len = 123;
+        std::vector<uint8_t> tiny(tiny_len);
+        for (size_t i = 0; i < tiny_len; ++i) {
+            tiny[i] = uint8_t((i * 97 + 5) & 0xFF);
+            expected[tiny_off + i] = tiny[i];
+        }
+        ok = require(backing.write_direct(base_off + tiny_off, tiny.data(), tiny_len),
+                     "11c: intra-page unaligned write_direct succeeded") && ok;
+
+        // Verify via BOTH read_direct and mmap that neighbor bytes were preserved intact.
+        std::vector<uint8_t> check(span, 0);
+        ok = require(backing.read_direct(base_off, check.data(), span) &&
+                     std::memcmp(check.data(), expected.data(), span) == 0,
+                     "11c: read_direct confirms partial-block RMW preserved untouched dirty neighbors") && ok;
+        ok = require(std::memcmp(mapped, expected.data(), span) == 0,
+                     "11c: mmap confirms partial-block RMW preserved untouched neighbors") && ok;
+
+        // Unaligned sub-range read_direct spanning page boundaries.
+        const size_t sub_off = 73;
+        const size_t sub_len = 3 * ps - 91;
+        std::vector<uint8_t> sub_got(sub_len, 0);
+        ok = require(backing.read_direct(base_off + sub_off, sub_got.data(), sub_len) &&
+                     std::memcmp(sub_got.data(), expected.data() + sub_off, sub_len) == 0,
+                     "11c: unaligned cross-page read_direct succeeded byte-for-byte") && ok;
+
+        // Unaligned tail at the very end of logical_bytes (testing padded alloc_bytes).
+        const size_t tail_off = total_bytes - 777;
+        std::vector<uint8_t> tail_src(777), tail_got(777, 0);
+        for (size_t i = 0; i < tail_src.size(); ++i) { tail_src[i] = uint8_t((i * 41 + 9) & 0xFF); }
+        ok = require(backing.write_direct(tail_off, tail_src.data(), tail_src.size()) &&
+                     backing.read_direct(tail_off, tail_got.data(), tail_got.size()) &&
+                     std::memcmp(tail_got.data(), tail_src.data(), tail_src.size()) == 0,
+                     "11c: tail write_direct/read_direct at logical_bytes boundary succeeded") && ok;
+
+        // Out-of-bounds write_direct / read_direct must cleanly return false.
+        uint8_t dummy = 0;
+        ok = require(!backing.write_direct(total_bytes, &dummy, 1), "11c: OOB write_direct returns false") && ok;
+        ok = require(!backing.read_direct(total_bytes, &dummy, 1), "11c: OOB read_direct returns false") && ok;
+    }
+
+    return ok;
+}
+
+// Test 12: End-to-end llama_kv_cache Tier-3 SSD Direct I/O layout, disjoint OS pages, evict, clear(true), and restore.
+bool test_kv_cache_ssd_direct_io_lifecycle(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    using T = llama_kv_cache::kv_tier;
+
+    // 12a: F32 3-tier cache: verify every SSD layer's K and V occupy strictly disjoint OS pages,
+    //      mmap updates while spilled survive evict_ssd_pages(true) + read_direct restore, and clear(true) zeroes cleanly.
+    {
+        auto model = make_model();
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true, size,
+            /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->resident_cells  = grow;
+        budget->device_limit[&gpu.device]  = 16384;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0; // force all overflow straight to Tier-3 SSD!
+        budget->synchronize = [](int32_t) {};
+
+        ok = require(kv.set_kv_spill(budget), "12a: budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        if (ok) {
+            write_cells(ctx, kv, n_layer, 0, grow);
+            ok = require(kv.grow_cells(2 * grow) && kv.has_ssd_backing(), "12a: spilled layers to SSD") && ok;
+            ok = require(llama_kv_cache::has_ssd_backing_for_budget(budget.get()),
+                         "12a: budget registry reports active SSD backing") && ok;
+
+            const size_t align = ssd::kv_backing::alignment();
+            ok = require(kv.ssd_backing_alignment() >= align, "12a: SSD alignment >= OS page size") && ok;
+
+            // Verify every SSD-backed K and V tensor starts on an OS-page boundary and occupies disjoint pages.
+            std::vector<uintptr_t> addrs;
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (kv.get_layer_tier(int32_t(il)) != T::SSD) {
+                    continue;
+                }
+                ggml_tensor * tk = view(ctx, kv, 0, il, 2 * grow);
+                ggml_tensor * tv = view(ctx, kv, 1, il, 2 * grow);
+                const uintptr_t ak = reinterpret_cast<uintptr_t>(tk->data);
+                const uintptr_t av = reinterpret_cast<uintptr_t>(tv->data);
+                ok = require((ak % align) == 0 && (av % align) == 0,
+                             "12a: SSD K/V tensor data pointers are OS-page aligned") && ok;
+                addrs.push_back(ak);
+                addrs.push_back(av);
+            }
+            ok = require(addrs.size() == 2 * size_t(n_layer), "12a: all 4 layers (8 K/V tensors) placed on SSD") && ok;
+            std::sort(addrs.begin(), addrs.end());
+            for (size_t i = 1; i < addrs.size(); ++i) {
+                ok = require(addrs[i] - addrs[i - 1] >= align,
+                             "12a: adjacent SSD K/V tensors occupy strictly disjoint OS pages") && ok;
+            }
+
+            // Verify spilled 0..16 data survived Direct I/O write, then append 16..32 via mmap,
+            // flush+evict via budget hook, and restore all layers back to RESIDENT via read_direct!
+            ok = check_values(ctx, kv, n_layer, grow, "12a: initial spill preserved 0..16 via write_direct") && ok;
+            write_cells(ctx, kv, n_layer, grow, 2 * grow);
+            llama_kv_cache::evict_ssd_pages_for_budget(budget.get(), /*flush_dirty=*/true);
+            ok = check_values(ctx, kv, n_layer, 2 * grow, "12a: post-evict_ssd_pages preserved 0..32") && ok;
+
+            // Trim back to grow -> promotes SSD layers back to RESIDENT via read_direct!
+            kv.trim_cells(grow);
+            ok = require(!kv.has_ssd_backing() && !llama_kv_cache::has_ssd_backing_for_budget(budget.get()),
+                         "12a: trim restored all SSD layers and released backing") && ok;
+            ok = check_values(ctx, kv, n_layer, grow, "12a: read_direct restore preserved 0..16 bit-exact") && ok;
+
+            // Re-spill to SSD, then test clear(true) zeroes SSD layers cleanly via write_direct!
+            ok = require(kv.grow_cells(2 * grow) && kv.has_ssd_backing(), "12a: re-spilled to SSD") && ok;
+            kv.clear(/*data=*/true);
+            for (uint32_t il = 0; il < n_layer && ok; ++il) {
+                if (kv.get_layer_tier(int32_t(il)) != T::SSD) { continue; }
+                for (int kind = 0; kind < 2 && ok; ++kind) {
+                    ggml_tensor * t = view(ctx, kv, kind, il, 2 * grow);
+                    std::vector<float> buf(2 * grow * row, 1.0f);
+                    ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
+                    for (float v : buf) {
+                        if (v != 0.0f) {
+                            ok = require(false, "12a: clear(true) zeroed all SSD cells");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    // 12b: F16 -> dynamic Q8_0 Direct I/O spill to SSD, post-evict bit-exact restore, and SSD F16 clear(true).
+    {
+        auto model = std::make_unique<llama_model>(llama_model_default_params());
+        model->hparams = {};
+        model->arch = LLM_ARCH_LLAMA;
+        model->hparams.n_layer = 2;
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        model->hparams.n_head_kv_arr[0] = 2;
+        model->hparams.n_head_kv_arr[1] = 2;
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false, /*unified=*/true, size,
+            /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = true;
+        budget->resident_cells  = grow;
+        // 128 elems F16 = 256 B K + 256 B V = 512 B/cell/layer -> 2 layers * 16 cells = 16384 B.
+        budget->device_limit[&gpu.device]  = 16384;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0; // force direct F16 -> Q8_0 SSD write_direct!
+        budget->synchronize = [](int32_t) {};
+
+        ok = require(kv.set_kv_spill(budget), "12b: dynamic Q8 SSD budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+        if (ok) {
+            for (int kind = 0; kind < 2; ++kind) {
+                for (uint32_t il = 0; il < 2; ++il) {
+                    ggml_tensor * t = view(ctx, kv, kind, il, grow);
+                    std::vector<ggml_fp16_t> buf(grow * 128);
+                    for (size_t i = 0; i < buf.size(); ++i) {
+                        buf[i] = ggml_fp32_to_fp16(float(((int(i * 13 + il * 7 + kind * 31) % 101) - 50)) * 0.125f);
+                    }
+                    ggml_backend_tensor_set(t, buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+                }
+            }
+            ok = require(kv.grow_cells(2 * grow) && kv.has_ssd_backing() && kv.get_n_layers_quantized() == 2 &&
+                         kv.get_n_layers_in_tier(T::SSD) == 2,
+                         "12b: F16 -> Q8_0 chunked write_direct spilled both layers to SSD") && ok;
+
+            // Snapshot exact Q8_0 bytes while spilled on SSD, evict pages, then trim to restore via read_direct.
+            std::vector<std::vector<uint8_t>> snap(4);
+            const size_t q8_bytes = ggml_row_size(GGML_TYPE_Q8_0, 128) * grow;
+            for (int kind = 0; kind < 2; ++kind) {
+                for (uint32_t il = 0; il < 2; ++il) {
+                    auto & s = snap[size_t(kind) * 2 + il];
+                    s.resize(q8_bytes);
+                    ggml_backend_tensor_get(view(ctx, kv, kind, il, 2 * grow), s.data(), 0, q8_bytes);
+                }
+            }
+            kv.evict_ssd_pages(/*flush_dirty=*/true);
+            kv.trim_cells(grow);
+            ok = require(!kv.has_ssd_backing() && kv.get_n_layers_in_tier(T::RESIDENT) == 2 &&
+                         kv.get_n_layers_quantized() == 2,
+                         "12b: restored both Q8_0 layers from SSD via read_direct") && ok;
+            for (int kind = 0; kind < 2 && ok; ++kind) {
+                for (uint32_t il = 0; il < 2 && ok; ++il) {
+                    std::vector<uint8_t> got(q8_bytes, 0xCC);
+                    ggml_backend_tensor_get(view(ctx, kv, kind, il, grow), got.data(), 0, q8_bytes);
+                    ok = require(got == snap[size_t(kind) * 2 + il],
+                                 "12b: restored Q8_0 bytes match SSD snapshot bit-for-bit") && ok;
+                }
+            }
+
+            // Re-spill Q8_0 to SSD and invoke clear(true) -> restore_dynamic_q8_layers zeroes F16 SSD via write_direct.
+            ok = require(kv.grow_cells(2 * grow) && kv.has_ssd_backing(), "12b: re-spilled Q8_0 to SSD") && ok;
+            kv.clear(/*data=*/true);
+            ok = require(kv.get_n_layers_quantized() == 0, "12b: clear(true) restored SSD layers back to F16") && ok;
+            const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, 128) * 2 * grow;
+            for (int kind = 0; kind < 2 && ok; ++kind) {
+                for (uint32_t il = 0; il < 2 && ok; ++il) {
+                    std::vector<uint8_t> got(f16_bytes, 0xFF);
+                    ggml_backend_tensor_get(view(ctx, kv, kind, il, 2 * grow), got.data(), 0, f16_bytes);
+                    for (uint8_t b : got) {
+                        if (b != 0) {
+                            ok = require(false, "12b: restore_dynamic_q8_layers zeroed SSD F16 bytes via write_direct");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1438,6 +1901,25 @@ int main() {
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
+        ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
+        ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
+#if defined(__linux__)
+        // If temp_directory_path() is on tmpfs, also test on a local disk directory under cwd
+        // so O_DIRECT + mincore() page-cache eviction are always exercised on real disk too.
+        if (is_linux_ram_fs(directory)) {
+            std::error_code cwd_err;
+            const auto disk_dir = std::filesystem::current_path(cwd_err) /
+                ("inferssd-kv-dio-test-" + std::to_string(std::rand()));
+            if (!cwd_err && !is_linux_ram_fs(std::filesystem::current_path(cwd_err))) {
+                std::filesystem::create_directories(disk_dir, cwd_err);
+                if (!cwd_err) {
+                    ok = test_kv_backing_direct_io_and_coherency(disk_dir, "disk") && ok;
+                    ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, disk_dir) && ok;
+                    std::filesystem::remove_all(disk_dir, cwd_err);
+                }
+            }
+        }
+#endif
         for (size_t i = 0; i < ggml_backend_dev_count() && ok; ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {

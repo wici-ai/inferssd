@@ -201,6 +201,12 @@ public:
     kv_tier  get_layer_tier(int32_t il) const;
     uint32_t get_n_layers_in_tier(kv_tier tier) const;
     bool     has_ssd_backing() const;
+    bool     ssd_backing_direct_io() const;
+    bool     ssd_backing_nocache() const;
+    size_t   ssd_backing_alignment() const;
+    void     evict_ssd_pages(bool flush_dirty = false) const noexcept;
+    static bool has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept;
+    static void evict_ssd_pages_for_budget(const llama_kv_spill_budget * budget, bool flush_dirty = false) noexcept;
     bool     is_layer_quantized(int32_t il) const;
     uint32_t get_n_layers_quantized() const;
     bool     get_can_dynamic_q8() const;
@@ -480,8 +486,10 @@ private:
         size_t row_bytes = 0;
         size_t ssd_k_offset = 0;
         size_t ssd_k_size = 0;
+        size_t ssd_k_slot_bytes = 0;
         size_t ssd_v_offset = 0;
         size_t ssd_v_size = 0;
+        size_t ssd_v_slot_bytes = 0;
     };
 
     const ggml_type orig_type_k;
@@ -577,6 +585,11 @@ private:
     void rebuild_store_ssd(kv_store & store, ggml_type new_type, void * addr, ggml_backend_buffer_ptr & ssd_buf) const;
     bool ensure_ssd_backing();
     void maybe_release_ssd_backing();
+    void zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept;
+    void write_store_to_ssd(const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
+                            uint32_t copy_cells, bool quantize, int64_t nrot) const;
+    void read_ssd_to_store(const kv_store & ssd_store, size_t ssd_offset, size_t ssd_slot_bytes,
+                           kv_store & dst_store, uint32_t copy_cells, bool quantize, int64_t nrot) const;
 
     struct layer_move {
         size_t  idx;

@@ -2220,6 +2220,9 @@ void llama_context::synchronize() {
     const int  queued_tokens = n_queued_tokens;
     const int64_t t_sync_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
+    if (queued_tokens > 1 && kv_spilled_layers > 0 && kv_spill_budget) {
+        llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+    }
     if (graph_profile) {
         const auto published = ssd_runtime->diagnostics.graph(false,
             uint64_t(ggml_time_us() - t_sync_start_us), uint32_t(std::max(0, queued_tokens)), GGML_STATUS_SUCCESS);
@@ -4311,6 +4314,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (batch_inp.n_tokens > 1 && !cpu_sink_decode_active &&
             !(model.expert_homes() && model.expert_homes()->all_held())) {
         model.drop_expert_mmap_pages_after_prompt();
+    }
+    if (n_outputs == 0 && batch_inp.n_tokens > 1 && !cpu_sink_decode_active &&
+            kv_spilled_layers > 0 && kv_spill_budget &&
+            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
     }
 
     return 0;
