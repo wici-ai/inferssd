@@ -62,6 +62,11 @@ try {
     if ($first -gt $oldest) { throw "CudaArchitectures starts at $first, after the toolkit's oldest architecture $oldest." }
     $configure = @('--preset', 'windows-cuda') + $configure + @('-DGGML_VULKAN=OFF',
       "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures", "-DCUDAToolkit_ROOT=$cuda", "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe")
+    # Passing the launcher as a cache option leaves CMake's separate CUDA
+    # compiler probe alone. Its default debug flags use a shared MSVC PDB.
+    if ($env:INFERSSD_CUDA_COMPILER_LAUNCHER) {
+      $configure += "-DCMAKE_CUDA_COMPILER_LAUNCHER=$env:INFERSSD_CUDA_COMPILER_LAUNCHER"
+    }
     $targets += 'inferssd-memprobe'
   } else {
     $configure = @('--preset', 'windows-llvm') + $configure + @('-DGGML_VULKAN=ON', '-DGGML_CUDA=OFF')

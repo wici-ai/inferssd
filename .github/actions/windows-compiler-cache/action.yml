@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Windows compiler cache
+description: Archive the Windows sccache directory in a single Actions cache entry.
+inputs:
+  backend:
+    description: Cache namespace for the compiler and backend.
+    required: true
+  source-revision:
+    description: Revision being built when it differs from the triggering commit.
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Configure local compiler caching
+      shell: pwsh
+      run: |
+        "SCCACHE_GHA_ENABLED=false" >> $env:GITHUB_ENV
+        "SCCACHE_DIR=$env:RUNNER_TEMP/inferssd-sccache" >> $env:GITHUB_ENV
+        "SCCACHE_CACHE_SIZE=768M" >> $env:GITHUB_ENV
+    - name: Restore the Windows compiler cache
+      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: ${{ runner.temp }}/inferssd-sccache
+        key: windows-sccache-v1-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.source-revision || github.sha }}
+        restore-keys: windows-sccache-v1-${{ runner.arch }}-${{ inputs.backend }}-
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0

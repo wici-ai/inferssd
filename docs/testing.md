@@ -4,14 +4,42 @@ Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it bu
 `inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
 tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
 limit they need. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
-`add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt); the workflow names no tests.
+`add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
+
+The `cpu-smoke` job compiles only the SSD sink test target and runs two existing
+checks to give early build feedback. Four independent jobs per OS partition the
+complete CTest inventory. The dedicated Linux runner pool uses eight jobs.
+Linux and Windows run portable cases in parallel
+within each shard and keep `device` cases serial to preserve their CPU and
+memory envelopes. Each macOS shard runs its tests serially because they share
+the runner's Metal GPU. The `cpu-unit` check waits for all Linux shards.
+The `python` check reports the combined results for Python 3.9, 3.12, and 3.14.
+
+The CI and CUDA workflows accept the optional repository Actions variables
+`INFERSSD_LINUX_CI_RUNNER`, `INFERSSD_WINDOWS_CI_RUNNER`, and
+`INFERSSD_MACOS_CI_RUNNER` for compatible GitHub-hosted larger runners.
+The native build jobs use sccache and report cache statistics at the end of each job.
+On Windows, Actions archives the local compiler cache in one upload per job.
+For trusted pushes and manual runs, the optional `INFERSSD_LINUX_BUILD_RUNNER`,
+`INFERSSD_MACOS_BUILD_RUNNER`, `INFERSSD_WINDOWS_BUILD_RUNNER`, and
+`INFERSSD_WINDOWS_CUDA_BUILD_RUNNER` variables select dedicated runners. A
+self-hosted runner retains matching CMake and Ninja outputs in its tool cache.
+
+The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2
+build environments. A run from `main` also publishes the images to GHCR and
+records their digests in the job summaries. Set the repository's
+`INFERSSD_CUDA_130_CI_IMAGE`, `INFERSSD_CUDA_134_CI_IMAGE`, and
+`INFERSSD_ROCM_CI_IMAGE` variables to those GHCR digest references to use the
+preinstalled build dependencies. The package must grant the repository read access.
+With no image variable set, the corresponding job uses the pinned upstream image
+and installs the same dependencies during CI.
 
 Left out of `ci`: tests that need a GPU, a model or the network; the store fixtures under
 `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime; and the bundled llama.cpp tests
-other than `test-reasoning-budget` and `test-kv-cache-grow`, which cover InferSSD changes. Where a hosted
+other than `test-reasoning-budget` and the `test-kv-cache-grow-*` cases, which cover InferSSD changes. Where a hosted
 runner cannot run a test, CMake says so next to it: `graph_lane` counts only on macOS, the one runner with a
-GPU for the lane, and `test-kv-cache-grow`, `ssd_cpu_sink_cache_load` and `ssd_cpu_sink_work_reclaim` do not
+GPU for the lane, and `test-kv-cache-grow-*`, `ssd_cpu_sink_cache_load` and `ssd_cpu_sink_work_reclaim` do not
 count on macOS.
 
 The `unit` CTest label contains only model-free tests that require neither a GPU
