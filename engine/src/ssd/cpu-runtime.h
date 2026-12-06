@@ -515,6 +515,15 @@ struct llama_ssd_executor_group {
 
     bool has_cache() const { return primary().cache_budget || primary().vram_budget; }
 
+    bool has_gpu_residency_provider() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->services.gpu && executor->services.gpu->residency) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool uses_gpu_residency_tier() const {
         for (const auto & executor : executors) {
             if (executor && executor->vram_budget && executor->services.gpu && executor->services.gpu->residency) {

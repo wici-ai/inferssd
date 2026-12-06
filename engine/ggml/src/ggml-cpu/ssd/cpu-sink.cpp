@@ -5390,11 +5390,12 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
         // Explicit homed-layer exclusion update (quota == INT_MIN, budget == 0): updates the set of
-        // GPU-homed layers excluded from RAM cache capacity without dropping or resetting the arena.
+        // GPU-homed layers excluded from VRAM tier and RAM cache capacity without resetting the RAM arena.
         if (quota == std::numeric_limits<int>::min() && budget == 0) {
             if (n < 0 || n > 256 || (n && !priority)) {
                 throw std::runtime_error("invalid CPU sink homed layers list");
             }
+            sink->vram.set_homed_layers(sink->cache, priority, size_t(n));
             sink->cache.set_homed_layers(priority, size_t(n));
             return true;
         }

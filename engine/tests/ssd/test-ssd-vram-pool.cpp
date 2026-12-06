@@ -342,5 +342,27 @@ int main() { try {
         rejected([&]{t.move_entry(other,empty_big);});
         holds_match(t,"held differs in a pool of two sizes");
     }
+    // Excluding GPU-homed layers from the active priority list prevents mixed slot-class starvation:
+    // with 40 small trunk layers (class 0) homed and 1 larger draft layer (class 1) unheld, 100% of
+    // active sequence slots belong to class 1 and logical capacity caps to 1 * experts.
+    {
+        std::vector<uint8_t> per_layer(41, 0);
+        per_layer[40] = 1;
+        const std::vector<int> active_only_draft = { 40 };
+        const auto draft_seq = vram_slot_table::sequence(per_layer, active_only_draft, 8);
+        require(draft_seq.size() == 8 && std::all_of(draft_seq.begin(), draft_seq.end(), [](uint8_t c) { return c == 1; }),
+                "homed-layer exclusion did not assign 100% of slots to the unheld draft class");
+        vram_slot_table draft_tbl(8, active_only_draft, true, 0, true, 16, 0, 92, 8);
+        draft_tbl.set_classes(per_layer);
+        require(draft_tbl.free_slots(40) == 8, "unheld draft layer did not receive all slots");
+        rejected([&]{ draft_tbl.reserve_global(9); }); // capped at active_priority.size() * experts = 8
+
+        // After evicting trunk layer 39 back to the sink, active pool {39, 40} splits 50%/50% (not 40:1).
+        const std::vector<int> active_two = { 39, 40 };
+        const auto two_seq = vram_slot_table::sequence(per_layer, active_two, 16);
+        const size_t c0 = size_t(std::count(two_seq.begin(), two_seq.end(), uint8_t(0)));
+        const size_t c1 = size_t(std::count(two_seq.begin(), two_seq.end(), uint8_t(1)));
+        require(c0 == 8 && c1 == 8, "un-homing one trunk layer did not rebalance slot classes evenly");
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

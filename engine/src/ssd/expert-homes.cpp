@@ -265,6 +265,18 @@ ggml_backend_dev_t llama_expert_homes::next_device() const {
     return n_held_ < order_.size() ? layers_[order_[n_held_]].dev : nullptr;
 }
 
+size_t llama_expert_homes::order_layer_bytes(size_t order_idx) const {
+    return order_idx < order_.size() ? layers_[order_[order_idx]].device_bytes : 0;
+}
+
+ggml_backend_dev_t llama_expert_homes::order_layer_dev(size_t order_idx) const {
+    return order_idx < order_.size() ? layers_[order_[order_idx]].dev : nullptr;
+}
+
+int llama_expert_homes::order_layer_id(size_t order_idx) const {
+    return order_idx < order_.size() ? layers_[order_[order_idx]].il : -1;
+}
+
 size_t llama_expert_homes::plan_hold(
         const std::map<ggml_backend_dev_t, size_t> & dev_budget,
         size_t total_budget,

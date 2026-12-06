@@ -75,6 +75,9 @@ public:
 
     size_t next_bytes() const;
     ggml_backend_dev_t next_device() const;
+    size_t order_layer_bytes(size_t order_idx) const;
+    ggml_backend_dev_t order_layer_dev(size_t order_idx) const;
+    int order_layer_id(size_t order_idx) const;
     std::vector<ggml_backend_dev_t> devices() const { return devices_; }
 
     // Monotonic counter incremented whenever the set of held layers changes.

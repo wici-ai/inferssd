@@ -568,6 +568,83 @@ int main() {
         require(empty_small==13,"the smaller size's empty slots are not the ones left");
     }
 
+    // set_homed_layers excludes GPU-homed layers from a mixed slot-class vram-tier table, caps logical_max,
+    // fixes plan_sink_seeds divisor, and lazily rebuilds while preserving heat after runtime eviction.
+    {
+        common_environment(inputs);
+        inputs.set("tier.global", "1");
+        inputs.set("tier.policy", "count_decay2");
+        inputs.set("tier.min_count", "0");
+        inputs.set("tier.max_slots", "1024");
+        const std::array<int32_t,3> small_types={GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K};
+        const declared_layout two(256,256,64,{small_types,small_types,small_types,{GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}},
+                {1,2,3,4});
+        const size_t small=stride,big=2*role+((ggml_row_size(GGML_TYPE_Q5_K,256)*256+4095)&~size_t(4095));
+        const auto * policy = ssd_vram_policy_get_api();
+        require(policy && policy->version == 6 && policy->size == sizeof(*policy) && policy->set_homed_layers,
+                "policy API v6 set_homed_layers missing");
+
+        tier t(16*big, inputs.tier_policy());
+        t.declare(two.c);
+        const int32_t homed123[3] = {3, 1, 2}; // intentionally unsorted to test normalization
+        policy->set_homed_layers(&t, homed123, 3);
+        require(t.active_priority == std::vector<int>({4}) && t.pool_classes.size() == 64,
+                "homed layers 1..3 were not excluded from active_priority");
+        for (size_t i = 0; i < 64; ++i) {
+            require(t.slot_bytes(i) == big, "homed small layers leaked into unheld layer 4 slot sequence");
+        }
+        ssd_vram_request r4 = {}; r4.layer = 4; r4.expert = 2; r4.weight = 1.0f;
+        r4.role[0] = {1,2,1000000,0,role,3,4,5,6,0};
+        r4.role[1] = {1,2,1000000,role,role,3,4,5,6,0};
+        r4.role[2] = {1,2,1000000,2*role,ggml_row_size(GGML_TYPE_Q5_K,256)*256,3,4,5,6,0};
+        int slot = -1;
+        t.begin(30, 1, true); t.prepare_format(&r4, 1, &slot); t.finish(output.data(), 256);
+        require(t.table && t.max_slots == 64 && t.table->pool_layers == std::vector<int>({4}) &&
+                t.table->free_slots(4) == t.table->slots.size() && t.table->layers[4].counts[2] > 0.0,
+                "initialized table did not restrict slots and logical_max to unheld layer 4");
+
+        // plan_sink_seeds must allocate 100% of free slots to layer 4 (left == 1, not diluted by homed layers).
+        t.begin(30, 0, false);
+        std::vector<ssd_vram_request> routed(20, r4);
+        std::vector<int32_t> counts(20, 1);
+        for (int e = 0; e < 20; ++e) { routed[size_t(e)].expert = e; counts[size_t(e)] = 20 - e; }
+        t.plan_sink_seeds(routed.data(), 20, counts);
+        require(t.seeds.size() == std::min<size_t>(20, t.table->slots.size()),
+                "plan_sink_seeds did not give unheld layer 4 its full share of free slots");
+        t.cancel_seeds();
+
+        // Simulate runtime eviction of layer 3 back to CPU sink: table releases cleanly and rebuilds for {3, 4}
+        // while preserving layer 4's selection heat.
+        const int32_t homed12[2] = {1, 2};
+        policy->set_homed_layers(&t, homed12, 2);
+        require(!t.table && !t.has_storage() && t.active_priority == std::vector<int>({3, 4}) &&
+                t.pool_classes.size() == 128,
+                "runtime homed-layer eviction did not release stale table and rebuild active_priority");
+        ssd_vram_request r3 = key; r3.layer = 3; r3.expert = 5;
+        t.begin(30, 2, true); t.prepare_format(&r3, 1, &slot); t.finish(output.data(), 256);
+        require(t.table && t.max_slots == 128 && t.table->free_slots(3) > 0 && t.table->free_slots(4) > 0 &&
+                t.table->layers[4].counts[2] > 0.0,
+                "rebuilt table did not allocate both small and big slots or lost layer 4 heat");
+        size_t n_small = 0, n_big = 0;
+        for (size_t i = 0; i < t.table->slots.size(); ++i) {
+            if (t.slot_bytes(i) == small) ++n_small; else if (t.slot_bytes(i) == big) ++n_big;
+        }
+        require(n_small > 0 && n_big > 0 && n_small + n_big == t.table->slots.size(),
+                "rebuilt table slot classes mismatch");
+
+        // All layers homed: table releases and reserve/prepare are clean no-ops with zero slots allocated.
+        const int32_t all4[4] = {1, 2, 3, 4};
+        policy->set_homed_layers(&t, all4, 4);
+        require(t.active_priority.empty() && !t.table && !t.has_storage(),
+                "all-homed update did not clear active_priority and release storage");
+        t.reserve();
+        require(!t.table && !t.has_storage(), "reserve allocated slots when all layers are homed");
+        slot = 99;
+        t.prepare_format(&r4, 1, &slot);
+        require(slot == -1 && !t.table && !t.has_storage(),
+                "prepare_format on homed layer did not fall back cleanly");
+    }
+
     std::printf("REAL_CUDA_ELASTIC_PASS assertions=%d unified=%d\n",assertions,int(unified));
     return 0;
 } catch (const std::exception & e) {

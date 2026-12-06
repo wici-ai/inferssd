@@ -287,6 +287,15 @@ void test_full_fit_and_elastic_eviction(bool unified, bool host_accessible, bool
         const size_t layer_bytes = homes.next_bytes();
         require(layer_bytes >= 3 * 8192, "layer_bytes too small");
         require(homes.total_bytes() == layer_bytes * n_layers, "total_bytes mismatch");
+        for (size_t i = 0; i < size_t(n_layers); ++i) {
+            require(homes.order_layer_bytes(i) == layer_bytes, "order_layer_bytes mismatch");
+            require(homes.order_layer_dev(i) == &gpu.dev, "order_layer_dev mismatch");
+            require(homes.order_layer_id(i) == int(i), "order_layer_id mismatch");
+        }
+        require(homes.order_layer_bytes(n_layers) == 0 &&
+                homes.order_layer_dev(n_layers) == nullptr &&
+                homes.order_layer_id(n_layers) == -1,
+                "out-of-bounds order_layer_* accessors mismatch");
 
         // Plan hold for 2 layers via dev budget.
         std::map<ggml_backend_dev_t, size_t> budget = { { &gpu.dev, layer_bytes * 2 } };
@@ -512,6 +521,164 @@ void test_uma_coverage_preserving_homing() {
     }
 }
 
+void test_discrete_tier_partial_homing() {
+    constexpr uint64_t MiB = 1ULL << 20;
+    constexpr uint64_t GiB = 1ULL << 30;
+    constexpr uint64_t safety = 512 * MiB;
+    constexpr uint64_t driver_margin = 64 * MiB;
+    constexpr uint64_t tier_bonus = safety - driver_margin; // 448 MiB
+    constexpr uint64_t est_expert = 4 * MiB;
+
+    auto make_q4_layers = [&](size_t n_trunk, uint64_t trunk_b, size_t n_draft, uint64_t draft_b) {
+        std::vector<ssd::place::discrete_homing_layer> layers;
+        layers.reserve(n_trunk + n_draft);
+        for (size_t i = 0; i < n_trunk; ++i) { layers.push_back({ trunk_b, 0, false }); }
+        for (size_t i = 0; i < n_draft; ++i) { layers.push_back({ draft_b, 0, true }); }
+        return layers;
+    };
+
+    // 1. Discrete near-fit 40/41 via VRAM tier coverage rule (blk.0..39 = 480 MiB, blk.40 MTP = 528 MiB):
+    //    dev_avail = 19,232 MiB fits 40 layers (19,200 MiB); tier_budget = 19,232 + 448 = 19,680 MiB
+    //    leaves 480 MiB for blk.40 (90.9% >= 70%). Allowed in both normal mode and probe_mode!
+    {
+        const auto q4 = make_q4_layers(40, 480 * MiB, 1, 528 * MiB);
+        const uint64_t avail = 19232 * MiB;
+        const auto p = ssd::place::discrete_tier_homing_prefix(
+            q4, { avail }, { avail + tier_bonus }, UINT64_MAX, /*host_ram=*/0, 0.70, 0, est_expert, false);
+        require(p.add == 40 && !p.mtp_tail_rule && p.tail_bytes == 528 * MiB && p.tier_residual_bytes == 480 * MiB,
+            "discrete near-fit 40/41 must hold 40 layers via coverage rule");
+
+        const auto p_probe = ssd::place::discrete_tier_homing_prefix(
+            q4, { avail }, { avail + tier_bonus }, UINT64_MAX, /*host_ram=*/0, 0.70, 0, est_expert, true);
+        require(p_probe.add == 40 && !p_probe.mtp_tail_rule,
+            "probe_mode must allow full-trunk 40/41 hold when only draft tail overflows");
+    }
+
+    // 2. MTP-only tail rule: blk.40 is large (1536 MiB) so tier VRAM leaves only 448 MiB (29.2% < 70%),
+    //    but host RAM covers >= 70% of blk.40 -> holds full trunk 40/41 in normal AND probe_mode.
+    //    With insufficient host RAM (< 70%), normal mode steps down via coverage rule, while probe_mode returns 0.
+    {
+        const auto layers = make_q4_layers(40, 480 * MiB, 1, 1536 * MiB);
+        const uint64_t avail = 19200 * MiB;
+        const uint64_t tier_b = avail + tier_bonus; // 19,648 MiB (448 MiB residual, 29.2% of 1536 MiB)
+
+        const auto p_host = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { tier_b }, UINT64_MAX, 4 * GiB, 0.70, 0, est_expert, false);
+        require(p_host.add == 40 && p_host.mtp_tail_rule,
+            "MTP-only tail rule must hold full trunk 40/41 when host RAM covers >= 70% of draft layer");
+
+        const auto p_host_probe = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { tier_b }, UINT64_MAX, 4 * GiB, 0.70, 0, est_expert, true);
+        require(p_host_probe.add == 40 && p_host_probe.mtp_tail_rule,
+            "probe_mode must also allow full-trunk 40/41 via MTP-only tail rule");
+
+        const auto p_low_ram = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { tier_b }, UINT64_MAX, 512 * MiB, 0.70, 0, est_expert, false);
+        require(p_low_ram.add > 0 && p_low_ram.add < 40 && !p_low_ram.mtp_tail_rule,
+            "without 70% host RAM coverage, discrete homing should step down via coverage rule");
+        require(double(p_low_ram.tier_residual_bytes) >= 0.70 * double(p_low_ram.tail_bytes),
+            "stepped-down discrete prefix must satisfy >= 70% tier VRAM coverage");
+
+        const auto p_low_ram_probe = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { tier_b }, UINT64_MAX, 512 * MiB, 0.70, 0, est_expert, true);
+        require(p_low_ram_probe.add == 0,
+            "probe_mode must reject partial-trunk prefix (< 40) to avoid double-counting split trunk layers");
+
+        // Ineligible trunk layer present -> MTP-only tail rule must NOT fire.
+        const auto p_inelig = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { tier_b }, UINT64_MAX, 8 * GiB, 0.70, 480 * MiB, est_expert, false);
+        require(!p_inelig.mtp_tail_rule && p_inelig.add < 40,
+            "MTP-only tail rule must not fire when ineligible layers exist");
+
+        // Tiny GPU with zero headroom above driver margin -> refuse partial hold so initialize_format never fails.
+        const auto p_tiny = ssd::place::discrete_tier_homing_prefix(
+            layers, { avail }, { avail }, UINT64_MAX, 8 * GiB, 0.70, 0, est_expert, false);
+        require(p_tiny.add < 40 && !p_tiny.mtp_tail_rule,
+            "tiny GPU without min_tier_headroom_bytes must not hold full dev_avail via MTP-only tail rule");
+    }
+
+    // 3. Partial trunk near-fit (max_fit = 39/41, trunk layer 39 overflows): normal mode may hold
+    //    coverage-preserving prefix, while probe_mode MUST hold 0 (never partial trunk).
+    {
+        const auto q4 = make_q4_layers(40, 480 * MiB, 1, 528 * MiB);
+        const uint64_t avail = 39 * 480 * MiB;
+        const auto p_norm = ssd::place::discrete_tier_homing_prefix(
+            q4, { avail }, { avail + tier_bonus }, UINT64_MAX, 32 * GiB, 0.70, 0, est_expert, false);
+        require(p_norm.add > 0 && p_norm.add <= 39 && !p_norm.mtp_tail_rule,
+            "normal mode should keep coverage-preserving prefix when trunk layer 39 overflows");
+        const auto p_probe = ssd::place::discrete_tier_homing_prefix(
+            q4, { avail }, { avail + tier_bonus }, UINT64_MAX, 32 * GiB, 0.70, 0, est_expert, true);
+        require(p_probe.add == 0,
+            "probe_mode must return 0 when any trunk layer remains unheld");
+    }
+
+    // 4. Deeply-spilled models stay at 0/41 so global heat-ranked vram-tier stays untouched:
+    //    ~59% fit (8-bit in 24 GB) and ~32% fit (BF16 in 24 GB), even with abundant host RAM.
+    {
+        const auto q8 = make_q4_layers(40, 820 * MiB, 1, 1500 * MiB); // ~34.3 GiB total
+        const uint64_t avail_q8 = 19800 * MiB; // ~59% with tier_bonus
+        const auto p_q8 = ssd::place::discrete_tier_homing_prefix(
+            q8, { avail_q8 }, { avail_q8 + tier_bonus }, UINT64_MAX, 64 * GiB, 0.70, 0, est_expert, false);
+        require(p_q8.add == 0, "8-bit ~59% fit on discrete GPU must hold 0/41 layers");
+
+        const auto bf16 = make_q4_layers(40, 1536 * MiB, 1, 1536 * MiB); // ~61.5 GiB total
+        const uint64_t avail_bf16 = 19800 * MiB; // ~32% with tier_bonus
+        const auto p_bf16 = ssd::place::discrete_tier_homing_prefix(
+            bf16, { avail_bf16 }, { avail_bf16 + tier_bonus }, UINT64_MAX, 64 * GiB, 0.70, 0, est_expert, false);
+        require(p_bf16.add == 0, "BF16 ~32% fit on discrete GPU must hold 0/41 layers");
+    }
+
+    // 5. Multi-GPU discrete:
+    //    (a) Balanced near-fit: GPU 0 hosts blk.0..19 (full-fit), GPU 1 hosts blk.20..39 + blk.40 (MTP).
+    //    (b) Heterogeneous: GPU 0 full-fit (20/20), GPU 1 deeply spilled (50%) -> normal holds 20/40 (GPU 0
+    //        fully homed, GPU 1 untouched for heat-ranked tier); probe_mode holds 0 (partial trunk).
+    //    (c) Both GPUs deeply spilled (60%) -> holds 0.
+    //    (d) Explicit total_budget caps aggregate homing across GPUs.
+    {
+        std::vector<ssd::place::discrete_homing_layer> mgpu;
+        for (int i = 0; i < 20; ++i) { mgpu.push_back({ 480 * MiB, 0, false }); }
+        for (int i = 20; i < 40; ++i) { mgpu.push_back({ 480 * MiB, 1, false }); }
+        mgpu.push_back({ 528 * MiB, 1, true });
+
+        const uint64_t g0_avail = 10000 * MiB; // > 9,600 MiB (all 20 fit on GPU 0)
+        const uint64_t g1_near  = 9632 * MiB;  // fits 20 trunk on GPU 1, leaves 480 MiB tier for 528 MiB draft
+        const auto pa = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { g0_avail, g1_near }, { g0_avail + tier_bonus, g1_near + tier_bonus },
+            UINT64_MAX, 0, 0.70, 0, est_expert, false);
+        require(pa.add == 40 && !pa.mtp_tail_rule, "multi-GPU near-fit should home 40/41");
+
+        const auto pa_probe = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { g0_avail, g1_near }, { g0_avail + tier_bonus, g1_near + tier_bonus },
+            UINT64_MAX, 0, 0.70, 0, est_expert, true);
+        require(pa_probe.add == 40, "multi-GPU probe_mode should allow full-trunk 40/41");
+
+        const uint64_t g1_spill = 4800 * MiB; // ~52% of GPU 1's 10,128 MiB
+        const auto pb = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { g0_avail, g1_spill }, { g0_avail + tier_bonus, g1_spill + tier_bonus },
+            UINT64_MAX, 32 * GiB, 0.70, 0, est_expert, false);
+        require(pb.add == 20 && !pb.mtp_tail_rule,
+            "multi-GPU heterogeneous should home all 20 layers of GPU 0 and leave spilled GPU 1 untouched");
+
+        const auto pb_probe = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { g0_avail, g1_spill }, { g0_avail + tier_bonus, g1_spill + tier_bonus },
+            UINT64_MAX, 32 * GiB, 0.70, 0, est_expert, true);
+        require(pb_probe.add == 0,
+            "multi-GPU probe_mode must return 0 when GPU 1 trunk layers remain unheld");
+
+        const uint64_t g0_spill = 5000 * MiB; // ~57% of GPU 0's 9,600 MiB
+        const auto pc = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { g0_spill, g1_spill }, { g0_spill + tier_bonus, g1_spill + tier_bonus },
+            UINT64_MAX, 64 * GiB, 0.70, 0, est_expert, false);
+        require(pc.add == 0, "multi-GPU deeply spilled on both GPUs must hold 0");
+
+        // GPU 0 budget is smaller than layer 0 -> max_fit stops at 0 even though GPU 1 has plenty of VRAM.
+        const auto pd = ssd::place::discrete_tier_homing_prefix(
+            mgpu, { 200 * MiB, 20 * GiB }, { 648 * MiB, 20 * GiB + tier_bonus },
+            UINT64_MAX, 64 * GiB, 0.70, 0, est_expert, false);
+        require(pd.add == 0, "multi-GPU prefix must stop when device 0 lacks dev_avail");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -521,7 +688,8 @@ int main() {
         test_full_fit_and_elastic_eviction(/*unified=*/false, /*host_accessible=*/false, /*with_file=*/false);
         test_eligibility_and_alloc_failure();
         test_uma_coverage_preserving_homing();
-        std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback, UMA elastic coverage homing and teardown passed\n");
+        test_discrete_tier_partial_homing();
+        std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback, UMA/discrete elastic coverage homing and teardown passed\n");
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "test-ssd-expert-homes FAILED: %s\n", e.what());
