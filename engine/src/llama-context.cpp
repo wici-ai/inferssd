@@ -735,6 +735,9 @@ llama_context::llama_context(
         // Nothing is cached yet: the first reserve covers one ubatch of positions and
         // grows with the context (decode) or is sized per request (actual-shape prefill).
         reserve_horizon_min = std::max<uint32_t>(1, std::min(cparams.n_ubatch, cparams.n_ctx));
+        if (const uint32_t limit = ssd_prefill_batch_limit()) {
+            reserve_horizon_min = std::min(reserve_horizon_min, limit);
+        }
         sched_reserve_n_ctx = reserve_horizon_bucket(1);
         // Where each prompt reserves its own graph (actual-shape prefill), the context starts as a request leaves
         // it (moe_prefill_phase_workspace): the graph for one token, the configured ubatch kept as the prompt graphs'
@@ -2271,6 +2274,14 @@ void llama_context::host_note_memory_change() noexcept {
     }
 }
 
+uint32_t llama_context::ssd_prefill_batch_limit() const {
+    if (!cpu_prefill_actual_shape_enabled || !memory || !memory->get_can_grow()) {
+        return 0;
+    }
+    // One allocation increment keeps the KV for later input available to the expert tier until it is needed.
+    return std::min(cparams.n_batch, llama_kv_cache::n_grow_default);
+}
+
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
     const int64_t transition_start_us = ggml_time_us();
     auto complete_vram_phase = [&](bool decode) {
@@ -2316,7 +2327,16 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     if (active && memory) {
         if (sched) { synchronize(); }
         const uint32_t generation = memory->get_generation();
-        const bool fitted = memory->fit_cells(prefill_tokens);
+        bool fitted = memory->fit_cells(prefill_tokens);
+        if (!fitted && cpu_prefill_actual_shape_active && sched) {
+            // The preceding segment has finished. Its workspace can give KV room to grow before
+            // the first ubatch reserves the next segment's graph alongside the larger cache.
+            drop_scheduler();
+            fitted = memory->fit_cells(prefill_tokens);
+            make_scheduler(sched_max_nodes);
+            dense_graph_cache_begin_phase(1);
+            sched_need_reserve = !fitted;
+        }
         if (memory->get_generation() != generation) {
             host_note_memory_change();
             if (gf_res_prev) { gf_res_prev->reset(); }
@@ -2371,6 +2391,8 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 // A later batch of the prompt (the server reports the start of each): its first ubatch may need a
                 // graph of another shape, reserved as the prompt's first was, so the tier's prefill phase completes
                 // once that graph has its memory (process_ubatch), its reclaimer armed for the reserve.
+                cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon;
+                cpu_prefill_requested_tokens = prefill_tokens;
                 cpu_prefill_reserve_pending = true;
                 return true;
             }
@@ -6414,6 +6436,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+uint32_t llama_ssd_prefill_batch_limit(const llama_context * ctx) {
+    return ctx ? ctx->ssd_prefill_batch_limit() : 0;
 }
 
 bool llama_ssd_prefill_phase(llama_context * ctx, bool active,
