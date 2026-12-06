@@ -7,6 +7,26 @@ limit they need. A test joins by calling `inferssd_ci_test(<executable target> <
 `add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt); the workflow names no tests.
 A missing executable, a skipped test or zero selected tests fails the job.
 
+The `cpu-smoke` job compiles only the SSD sink test target and runs two existing
+checks to give early build feedback. `cpu-unit` still builds and runs the complete
+Linux CI suite. The full native jobs run the portable checks in parallel and
+keep tests labeled `device` serial to preserve their CPU and memory envelopes.
+The `python` check reports the combined results for Python 3.9, 3.12, and 3.14.
+
+The CI and CUDA workflows accept the optional repository Actions variables
+`INFERSSD_LINUX_CI_RUNNER`, `INFERSSD_WINDOWS_CI_RUNNER`, and
+`INFERSSD_MACOS_CI_RUNNER` for compatible GitHub-hosted larger runners.
+The native build jobs use sccache and report cache statistics at the end of each job.
+
+The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2
+build environments. A run from `main` also publishes the images to GHCR and
+records their digests in the job summaries. Set the repository's
+`INFERSSD_CUDA_130_CI_IMAGE`, `INFERSSD_CUDA_134_CI_IMAGE`, and
+`INFERSSD_ROCM_CI_IMAGE` variables to those GHCR digest references to use the
+preinstalled build dependencies. The package must grant the repository read access.
+With no image variable set, the corresponding job uses the pinned upstream image
+and installs the same dependencies during CI.
+
 Left out of `ci`: tests that need a GPU, a model or the network; the store fixtures under
 `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime; and the bundled llama.cpp tests
 other than `test-reasoning-budget` and `test-kv-cache-grow`, which cover InferSSD changes. Where a hosted
