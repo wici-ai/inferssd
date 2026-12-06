@@ -164,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(github.event_name != 'pull_request' && vars.INFERSSD_LINUX_BUILD_RUNNER && '[1,2,3,4,5,6,7,8]' || '[1,2,3,4]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -184,12 +184,13 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
           # The tests labelled ci (docs/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "$(nproc)" "$SHARD" 4 | tee cpu-tests.log
+            bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "$(nproc)" "$SHARD" "$SHARDS" | tee cpu-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' cpu-tests.log; then exit 1; fi
       - name: CPU probe smoke run
         if: matrix.shard == 1

@@ -133,6 +133,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache NVIDIA redistributable archives
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           # A relative path keeps the cache version the same on both Windows runner drives.
@@ -141,7 +142,23 @@ jobs:
       - name: CUDA toolkit
         # The compiler, runtime, CCCL and cuBLAS archives, each checked against NVIDIA's manifest.
         shell: pwsh
-        run: scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root (Join-Path $env:RUNNER_TEMP 'cuda') -ArchiveCache .cache/cuda-archives
+        env:
+          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          $archives = '.cache/cuda-archives'
+          $persistent = $env:RUNNER_ENVIRONMENT -eq 'self-hosted'
+          if ($persistent) {
+            $root = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
+            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-cuda/archives'
+            if ((Test-Path "$root/.ready") -and (Test-Path "$root/bin/nvcc.exe")) {
+              "CUDA_PATH=$root" >> $env:GITHUB_ENV
+              Write-Host "Using the verified CUDA $env:CUDA_REDIST toolkit from this runner."
+              return
+            }
+          }
+          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          if ($persistent) { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
       - name: Set up Windows compiler cache
         uses: ./.github/actions/windows-compiler-cache
         with:
