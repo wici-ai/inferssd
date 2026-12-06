@@ -145,6 +145,20 @@
             "maximum": 1,
             "default": 1
         },
+        "prefill.seed_budget": {
+            "description": "Byte limit for an optional first-prefill expert pool; zero uses ordinary expert caching",
+            "kind": "integer",
+            "unit": "bytes",
+            "producer": "plan",
+            "scope": "all",
+            "backend": "CUDA,ROCm",
+            "cli": "--ssd-prefill-seed-budget",
+            "default_literal": "0",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 68719476736,
+            "default": 0
+        },
         "vram.budget": {
             "description": "GPU expert byte budget or auto; 0 keeps experts on the CPU",
             "kind": "budget",

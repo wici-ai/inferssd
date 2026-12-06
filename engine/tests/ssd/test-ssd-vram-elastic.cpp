@@ -316,6 +316,333 @@ int main() {
         ssd_vram_request r = {};r.layer=1;r.weight=1;
         for (int i = 0; i < 3; ++i) r.role[i].bytes = mx;
         const auto f = declared_layout::uniform(256,256,64,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
+        const std::vector<char> role_data(mx, char(0x5a));
+        const void * roles[3] = {role_data.data(), role_data.data(), role_data.data()};
+        const auto launch_transients = [&](tier & t, int rows, int nslots, const std::vector<int32_t> & routes,
+                const std::vector<float> & weights, int count) {
+            std::vector<ssd_vram_prefill_transient> transients(size_t(count), ssd_vram_prefill_transient{});
+            for (int i = 0; i < count; ++i) {
+                auto & transient = transients[size_t(i)];
+                transient.request_index = i;
+                transient.source = SSD_VRAM_PREFILL_TRANSIENT_RAM;
+                for (int role = 0; role < 3; ++role) { transient.role[role] = roles[role]; }
+            }
+            const ssd_vram_prefill_launch launch = {{SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f}, nullptr, 0.0f, 0};
+            const std::vector<float> input(size_t(rows) * 256, 0.0f);
+            std::vector<float> grouped_output(input.size());
+            t.launch_prefill(input.data(), 256 * sizeof(float), routes.data(), weights.data(), nslots, rows,
+                    transients.data(), count, &launch);
+            t.finish_prefill(grouped_output.data(), 256, nullptr);
+        };
+        const auto launch_repeated = [&](tier & t, int count = 1) {
+            constexpr int rows = 32;
+            std::vector<int32_t> routes(rows);
+            for (int row = 0; row < rows; ++row) { routes[size_t(row)] = row % count; }
+            launch_transients(t, rows, 1, routes, std::vector<float>(rows, 1.0f), count);
+        };
+        constexpr uint64_t seed_budget = 4ull << 20;
+        const uint64_t decode_budget = 256 * 3 * mx;
+        for (int rows : {8, 15}) {
+            auto options = inputs.tier_policy();
+            options.max_slots = 96;
+            tier t(96 * 3 * mx, options, nullptr, -1, seed_budget);
+            t.declare(f.c);
+            require(t.preload_slots() == 0, "short prompt fixture requested a preload");
+            int slot = -1;
+            auto prefill = [&](int tokens) {
+                t.begin(22, 0, false);
+                t.reserve_prefill_engine(tokens);
+                t.sink_seed_routes = {tokens};
+                t.prepare_prefill(&r, 1, &slot);
+            };
+            prefill(rows);
+            require(slot == -1 && !t.seed_trial_rows && !t.table && !t.has_storage() && !t.malloc_calls && !t.reclaimer_registered,
+                    "short grouped prompt allocated the fixed pool despite deferral");
+            prefill(32);
+            launch_repeated(t);
+            require(!t.seed_trial_rows && !t.table && !t.has_storage() && !t.malloc_calls,
+                    "a later group retried early allocation after the first group deferred");
+            t.begin(22, 1, true);
+            t.prepare_format(&r, 1, &slot);
+            require(t.table && t.slot_locations.size() == 96, "short prompt did not leave decode-time allocation available");
+            t.finish(output.data(), 256);
+        }
+        const auto bounded_layout = declared_layout::uniform(256,256,128,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
+        {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            auto requests = std::vector<ssd_vram_request>(17, r);
+            for (size_t i = 0; i < requests.size(); ++i) { requests[i].expert = int32_t(i); }
+            std::vector<int> slots(requests.size());
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(16);
+            t.sink_seed_routes.assign(requests.size(), 2);
+            t.sink_seed_routes.front() = t.sink_seed_routes.back() = 1;
+            t.prepare_prefill(requests.data(), int(requests.size()), slots.data());
+            require(!t.seed_trial_rows && !t.table && !t.has_storage() && !t.malloc_calls,
+                    "a dispersed first-pass route union allocated a prefill pool");
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(32);
+            t.sink_seed_routes = {32};
+            t.prepare_prefill(&r, 1, slots.data());
+            launch_repeated(t);
+            require(!t.seed_trial_rows && !t.table && !t.has_storage() && !t.malloc_calls,
+                    "a later pass retried a declined prefill pool");
+        }
+        {
+            auto options = inputs.tier_policy();
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            auto requests = std::vector<ssd_vram_request>(3, r);
+            for (size_t i = 0; i < requests.size(); ++i) { requests[i].expert = int32_t(i); }
+            int slots[3];
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(16);
+            t.sink_seed_routes = {2, 15, 15};
+            t.prepare_prefill(requests.data(), int(requests.size()), slots);
+            require(t.seed_trial_rows == 16 && !t.table && !t.malloc_calls,
+                    "arming the CPU/GPU placement allocated seed storage");
+            t.seed_from_host(2, roles);
+            t.wait_host_seed(2);
+            require(!t.table && !t.has_storage() && !t.seed_bytes, "a CPU expert allocated or uploaded a seed");
+            // Expert 0 has two positive routes to the same row. Expert 1 has only zero-weight routes.
+            // Expert 2 has repeated rows, all kept on the CPU by placement.
+            std::vector<int32_t> routes(32, 2);
+            std::vector<float> weights(32, 1.0f);
+            routes[0] = routes[1] = 0;
+            for (size_t i = 2; i < routes.size(); i += 2) { routes[i] = 1; weights[i] = 0.0f; }
+            launch_transients(t, 16, 2, routes, weights, 2);
+            require(!t.table && !t.has_storage() && !t.malloc_calls && !t.seed_bytes && !t.reclaimer_registered,
+                    "an upload without two distinct active rows allocated seed storage");
+        }
+        for (uint64_t failure : {0u, 1u}) {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            options.fail_malloc_at = failure;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            int slot = -1;
+            auto prepare = [&](int tokens) {
+                t.begin(22, 0, false);
+                t.reserve_prefill_engine(tokens);
+                t.sink_seed_routes.assign(1, tokens);
+                t.prepare_prefill(&r, 1, &slot);
+            };
+            prepare(16);
+            require(!t.table && !t.has_storage(), "warmup allocated the decode pool");
+            require(t.preload_slots() == 0, "early pool requested a preload");
+            prepare(1);
+            require(!t.table && !t.has_storage(), "vector pass opened the decode pool");
+            prepare(32);
+            require(slot == -1 && t.seed_trial_rows == 32 && !t.table && !t.has_storage() && !t.malloc_calls &&
+                    !t.reclaimer_registered && !t.reclaimer_armed,
+                    "eligible prefill allocated or exposed storage before placement selected an upload");
+            launch_repeated(t);
+            if (failure) {
+                require(!t.table && !t.has_storage() && t.capacity_bytes == 0 && t.malloc_calls == 1 &&
+                        !t.seed_bytes && !t.reclaimer_registered,
+                        "failed speculative allocation retained blocks, their charge, or the reclaimer");
+                t.begin(22, 1, true);
+                t.prepare_format(&r, 1, &slot);
+                require(t.table && t.slot_locations.size() == 256, "decode did not recover the configured pool");
+                t.finish(output.data(), 256);
+            } else {
+                require(t.slot_locations.size() == 16 && t.seeds.size() == 1 && t.blocks.size() == 1 && t.malloc_calls == 1,
+                        "one selected upload allocated more than one elastic block");
+                const auto charged = ssd::gpu::device_pages(t.blocks.front().bytes);
+                require(t.seed_trial_slots == 16 && t.seed_trial_charge == charged && charged <= t.seed_trial_limit &&
+                        t.seed_trial_limit <= seed_budget && t.seed_trial_limit <= decode_budget / 4,
+                        "page-rounded prefill pool exceeded a budget cap");
+                require(t.seed_bytes == 3 * mx, "the ordinary GPU upload did not land in the seed slot");
+                prepare(32);
+                uint8_t held = 1;
+                t.held(r.layer, &r.expert, 1, &held);
+                require(slot < 0 && !t.prefill_live && !t.seeds_published && !held && t.seeds.size() == 1,
+                        "a provisional seed was exposed during another pass of the first prompt");
+                launch_repeated(t);
+                require(t.malloc_calls == 1 && t.seeds.size() == 1 && t.seed_bytes == 3 * mx,
+                        "a later pass retained another copy of the same expert");
+                tier peer(decode_budget, options, nullptr, -1, seed_budget);
+                peer.declare(bounded_layout.c);
+                peer.preload_slots();
+                peer.begin(22, 0, false);
+                peer.reserve_prefill_engine(32);
+                peer.sink_seed_routes = {32};
+                peer.prepare_prefill(&r, 1, &slot);
+                launch_repeated(peer);
+                require(!peer.table && !peer.has_storage() && !peer.malloc_calls && !peer.reclaimer_registered,
+                        "early prefill spent VRAM while another owner held the device callback");
+                t.phase_complete(true);
+                t.held(r.layer, &r.expert, 1, &held);
+                require(t.slot_locations.size() == 16 && t.prefill_decode_base_pending && !t.seeds_published && !held,
+                        "prompt completion allocated the decode pool before the first output");
+                t.begin(22, 1, true);
+                t.held(r.layer, &r.expert, 1, &held);
+                require(t.base_slots == 256 && t.slot_locations.size() == 256 && t.seeds_published == 1 && held,
+                        "first decode failed to publish seeds or kept the partial prefill base");
+                t.prepare_format(&r, 1, &slot);
+                require(slot >= 0, "the decode transition discarded the resident seed");
+                std::vector<char> saved(mx);
+                cuda_check(cudaMemcpy(saved.data(), t.slot_base(size_t(slot)), mx, cudaMemcpyDeviceToHost));
+                require(saved == role_data, "the decode upload probe overwrote retained weights");
+                t.finish(output.data(), 256);
+                prepare(16);
+                require(t.seed_reuse_bytes == 3 * mx, "a later prompt did not count the retained expert");
+                t.cancel_prefill();
+                // The next request must still retain a CPU expert used only
+                // once, just as the ordinary warm prefill would.
+                auto ordinary = r;
+                ordinary.layer = 2;
+                t.reserve_prefill_engine(16);
+                t.sink_seed_routes = {1};
+                t.prepare_prefill(&ordinary, 1, &slot);
+                require(t.seeds.size() == 1 && !t.seeds[0].bounded, "warm prefill kept the experimental seed policy");
+                t.seed_from_host(0, roles);
+                t.wait_host_seed(0);
+                t.begin(22, 0, false);
+                require(t.table->holds(2, ordinary.expert), "ordinary warm prefill stopped retaining CPU experts");
+            }
+        }
+        {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            options.adaptive_admission = options.count_policy = true;
+            options.min_count = 2.5;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(32);
+            t.sink_seed_routes = {32};
+            int slot = -1;
+            t.prepare_prefill(&r, 1, &slot);
+            launch_repeated(t);
+            t.phase_complete(true);
+
+            const auto sample_hit_cost = [&](double us, bool ordinary_resident) {
+                std::lock_guard<std::mutex> lock(t.mutex);
+                t.update_resident_admission_cost(us, ordinary_resident);
+            };
+            constexpr double seed_hit_us = 86000, drive_us = 24000, ordinary_hit_us = 12000;
+            t.begin(22, 1, true);
+            t.prepare_format(&r, 1, &slot);
+            require(slot >= 0 && t.seed_admission_bootstrap && t.table->slots[size_t(slot)].retained_prompt,
+                    "the first decode did not identify its bounded seed hit");
+            sample_hit_cost(seed_hit_us, t.is_ordinary_resident(slot));
+            require(t.seed_admission_bootstrap && t.resident_us_per_expert == 0,
+                    "a sparse prefill seed hit priced ordinary decode admission");
+            t.finish(output.data(), 256);
+            policy_set_miss_cost(&t, 0, drive_us);
+
+            auto ordinary = r;
+            ++ordinary.expert;
+            t.begin(22, 2, true);
+            t.prepare_format(&ordinary, 1, &slot);
+            require(slot < 0 && t.table->candidate_saving == drive_us && t.table->admissions[0] >= 0,
+                    "the seed-only cost prevented a drive miss from using an empty slot");
+            t.admit(ordinary, roles, false);
+            t.finish(output.data(), 256);
+
+            t.begin(22, 3, true);
+            const ssd_vram_request requests[] = {r, ordinary};
+            int slots[2];
+            t.prepare_format(requests, 2, slots, 1);
+            require(slots[0] >= 0 && slots[1] >= 0 && !t.table->slots[size_t(slots[1])].retained_prompt,
+                    "the normal decode upload did not produce an ordinary resident alongside the seed");
+            const int32_t route_requests[] = {0, 1}, route_rows[] = {0, 1};
+            const float weights[] = {1.0f, 1.0f};
+            const std::vector<float> input(2 * 256, 0.0f);
+            const ssd_vram_activation activation = {SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f};
+            t.launch_rows(input.data(), 256 * sizeof(float), route_requests, route_rows, weights, 2, &activation);
+            require(t.calls.size() == 2 && !t.calls[0].ordinary_resident && t.calls[1].ordinary_resident,
+                    "a seed-only row inherited an ordinary hit from another row of the same decode step");
+            t.drain();
+            sample_hit_cost(seed_hit_us, t.calls[0].ordinary_resident);
+            require(t.seed_admission_bootstrap && t.resident_us_per_expert == 0,
+                    "a seed-only row priced admission before the ordinary resident row was measured");
+            sample_hit_cost(ordinary_hit_us, t.calls[1].ordinary_resident);
+            require(!t.seed_admission_bootstrap && t.resident_us_per_expert == ordinary_hit_us,
+                    "the first ordinary resident hit did not establish a clean cost estimate");
+            // Use the injected timings in place of the device timings for deterministic cost checks.
+            { std::lock_guard<std::mutex> lock(t.mutex); t.release_calls(); }
+            t.finish(output.data(), 256);
+
+            t.begin(22, 4, true);
+            require(t.table->candidate_saving == drive_us - ordinary_hit_us,
+                    "adaptive admission did not resume after the first ordinary resident hit");
+            t.prepare_format(&ordinary, 1, &slot);
+            require(slot >= 0, "ordinary resident was evicted without a replacement");
+            sample_hit_cost(160000, t.is_ordinary_resident(slot));
+            t.finish(output.data(), 256);
+            ++ordinary.expert;
+            t.begin(22, 5, true);
+            t.prepare_format(&ordinary, 1, &slot);
+            require(slot < 0 && !t.seed_admission_bootstrap && t.resident_us_per_expert > drive_us &&
+                    t.table->candidate_saving == 0 && t.table->admissions[0] < 0,
+                    "a genuinely slow ordinary resident no longer blocked an unprofitable admission");
+            t.finish(output.data(), 256);
+        }
+        {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            options.fail_malloc_at = 2;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(32);
+            auto requests = std::vector<ssd_vram_request>(16, r);
+            std::vector<int> slots(requests.size());
+            for (int layer : {1, 2}) {
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    requests[i].layer = layer;
+                    requests[i].expert = int32_t(i);
+                }
+                t.sink_seed_routes.assign(requests.size(), 2);
+                t.prepare_prefill(requests.data(), int(requests.size()), slots.data());
+                launch_repeated(t, int(requests.size()));
+            }
+            require(t.malloc_calls == 2 && t.slot_locations.size() == 16 && t.reclaimer_registered &&
+                    t.seed_trial_slots == 16 && t.seeds.size() == 16 && t.seed_bytes == t.seeds.size() * 3 * mx,
+                    "failed second block discarded uploads from the first block or retained nonexistent slots");
+            const auto retained = t.seeds.front().key;
+            t.phase_complete(true);
+            t.begin(22, 1, true);
+            int slot = -1;
+            t.prepare_format(&retained, 1, &slot);
+            require(slot >= 0 && t.slot_locations.size() == 256 && t.seeds_published == 16,
+                    "the optional growth failure changed first decode capacity or lost retained uploads");
+            t.finish(output.data(), 256);
+        }
+        {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(32);
+            t.sink_seed_routes = {32};
+            int slot = -1;
+            t.prepare_prefill(&r, 1, &slot);
+            launch_repeated(t);
+            t.begin(22, 0, false);
+            size_t freed = 0;
+            require(t.reclaim_one(4096, &freed) == 1 && freed == 16 * 3 * mx && t.seeds.empty(),
+                    "reclaim could not return the only provisional block between grouped passes");
+            t.phase_complete(true);
+            require(!t.table && !t.reclaimer_registered && !t.prefill_decode_base_pending,
+                    "an empty provisional pool survived the prefill boundary");
+            t.begin(22, 1, true);
+            t.prepare_format(&r, 1, &slot);
+            require(slot == -1 && t.reclaimer_registered && t.slot_locations.size() == 256,
+                    "decode did not allocate its normal pool after all provisional storage was reclaimed");
+            t.finish(output.data(), 256);
+        }
         for (bool settle : {true, false}) {
             tier t(tier::automatic_budget, inputs.tier_policy());
             t.declare(f.c);t.reserve();
