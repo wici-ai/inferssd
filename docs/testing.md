@@ -4,7 +4,7 @@ Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it bu
 `inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
 tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
 limit they need. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
-`add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt); the workflow names no tests.
+`add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
 
 The `cpu-smoke` job compiles only the SSD sink test target and runs two existing

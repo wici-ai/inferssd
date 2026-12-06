@@ -115,10 +115,19 @@ jobs:
           $jobs = if ('${{ matrix.backend }}' -eq 'cuda') { [math]::Max(1, [math]::Min($cores, [math]::Floor($gib / 3))) } else { 2 }
           "BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
           Write-Host "$cores logical processors, $gib GiB of memory: $jobs build jobs"
+      # Release calls this workflow from the same commit and can package an older commit.
+      - name: Check out the compiler cache action from the workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/actions/windows-compiler-cache
+          persist-credentials: false
       - name: Set up Windows compiler cache
-        uses: ./.github/actions/windows-compiler-cache
+        uses: ./.workflow-tools/.github/actions/windows-compiler-cache
         with:
           backend: package-${{ matrix.backend }}
+          source-revision: ${{ inputs.source_ref || github.sha }}
       - name: Build the relocatable engine package
         shell: cmd
         env:

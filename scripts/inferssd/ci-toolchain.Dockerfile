@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 FROM nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6 AS cuda-13-0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake ninja-build git libssl-dev \
