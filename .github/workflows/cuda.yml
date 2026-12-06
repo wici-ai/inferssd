@@ -84,7 +84,7 @@ jobs:
           mkdir -p "$link_dir"
           # The toolkit stub has SONAME libcuda.so.1 but ships as libcuda.so.
           # Resolve that transitive dependency without a GPU driver or runtime RPATH.
-          ln -s "$stub" "$link_dir/libcuda.so.1"
+          ln -sfn "$stub" "$link_dir/libcuda.so.1"
           printf 'CUDA_DRIVER_LINK_DIR=%s\n' "$link_dir" >> "$GITHUB_ENV"
       - uses: ./.github/actions/native-build-directory
         with:
