@@ -207,6 +207,7 @@ public:
     void     evict_ssd_pages(bool flush_dirty = false) const noexcept;
     static bool has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept;
     static void evict_ssd_pages_for_budget(const llama_kv_spill_budget * budget, bool flush_dirty = false) noexcept;
+    static ggml_backend_kv_direct_reader make_kv_direct_reader(const llama_kv_spill_budget * budget) noexcept;
     bool     is_layer_quantized(int32_t il) const;
     uint32_t get_n_layers_quantized() const;
     bool     get_can_dynamic_q8() const;
@@ -558,8 +559,11 @@ private:
 
     commit_cb commit;
     std::shared_ptr<llama_kv_spill_budget> spill_budget;
-    std::unique_ptr<ssd::kv_backing> spill;
+    std::shared_ptr<ssd::kv_backing> spill;
     size_t ssd_total_bytes = 0;
+
+    static std::shared_ptr<ssd::kv_backing> find_ssd_backing_for_budget(
+            const llama_kv_spill_budget * budget, const void * ptr, size_t nbytes, size_t * out_offset) noexcept;
 
     bool layer_is_shared(const kv_layer & layer) const;
     bool layer_is_discrete(const kv_layer & layer) const;

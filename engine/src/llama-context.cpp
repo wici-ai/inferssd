@@ -900,7 +900,10 @@ llama_context::~llama_context() {
     if (ssd_runtime && ssd_runtime->host) {
         ssd_runtime->host->clear_homes_reclaimer();
     }
-    if (sched) { synchronize(); }
+    if (sched) {
+        synchronize();
+        ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
+    }
     clear_gf_cache();
     if (expert_homes_bound && model.expert_homes()) {
         if (sched) { synchronize(); }
@@ -2077,6 +2080,10 @@ void llama_context::sched_reserve() {
         if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
             ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
         }
+        if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
+            const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
+            ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
+        }
         ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
     };
 
@@ -2220,7 +2227,8 @@ void llama_context::synchronize() {
     const int  queued_tokens = n_queued_tokens;
     const int64_t t_sync_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
-    if (queued_tokens > 1 && kv_spilled_layers > 0 && kv_spill_budget) {
+    if (queued_tokens >= 1 && kv_spilled_layers > 0 && kv_spill_budget &&
+            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
     }
     if (graph_profile) {
@@ -2517,6 +2525,10 @@ void llama_context::make_scheduler(size_t max_nodes) {
     if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
+    if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
+        const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
+        ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
+    }
     ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
     sched_max_nodes = max_nodes;
 }
@@ -2525,6 +2537,7 @@ void llama_context::drop_scheduler() {
     const bool had_sched = sched != nullptr;
     if (sched) {
         synchronize();
+        ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
         dense_graph_cache_end_phase();
     }
     clear_gf_cache();
@@ -3039,6 +3052,7 @@ void llama_context::set_embeddings(bool value) {
     if (cpu_prefill_output_sizing_enabled && cparams.embeddings != value) {
         if (sched) {
             synchronize();
+            ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
             dense_graph_cache_end_phase();
         }
         clear_gf_cache();
@@ -4315,7 +4329,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             !(model.expert_homes() && model.expert_homes()->all_held())) {
         model.drop_expert_mmap_pages_after_prompt();
     }
-    if (n_outputs == 0 && batch_inp.n_tokens > 1 && !cpu_sink_decode_active &&
+    if (n_outputs == 0 && batch_inp.n_tokens >= 1 &&
             kv_spilled_layers > 0 && kv_spill_budget &&
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         if (sched) {

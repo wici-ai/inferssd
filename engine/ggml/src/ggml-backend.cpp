@@ -6,6 +6,7 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
 #endif
 
 #include "ggml-backend.h"
@@ -1428,10 +1429,66 @@ struct ggml_sched_kv_patch_capture {
     struct ggml_tensor * writer = nullptr;
 };
 
+static constexpr size_t GGML_SCHED_KV_DIRECT_STAGE_ALIGN = 65536u;       // 64 KiB for O_DIRECT / Apple 16 KiB / Win64 pages
+static constexpr size_t GGML_SCHED_KV_DIRECT_STAGE_MAX   = 64ULL << 20;  // 64 MiB cap per ping-pong staging slot
+static constexpr size_t GGML_SCHED_KV_DIRECT_CHUNK_BYTES = 16ULL << 20;  // 16 MiB chunk fallback for items > 64 MiB
+
+struct ggml_sched_kv_stage_buf {
+    void *   ptr                 = nullptr;
+    size_t   cap                 = 0;
+    uint64_t pending_ready_token = 0;
+
+    void release() noexcept {
+        if (!ptr) {
+            return;
+        }
+#ifdef _WIN32
+        _aligned_free(ptr);
+#else
+        free(ptr);
+#endif
+        ptr                 = nullptr;
+        cap                 = 0;
+        pending_ready_token = 0;
+    }
+
+    bool ensure(size_t need_bytes, size_t align) noexcept {
+        if (need_bytes == 0) {
+            return true;
+        }
+        const size_t a = std::max<size_t>(align, size_t(4096));
+        if (need_bytes > std::numeric_limits<size_t>::max() - a) {
+            return false;
+        }
+        const size_t padded = (need_bytes + a - 1u) & ~(a - 1u);
+        if (ptr && cap >= padded) {
+            return true;
+        }
+        void * next = nullptr;
+#ifdef _WIN32
+        next = _aligned_malloc(padded, a);
+        if (!next) {
+            return false;
+        }
+#else
+        if (posix_memalign(&next, a, padded) != 0 || !next) {
+            return false;
+        }
+#endif
+        release();
+        ptr = next;
+        cap = padded;
+        return true;
+    }
+};
+
 struct ggml_sched_kv_backend {
     const struct ggml_backend_kv_stream_i * api = nullptr;
     void * stream_ctx = nullptr;
     bool probed       = false;
+
+    struct ggml_backend_kv_direct_reader direct_reader = {};
+    ggml_sched_kv_stage_buf direct_stage[2];
 
     ggml_backend_buffer_t ring_buf = nullptr;
     size_t ring_size               = 0;
@@ -1464,6 +1521,7 @@ struct ggml_sched_kv_backend {
 
 struct ggml_backend_sched_kv_state {
     int env_slots = -1; // -1 = auto, 0 = disabled, 1 or 2 = fixed slot count
+    struct ggml_backend_kv_direct_reader direct_reader = {};
     ggml_sched_kv_backend backends[GGML_SCHED_MAX_BACKENDS];
 };
 
@@ -1503,7 +1561,36 @@ static void ggml_sched_kv_madvise_willneed(const void * ptr, size_t len) {
 #endif
 }
 
+static bool ggml_sched_kv_groups_match_reuse(const ggml_sched_kv_group & prev, const ggml_sched_kv_group & next) {
+    if (prev.slot != next.slot || prev.items.size() != next.items.size() ||
+        next.latest_writer_split > prev.copy_split) {
+        return false;
+    }
+    for (size_t i = 0; i < prev.items.size(); ++i) {
+        if (prev.items[i].input->data != next.items[i].input->data ||
+            prev.items[i].slot_offset != next.items[i].slot_offset ||
+            prev.items[i].nbytes != next.items[i].nbytes ||
+            prev.items[i].root_base != next.items[i].root_base) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
+    struct kv_prefetch_item {
+        bool     is_ssd     = false;
+        bool     submitted  = false;
+        bool     direct_gpu = false;
+        size_t   stage_off  = 0;
+        uint64_t token      = 0;
+    };
+    struct kv_prefetch_state {
+        int group_idx = -1;
+        int stage_idx = -1; // 0 or 1 when staged in direct_stage, -1 when read directly into input_cpy->data
+        std::vector<kv_prefetch_item> items;
+    };
+
     uint64_t seen_gen = 0;
     for (;;) {
         std::unique_lock<std::mutex> lock(kv_b->mtx);
@@ -1515,7 +1602,154 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
         }
         seen_gen = kv_b->pass_gen;
 
+        const struct ggml_backend_kv_direct_reader reader = kv_b->direct_reader;
+        const bool has_reader  = reader.owns_range != nullptr && reader.read_range != nullptr;
+        const bool has_async   = has_reader && reader.begin_prefetch != nullptr && reader.wait_prefetch != nullptr;
+        const bool host_direct = (kv_b->api->flags & GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT) != 0;
+
         const int n_groups = static_cast<int>(kv_b->groups.size());
+        kv_prefetch_state pf;
+        int next_stage_hint = 0;
+
+        auto ensure_stage_ready = [&](int stage_idx) -> bool {
+            uint64_t tok = kv_b->direct_stage[stage_idx].pending_ready_token;
+            if (tok != 0) {
+                kv_b->direct_stage[stage_idx].pending_ready_token = 0;
+                if (kv_b->api->wait_host_read && !kv_b->api->wait_host_read(kv_b->stream_ctx, tok)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Must be called with `lock` unlocked.
+        auto drain_prefetch = [&]() {
+            if (pf.group_idx < 0) {
+                return;
+            }
+            if (reader.wait_prefetch) {
+                for (auto & pi : pf.items) {
+                    if (pi.submitted && pi.token != 0) {
+                        (void) reader.wait_prefetch(reader.ctx, pi.token);
+                        pi.token     = 0;
+                        pi.submitted = false;
+                    }
+                }
+            }
+            pf.items.clear();
+            pf.group_idx = -1;
+            pf.stage_idx = -1;
+        };
+
+        // Must be called with `lock` unlocked.
+        auto try_start_prefetch = [&](int target_g, int stage_idx, bool allow_direct_gpu) {
+            if (!has_async || pf.group_idx >= 0 || target_g < 0 || target_g >= n_groups) {
+                return;
+            }
+            const auto & tg = kv_b->groups[target_g];
+            if (tg.items.empty()) {
+                return;
+            }
+            std::vector<kv_prefetch_item> plan(tg.items.size());
+            bool any_ssd = false;
+            bool all_direct_ok = allow_direct_gpu;
+            size_t total_staged = 0;
+            bool fits_stage = true;
+
+            for (size_t i = 0; i < tg.items.size(); ++i) {
+                const auto & ti = tg.items[i];
+                if (!reader.owns_range(reader.ctx, ti.input->data, ti.nbytes)) {
+                    continue;
+                }
+                plan[i].is_ssd = true;
+                any_ssd = true;
+                if (!ti.input_cpy || !ti.input_cpy->data) {
+                    all_direct_ok = false;
+                }
+                if (fits_stage) {
+                    if (ti.nbytes > GGML_SCHED_KV_DIRECT_STAGE_MAX ||
+                        ti.nbytes > std::numeric_limits<size_t>::max() - GGML_SCHED_KV_DIRECT_STAGE_ALIGN) {
+                        fits_stage = false;
+                    } else {
+                        const size_t padded = ggml_sched_kv_align_up(ti.nbytes, GGML_SCHED_KV_DIRECT_STAGE_ALIGN);
+                        if (padded > GGML_SCHED_KV_DIRECT_STAGE_MAX - total_staged) {
+                            fits_stage = false;
+                        } else {
+                            plan[i].stage_off = total_staged;
+                            total_staged += padded;
+                        }
+                    }
+                }
+            }
+            if (!any_ssd) {
+                return;
+            }
+
+            if (all_direct_ok) {
+                bool any_submitted = false;
+                for (size_t i = 0; i < tg.items.size(); ++i) {
+                    if (!plan[i].is_ssd) {
+                        continue;
+                    }
+                    const auto & ti = tg.items[i];
+                    const uint64_t tok = reader.begin_prefetch(reader.ctx, ti.input->data, ti.input_cpy->data, ti.nbytes);
+                    if (tok != 0) {
+                        plan[i].submitted  = true;
+                        plan[i].direct_gpu = true;
+                        plan[i].token      = tok;
+                        any_submitted      = true;
+                    }
+                }
+                if (any_submitted) {
+                    pf.group_idx = target_g;
+                    pf.stage_idx = -1;
+                    pf.items     = std::move(plan);
+                }
+                return;
+            }
+
+            if (!fits_stage || total_staged == 0 || stage_idx < 0 || stage_idx > 1) {
+                return;
+            }
+            if (!ensure_stage_ready(stage_idx) ||
+                !kv_b->direct_stage[stage_idx].ensure(total_staged, GGML_SCHED_KV_DIRECT_STAGE_ALIGN)) {
+                return;
+            }
+            uint8_t * stage_base = static_cast<uint8_t *>(kv_b->direct_stage[stage_idx].ptr);
+            bool any_submitted = false;
+            for (size_t i = 0; i < tg.items.size(); ++i) {
+                if (!plan[i].is_ssd) {
+                    continue;
+                }
+                const auto & ti = tg.items[i];
+                const uint64_t tok = reader.begin_prefetch(reader.ctx, ti.input->data, stage_base + plan[i].stage_off, ti.nbytes);
+                if (tok != 0) {
+                    plan[i].submitted  = true;
+                    plan[i].direct_gpu = false;
+                    plan[i].token      = tok;
+                    any_submitted      = true;
+                }
+            }
+            if (any_submitted) {
+                pf.group_idx = target_g;
+                pf.stage_idx = stage_idx;
+                pf.items     = std::move(plan);
+            }
+        };
+
+        // Must be called with `lock` held.
+        auto can_direct_prefetch_group_locked = [&](int cur_slot, int target_g) -> bool {
+            if (!host_direct || kv_b->n_slots < 2 || target_g < 0 || target_g >= n_groups) {
+                return false;
+            }
+            const auto & tg = kv_b->groups[target_g];
+            if (tg.slot == cur_slot || tg.slot < 0 || static_cast<size_t>(tg.slot) >= kv_b->slots.size()) {
+                return false;
+            }
+            const auto & next_sl = kv_b->slots[static_cast<size_t>(tg.slot)];
+            return next_sl.owner_group == -1 && next_sl.consumed_release_seq == next_sl.release_seq;
+        };
+
         for (int g = 0; g < n_groups; ++g) {
             if (kv_b->abort_pass || kv_b->shutdown) {
                 break;
@@ -1528,6 +1762,17 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                     return kv_b->shutdown || kv_b->abort_pass ||
                            kv_b->completed_split >= grp.ready_after_split;
                 });
+                if (kv_b->abort_pass || kv_b->shutdown) {
+                    break;
+                }
+            }
+
+            // Even when ready_after_split prevented prefetching during group g-1, start prefetching
+            // group g into host staging while waiting for the GPU ring slot to be released.
+            if (has_async && pf.group_idx < 0 && sl.owner_group != -1) {
+                lock.unlock();
+                try_start_prefetch(g, next_stage_hint, /*allow_direct_gpu=*/false);
+                lock.lock();
                 if (kv_b->abort_pass || kv_b->shutdown) {
                     break;
                 }
@@ -1567,36 +1812,293 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                 sl.resident.clear();
                 sl.resident_through_split = -1;
             }
+            const bool can_direct_next = can_direct_prefetch_group_locked(grp.slot, g + 1);
 
             lock.unlock();
 
+            if (pf.group_idx >= 0 && pf.group_idx != g) {
+                drain_prefetch();
+            }
+
             bool ok = true;
             uint64_t ready_tok = 0;
-            if (!can_reuse) {
-                if (rel_tok != 0) {
-                    ok = kv_b->api->wait_release(kv_b->stream_ctx, rel_tok);
+            if (can_reuse) {
+                if (pf.group_idx == g) {
+                    drain_prefetch();
                 }
-                if (ok) {
-                    if (g + 1 < n_groups) {
-                        const auto & next_grp = kv_b->groups[g + 1];
-                        if (next_grp.ready_after_split < 0) {
-                            for (const auto & ni : next_grp.items) {
-                                ggml_sched_kv_madvise_willneed(ni.input->data, std::min<size_t>(ni.nbytes, 32ULL << 20));
+            } else {
+                const size_t n_items = grp.items.size();
+                std::vector<uint8_t> is_ssd(n_items, 0);
+                std::vector<uint8_t> item_ready_in_gpu(n_items, 0);
+                std::vector<uint8_t> item_ready_in_stage(n_items, 0);
+                std::vector<size_t>  item_stage_off(n_items, 0);
+                bool any_ssd = false;
+                bool has_oversize_ssd = false;
+                int  used_stage = -1;
+                bool waited_release = false;
+
+                if (has_reader) {
+                    for (size_t i = 0; i < n_items; ++i) {
+                        const auto & item = grp.items[i];
+                        if (reader.owns_range(reader.ctx, item.input->data, item.nbytes)) {
+                            is_ssd[i] = 1;
+                            any_ssd   = true;
+                            if (item.nbytes > GGML_SCHED_KV_DIRECT_STAGE_MAX) {
+                                has_oversize_ssd = true;
                             }
                         }
                     }
-                    for (const auto & item : grp.items) {
-                        if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, item.input->data, item.nbytes)) {
-                            ok = false;
+                }
+
+                // Consume an in-flight prefetch for group g first when staged on host (so disk wait
+                // overlaps cleanly with GPU release event without touching ring_buf early).
+                if (pf.group_idx == g) {
+                    kv_prefetch_state cur_pf = std::move(pf);
+                    pf.group_idx = -1;
+                    pf.stage_idx = -1;
+                    pf.items.clear();
+
+                    if (cur_pf.stage_idx >= 0) {
+                        used_stage = cur_pf.stage_idx;
+                        uint8_t * stage_base = static_cast<uint8_t *>(kv_b->direct_stage[used_stage].ptr);
+                        for (size_t i = 0; i < n_items && i < cur_pf.items.size(); ++i) {
+                            auto & pi = cur_pf.items[i];
+                            if (!is_ssd[i]) {
+                                continue;
+                            }
+                            bool read_ok = false;
+                            if (pi.submitted && pi.token != 0) {
+                                read_ok = reader.wait_prefetch(reader.ctx, pi.token);
+                                pi.token     = 0;
+                                pi.submitted = false;
+                            } else if (stage_base != nullptr) {
+                                read_ok = reader.read_range(reader.ctx, grp.items[i].input->data,
+                                                            stage_base + pi.stage_off, grp.items[i].nbytes);
+                            }
+                            if (!read_ok && stage_base != nullptr) {
+                                read_ok = reader.read_range(reader.ctx, grp.items[i].input->data,
+                                                            stage_base + pi.stage_off, grp.items[i].nbytes);
+                            }
+                            if (read_ok) {
+                                item_ready_in_stage[i] = 1;
+                                item_stage_off[i]      = pi.stage_off;
+                            }
+                        }
+                    } else {
+                        // Direct-into-shared-memory prefetch (Metal HOST_DIRECT with idle slot).
+                        if (rel_tok != 0) {
+                            ok = kv_b->api->wait_release(kv_b->stream_ctx, rel_tok);
+                            waited_release = true;
+                        }
+                        for (size_t i = 0; i < n_items && i < cur_pf.items.size(); ++i) {
+                            auto & pi = cur_pf.items[i];
+                            if (pi.submitted && pi.token != 0) {
+                                const bool read_ok = reader.wait_prefetch(reader.ctx, pi.token);
+                                pi.token     = 0;
+                                pi.submitted = false;
+                                if (read_ok && pi.direct_gpu) {
+                                    item_ready_in_gpu[i] = 1;
+                                }
+                            }
+                        }
+                    }
+                } else if (any_ssd && !host_direct && !has_oversize_ssd) {
+                    // Read SSD items of group g into aligned host staging BEFORE waiting on GPU rel_tok
+                    // so disk I/O overlaps with any remaining GPU compute on the slot.
+                    size_t total_staged = 0;
+                    bool fits = true;
+                    for (size_t i = 0; i < n_items; ++i) {
+                        if (!is_ssd[i]) {
+                            continue;
+                        }
+                        const size_t nbytes = grp.items[i].nbytes;
+                        if (nbytes > std::numeric_limits<size_t>::max() - GGML_SCHED_KV_DIRECT_STAGE_ALIGN) {
+                            fits = false;
                             break;
+                        }
+                        const size_t padded = ggml_sched_kv_align_up(nbytes, GGML_SCHED_KV_DIRECT_STAGE_ALIGN);
+                        if (padded > GGML_SCHED_KV_DIRECT_STAGE_MAX - total_staged) {
+                            fits = false;
+                            break;
+                        }
+                        item_stage_off[i] = total_staged;
+                        total_staged += padded;
+                    }
+                    const int sidx = next_stage_hint;
+                    if (fits && total_staged > 0 && ensure_stage_ready(sidx) &&
+                        kv_b->direct_stage[sidx].ensure(total_staged, GGML_SCHED_KV_DIRECT_STAGE_ALIGN)) {
+                        used_stage = sidx;
+                        uint8_t * stage_base = static_cast<uint8_t *>(kv_b->direct_stage[sidx].ptr);
+                        std::vector<uint64_t> toks(n_items, 0);
+                        if (has_async) {
+                            for (size_t i = 0; i < n_items; ++i) {
+                                if (!is_ssd[i]) {
+                                    continue;
+                                }
+                                toks[i] = reader.begin_prefetch(reader.ctx, grp.items[i].input->data,
+                                                                stage_base + item_stage_off[i], grp.items[i].nbytes);
+                            }
+                        }
+                        for (size_t i = 0; i < n_items; ++i) {
+                            if (!is_ssd[i]) {
+                                continue;
+                            }
+                            bool read_ok = false;
+                            if (toks[i] != 0) {
+                                read_ok = reader.wait_prefetch(reader.ctx, toks[i]);
+                            }
+                            if (!read_ok) {
+                                read_ok = reader.read_range(reader.ctx, grp.items[i].input->data,
+                                                            stage_base + item_stage_off[i], grp.items[i].nbytes);
+                            }
+                            if (read_ok) {
+                                item_ready_in_stage[i] = 1;
+                            }
                         }
                     }
                 }
-                if (ok) {
-                    ready_tok = kv_b->api->record_ready(kv_b->stream_ctx);
-                    if (ready_tok == 0) {
-                        ok = false;
+
+                if (ok && !waited_release && rel_tok != 0) {
+                    ok = kv_b->api->wait_release(kv_b->stream_ctx, rel_tok);
+                    waited_release = true;
+                }
+
+                // Direct-into-shared-memory fast path for unprefetched SSD items on HOST_DIRECT (Metal).
+                if (ok && any_ssd && host_direct) {
+                    std::vector<uint64_t> direct_toks(n_items, 0);
+                    if (has_async) {
+                        for (size_t i = 0; i < n_items; ++i) {
+                            if (is_ssd[i] && !item_ready_in_gpu[i] && !item_ready_in_stage[i] &&
+                                grp.items[i].input_cpy && grp.items[i].input_cpy->data) {
+                                direct_toks[i] = reader.begin_prefetch(reader.ctx, grp.items[i].input->data,
+                                                                       grp.items[i].input_cpy->data, grp.items[i].nbytes);
+                            }
+                        }
                     }
+                    for (size_t i = 0; i < n_items; ++i) {
+                        if (!is_ssd[i] || item_ready_in_gpu[i] || item_ready_in_stage[i] ||
+                            !grp.items[i].input_cpy || !grp.items[i].input_cpy->data) {
+                            continue;
+                        }
+                        bool read_ok = false;
+                        if (direct_toks[i] != 0) {
+                            read_ok = reader.wait_prefetch(reader.ctx, direct_toks[i]);
+                        }
+                        if (!read_ok) {
+                            read_ok = reader.read_range(reader.ctx, grp.items[i].input->data,
+                                                        grp.items[i].input_cpy->data, grp.items[i].nbytes);
+                        }
+                        if (read_ok) {
+                            item_ready_in_gpu[i] = 1;
+                        }
+                    }
+                }
+
+                if (ok) {
+                    bool any_copy_h2d_needed = false;
+                    bool any_chunked_needed  = false;
+                    for (size_t i = 0; i < n_items; ++i) {
+                        if (!item_ready_in_gpu[i]) {
+                            any_copy_h2d_needed = true;
+                            if (is_ssd[i] && !item_ready_in_stage[i]) {
+                                any_chunked_needed = true;
+                            }
+                        }
+                    }
+
+                    if (g + 1 < n_groups) {
+                        const auto & next_grp = kv_b->groups[g + 1];
+                        if (next_grp.ready_after_split < 0) {
+                            // Never call madvise(MADV_WILLNEED) on SSD-backed ranges (it pollutes OS page cache / UBC).
+                            for (const auto & ni : next_grp.items) {
+                                const bool owned = has_reader && reader.owns_range(reader.ctx, ni.input->data, ni.nbytes);
+                                if (!owned) {
+                                    ggml_sched_kv_madvise_willneed(ni.input->data, std::min<size_t>(ni.nbytes, 32ULL << 20));
+                                }
+                            }
+                            // Overlap next group's SSD read with this group's copy_h2d and GPU compute.
+                            // For zero-copy HOST_DIRECT groups (no copy_h2d left), launch right after notifying GPU.
+                            if (has_async && any_copy_h2d_needed && !any_chunked_needed &&
+                                !ggml_sched_kv_groups_match_reuse(grp, next_grp)) {
+                                const int pf_stage = used_stage >= 0 ? (1 - used_stage) : next_stage_hint;
+                                try_start_prefetch(g + 1, pf_stage, can_direct_next);
+                            }
+                        }
+                    }
+
+                    int chunk_stage = -1;
+                    for (size_t i = 0; i < n_items && ok; ++i) {
+                        const auto & item = grp.items[i];
+                        if (item_ready_in_gpu[i]) {
+                            continue;
+                        }
+                        if (item_ready_in_stage[i] && used_stage >= 0) {
+                            const uint8_t * src = static_cast<const uint8_t *>(kv_b->direct_stage[used_stage].ptr) +
+                                                  item_stage_off[i];
+                            if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, src, item.nbytes)) {
+                                ok = false;
+                            }
+                            continue;
+                        }
+                        if (is_ssd[i]) {
+                            // Bounded 16 MiB aligned streaming fallback for > 64 MiB items (or failed bulk staging).
+                            const int cs = (used_stage >= 0) ? (1 - used_stage) : next_stage_hint;
+                            const size_t want_bytes = std::min<size_t>(item.nbytes, GGML_SCHED_KV_DIRECT_CHUNK_BYTES);
+                            if (ensure_stage_ready(cs) &&
+                                kv_b->direct_stage[cs].ensure(want_bytes, GGML_SCHED_KV_DIRECT_STAGE_ALIGN)) {
+                                chunk_stage = cs;
+                                void * cbuf = kv_b->direct_stage[cs].ptr;
+                                const uint8_t * src_base = static_cast<const uint8_t *>(item.input->data);
+                                size_t off = 0;
+                                while (off < item.nbytes) {
+                                    const size_t chunk = std::min<size_t>(item.nbytes - off, want_bytes);
+                                    const bool got = reader.read_range(reader.ctx, src_base + off, cbuf, chunk);
+                                    const void * copy_src = got ? static_cast<const void *>(cbuf)
+                                                                : static_cast<const void *>(src_base + off);
+                                    if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, off, copy_src, chunk)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if (got && off + chunk < item.nbytes && kv_b->api->wait_host_read) {
+                                        const uint64_t mid_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                                        if (mid_tok == 0 || !kv_b->api->wait_host_read(kv_b->stream_ctx, mid_tok)) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    off += chunk;
+                                }
+                                continue;
+                            }
+                        }
+                        // Non-SSD Tier-2 HOST item, or last-resort fallback if direct read / staging allocation failed.
+                        if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, item.input->data, item.nbytes)) {
+                            ok = false;
+                        }
+                    }
+
+                    if (ok) {
+                        ready_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                        if (ready_tok == 0) {
+                            ok = false;
+                        } else if (kv_b->api->wait_host_read) {
+                            if (used_stage >= 0) {
+                                kv_b->direct_stage[used_stage].pending_ready_token = ready_tok;
+                            }
+                            if (chunk_stage >= 0) {
+                                kv_b->direct_stage[chunk_stage].pending_ready_token = ready_tok;
+                            }
+                        }
+                    }
+                    if (used_stage >= 0) {
+                        next_stage_hint = 1 - used_stage;
+                    } else if (chunk_stage >= 0) {
+                        next_stage_hint = 1 - chunk_stage;
+                    }
+                }
+
+                if (!ok) {
+                    drain_prefetch();
                 }
             }
 
@@ -1626,8 +2128,26 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
             grp.host_read_done = true;
             grp.submitted      = true;
             kv_b->cv.notify_all();
+
+            // Launch prefetch for g+1 right after notifying the GPU when it wasn't started before copy_h2d
+            // (zero-copy HOST_DIRECT, reused slot, or chunked > 64 MiB groups).
+            if (has_async && pf.group_idx < 0 && !kv_b->abort_pass && !kv_b->shutdown && g + 1 < n_groups) {
+                const auto & next_grp = kv_b->groups[g + 1];
+                if (next_grp.ready_after_split < 0 && !ggml_sched_kv_groups_match_reuse(grp, next_grp)) {
+                    const bool direct_next_now = can_direct_prefetch_group_locked(grp.slot, g + 1);
+                    const int  pf_stage_now    = next_stage_hint;
+                    lock.unlock();
+                    try_start_prefetch(g + 1, pf_stage_now, direct_next_now);
+                    lock.lock();
+                }
+            }
         }
 
+        if (pf.group_idx >= 0) {
+            lock.unlock();
+            drain_prefetch();
+            lock.lock();
+        }
         kv_b->pass_active = false;
         kv_b->cv.notify_all();
     }
@@ -1702,6 +2222,8 @@ static void ggml_backend_sched_kv_sync_streams(ggml_backend_sched_t sched) {
         if (kv_b.api && kv_b.stream_ctx) {
             kv_b.api->synchronize(kv_b.stream_ctx);
         }
+        kv_b.direct_stage[0].pending_ready_token = 0;
+        kv_b.direct_stage[1].pending_ready_token = 0;
         for (auto & sl : kv_b.slots) {
             sl.release_token        = 0;
             sl.release_seq          = 0;
@@ -1757,6 +2279,8 @@ static void ggml_backend_sched_kv_free(ggml_backend_sched_t sched) {
             kv_b.api->destroy(kv_b.stream_ctx);
             kv_b.stream_ctx = nullptr;
         }
+        kv_b.direct_stage[0].release();
+        kv_b.direct_stage[1].release();
         if (kv_b.ring_buf) {
             ggml_backend_buffer_free(kv_b.ring_buf);
             kv_b.ring_buf  = nullptr;
@@ -1995,7 +2519,13 @@ static void ggml_backend_sched_kv_plan(ggml_backend_sched_t sched, struct ggml_c
         }
         auto & kv_b = sched->kv_stream->backends[b];
         ggml_backend_buffer_type_t buft = sched->bufts[b];
-        const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 256u);
+        size_t min_align = 256u;
+        if (sched->kv_stream->direct_reader.owns_range != nullptr &&
+            (kv_b.api->flags & GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT) != 0) {
+            // Keep shared GPU ring tensor offsets 4096-byte aligned for zero-copy read_ring targets.
+            min_align = 4096u;
+        }
+        const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), min_align);
 
         ggml_sched_kv_group grp;
         grp.copy_split = s;
@@ -2426,6 +2956,8 @@ static bool ggml_backend_sched_kv_unbind_and_free_rings(ggml_backend_sched_t sch
             kv_b.ring_size = 0;
             freed_any = true;
         }
+        kv_b.direct_stage[0].release();
+        kv_b.direct_stage[1].release();
         for (auto & sl : kv_b.slots) {
             sl.release_token        = 0;
             sl.release_seq          = 0;
@@ -3469,6 +4001,40 @@ void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         hooks->reset));
     sched->ssd_hooks = hooks;
     sched->ssd_userdata = userdata;
+}
+
+void ggml_backend_sched_set_kv_direct_reader(ggml_backend_sched_t sched,
+        const struct ggml_backend_kv_direct_reader * reader) {
+    if (!sched || !sched->kv_stream) {
+        return;
+    }
+    ggml_backend_sched_kv_quiesce(sched, true);
+    struct ggml_backend_kv_direct_reader next = {};
+    const bool enable = reader != NULL && reader->owns_range != NULL && reader->read_range != NULL;
+    if (enable) {
+        next = *reader;
+    }
+    sched->kv_stream->direct_reader = next;
+    for (int b = 0; b < sched->n_backends; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        {
+            std::lock_guard<std::mutex> lock(kv_b.mtx);
+            kv_b.direct_reader = next;
+        }
+        if (!enable) {
+            for (int p = 0; p < 2; ++p) {
+                const uint64_t tok = kv_b.direct_stage[p].pending_ready_token;
+                if (tok != 0 && kv_b.api && kv_b.stream_ctx) {
+                    if (kv_b.api->wait_host_read) {
+                        (void) kv_b.api->wait_host_read(kv_b.stream_ctx, tok);
+                    } else {
+                        kv_b.api->synchronize(kv_b.stream_ctx);
+                    }
+                }
+                kv_b.direct_stage[p].release();
+            }
+        }
+    }
 }
 
 void ggml_backend_sched_ssd_set_profile_phase(ggml_backend_sched_t sched, int phase) {

@@ -414,6 +414,19 @@ extern "C" {
     GGML_API void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata);
 
+    // Optional direct-I/O reader hook for SSD-backed spilled KV tensors streamed by the
+    // scheduler's async KV worker thread. Pure C so ggml-base stays decoupled from SSD code.
+    // Callbacks and ctx must remain valid until cleared with NULL or ggml_backend_sched_free().
+    struct ggml_backend_kv_direct_reader {
+        void * ctx;
+        bool (*owns_range)(void * ctx, const void * ptr, size_t nbytes);
+        bool (*read_range)(void * ctx, const void * src, void * dst, size_t nbytes);
+        uint64_t (*begin_prefetch)(void * ctx, const void * src, void * dst, size_t nbytes);
+        bool (*wait_prefetch)(void * ctx, uint64_t token);
+    };
+    GGML_API void ggml_backend_sched_set_kv_direct_reader(ggml_backend_sched_t sched,
+        const struct ggml_backend_kv_direct_reader * reader);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

@@ -6,6 +6,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -23,8 +24,15 @@
 
 namespace {
 
+struct pending_kv_prefetch {
+    std::shared_ptr<ssd::kv_backing> backing;
+    uint64_t inner_token = 0;
+};
+
 std::mutex g_spill_registry_mutex;
 std::unordered_map<const llama_kv_spill_budget *, std::vector<llama_kv_cache *>> g_spill_registry;
+std::atomic<uint64_t> g_next_kv_prefetch_token{1};
+std::unordered_map<uint64_t, pending_kv_prefetch> g_pending_kv_prefetches;
 
 void register_spill_cache(const llama_kv_spill_budget * budget, llama_kv_cache * cache) noexcept {
     if (!budget || !cache) {
@@ -782,8 +790,20 @@ void llama_kv_cache::release_attn_rot() {
 }
 
 llama_kv_cache::~llama_kv_cache() {
+    std::shared_ptr<ssd::kv_backing> old_spill;
     if (spill_budget) {
-        unregister_spill_cache(spill_budget.get(), this);
+        {
+            std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+            auto it = g_spill_registry.find(spill_budget.get());
+            if (it != g_spill_registry.end()) {
+                auto & vec = it->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
+                if (vec.empty()) {
+                    g_spill_registry.erase(it);
+                }
+            }
+            old_spill = std::move(spill);
+        }
         for (const auto & layer : layers) {
             budget_account(layer, layer.tier, layer.n_committed, kv_tier::RESIDENT, 0);
         }
@@ -1097,11 +1117,16 @@ bool llama_kv_cache::ensure_ssd_backing() {
     if (!can_ssd_spill() || ssd_total_bytes == 0) {
         return false;
     }
+    std::shared_ptr<ssd::kv_backing> created;
     try {
-        spill = std::make_unique<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes);
+        created = std::make_shared<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes);
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        spill = std::move(created);
     }
     LLAMA_LOG_INFO("[ssd_kv_backing] backing_bytes=%zu direct_io=%d nocache=%d align=%zu\n",
             ssd_total_bytes,
@@ -1113,7 +1138,12 @@ bool llama_kv_cache::ensure_ssd_backing() {
 
 void llama_kv_cache::maybe_release_ssd_backing() {
     if (spill && get_n_layers_in_tier(kv_tier::SSD) == 0) {
-        spill.reset();
+        std::shared_ptr<ssd::kv_backing> old_spill;
+        {
+            std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+            old_spill = std::move(spill);
+        }
+        old_spill.reset();
         LLAMA_LOG_INFO("[ssd_kv_backing] released\n");
     }
 }
@@ -1123,30 +1153,14 @@ void llama_kv_cache::zero_ssd_range(size_t offset, size_t bytes, size_t slot_byt
         return;
     }
     if (bytes > 0) {
-        const size_t align = spill->page_alignment();
-        const size_t chunk_cap = std::min<size_t>(size_t(256) << 10, std::max<size_t>(align, GGML_PAD(bytes, align)));
-        aligned_host_buf zeros;
-        bool wrote_direct = zeros.allocate(chunk_cap, align);
-        if (wrote_direct) {
-            std::memset(zeros.ptr, 0, zeros.cap);
-            size_t done = 0;
-            while (done < bytes) {
-                const size_t n = std::min(bytes - done, zeros.cap);
-                if (!spill->write_direct(offset + done, zeros.ptr, n)) {
-                    wrote_direct = false;
-                    break;
-                }
-                done += n;
-            }
-        }
-        if (!wrote_direct) {
+        if (!spill->zero_direct(offset, bytes)) {
             std::memset(static_cast<char *>(spill->data()) + offset, 0, bytes);
             spill->evict_pages(offset, slot_bytes, /*dirty=*/true);
             return;
         }
     }
-    if (slot_bytes > 0) {
-        spill->evict_pages(offset, slot_bytes, /*dirty=*/false);
+    if (slot_bytes > bytes) {
+        spill->evict_pages(offset + bytes, slot_bytes - bytes, /*dirty=*/false);
     }
 }
 
@@ -1168,6 +1182,10 @@ void llama_kv_cache::write_store_to_ssd(
             aligned_host_buf q8_buf;
             const bool have_q8 = q8_buf.allocate(size_t(max_rows) * q8_row, align);
             std::vector<ggml_fp16_t> tmp_f16(size_t(max_rows) * size_t(store.ne0));
+            if (have_q8) {
+                // Flush & evict the OS-page-aligned SSD slot once instead of repeating msync per 4 MiB chunk.
+                spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+            }
             uint32_t done_rows = 0;
             while (done_rows < copy_cells) {
                 const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
@@ -1177,7 +1195,7 @@ void llama_kv_cache::write_store_to_ssd(
                 ggml_backend_tensor_get(store.t, tmp_f16.data(), size_t(done_rows) * f16_row, f16_bytes);
                 if (have_q8) {
                     convert_f16_to_hadamard_q8(tmp_f16.data(), q8_buf.ptr, rows_now, store.ne0, nrot);
-                    if (!spill->write_direct(dst_off, q8_buf.ptr, q8_bytes)) {
+                    if (!spill->write_direct(dst_off, q8_buf.ptr, q8_bytes, /*already_flushed=*/true)) {
                         std::memcpy(base + dst_off, q8_buf.ptr, q8_bytes);
                         spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                     }
@@ -1201,13 +1219,14 @@ void llama_kv_cache::write_store_to_ssd(
                 const uint32_t max_rows = aligned_chunk_rows(copy_cells, row, align, k_chunk_target);
                 aligned_host_buf chunk;
                 if (chunk.allocate(size_t(max_rows) * row, align)) {
+                    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                     uint32_t done_rows = 0;
                     while (done_rows < copy_cells) {
                         const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
                         const size_t byte_off = size_t(done_rows) * row;
                         const size_t nbytes   = size_t(rows_now) * row;
                         ggml_backend_tensor_get(store.t, chunk.ptr, byte_off, nbytes);
-                        if (!spill->write_direct(ssd_offset + byte_off, chunk.ptr, nbytes)) {
+                        if (!spill->write_direct(ssd_offset + byte_off, chunk.ptr, nbytes, /*already_flushed=*/true)) {
                             std::memcpy(base + ssd_offset + byte_off, chunk.ptr, nbytes);
                             spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                         }
@@ -1234,6 +1253,9 @@ void llama_kv_cache::read_ssd_to_store(
 
     if (copy_cells > 0) {
         const size_t src_row = ggml_row_size(ssd_store.type, ssd_store.ne0);
+        const size_t total_bytes = src_row * copy_cells;
+        // Flush once per layer store so multi-chunk reads avoid repeated Windows FlushFileBuffers / msync.
+        const bool flushed = spill->flush_for_direct_read(ssd_offset, total_bytes);
         const bool dst_is_host = ggml_backend_buft_is_host(ggml_backend_buffer_get_type(dst_store.buf.get())) &&
                                  dst_store.t && dst_store.t->data != nullptr;
         if (quantize) {
@@ -1255,7 +1277,7 @@ void llama_kv_cache::read_ssd_to_store(
                 const size_t f16_off   = size_t(done_rows) * src_row;
                 const size_t f16_bytes = size_t(rows_now) * src_row;
                 void * f16_ptr = have_aligned ? f16_buf.ptr : static_cast<void *>(fallback_f16.data());
-                if (!spill->read_direct(ssd_offset + f16_off, f16_ptr, f16_bytes)) {
+                if (!spill->read_direct(ssd_offset + f16_off, f16_ptr, f16_bytes, flushed)) {
                     ggml_backend_tensor_get(ssd_store.t, f16_ptr, f16_off, f16_bytes);
                 }
                 const size_t q8_off   = size_t(done_rows) * dst_row;
@@ -1271,9 +1293,8 @@ void llama_kv_cache::read_ssd_to_store(
                 done_rows += rows_now;
             }
         } else {
-            const size_t total_bytes = src_row * copy_cells;
             if (dst_is_host) {
-                if (!spill->read_direct(ssd_offset, dst_store.t->data, total_bytes)) {
+                if (!spill->read_direct(ssd_offset, dst_store.t->data, total_bytes, flushed)) {
                     ggml_backend_tensor_get(ssd_store.t, dst_store.t->data, 0, total_bytes);
                 }
             } else {
@@ -1285,7 +1306,7 @@ void llama_kv_cache::read_ssd_to_store(
                         const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
                         const size_t byte_off = size_t(done_rows) * src_row;
                         const size_t nbytes   = size_t(rows_now) * src_row;
-                        if (!spill->read_direct(ssd_offset + byte_off, chunk.ptr, nbytes)) {
+                        if (!spill->read_direct(ssd_offset + byte_off, chunk.ptr, nbytes, flushed)) {
                             ggml_backend_tensor_get(ssd_store.t, chunk.ptr, byte_off, nbytes);
                         }
                         ggml_backend_tensor_set(dst_store.t, chunk.ptr, byte_off, nbytes);
@@ -1391,6 +1412,90 @@ void llama_kv_cache::evict_ssd_pages_for_budget(const llama_kv_spill_budget * bu
             kv->evict_ssd_pages(flush_dirty);
         }
     }
+}
+
+std::shared_ptr<ssd::kv_backing> llama_kv_cache::find_ssd_backing_for_budget(
+        const llama_kv_spill_budget * budget, const void * ptr, size_t nbytes, size_t * out_offset) noexcept {
+    if (!budget || !ptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+    auto it = g_spill_registry.find(budget);
+    if (it == g_spill_registry.end()) {
+        return nullptr;
+    }
+    for (const llama_kv_cache * kv : it->second) {
+        if (kv && kv->spill && kv->spill->contains(ptr, nbytes, out_offset)) {
+            return kv->spill;
+        }
+    }
+    return nullptr;
+}
+
+ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_kv_spill_budget * budget) noexcept {
+    ggml_backend_kv_direct_reader reader{};
+    if (!budget) {
+        return reader;
+    }
+    reader.ctx = const_cast<llama_kv_spill_budget *>(budget);
+    reader.owns_range = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        return find_ssd_backing_for_budget(b, ptr, nbytes, nullptr) != nullptr;
+    };
+    reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        size_t offset = 0;
+        auto backing = find_ssd_backing_for_budget(b, src, nbytes, &offset);
+        if (!backing) {
+            return false;
+        }
+        return backing->read_direct(offset, dst, nbytes);
+    };
+    reader.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes) -> uint64_t {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        size_t offset = 0;
+        auto backing = find_ssd_backing_for_budget(b, src, nbytes, &offset);
+        if (!backing) {
+            return 0;
+        }
+        const uint64_t inner = backing->begin_read_direct(offset, dst, nbytes);
+        if (inner == 0) {
+            return 0;
+        }
+        uint64_t ext = g_next_kv_prefetch_token.fetch_add(1, std::memory_order_relaxed);
+        if (ext == 0) {
+            ext = g_next_kv_prefetch_token.fetch_add(1, std::memory_order_relaxed);
+        }
+        try {
+            std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+            while (ext == 0 || g_pending_kv_prefetches.find(ext) != g_pending_kv_prefetches.end()) {
+                ext = g_next_kv_prefetch_token.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_pending_kv_prefetches.emplace(ext, pending_kv_prefetch{backing, inner});
+            return ext;
+        } catch (...) {
+            (void) backing->wait_read_direct(inner);
+            return 0;
+        }
+    };
+    reader.wait_prefetch = [](void * ctx, uint64_t token) -> bool {
+        (void) ctx;
+        if (token == 0) {
+            return false;
+        }
+        pending_kv_prefetch entry;
+        {
+            std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+            auto it = g_pending_kv_prefetches.find(token);
+            if (it == g_pending_kv_prefetches.end()) {
+                return false;
+            }
+            entry = std::move(it->second);
+            g_pending_kv_prefetches.erase(it);
+        }
+        return entry.backing && entry.backing->wait_read_direct(entry.inner_token);
+    };
+    return reader;
 }
 
 bool llama_kv_cache::is_layer_quantized(int32_t il) const {
