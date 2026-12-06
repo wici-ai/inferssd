@@ -1097,6 +1097,226 @@ static bool ggml_gallocr_match_topk_moe(
     return true;
 }
 
+static bool ggml_gallocr_match_mul_mat_id_glu(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w0,
+        struct ggml_tensor ** out_w1,
+        struct ggml_tensor ** out_x,
+        struct ggml_tensor ** out_ids,
+        int * out_end_idx) {
+    const int n_nodes = graph->n_nodes;
+    struct ggml_tensor * const * nodes = graph->nodes;
+    struct ggml_tensor * first = nodes[start];
+    if (first->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    struct ggml_tensor * ids = first->src[2];
+    if (ids == NULL || ids->ne[1] < 1 || ids->ne[1] >= 32) {
+        return false;
+    }
+
+    // Pattern A1: { MUL_MAT_ID, MUL_MAT_ID, GLU } in either (gate, up) or (up, gate) order.
+    if (start + 2 < n_nodes &&
+        nodes[start + 1]->op == GGML_OP_MUL_MAT_ID &&
+        nodes[start + 2]->op == GGML_OP_GLU) {
+        struct ggml_tensor * m1 = nodes[start + 1];
+        struct ggml_tensor * glu = nodes[start + 2];
+        if (first->src[1] == m1->src[1] &&
+            first->src[2] == m1->src[2] &&
+            ((glu->src[0] == first && glu->src[1] == m1) ||
+             (glu->src[0] == m1    && glu->src[1] == first))) {
+            *out_w0 = first->src[0];
+            *out_w1 = m1->src[0];
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 2;
+            return true;
+        }
+    }
+
+    // Pattern A2: merged gate_up { MUL_MAT_ID, VIEW, VIEW, GLU }.
+    if (start + 3 < n_nodes &&
+        nodes[start + 1]->op == GGML_OP_VIEW &&
+        nodes[start + 2]->op == GGML_OP_VIEW &&
+        nodes[start + 3]->op == GGML_OP_GLU) {
+        struct ggml_tensor * v0 = nodes[start + 1];
+        struct ggml_tensor * v1 = nodes[start + 2];
+        struct ggml_tensor * glu = nodes[start + 3];
+        if (v0->src[0] == first && v1->src[0] == first &&
+            ((glu->src[0] == v0 && glu->src[1] == v1) ||
+             (glu->src[0] == v1 && glu->src[1] == v0))) {
+            *out_w0 = first->src[0];
+            *out_w1 = NULL;
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 3;
+            return true;
+        }
+    }
+
+    // Pattern A2': merged gate_up directly into single-input GLU { MUL_MAT_ID, GLU }.
+    if (start + 1 < n_nodes && nodes[start + 1]->op == GGML_OP_GLU) {
+        struct ggml_tensor * glu = nodes[start + 1];
+        if (glu->src[0] == first && glu->src[1] == NULL) {
+            *out_w0 = first->src[0];
+            *out_w1 = NULL;
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 1;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool ggml_gallocr_is_reduce_view(
+        const struct ggml_tensor * v,
+        const struct ggml_tensor * weighted,
+        const struct ggml_tensor * down,
+        int j) {
+    return v != NULL &&
+        v->op == GGML_OP_VIEW &&
+        v->src[0] == weighted &&
+        v->view_src == weighted &&
+        v->ne[0] == down->ne[0] &&
+        v->ne[1] == down->ne[2] &&
+        v->view_offs == (size_t) j * weighted->nb[1];
+}
+
+static bool ggml_gallocr_is_reduce_add(
+        const struct ggml_tensor * add,
+        const struct ggml_tensor * a,
+        const struct ggml_tensor * b) {
+    return add != NULL &&
+        add->op == GGML_OP_ADD &&
+        ((add->src[0] == a && add->src[1] == b) ||
+         (add->src[1] == a && add->src[0] == b));
+}
+
+static bool ggml_gallocr_match_mul_mat_id_reduce(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w,
+        struct ggml_tensor ** out_act,
+        struct ggml_tensor ** out_ids,
+        struct ggml_tensor ** out_probs,
+        int * out_end_idx) {
+    const int n_nodes = graph->n_nodes;
+    struct ggml_tensor * const * nodes = graph->nodes;
+    struct ggml_tensor * down = nodes[start];
+    if (down->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    struct ggml_tensor * ids = down->src[2];
+    if (ids == NULL || ids->ne[1] < 1 || ids->ne[1] >= 32) {
+        return false;
+    }
+
+    int cur = start + 1;
+    struct ggml_tensor * probs = NULL;
+    struct ggml_tensor * weighted = down;
+    if (cur < n_nodes && nodes[cur]->op == GGML_OP_MUL &&
+        (nodes[cur]->src[0] == down || nodes[cur]->src[1] == down)) {
+        struct ggml_tensor * cand = (nodes[cur]->src[0] == down) ? nodes[cur]->src[1] : nodes[cur]->src[0];
+        if (cand != NULL &&
+            cand->ne[0] == 1 &&
+            cand->ne[1] == down->ne[1] &&
+            cand->ne[2] == down->ne[2] &&
+            cand->ne[3] == 1) {
+            probs = cand;
+            weighted = nodes[cur];
+            cur++;
+        }
+    }
+
+    const int64_t k = down->ne[1];
+    bool matched_reduce = false;
+    int reduce_end = -1;
+
+    if (k >= 2 && k <= 64 && cur + (int) (2 * k - 1) <= n_nodes &&
+        ggml_gallocr_is_reduce_view(nodes[cur], weighted, down, 0) &&
+        ggml_gallocr_is_reduce_view(nodes[cur + 1], weighted, down, 1)) {
+        if (k == 2) {
+            if (ggml_gallocr_is_reduce_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+                matched_reduce = true;
+                reduce_end = cur + 2;
+            }
+        } else if (nodes[cur + 2]->op == GGML_OP_VIEW) {
+            int n_views = 0;
+            while (cur + n_views < n_nodes &&
+                   nodes[cur + n_views]->op == GGML_OP_VIEW &&
+                   nodes[cur + n_views]->src[0] == weighted) {
+                n_views++;
+            }
+            if (n_views == (int) k) {
+                bool ok = true;
+                for (int j = 2; j < (int) k; j++) {
+                    if (!ggml_gallocr_is_reduce_view(nodes[cur + j], weighted, down, j)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                struct ggml_tensor * acc = nodes[cur];
+                for (int j = 1; ok && j < (int) k; j++) {
+                    struct ggml_tensor * add = nodes[cur + (int) k + j - 1];
+                    if (!ggml_gallocr_is_reduce_add(add, acc, nodes[cur + j])) {
+                        ok = false;
+                        break;
+                    }
+                    acc = add;
+                }
+                if (ok) {
+                    matched_reduce = true;
+                    reduce_end = cur + (int) (2 * k - 1) - 1;
+                }
+            }
+        } else if (nodes[cur + 2]->op == GGML_OP_ADD) {
+            if (ggml_gallocr_is_reduce_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+                bool ok = true;
+                struct ggml_tensor * acc = nodes[cur + 2];
+                for (int j = 2; j < (int) k; j++) {
+                    struct ggml_tensor * vj = nodes[cur + 2 * j - 1];
+                    struct ggml_tensor * addj = nodes[cur + 2 * j];
+                    if (!ggml_gallocr_is_reduce_view(vj, weighted, down, j) ||
+                        !ggml_gallocr_is_reduce_add(addj, acc, vj)) {
+                        ok = false;
+                        break;
+                    }
+                    acc = addj;
+                }
+                if (ok) {
+                    matched_reduce = true;
+                    reduce_end = cur + (int) (2 * k - 1) - 1;
+                }
+            }
+        }
+    }
+
+    if (matched_reduce) {
+        *out_w = down->src[0];
+        *out_act = down->src[1];
+        *out_ids = ids;
+        *out_probs = probs;
+        *out_end_idx = reduce_end;
+        return true;
+    }
+
+    if (probs != NULL && ids->ne[1] >= 2) {
+        *out_w = down->src[0];
+        *out_act = down->src[1];
+        *out_ids = ids;
+        *out_probs = probs;
+        *out_end_idx = start + 1;
+        return true;
+    }
+
+    return false;
+}
+
 static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
@@ -1157,17 +1377,31 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
     }
 
-    // Extend lifetimes of multi-row TOPK_MOE router inputs (and ids) through the end of the
-    // fused subgraph so downstream output allocations cannot alias the logits or bias buffers.
+    // Extend lifetimes of fusable MoE router (TOPK_MOE) and routed expert (MUL_MAT_ID+GLU,
+    // MUL_MAT_ID+reduce/MUL) subgraph inputs through the end of each fused subgraph so
+    // downstream output allocations cannot alias the subgraph's input buffers.
     for (int i = 0; i < graph->n_nodes; i++) {
-        struct ggml_tensor * logits = NULL;
-        struct ggml_tensor * bias = NULL;
-        struct ggml_tensor * ids = NULL;
+        struct ggml_tensor * t0 = NULL;
+        struct ggml_tensor * t1 = NULL;
+        struct ggml_tensor * t2 = NULL;
+        struct ggml_tensor * t3 = NULL;
         int end_idx = -1;
-        if (ggml_gallocr_match_topk_moe(graph, i, &logits, &bias, &ids, &end_idx)) {
-            ggml_gallocr_pin_tensor_until(galloc, logits, end_idx);
-            ggml_gallocr_pin_tensor_until(galloc, bias, end_idx);
-            ggml_gallocr_pin_tensor_until(galloc, ids, end_idx);
+        if (ggml_gallocr_match_topk_moe(graph, i, &t0, &t1, &t2, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_id_glu(graph, i, &t0, &t1, &t2, &t3, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t3, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_id_reduce(graph, i, &t0, &t1, &t2, &t3, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t3, end_idx);
             i = end_idx;
         }
     }

@@ -101,6 +101,66 @@ bool ggml_metal_match_topk_moe(
         int raw_idx,
         struct ggml_metal_topk_moe_match * match);
 
+bool ggml_metal_mul_mv_id_type_supported(
+        enum ggml_type type,
+        bool has_bfloat,
+        size_t * out_align,
+        int64_t * out_ne00_div);
+
+struct ggml_metal_mul_mat_id_glu_match {
+    int raw_start;
+    int raw_count;
+    int last_non_empty_raw_idx;
+    int n_non_empty;
+    bool is_merged;
+    bool swapped;
+    int32_t glu_op;
+    float alpha;
+    float limit;
+    struct ggml_tensor * gate_node;
+    struct ggml_tensor * up_node;
+    struct ggml_tensor * w_gate;
+    struct ggml_tensor * w_up;
+    struct ggml_tensor * x;
+    struct ggml_tensor * ids;
+    struct ggml_tensor * glu;
+};
+
+bool ggml_metal_match_mul_mat_id_glu(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_glu_match * match);
+
+struct ggml_metal_mul_mat_id_reduce_match {
+    int raw_start;
+    int raw_count;
+    int last_non_empty_raw_idx;
+    int n_non_empty;
+    struct ggml_tensor * down;
+    struct ggml_tensor * probs;
+    struct ggml_tensor * moe_out;
+};
+
+bool ggml_metal_match_mul_mat_id_reduce(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_reduce_match * match);
+
+struct ggml_metal_mul_mat_id_mul_match {
+    int raw_start;
+    int raw_count;
+    int last_non_empty_raw_idx;
+    int n_non_empty;
+    struct ggml_tensor * down;
+    struct ggml_tensor * probs;
+    struct ggml_tensor * mul;
+};
+
+bool ggml_metal_match_mul_mat_id_mul(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_mul_match * match);
+
 #ifdef __cplusplus
 }
 #endif

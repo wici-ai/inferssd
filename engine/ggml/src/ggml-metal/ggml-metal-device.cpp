@@ -1144,7 +1144,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_map(gg
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nr0) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nr0, bool has_probs) {
     char base[256];
     char name[256];
 
@@ -1152,13 +1152,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_groupe
     const ggml_type tsrc1 = op->src[1]->type;
 
     snprintf(base, 256, "kernel_mul_mv_id_grouped_nr%d_%s_%s", nr0, ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+    snprintf(name, 256, "%s_nsg=%d_hp=%d", base, nsg, has_probs ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, nsg,       FC_MUL_MV + 0);
+        ggml_metal_cv_set_bool (cv, has_probs, FC_MUL_MV + 3);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1195,6 +1196,96 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_n1(ggm
     }
 
     res.nr0  = (tsrc0 == GGML_TYPE_BF16) ? 4 : 2;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 0;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_n1_glu(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int32_t glu_op) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    snprintf(base, 256, "kernel_mul_mv_id_n1_glu_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(name, 256, "%s_nsg=%d_glu=%d", base, nsg, glu_op);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg,    FC_MUL_MV + 0);
+        ggml_metal_cv_set_int32(cv, glu_op, FC_MUL_MV + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = (tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_F16) ? 2 : 1;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 0;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped_glu(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nr0, int32_t glu_op) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    snprintf(base, 256, "kernel_mul_mv_id_grouped_glu_nr%d_%s_%s", nr0, ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(name, 256, "%s_nsg=%d_glu=%d", base, nsg, glu_op);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg,    FC_MUL_MV + 0);
+        ggml_metal_cv_set_int32(cv, glu_op, FC_MUL_MV + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = 4;
+    res.nsg  = nsg;
+    res.smem = 128;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_reduce(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, bool has_probs) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    snprintf(base, 256, "kernel_mul_mv_id_reduce_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(name, 256, "%s_nsg=%d_hp=%d", base, nsg, has_probs ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg,       FC_MUL_MV + 0);
+        ggml_metal_cv_set_bool (cv, has_probs, FC_MUL_MV + 3);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 2;
     res.nr1  = 1;
     res.nsg  = nsg;
     res.smem = 0;

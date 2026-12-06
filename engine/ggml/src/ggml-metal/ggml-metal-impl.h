@@ -583,6 +583,41 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne20;
+    int32_t  ne21;
+    uint64_t nb21;
+    int32_t  ne0;
+    int32_t  ne1;
+    float    alpha;
+    float    limit;
+} ggml_metal_kargs_mul_mv_id_glu;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne20;
+    int32_t  ne21;
+    uint64_t nb21;
+    uint64_t nb_p1;
+    uint64_t nb_p2;
+    int32_t  ne0;
+    int32_t  ne1;
+    uint64_t nb1;
+} ggml_metal_kargs_mul_mv_id_reduce;
+
 // NORM
 // RMS_NORM
 typedef struct {

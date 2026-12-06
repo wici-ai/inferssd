@@ -137,9 +137,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm   
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_map     (ggml_metal_library_t lib, int ne02, int ne20, int ne21);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nr0);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_n1      (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_map        (ggml_metal_library_t lib, int ne02, int ne20, int ne21);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped    (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nr0, bool has_probs);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_n1         (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_n1_glu     (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int32_t glu_op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grouped_glu(ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nr0, int32_t glu_op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_reduce     (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, bool has_probs);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_row_mask          (ggml_metal_library_t lib, const struct ggml_tensor * op);

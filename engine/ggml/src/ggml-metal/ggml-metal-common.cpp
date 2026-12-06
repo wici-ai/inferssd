@@ -820,6 +820,558 @@ bool ggml_metal_match_topk_moe(
     return true;
 }
 
+bool ggml_metal_mul_mv_id_type_supported(
+        enum ggml_type type,
+        bool has_bfloat,
+        size_t * out_align,
+        int64_t * out_ne00_div) {
+    size_t  align    = 0;
+    int64_t ne00_div = 0;
+
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS:
+            align    = 4;
+            ne00_div = 256;
+            break;
+        case GGML_TYPE_Q6_K:
+            align    = 2;
+            ne00_div = 256;
+            break;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+            align    = 2;
+            ne00_div = 32;
+            break;
+        case GGML_TYPE_MXFP4:
+            align    = 1;
+            ne00_div = 32;
+            break;
+        case GGML_TYPE_BF16:
+            if (!has_bfloat) {
+                return false;
+            }
+            align    = 8;
+            ne00_div = 4;
+            break;
+        case GGML_TYPE_F16:
+            align    = 8;
+            ne00_div = 4;
+            break;
+        case GGML_TYPE_F32:
+            align    = 16;
+            ne00_div = 4;
+            break;
+        default:
+            return false;
+    }
+
+    if (out_align) {
+        *out_align = align;
+    }
+    if (out_ne00_div) {
+        *out_ne00_div = ne00_div;
+    }
+    return true;
+}
+
+static bool ggml_metal_mul_mv_id_node_ok(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_MUL_MAT_ID || op->type != GGML_TYPE_F32 || op->view_src != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * src2 = op->src[2];
+    if (!src0 || !src1 || !src2) {
+        return false;
+    }
+
+    size_t  src0_align = 0;
+    int64_t ne00_div   = 0;
+    if (!ggml_metal_mul_mv_id_type_supported(src0->type, true, &src0_align, &ne00_div)) {
+        return false;
+    }
+
+    if (ggml_is_transposed(src0) || ggml_is_transposed(src1)) {
+        return false;
+    }
+
+    if (src0->ne[3] != 1 || src1->ne[3] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+
+    if (src0->nb[0] != ggml_type_size(src0->type) ||
+        src0->nb[1] % src0_align != 0 ||
+        src0->nb[2] % src0_align != 0 ||
+        src0->ne[0] % ne00_div != 0) {
+        return false;
+    }
+
+    if (src1->type != GGML_TYPE_F32 ||
+        src1->nb[0] != sizeof(float) ||
+        src1->nb[1] % 16 != 0 ||
+        src1->nb[2] % 16 != 0) {
+        return false;
+    }
+
+    if (src2->type != GGML_TYPE_I32 || src2->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    if (op->ne[1] != src2->ne[0] || op->ne[2] != src2->ne[1]) {
+        return false;
+    }
+
+    return ggml_is_contiguous(op);
+}
+
+bool ggml_metal_match_mul_mat_id_glu(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_glu_match * match) {
+    if (!gf || raw_idx < 0 || raw_idx >= gf->n_nodes) {
+        return false;
+    }
+
+    const int      n_nodes = gf->n_nodes;
+    ggml_tensor ** nodes   = gf->nodes;
+    ggml_tensor *  m0      = nodes[raw_idx];
+    if (!ggml_metal_mul_mv_id_node_ok(m0)) {
+        return false;
+    }
+
+    const int64_t ne02 = m0->src[0]->ne[2];
+    const int64_t ne20 = m0->src[2]->ne[0];
+    const int64_t ne21 = m0->src[2]->ne[1];
+    if (ne21 < 1 || ne21 >= 32) {
+        return false;
+    }
+    if (ne21 >= 2 && (ne02 > 1024 || ne20 * ne21 > 2048)) {
+        return false;
+    }
+
+    // Pattern A1: { MUL_MAT_ID, MUL_MAT_ID, GLU } in either (gate, up) or (up, gate) order.
+    if (raw_idx + 2 < n_nodes &&
+        nodes[raw_idx + 1]->op == GGML_OP_MUL_MAT_ID &&
+        nodes[raw_idx + 2]->op == GGML_OP_GLU) {
+        ggml_tensor * m1  = nodes[raw_idx + 1];
+        ggml_tensor * glu = nodes[raw_idx + 2];
+
+        const bool g_first = (glu->src[0] == m0 && glu->src[1] == m1);
+        const bool u_first = (glu->src[0] == m1 && glu->src[1] == m0);
+        if ((g_first || u_first) && ggml_metal_mul_mv_id_node_ok(m1)) {
+            ggml_tensor * gate_node = g_first ? m0 : m1;
+            ggml_tensor * up_node   = g_first ? m1 : m0;
+            ggml_tensor * w_gate    = gate_node->src[0];
+            ggml_tensor * w_up      = up_node->src[0];
+
+            const int32_t glu_op = (int32_t) ggml_get_glu_op(glu);
+            if (glu_op >= 0 && glu_op < GGML_GLU_OP_COUNT &&
+                w_gate->type == w_up->type &&
+                ggml_are_same_shape(w_gate, w_up) &&
+                w_gate->nb[0] == w_up->nb[0] &&
+                w_gate->nb[1] == w_up->nb[1] &&
+                w_gate->nb[2] == w_up->nb[2] &&
+                m0->src[1] == m1->src[1] &&
+                m0->src[2] == m1->src[2] &&
+                glu->type == GGML_TYPE_F32 &&
+                glu->view_src == nullptr &&
+                ggml_is_contiguous(glu) &&
+                ggml_are_same_shape(glu, gate_node)) {
+                const ggml_op ops[3] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+                const int     out[1] = { raw_idx + 2 };
+                if (ggml_can_fuse_subgraph(gf, raw_idx, 3, ops, out, 1) &&
+                    !ggml_metal_tensors_overlap(glu, m0->src[1]) &&
+                    !ggml_metal_tensors_overlap(glu, m0->src[2]) &&
+                    !ggml_metal_tensors_overlap(glu, w_gate) &&
+                    !ggml_metal_tensors_overlap(glu, w_up)) {
+                    if (match) {
+                        match->raw_start              = raw_idx;
+                        match->raw_count              = 3;
+                        match->last_non_empty_raw_idx = raw_idx + 2;
+                        match->n_non_empty            = 3;
+                        match->is_merged              = false;
+                        match->swapped                = false;
+                        match->glu_op                 = glu_op;
+                        match->alpha                  = ggml_get_op_params_f32(glu, 2);
+                        match->limit                  = ggml_get_op_params_f32(glu, 3);
+                        match->gate_node              = gate_node;
+                        match->up_node                = up_node;
+                        match->w_gate                 = w_gate;
+                        match->w_up                   = w_up;
+                        match->x                      = m0->src[1];
+                        match->ids                    = m0->src[2];
+                        match->glu                    = glu;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Pattern A2: merged gate_up { MUL_MAT_ID(gate_up), VIEW, VIEW, GLU }.
+    if (raw_idx + 3 < n_nodes &&
+        nodes[raw_idx + 1]->op == GGML_OP_VIEW &&
+        nodes[raw_idx + 2]->op == GGML_OP_VIEW &&
+        nodes[raw_idx + 3]->op == GGML_OP_GLU &&
+        m0->ne[0] >= 2 && (m0->ne[0] % 2) == 0) {
+        ggml_tensor * v0  = nodes[raw_idx + 1];
+        ggml_tensor * v1  = nodes[raw_idx + 2];
+        ggml_tensor * glu = nodes[raw_idx + 3];
+        const int64_t n_ff = m0->ne[0] / 2;
+
+        const bool v_ok =
+            v0->src[0] == m0 && v0->view_src == m0 && v0->type == GGML_TYPE_F32 &&
+            v1->src[0] == m0 && v1->view_src == m0 && v1->type == GGML_TYPE_F32 &&
+            v0->ne[0] == n_ff && v0->ne[1] == m0->ne[1] && v0->ne[2] == m0->ne[2] && v0->ne[3] == 1 &&
+            v1->ne[0] == n_ff && v1->ne[1] == m0->ne[1] && v1->ne[2] == m0->ne[2] && v1->ne[3] == 1 &&
+            v0->nb[0] == sizeof(float) && v0->nb[1] == m0->nb[1] && v0->nb[2] == m0->nb[2] &&
+            v1->nb[0] == sizeof(float) && v1->nb[1] == m0->nb[1] && v1->nb[2] == m0->nb[2];
+
+        const bool pair_ok =
+            (glu->src[0] == v0 && glu->src[1] == v1) ||
+            (glu->src[0] == v1 && glu->src[1] == v0);
+
+        if (v_ok && pair_ok) {
+            const ggml_tensor * vg = glu->src[0];
+            const ggml_tensor * vu = glu->src[1];
+            const size_t half_bytes = (size_t) n_ff * sizeof(float);
+            const bool normal_offs  = (vg->view_offs == 0 && vu->view_offs == half_bytes);
+            const bool swapped_offs = (vg->view_offs == half_bytes && vu->view_offs == 0);
+            const int32_t glu_op    = (int32_t) ggml_get_glu_op(glu);
+
+            if ((normal_offs || swapped_offs) &&
+                glu_op >= 0 && glu_op < GGML_GLU_OP_COUNT &&
+                glu->type == GGML_TYPE_F32 &&
+                glu->view_src == nullptr &&
+                ggml_is_contiguous(glu) &&
+                glu->ne[0] == n_ff && glu->ne[1] == m0->ne[1] && glu->ne[2] == m0->ne[2] && glu->ne[3] == 1) {
+                const ggml_op ops[4] = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
+                const int     out[1] = { raw_idx + 3 };
+                if (ggml_can_fuse_subgraph(gf, raw_idx, 4, ops, out, 1) &&
+                    !ggml_metal_tensors_overlap(glu, m0->src[1]) &&
+                    !ggml_metal_tensors_overlap(glu, m0->src[2]) &&
+                    !ggml_metal_tensors_overlap(glu, m0->src[0])) {
+                    if (match) {
+                        match->raw_start              = raw_idx;
+                        match->raw_count              = 4;
+                        match->last_non_empty_raw_idx = raw_idx + 3;
+                        match->n_non_empty            = 2;
+                        match->is_merged              = true;
+                        match->swapped                = swapped_offs;
+                        match->glu_op                 = glu_op;
+                        match->alpha                  = ggml_get_op_params_f32(glu, 2);
+                        match->limit                  = ggml_get_op_params_f32(glu, 3);
+                        match->gate_node              = m0;
+                        match->up_node                = m0;
+                        match->w_gate                 = m0->src[0];
+                        match->w_up                   = m0->src[0];
+                        match->x                      = m0->src[1];
+                        match->ids                    = m0->src[2];
+                        match->glu                    = glu;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Pattern A2': merged gate_up directly into single-input GLU { MUL_MAT_ID(gate_up), GLU }.
+    if (raw_idx + 1 < n_nodes &&
+        nodes[raw_idx + 1]->op == GGML_OP_GLU &&
+        m0->ne[0] >= 2 && (m0->ne[0] % 2) == 0) {
+        ggml_tensor * glu = nodes[raw_idx + 1];
+        const int64_t n_ff   = m0->ne[0] / 2;
+        const int32_t glu_op = (int32_t) ggml_get_glu_op(glu);
+        if (glu->src[0] == m0 && glu->src[1] == nullptr &&
+            glu_op >= 0 && glu_op < GGML_GLU_OP_COUNT &&
+            glu->type == GGML_TYPE_F32 &&
+            glu->view_src == nullptr &&
+            ggml_is_contiguous(glu) &&
+            glu->ne[0] == n_ff && glu->ne[1] == m0->ne[1] && glu->ne[2] == m0->ne[2] && glu->ne[3] == 1) {
+            const ggml_op ops[2] = { GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+            const int     out[1] = { raw_idx + 1 };
+            if (ggml_can_fuse_subgraph(gf, raw_idx, 2, ops, out, 1) &&
+                !ggml_metal_tensors_overlap(glu, m0->src[1]) &&
+                !ggml_metal_tensors_overlap(glu, m0->src[2]) &&
+                !ggml_metal_tensors_overlap(glu, m0->src[0])) {
+                if (match) {
+                    match->raw_start              = raw_idx;
+                    match->raw_count              = 2;
+                    match->last_non_empty_raw_idx = raw_idx + 1;
+                    match->n_non_empty            = 2;
+                    match->is_merged              = true;
+                    match->swapped                = ggml_get_op_params_i32(glu, 1) != 0;
+                    match->glu_op                 = glu_op;
+                    match->alpha                  = ggml_get_op_params_f32(glu, 2);
+                    match->limit                  = ggml_get_op_params_f32(glu, 3);
+                    match->gate_node              = m0;
+                    match->up_node                = m0;
+                    match->w_gate                 = m0->src[0];
+                    match->w_up                   = m0->src[0];
+                    match->x                      = m0->src[1];
+                    match->ids                    = m0->src[2];
+                    match->glu                    = glu;
+                }
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool ggml_metal_match_mul_mat_id_reduce(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_reduce_match * match) {
+    if (!gf || raw_idx < 0 || raw_idx >= gf->n_nodes) {
+        return false;
+    }
+
+    const int      n_nodes = gf->n_nodes;
+    ggml_tensor ** nodes   = gf->nodes;
+    ggml_tensor *  down    = nodes[raw_idx];
+    if (!ggml_metal_mul_mv_id_node_ok(down)) {
+        return false;
+    }
+
+    const int64_t k    = down->ne[1];
+    const int64_t ne21 = down->ne[2];
+    if (ne21 != 1 || k < 2 || k > 64) {
+        return false;
+    }
+
+    int cur = raw_idx + 1;
+    ggml_tensor * probs    = nullptr;
+    ggml_tensor * weighted = down;
+
+    if (cur < n_nodes && nodes[cur]->op == GGML_OP_MUL) {
+        ggml_tensor * mul = nodes[cur];
+        const bool d0 = (mul->src[0] == down && mul->src[1] != nullptr);
+        const bool d1 = (mul->src[1] == down && mul->src[0] != nullptr);
+        if (d0 || d1) {
+            ggml_tensor * cand_probs = d0 ? mul->src[1] : mul->src[0];
+            if (mul->type == GGML_TYPE_F32 &&
+                mul->view_src == nullptr &&
+                ggml_is_contiguous(mul) &&
+                ggml_are_same_shape(mul, down) &&
+                cand_probs->type == GGML_TYPE_F32 &&
+                cand_probs->ne[0] == 1 &&
+                cand_probs->ne[1] == k &&
+                cand_probs->ne[2] == ne21 &&
+                cand_probs->ne[3] == 1 &&
+                cand_probs->nb[0] == sizeof(float)) {
+                probs    = cand_probs;
+                weighted = mul;
+                cur++;
+            }
+        }
+    }
+
+    auto valid_view = [&](const ggml_tensor * v, int j) -> bool {
+        return v != nullptr &&
+            v->op == GGML_OP_VIEW &&
+            v->src[0] == weighted &&
+            v->view_src == weighted &&
+            v->type == GGML_TYPE_F32 &&
+            v->ne[0] == down->ne[0] &&
+            v->ne[1] == ne21 &&
+            v->ne[2] == 1 &&
+            v->ne[3] == 1 &&
+            v->nb[0] == sizeof(float) &&
+            v->view_offs == (size_t) j * weighted->nb[1];
+    };
+
+    auto valid_add = [](const ggml_tensor * add, const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        return add != nullptr &&
+            add->op == GGML_OP_ADD &&
+            add->type == GGML_TYPE_F32 &&
+            add->view_src == nullptr &&
+            ((add->src[0] == a && add->src[1] == b) || (add->src[1] == a && add->src[0] == b));
+    };
+
+    // Match k VIEWs + (k - 1) ADDs in either views-first order (build_moe_ffn) or DFS interleaved order.
+    if (cur + (int) (2 * k - 1) > n_nodes) {
+        return false;
+    }
+    if (!valid_view(nodes[cur], 0) || !valid_view(nodes[cur + 1], 1)) {
+        return false;
+    }
+
+    ggml_tensor * moe_out = nullptr;
+    if (k == 2) {
+        if (!valid_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+            return false;
+        }
+        moe_out = nodes[cur + 2];
+        cur += 3;
+    } else if (nodes[cur + 2]->op == GGML_OP_VIEW) {
+        // Views-first order: count consecutive views of weighted and verify n_views == down->ne[1] (warmup safety).
+        int n_views = 0;
+        while (cur + n_views < n_nodes &&
+               nodes[cur + n_views]->op == GGML_OP_VIEW &&
+               nodes[cur + n_views]->src[0] == weighted) {
+            n_views++;
+        }
+        if (n_views != (int) k) {
+            return false;
+        }
+        for (int j = 2; j < (int) k; ++j) {
+            if (!valid_view(nodes[cur + j], j)) {
+                return false;
+            }
+        }
+        ggml_tensor * acc = nodes[cur];
+        for (int j = 1; j < (int) k; ++j) {
+            ggml_tensor * add = nodes[cur + (int) k + j - 1];
+            if (!valid_add(add, acc, nodes[cur + j])) {
+                return false;
+            }
+            acc = add;
+        }
+        moe_out = acc;
+        cur += (int) (2 * k - 1);
+    } else if (nodes[cur + 2]->op == GGML_OP_ADD) {
+        // Interleaved DFS order: v0, v1, add1, v2, add2, ..., v_{k-1}, add_{k-1}.
+        if (!valid_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+            return false;
+        }
+        ggml_tensor * acc = nodes[cur + 2];
+        for (int j = 2; j < (int) k; ++j) {
+            ggml_tensor * vj   = nodes[cur + 2 * j - 1];
+            ggml_tensor * addj = nodes[cur + 2 * j];
+            if (!valid_view(vj, j) || !valid_add(addj, acc, vj)) {
+                return false;
+            }
+            acc = addj;
+        }
+        moe_out = acc;
+        cur += (int) (2 * k - 1);
+    } else {
+        return false;
+    }
+
+    if (!moe_out || moe_out->type != GGML_TYPE_F32 || moe_out->view_src != nullptr ||
+        !ggml_is_contiguous(moe_out) ||
+        moe_out->ne[0] != down->ne[0] || moe_out->ne[1] != ne21 ||
+        moe_out->ne[2] != 1 || moe_out->ne[3] != 1) {
+        return false;
+    }
+
+    const int raw_count = cur - raw_idx;
+    if (raw_count < 4 || raw_count > 130) {
+        return false;
+    }
+
+    int     idxs[130];
+    ggml_op ops[130];
+    int     n_non_empty = 0;
+    int     last_non_empty_raw_idx = -1;
+    for (int j = 0; j < raw_count; ++j) {
+        ggml_tensor * t = nodes[raw_idx + j];
+        idxs[j] = raw_idx + j;
+        ops[j]  = t->op;
+        if (!ggml_op_is_empty(t->op) && !ggml_is_empty(t)) {
+            n_non_empty++;
+            last_non_empty_raw_idx = raw_idx + j;
+        }
+    }
+
+    const int out_nodes[1] = { cur - 1 };
+    if (!ggml_can_fuse_subgraph_ext(gf, idxs, raw_count, ops, out_nodes, 1)) {
+        return false;
+    }
+
+    if (ggml_metal_tensors_overlap(moe_out, down->src[0]) ||
+        ggml_metal_tensors_overlap(moe_out, down->src[1]) ||
+        ggml_metal_tensors_overlap(moe_out, down->src[2]) ||
+        (probs && ggml_metal_tensors_overlap(moe_out, probs))) {
+        return false;
+    }
+
+    if (match) {
+        match->raw_start              = raw_idx;
+        match->raw_count              = raw_count;
+        match->last_non_empty_raw_idx = last_non_empty_raw_idx;
+        match->n_non_empty            = n_non_empty;
+        match->down                   = down;
+        match->probs                  = probs;
+        match->moe_out                = moe_out;
+    }
+
+    return true;
+}
+
+bool ggml_metal_match_mul_mat_id_mul(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_mul_mat_id_mul_match * match) {
+    if (!gf || raw_idx < 0 || raw_idx + 1 >= gf->n_nodes) {
+        return false;
+    }
+
+    ggml_tensor * down = gf->nodes[raw_idx];
+    ggml_tensor * mul  = gf->nodes[raw_idx + 1];
+    if (!ggml_metal_mul_mv_id_node_ok(down) || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    const int64_t ne02 = down->src[0]->ne[2];
+    const int64_t ne20 = down->src[2]->ne[0];
+    const int64_t ne21 = down->src[2]->ne[1];
+    if (ne21 < 2 || ne21 >= 32 || ne02 > 1024 || ne20 * ne21 > 2048) {
+        return false;
+    }
+
+    const bool d0 = (mul->src[0] == down && mul->src[1] != nullptr);
+    const bool d1 = (mul->src[1] == down && mul->src[0] != nullptr);
+    if (!d0 && !d1) {
+        return false;
+    }
+
+    ggml_tensor * probs = d0 ? mul->src[1] : mul->src[0];
+    if (mul->type != GGML_TYPE_F32 ||
+        mul->view_src != nullptr ||
+        !ggml_is_contiguous(mul) ||
+        !ggml_are_same_shape(mul, down) ||
+        probs->type != GGML_TYPE_F32 ||
+        probs->ne[0] != 1 ||
+        probs->ne[1] != down->ne[1] ||
+        probs->ne[2] != down->ne[2] ||
+        probs->ne[3] != 1 ||
+        probs->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const ggml_op ops[2] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL };
+    const int     out[1] = { raw_idx + 1 };
+    if (!ggml_can_fuse_subgraph(gf, raw_idx, 2, ops, out, 1)) {
+        return false;
+    }
+
+    if (ggml_metal_tensors_overlap(mul, down->src[0]) ||
+        ggml_metal_tensors_overlap(mul, down->src[1]) ||
+        ggml_metal_tensors_overlap(mul, down->src[2]) ||
+        ggml_metal_tensors_overlap(mul, probs)) {
+        return false;
+    }
+
+    if (match) {
+        match->raw_start              = raw_idx;
+        match->raw_count              = 2;
+        match->last_non_empty_raw_idx = raw_idx + 1;
+        match->n_non_empty            = 2;
+        match->down                   = down;
+        match->probs                  = probs;
+        match->mul                    = mul;
+    }
+
+    return true;
+}
+
 static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
@@ -1056,6 +1608,9 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
         // can be expanded when needed
         ggml_metal_topk_moe_match tm;
         ggml_metal_rope_set_rows_match rm;
+        ggml_metal_mul_mat_id_glu_match gm_id;
+        ggml_metal_mul_mat_id_reduce_match rm_id;
+        ggml_metal_mul_mat_id_mul_match mm_id;
 
         if ((node.op() == GGML_OP_SOFT_MAX ||
              node.op() == GGML_OP_UNARY ||
@@ -1066,6 +1621,21 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                 node.add_fused(gf->nodes[++i]);
             }
             node.add_extra_dst(tm.ids);
+        } else if (node.op() == GGML_OP_MUL_MAT_ID &&
+                   ggml_metal_match_mul_mat_id_glu(gf, i, &gm_id)) {
+            for (int k = 1; k < gm_id.raw_count; k++) {
+                node.add_fused(gf->nodes[++i]);
+            }
+        } else if (node.op() == GGML_OP_MUL_MAT_ID &&
+                   ggml_metal_match_mul_mat_id_reduce(gf, i, &rm_id)) {
+            for (int k = 1; k < rm_id.raw_count; k++) {
+                node.add_fused(gf->nodes[++i]);
+            }
+        } else if (node.op() == GGML_OP_MUL_MAT_ID &&
+                   ggml_metal_match_mul_mat_id_mul(gf, i, &mm_id)) {
+            for (int k = 1; k < mm_id.raw_count; k++) {
+                node.add_fused(gf->nodes[++i]);
+            }
         } else if (node.op() == GGML_OP_ROPE &&
                    ggml_metal_match_rope_set_rows(gf, i, &rm)) {
             while (i < rm.raw_end) {
