@@ -386,6 +386,13 @@ target_link_libraries(test-ssd-cuda-reserve PRIVATE Threads::Threads)
 add_test(NAME ssd_cuda_reserve COMMAND test-ssd-cuda-reserve)
 inferssd_ci_test(test-ssd-cuda-reserve ssd_cuda_reserve)
 
+add_executable(test-cuda-graph-cache ssd/test-cuda-graph-cache.cpp)
+target_compile_features(test-cuda-graph-cache PRIVATE cxx_std_17)
+target_include_directories(test-cuda-graph-cache PRIVATE ../ggml/src ../ggml/include)
+add_test(NAME cuda_graph_cache COMMAND test-cuda-graph-cache)
+set_property(TEST cuda_graph_cache PROPERTY LABELS main)
+inferssd_ci_test(test-cuda-graph-cache cuda_graph_cache)
+
 if (UNIX)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # The arbiter over the Linux ledger, with cgroup and /proc files injected.

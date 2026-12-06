@@ -117,6 +117,7 @@ ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, size_t si
         /* .cpy_tensor    = */ mock_buf_cpy,
         /* .clear         = */ mock_buf_clear,
         /* .reset         = */ nullptr,
+        /* .set_usage     = */ nullptr,
     };
     return ggml_backend_buffer_init(buft, iface, data, alloc_size);
 }

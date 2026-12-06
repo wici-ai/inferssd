@@ -59,6 +59,8 @@ extern "C" {
         void         (*clear)        (ggml_backend_buffer_t buffer, uint8_t value);
         // (optional) reset any internal state due to tensor initialization, such as tensor extras
         void         (*reset)        (ggml_backend_buffer_t buffer);
+        // (optional) notify the buffer when its usage changes
+        void         (*set_usage)    (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     };
 
     struct ggml_backend_buffer {

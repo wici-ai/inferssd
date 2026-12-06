@@ -909,8 +909,6 @@ static void ggml_backend_cuda_graph_cache_begin_phase(ggml_backend_t backend, in
 
     cuda_ctx->graph_cache_phase = phase;
     cuda_ctx->graph_cache_generation++;
-    cuda_ctx->graph_cache_next_ordinal = 0;
-    cuda_ctx->graph_cache_phase_swept = false;
     cuda_ctx->graph_cache_phase_seen = false;
     cuda_ctx->cuda_graph_keys_by_uid.clear();
 
@@ -968,7 +966,7 @@ static void ggml_backend_cuda_graph_cache_end_phase(ggml_backend_t backend, int 
             if (stale) {
                 cuda_ctx->graph_cache_topology_invalidated++;
             }
-            it = cuda_ctx->cuda_graphs.erase(it);
+            it = cuda_ctx->erase_cuda_graph(it);
         } else {
             ++it;
         }
@@ -1193,6 +1191,12 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     }
 }
 
+static void ggml_backend_cuda_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
+    buffer->iface.init_tensor = (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE)
+        ? nullptr
+        : ggml_backend_cuda_buffer_init_tensor;
+}
+
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
@@ -1205,6 +1209,7 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .cpy_tensor      = */ ggml_backend_cuda_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_cuda_buffer_clear,
     /* .reset           = */ NULL,
+    /* .set_usage       = */ ggml_backend_cuda_buffer_set_usage,
 };
 
 // cuda buffer type
@@ -1853,6 +1858,7 @@ static const ggml_backend_buffer_i ggml_backend_cuda_split_buffer_interface = {
     /* .cpy_tensor      = */ NULL,
     /* .clear           = */ ggml_backend_cuda_split_buffer_clear,
     /* .reset           = */ NULL,
+    /* .set_usage       = */ NULL,
 };
 
 // cuda split buffer type
@@ -4256,106 +4262,30 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
-static void ggml_cuda_graph_hash_bytes(
-        uint64_t & hash_lo, uint64_t & hash_hi, const void * data, size_t size) {
-    const uint8_t * bytes = (const uint8_t *) data;
-    for (size_t i = 0; i < size; ++i) {
-        hash_lo ^= bytes[i];
-        hash_lo *= 1099511628211ULL;
-        hash_hi += bytes[i] + 0x9d;
-        hash_hi *= 14029467366897019727ULL;
-        hash_hi ^= hash_hi >> 29;
-    }
-}
-
-static void ggml_cuda_graph_hash_tensor_topology(
-        uint64_t & hash_lo, uint64_t & hash_hi, const ggml_tensor * tensor) {
-    const bool present = tensor != nullptr;
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, &present, sizeof(present));
-    if (!present) {
-        return;
-    }
-
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, &tensor->type, sizeof(tensor->type));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, tensor->ne, sizeof(tensor->ne));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, tensor->nb, sizeof(tensor->nb));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, &tensor->op, sizeof(tensor->op));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, tensor->op_params, sizeof(tensor->op_params));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, &tensor->flags, sizeof(tensor->flags));
-    const size_t name_size = strnlen(tensor->name, sizeof(tensor->name));
-    ggml_cuda_graph_hash_bytes(hash_lo, hash_hi, tensor->name, name_size + 1);
-}
-
-static ggml_cuda_graph_key ggml_cuda_graph_make_topology_key(
-        ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    ggml_cuda_graph_key key;
-    key.phase = cuda_ctx->graph_cache_phase;
-    key.topology_hash_lo = 14695981039346656037ULL;
-    key.topology_hash_hi = 7809847782465536322ULL;
-
-    ggml_cuda_graph_hash_bytes(
-        key.topology_hash_lo, key.topology_hash_hi, &cgraph->n_nodes, sizeof(cgraph->n_nodes));
-    ggml_cuda_graph_hash_bytes(
-        key.topology_hash_lo, key.topology_hash_hi, &cgraph->n_leafs, sizeof(cgraph->n_leafs));
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        ggml_cuda_graph_hash_tensor_topology(key.topology_hash_lo, key.topology_hash_hi, node);
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            ggml_cuda_graph_hash_tensor_topology(
-                key.topology_hash_lo, key.topology_hash_hi, node->src[j]);
-        }
-    }
-    for (int i = 0; i < cgraph->n_leafs; ++i) {
-        ggml_cuda_graph_hash_tensor_topology(
-            key.topology_hash_lo, key.topology_hash_hi, cgraph->leafs[i]);
-    }
-    return key;
-}
-
 static ggml_cuda_graph_key ggml_cuda_graph_get_key(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     if (cuda_ctx->graph_cache_phase == 0) {
         ggml_cuda_graph_key key;
-        key.first_node_ptr = cgraph->nodes[0];
+        key.first_node_ptr = cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
         return key;
     }
 
-    if (cgraph->uid != 0) {
-        auto cached = cuda_ctx->cuda_graph_keys_by_uid.find(cgraph->uid);
-        if (cached != cuda_ctx->cuda_graph_keys_by_uid.end()) {
-            return cached->second;
-        }
-    }
-
-    ggml_cuda_graph_key key = ggml_cuda_graph_make_topology_key(cuda_ctx, cgraph);
-    key.topology_ordinal = cuda_ctx->graph_cache_next_ordinal++;
-    auto graph = cuda_ctx->cuda_graphs.find(key);
-    if (cgraph->uid == 0 ||
-            (graph != cuda_ctx->cuda_graphs.end() &&
-             graph->second->last_phase_generation == cuda_ctx->graph_cache_generation &&
-             graph->second->last_cgraph_uid != 0 &&
-             graph->second->last_cgraph_uid != cgraph->uid)) {
-        // Identical signatures within one graph traversal cannot safely share
-        // an executable. The pointer discriminator is a conservative fallback;
-        // stale fallback entries are removed by the phase-generation sweep.
-        key.first_node_ptr = cgraph->nodes[0];
-        cuda_ctx->graph_cache_signature_collisions++;
-    }
-
-    if (cgraph->uid != 0) {
-        cuda_ctx->cuda_graph_keys_by_uid.emplace(cgraph->uid, key);
-    }
-    return key;
+    return ggml_cuda_graph_resolve_phase_key(
+        cuda_ctx->cuda_graphs,
+        cuda_ctx->graph_ordinals_by_sig,
+        cuda_ctx->cuda_graph_keys_by_uid,
+        cuda_ctx->graph_cache_phase,
+        cuda_ctx->graph_cache_generation,
+        cgraph,
+        GGML_CUDA_GRAPH_CACHE_MAX_ORDINAL,
+        [](ggml_backend_buffer_t buf) { return ggml_backend_buffer_get_usage(buf); },
+        cuda_ctx->graph_cache_signature_collisions);
 }
 
 static bool ggml_cuda_graph_update_required(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph * cgraph,
         const ggml_cuda_graph_key & graph_key) {
-    bool res = false;
-
-    constexpr bool ignore_metadata_props = false; // Historical unset default.
-
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
@@ -4365,56 +4295,9 @@ static bool ggml_cuda_graph_update_required(
         return false;
     }
 
-    graph->uid = cgraph->uid;
-
-    // Check if the graph size has changed
-    if ((int)graph->node_props.size() != cgraph->n_nodes) {
-        res = true;
-        graph->node_props.resize(cgraph->n_nodes);
-    }
-
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_cuda_graph::node_properties prop = {};
-        const ggml_op op = cgraph->nodes[i]->op;
-        const bool metadata_only =
-            op == GGML_OP_RESHAPE || op == GGML_OP_TRANSPOSE || op == GGML_OP_VIEW ||
-            op == GGML_OP_PERMUTE || op == GGML_OP_NONE;
-        // Metadata-only nodes do not launch kernels. Their effective data
-        // pointers, shapes and strides are validated again on every
-        // downstream compute node that consumes them.
-        if (!ignore_metadata_props || !metadata_only) {
-            memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
-
-            if (graph_key.phase != 0) {
-                // Scheduler reconstruction changes metadata object addresses.
-                // Captured kernels observe the resolved data addresses retained
-                // below, not these ownership pointers.
-                prop.node.buffer = nullptr;
-                for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                    prop.node.src[j] = nullptr;
-                }
-                prop.node.view_src = nullptr;
-                prop.node.extra = nullptr;
-                memset(prop.node.padding, 0, sizeof(prop.node.padding));
-            }
-
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                if (cgraph->nodes[i]->src[j]) {
-                    prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                    memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                    memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
-                }
-            }
-        }
-
-        const bool changed = memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0;
-        if (res || changed) {
-            graph->node_props[i] = prop;
-            res = true;
-        }
-    }
-
-    return res;
+    return ggml_cuda_graph_update_entry_props(
+        *graph, cgraph, graph_key.phase != 0,
+        [](ggml_backend_buffer_t buf) { return ggml_backend_buffer_get_usage(buf); });
 }
 
 // false: re-instantiating the executable ran out of device memory (instance left null, error cleared)
@@ -4439,12 +4322,22 @@ static bool ggml_cuda_graph_update_executable(
         // The pre-existing graph exec cannot be updated due to violated constraints
         // so instead clear error and re-instantiate
         (void)cudaGetLastError();
+        cuda_ctx->sync_active_stream_for_graph_destroy();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        const cudaError_t rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+        cudaError_t rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
         if (rc == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             graph->instance = nullptr;
+            if (cuda_ctx->evict_idle_graph_instances_for_oom(graph_key, /*evict_all=*/false) > 0) {
+                rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+                if (rc == cudaErrorMemoryAllocation) {
+                    (void)cudaGetLastError();
+                    graph->instance = nullptr;
+                }
+            }
+        }
+        if (rc == cudaErrorMemoryAllocation) {
             return false;
         }
         CUDA_CHECK(rc);
@@ -5481,19 +5374,30 @@ static void ggml_cuda_graph_evaluate_and_capture(
         const char * oom_stage = nullptr;
         const bool oom_fallback = ggml_cuda_graph_oom_fallback_allowed();
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
+            if (graph_key.phase != 0) {
+                cuda_ctx->evict_phase_graph_instances_for_new(graph_key);
+            }
 
-            const cudaError_t rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
-            if (rc == cudaErrorMemoryAllocation && oom_fallback) {
+            cudaError_t rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+            if (rc == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
                 graph->instance = nullptr;
+                if (cuda_ctx->evict_idle_graph_instances_for_oom(graph_key, /*evict_all=*/false) > 0) {
+                    rc = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+                    if (rc == cudaErrorMemoryAllocation) {
+                        (void)cudaGetLastError();
+                        graph->instance = nullptr;
+                    }
+                }
+            }
+            if (rc == cudaErrorMemoryAllocation && oom_fallback) {
                 oom_stage = "instantiate";
             } else {
                 CUDA_CHECK(rc);
             }
 
             cuda_ctx->graph_instantiate_calls++;
-        }
-        if (oom_stage == nullptr && cuda_graph_update_required) { // Update graph executable
+        } else if (cuda_graph_update_required) { // Update graph executable
 
             if (!ggml_cuda_graph_update_executable(cuda_ctx, graph_key)) {
                 if (!oom_fallback) {
@@ -5504,12 +5408,24 @@ static void ggml_cuda_graph_evaluate_and_capture(
 
             cuda_ctx->graph_exec_update_calls++;
         }
+        if (graph->graph != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(graph->graph));
+            graph->graph = nullptr;
+        }
         if (oom_stage == nullptr) {
 
             // the launch itself can need device memory (e.g. kernels loaded on first use)
-            const cudaError_t rc = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
-            if (rc == cudaErrorMemoryAllocation && oom_fallback) {
+            cudaError_t rc = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
+            if (rc == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
+                if (cuda_ctx->evict_idle_graph_instances_for_oom(graph_key, /*evict_all=*/false) > 0) {
+                    rc = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
+                    if (rc == cudaErrorMemoryAllocation) {
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+            if (rc == cudaErrorMemoryAllocation && oom_fallback) {
                 oom_stage = "launch";
             } else {
                 CUDA_CHECK(rc);
@@ -5517,14 +5433,16 @@ static void ggml_cuda_graph_evaluate_and_capture(
         }
         if (oom_stage != nullptr) {
             // Nothing of this step has run: a capture only records kernels and a failed launch executes
-            // none. Run it without the graph now and capture again later, after the VRAM tier has given
-            // memory back: the reclaimer learns of the failure here (the driver's allocation has no size).
+            // none. Release any remaining idle executable graphs before asking the VRAM tier for memory,
+            // then run this step without the graph and capture again later.
+            (void) cuda_ctx->evict_idle_graph_instances_for_oom(graph_key, /*evict_all=*/true);
             size_t reclaimed = 0;
             (void) ggml_cuda_oom_reclaimer_invoke(cuda_ctx->device, 0, &reclaimed);
             if (graph->instance != nullptr) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
-                graph->instance = nullptr;
+                cuda_ctx->sync_active_stream_for_graph_destroy();
+                ggml_backend_cuda_context::destroy_cuda_graph_instance(*graph);
             }
+            graph->pool_end = 0;
             graph->warmup_complete = false;
             graph->oom_backoff = graph->oom_backoff ? std::min<uint32_t>(graph->oom_backoff*2, 64) : 2;
             graph->oom_skip_calls = graph->oom_backoff;
@@ -5553,7 +5471,8 @@ static bool ggml_cuda_graph_set_enabled(
         ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph_key & graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (graph->graph == nullptr) {
+    if (!graph->gpu_arch_checked) {
+        graph->gpu_arch_checked = true;
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_AMPERE) {
             if (!graph->disable_due_to_gpu_arch) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
@@ -6109,7 +6028,7 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
     const bool moved = pool.base() != base;
     for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ) {
         if (moved || it->second->pool_end > pool.capacity()) {
-            it = cuda_ctx->cuda_graphs.erase(it);
+            it = cuda_ctx->erase_cuda_graph(it);
         } else {
             ++it;
         }

@@ -6,9 +6,12 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -594,6 +597,350 @@ bool test_gpu_mixed_quant_mul_mat_id(ggml_backend_t cpu) {
     return ok;
 }
 
+// Verifies the optional ggml_backend_buffer_i::set_usage callback:
+// - A buffer whose init_tensor is cleared on GGML_BACKEND_BUFFER_USAGE_COMPUTE becomes stateless
+//   for ggml_gallocr_buffers_stateless(), and restores init_tensor when switched to WEIGHTS.
+// - A genuinely stateful buffer (init_tensor != NULL, set_usage == NULL) remains non-stateless.
+enum ggml_status mock_noop_init_tensor(ggml_backend_buffer_t, ggml_tensor *) {
+    return GGML_STATUS_SUCCESS;
+}
+
+void mock_buf_free(ggml_backend_buffer_t buffer) {
+    std::free(buffer->context);
+}
+
+void * mock_buf_get_base(ggml_backend_buffer_t buffer) {
+    return buffer->context;
+}
+
+void mock_buf_memset(ggml_backend_buffer_t, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    std::memset((char *) tensor->data + offset, value, size);
+}
+
+void mock_buf_set(ggml_backend_buffer_t, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    std::memcpy((char *) tensor->data + offset, data, size);
+}
+
+void mock_buf_get(ggml_backend_buffer_t, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    std::memcpy(data, (const char *) tensor->data + offset, size);
+}
+
+void mock_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    std::memset(buffer->context, value, buffer->size);
+}
+
+void mock_buf_set_usage_stateless_compute(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
+    buffer->iface.init_tensor = (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE)
+        ? nullptr
+        : mock_noop_init_tensor;
+}
+
+const char * mock_buft_stateless_name(ggml_backend_buffer_type_t) { return "mock_stateless_compute"; }
+const char * mock_buft_stateful_name(ggml_backend_buffer_type_t) { return "mock_stateful"; }
+size_t mock_buft_align(ggml_backend_buffer_type_t) { return 32; }
+size_t mock_buft_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor * t) { return ggml_nbytes(t); }
+bool mock_buft_is_host(ggml_backend_buffer_type_t) { return true; }
+
+ggml_backend_buffer_t mock_buft_alloc_stateless(ggml_backend_buffer_type_t buft, size_t size) {
+    static const ggml_backend_buffer_i iface = {
+        /* .free_buffer   = */ mock_buf_free,
+        /* .get_base      = */ mock_buf_get_base,
+        /* .init_tensor   = */ mock_noop_init_tensor,
+        /* .memset_tensor = */ mock_buf_memset,
+        /* .set_tensor    = */ mock_buf_set,
+        /* .get_tensor    = */ mock_buf_get,
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ mock_buf_clear,
+        /* .reset         = */ nullptr,
+        /* .set_usage     = */ mock_buf_set_usage_stateless_compute,
+    };
+    void * mem = std::calloc(1, size > 0 ? size : 1);
+    return mem ? ggml_backend_buffer_init(buft, iface, mem, size) : nullptr;
+}
+
+ggml_backend_buffer_t mock_buft_alloc_stateful(ggml_backend_buffer_type_t buft, size_t size) {
+    static const ggml_backend_buffer_i iface = {
+        /* .free_buffer   = */ mock_buf_free,
+        /* .get_base      = */ mock_buf_get_base,
+        /* .init_tensor   = */ mock_noop_init_tensor,
+        /* .memset_tensor = */ mock_buf_memset,
+        /* .set_tensor    = */ mock_buf_set,
+        /* .get_tensor    = */ mock_buf_get,
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ mock_buf_clear,
+        /* .reset         = */ nullptr,
+        /* .set_usage     = */ nullptr,
+    };
+    void * mem = std::calloc(1, size > 0 ? size : 1);
+    return mem ? ggml_backend_buffer_init(buft, iface, mem, size) : nullptr;
+}
+
+bool test_buffer_set_usage_stateless_hook(ggml_backend_t cpu) {
+    static ggml_backend_buffer_type stateless_buft = {
+        {
+            mock_buft_stateless_name,
+            mock_buft_alloc_stateless,
+            mock_buft_align,
+            nullptr,
+            mock_buft_alloc_size,
+            mock_buft_is_host,
+        },
+        nullptr,
+        nullptr,
+    };
+    static ggml_backend_buffer_type stateful_buft = {
+        {
+            mock_buft_stateful_name,
+            mock_buft_alloc_stateful,
+            mock_buft_align,
+            nullptr,
+            mock_buft_alloc_size,
+            mock_buft_is_host,
+        },
+        nullptr,
+        nullptr,
+    };
+
+    // Direct set_usage toggle check.
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(&stateless_buft, 256);
+    if (!buf || buf->iface.init_tensor != mock_noop_init_tensor) {
+        std::fprintf(stderr, "sched_plan_cache: mock buffer missing initial init_tensor\n");
+        if (buf) { ggml_backend_buffer_free(buf); }
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    if (buf->iface.init_tensor != nullptr) {
+        std::fprintf(stderr, "sched_plan_cache: set_usage(COMPUTE) did not clear init_tensor\n");
+        ggml_backend_buffer_free(buf);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (buf->iface.init_tensor != mock_noop_init_tensor) {
+        std::fprintf(stderr, "sched_plan_cache: set_usage(WEIGHTS) did not restore init_tensor\n");
+        ggml_backend_buffer_free(buf);
+        return false;
+    }
+    ggml_backend_buffer_free(buf);
+
+    ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, 8, 8);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+
+    linear_graph g;
+    build_linear_graph(g, w, 4);
+
+    bool ok = true;
+    ggml_backend_buffer_type_t buft_ok[1] = { &stateless_buft };
+    ggml_gallocr_t ga_ok = ggml_gallocr_new_n(buft_ok, 1);
+    if (!ggml_gallocr_reserve_n(ga_ok, g.graph, nullptr, nullptr) || !ggml_gallocr_buffers_stateless(ga_ok)) {
+        std::fprintf(stderr, "sched_plan_cache: stateless-on-compute buffer was rejected by gallocr_buffers_stateless\n");
+        ok = false;
+    }
+    ggml_gallocr_free(ga_ok);
+
+    ggml_backend_buffer_type_t buft_st[1] = { &stateful_buft };
+    ggml_gallocr_t ga_st = ggml_gallocr_new_n(buft_st, 1);
+    if (!ggml_gallocr_reserve_n(ga_st, g.graph, nullptr, nullptr) || ggml_gallocr_buffers_stateless(ga_st)) {
+        std::fprintf(stderr, "sched_plan_cache: stateful buffer unexpectedly passed gallocr_buffers_stateless\n");
+        ok = false;
+    }
+    ggml_gallocr_free(ga_st);
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return ok;
+}
+
+// Verifies scheduler plan detach/swap (gf_cache eligibility) on real GPU compute buffers
+// (CUDA, ROCm/HIP, MUSA, Vulkan, Metal) when a GPU device is present.
+bool test_gpu_plan_detach_swap(ggml_backend_t cpu) {
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        return true; // headless CPU CI
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+    if (!gpu) {
+        return true;
+    }
+
+    const char * bname = ggml_backend_name(gpu);
+    const bool expect_set_usage_toggle = bname != nullptr && (
+        std::strncmp(bname, "CUDA",   4) == 0 ||
+        std::strncmp(bname, "ROCm",   4) == 0 ||
+        std::strncmp(bname, "HIP",    3) == 0 ||
+        std::strncmp(bname, "MUSA",   4) == 0 ||
+        std::strncmp(bname, "Vulkan", 6) == 0);
+    const bool is_metal = bname != nullptr && (
+        std::strncmp(bname, "MTL",   3) == 0 ||
+        std::strncmp(bname, "Metal", 5) == 0);
+    if (!expect_set_usage_toggle && !is_metal) {
+        ggml_backend_free(gpu);
+        return true;
+    }
+
+    if (expect_set_usage_toggle) {
+        ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(gpu);
+        ggml_backend_buffer_t probe = ggml_backend_buft_alloc_buffer(gpu_buft, 1024);
+        if (!probe) {
+            std::fprintf(stderr, "sched_plan_cache: GPU probe alloc failed on %s\n", bname);
+            ggml_backend_free(gpu);
+            return false;
+        }
+        const bool had_init = probe->iface.init_tensor != nullptr;
+        ggml_backend_buffer_set_usage(probe, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        const bool cleared_on_compute = probe->iface.init_tensor == nullptr;
+        ggml_backend_buffer_set_usage(probe, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const bool restored_on_weights = (probe->iface.init_tensor != nullptr) == had_init;
+        ggml_backend_buffer_free(probe);
+        if (!cleared_on_compute || !restored_on_weights) {
+            std::fprintf(stderr,
+                    "sched_plan_cache: %s set_usage hook failed (had_init=%d cleared=%d restored=%d)\n",
+                    bname, (int) had_init, (int) cleared_on_compute, (int) restored_on_weights);
+            ggml_backend_free(gpu);
+            return false;
+        }
+    }
+
+    constexpr int32_t k = 16;
+    constexpr int32_t m = 12;
+
+    ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, k, m);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+    if (!wbuf) {
+        ggml_free(wctx);
+        ggml_backend_free(gpu);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> w_data((size_t) k * m);
+    for (size_t i = 0; i < w_data.size(); ++i) {
+        w_data[i] = 0.05f * (float) ((int) (i % 13) - 6);
+    }
+    ggml_backend_tensor_set(w, w_data.data(), 0, w_data.size() * sizeof(float));
+
+    ggml_backend_t backends[2] = { gpu, cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
+
+    bool ok = true;
+    {
+        linear_graph reserve_g;
+        build_linear_graph(reserve_g, w, 8);
+        if (!ggml_backend_sched_reserve(sched, reserve_g.graph)) {
+            std::fprintf(stderr, "sched_plan_cache: GPU reserve failed on %s\n", bname);
+            ok = false;
+        }
+    }
+
+    linear_graph g2;
+    linear_graph g6;
+    build_linear_graph(g2, w, 2);
+    build_linear_graph(g6, w, 6);
+
+    ggml_backend_sched_plan_t plan_a = nullptr;
+    if (ok && !ggml_backend_sched_alloc_graph(sched, g2.graph)) {
+        std::fprintf(stderr, "sched_plan_cache: GPU alloc g2 failed on %s\n", bname);
+        ok = false;
+    }
+    if (ok) {
+        plan_a = ggml_backend_sched_plan_detach(sched);
+        if (!plan_a) {
+            std::fprintf(stderr, "sched_plan_cache: GPU plan_detach returned NULL on %s (compute buffer not stateless)\n", bname);
+            ok = false;
+        }
+    }
+    if (ok && !ggml_backend_sched_alloc_graph(sched, g6.graph)) {
+        std::fprintf(stderr, "sched_plan_cache: GPU alloc g6 failed on %s\n", bname);
+        ok = false;
+    }
+
+    auto run_and_check = [&](linear_graph & g, float bias) -> bool {
+        std::vector<float> x_data((size_t) k * g.n);
+        for (size_t i = 0; i < x_data.size(); ++i) {
+            x_data[i] = bias + 0.03f * (float) ((int) (i % 11) - 5);
+        }
+        ggml_backend_tensor_set(g.x, x_data.data(), 0, x_data.size() * sizeof(float));
+        if (ggml_backend_sched_graph_compute(sched, g.graph) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "sched_plan_cache: GPU compute failed on %s for n=%d\n", bname, g.n);
+            return false;
+        }
+        std::vector<float> got((size_t) m * g.n);
+        ggml_backend_tensor_get(g.y, got.data(), 0, got.size() * sizeof(float));
+        const auto want = expected_output(w_data, k, m, x_data, g.n);
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (std::fabs(got[i] - want[i]) > 1e-3f) {
+                std::fprintf(stderr, "sched_plan_cache: GPU mismatch on %s n=%d idx=%zu got=%g want=%g\n",
+                        bname, g.n, i, got[i], want[i]);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    using begin_phase_fn = void (*)(ggml_backend_t, int);
+    using end_phase_fn   = void (*)(ggml_backend_t, int, bool);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu_dev);
+    auto begin_phase = reg ? reinterpret_cast<begin_phase_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_cache_begin_phase")) : nullptr;
+    auto end_phase = reg ? reinterpret_cast<end_phase_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_cache_end_phase")) : nullptr;
+
+    if (ok && begin_phase && end_phase) {
+        begin_phase(gpu, 2);
+    }
+
+    // Exercise warmup, capture, and replay while alternating plans A (n=2) and B (n=6).
+    for (int iter = 0; ok && iter < 4; ++iter) {
+        const float b = 0.1f * (float) (iter - 1);
+        ok = ok && run_and_check(g6, b + 0.25f);
+        ok = ok && ggml_backend_sched_plan_swap(sched, plan_a);
+        ok = ok && run_and_check(g2, b - 0.5f);
+        ok = ok && ggml_backend_sched_plan_swap(sched, plan_a);
+    }
+
+    // Exercise cross-phase retention across repeated draft-like g2 steps before verify-like g6.
+    if (ok && begin_phase && end_phase) {
+        end_phase(gpu, 2, true);
+        begin_phase(gpu, 2);
+        ok = ok && ggml_backend_sched_plan_swap(sched, plan_a);
+        ok = ok && run_and_check(g2, 0.2f);
+        ok = ok && run_and_check(g2, -0.3f);
+        ok = ok && run_and_check(g2, 0.4f);
+        ok = ok && ggml_backend_sched_plan_swap(sched, plan_a);
+        ok = ok && run_and_check(g6, 0.7f);
+        end_phase(gpu, 2, false);
+    }
+
+    // Buffer growth via larger reserve must invalidate detached plan_a.
+    if (ok) {
+        linear_graph big_g;
+        build_linear_graph(big_g, w, 512);
+        if (!ggml_backend_sched_reserve(sched, big_g.graph)) {
+            std::fprintf(stderr, "sched_plan_cache: GPU large reserve failed on %s\n", bname);
+            ok = false;
+        } else if (ggml_backend_sched_plan_swap(sched, plan_a)) {
+            std::fprintf(stderr, "sched_plan_cache: GPU swap succeeded after buffer reallocation on %s\n", bname);
+            ok = false;
+        }
+    }
+
+    if (plan_a) {
+        ggml_backend_sched_plan_free(plan_a);
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(gpu);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -601,6 +948,8 @@ int main() {
     bool ok = true;
     ok = test_plan_detach_swap_and_epoch(cpu) && ok;
     ok = test_ssd_hooks_prepared_plan_and_alloc_reserved_epoch(cpu) && ok;
+    ok = test_buffer_set_usage_stateless_hook(cpu) && ok;
+    ok = test_gpu_plan_detach_swap(cpu) && ok;
     ok = test_gpu_mixed_quant_mul_mat_id(cpu) && ok;
     ggml_backend_free(cpu);
     return ok ? 0 : 1;

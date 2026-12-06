@@ -197,6 +197,7 @@ ggml_backend_buffer_t fake_uma_buft_alloc(ggml_backend_buffer_type_t buft, size_
         /* .cpy_tensor    = */ nullptr,
         /* .clear         = */ fake_uma_buf_clear,
         /* .reset         = */ nullptr,
+        /* .set_usage     = */ nullptr,
     };
     return ggml_backend_buffer_init(buft, iface, data, size);
 }
@@ -215,6 +216,7 @@ ggml_backend_buffer_t fake_uma_import_no_res(ggml_backend_dev_t dev, void * ptr,
         /* .cpy_tensor    = */ nullptr,
         /* .clear         = */ fake_uma_buf_clear,
         /* .reset         = */ nullptr,
+        /* .set_usage     = */ nullptr,
     };
     return ggml_backend_buffer_init(&st->buft, iface, ptr, size);
 }
