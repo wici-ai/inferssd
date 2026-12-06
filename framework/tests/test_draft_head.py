@@ -801,3 +801,221 @@ def test_breakeven_acceptance_for_sequential_and_parallel_gpu_homed_drafting():
     assert slow.breakeven_acceptance(1) >= 1.0
     assert slow.breakeven_acceptance(0) is None
     assert slow.breakeven_acceptance(2) is None
+
+
+def _homed_probe(rows, draft, *, draft_sink=0.0, homes=None):
+    out = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms} for i, ms in enumerate(rows)
+        ],
+        "draft": {"ms": draft + draft_sink, "sink_ms": draft_sink, "dense_ms": draft},
+    }
+    if homes is not None:
+        out["homes"] = homes
+    return out
+
+
+@linux_launch
+def test_cold_one_row_outlier_is_clamped_while_preserving_raw_probe_log(tmp_path):
+    # Cold 1-row outlier (18.0 ms vs 10.0 ms for 2 rows) would fabricate fake dense savings
+    # without a monotonic lower envelope, since (10.0 + 10.5) / 2 = 10.25 < 18.0.
+    noisy = _homed_probe((18.0, 10.0, 12.0, 14.0), draft=10.5)
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "one", measured=noisy)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; no draft length costs less than the "
+        "10.00 ms a token without it"
+    )
+    assert "dense ms of a step of 1 to 4 rows 18.00, 10.00, 12.00, 14.00" in note
+
+    # Multi-row dip: [20.0, 16.0, 10.0, 12.0] clamps to [10.0, 10.0, 10.0, 12.0].
+    dip = _homed_probe((20.0, 16.0, 10.0, 12.0), draft=10.5)
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "dip", measured=dip)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert "10.00 ms a token without it" in note
+    assert "dense ms of a step of 1 to 4 rows 20.00, 16.00, 10.00, 12.00" in note
+
+
+@linux_launch
+def test_breakeven_acceptance_gate_rejects_marginal_heads_and_admits_strong_ones(tmp_path):
+    from inferssd.strategy.launch import MAX_BREAKEVEN_ACCEPTANCE
+
+    assert MAX_BREAKEVEN_ACCEPTANCE == 0.88
+
+    # Direct Drafting.length stays the all-accepted optimum even above MAX_BREAKEVEN_ACCEPTANCE.
+    marginal = drafting((100.0, 110.0, 112.8, 113.5), 88.0, None, None, 41, 1)
+    assert marginal.length == 3
+    assert [marginal.breakeven_acceptance(n) for n in (1, 2, 3)] == pytest.approx(
+        [0.980, 0.944, 0.925]
+    )
+
+    cases = [
+        # (name, rows, draft, expected_admitted, expected_min_be)
+        ("discrete_8bit", (100.0, 110.0, 112.8, 113.5), 88.0, False, 0.925),
+        ("discrete_16bit_clamped", (100.0, 106.2, 108.6, 112.3), 90.0, False, 0.941),
+        ("uma_4bit", (100.0, 115.7, 144.8, 162.4), 14.0, True, 0.297),
+        ("uma_8bit", (100.0, 115.6, 134.6, 154.0), 14.0, True, 0.296),
+        ("uma_16bit", (100.0, 110.0, 124.0, 142.0), 70.0, True, 0.800),
+        # All-accepted optimum is n=3 (cost 91.75, be=0.89 > 0.88), while n=1 has cost 92.50
+        # and be=0.85 <= 0.88: gate checks min breakeven across winning lengths, so admitted.
+        ("shorter_length_breaks_even", (100.0, 105.0, 118.0, 127.0), 80.0, True, 0.850),
+    ]
+    for name, rows, draft, want_admitted, want_be in cases:
+        measured = _homed_probe(rows, draft)
+        choice = drafting(rows, draft, None, None, 41, 1)
+        assert min(
+            choice.breakeven_acceptance(n)
+            for n, c in enumerate(choice.costs_ms, start=1)
+            if c < choice.plain_ms
+        ) == pytest.approx(want_be)
+        inputs, spec, adapter, out, head = flash_launch(tmp_path / name, measured=measured)
+        result, line, _ = resolved(inputs, spec, adapter, out)
+        assert result.code == 0
+        note = line["strategy"]["notes"][-1]
+        if want_admitted:
+            assert "--spec-type" in result.argv and head in result.argv
+            assert note.startswith(
+                f"draft head: loaded; drafting {choice.length} a step, all accepted, costs "
+            )
+        else:
+            assert "--spec-type" not in result.argv and head not in result.argv
+            assert note.startswith(f"draft head: {head} left out; ")
+            assert f"{want_be * 100:.1f}%" in note
+            assert "88%" in note
+            assert "dense ms of a step of 1 to 4 rows " in note
+
+
+def test_decode_steps_optional_homes_validation():
+    from inferssd.contracts import ContractError
+
+    assert decode_steps.validate(PAYS) == PAYS
+    with_homes = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": True})
+    assert decode_steps.validate(with_homes) == with_homes
+
+    for bad in (
+        None,
+        {"held": 0, "target": 40, "total": 41},
+        {"held": -1, "target": 40, "total": 41, "plain_target_fits": False},
+        {"held": True, "target": 40, "total": 41, "plain_target_fits": False},
+        {"held": 0, "target": 40, "total": 41, "plain_target_fits": 1},
+        {"held": 0, "target": 40, "total": 41, "plain_target_fits": False, "extra": 0},
+    ):
+        with pytest.raises(ContractError):
+            decode_steps.validate(dict(PAYS, homes=bad))
+
+
+@linux_launch
+def test_discrete_gpu_homing_loss_guard_with_probe_homes(tmp_path):
+    # Unhomed target (sink_ms > 0) where engine reports plain target would have fit: rejected.
+    lost = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": True})
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "lost", measured=lost)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; loading it breaks full GPU homing of the "
+        "target model's routed experts (0/40 held); "
+    )
+    assert "dense ms of a step of 1 to 4 rows 10.00, 10.20, 10.40, 10.60" in note
+
+    # Engine reports plain target does not fit either -> authoritative homes allows normal pricing
+    # even when approximate byte totals straddle gpu_room.
+    gib = 1 << 30
+    no_fit = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": False})
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "no-fit", measured=no_fit)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=20 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=40 * gib
+    )
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # All target layers held (held == target) -> homing-loss guard steps aside.
+    held_all_target = dict(
+        PAYS, homes={"held": 40, "target": 40, "total": 41, "plain_target_fits": True}
+    )
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "held-eq", measured=held_all_target)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # target_gpu_homed == True (rows[*].sink_ms == 0) with held == target (e.g. partial homing of
+    # target trunk + CPU-sink draft layer): guard steps aside and normal pricing applies.
+    partial_homed = _homed_probe(
+        (14.4, 16.7, 20.8, 23.4),
+        draft=2.0,
+        draft_sink=2.0,
+        homes={"held": 40, "target": 40, "total": 41, "plain_target_fits": False},
+    )
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "partial", measured=partial_homed)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+
+@linux_launch
+def test_discrete_gpu_homing_loss_fallback_strict_straddle(tmp_path):
+    import copy
+
+    gib = 1 << 30
+    # Default flash_launch (both plain and loaded tiny vs GPU room) must not trigger fallback.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "both-fit", measured=PAYS)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # Strict straddle on a discrete GPU without decode_compute: plain <= gpu_room < loaded.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "straddle", measured=PAYS)
+    raw_chars = adapter.host["machine_characteristics"]
+    chars = copy.deepcopy(json.loads(raw_chars) if isinstance(raw_chars, str) else raw_chars)
+    chars["gpus"][0].pop("decode_compute", None)
+    chars["gpus"][0]["vram_total_bytes"] = 32 * gib
+    adapter.host["machine_characteristics"] = dumps(chars)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": chars["gpus"][0]["uuid"], "free_bytes": 30 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; loading it breaks full GPU homing of the "
+        "target model's routed experts ("
+    )
+
+    # Both plain and loaded exceed gpu_room -> not a straddle, fallback does not reject.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "both-over", measured=PAYS)
+    adapter.host["machine_characteristics"] = dumps(chars)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": chars["gpus"][0]["uuid"], "free_bytes": 20 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # Unified memory machine (tier_gpu returns None) -> discrete fallback does not fire.
+    uma = copy.deepcopy(chars)
+    uma["memory"]["unified"] = True
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "uma", measured=PAYS)
+    adapter.host["machine_characteristics"] = dumps(uma)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": uma["gpus"][0]["uuid"], "free_bytes": 30 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
