@@ -11,6 +11,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "inferssd/adaptive-prefill.h"
 #include "inferssd/identifiers.h"
 #include "inferssd/prompt-cache.h"
 #include "inferssd/usage.h"
@@ -217,6 +218,7 @@ struct server_task {
     server_prompt_points points;
     bool prewarm = false; // idle-only, stops after evaluating the prefix
     std::string published_prefix; // SHA-256 digest in the published prefix index
+    server_adaptive_prefill adaptive;
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
     // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them

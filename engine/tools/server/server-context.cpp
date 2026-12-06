@@ -328,7 +328,7 @@ struct server_slot {
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
-    std::unique_ptr<const server_task> task;
+    std::unique_ptr<server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
 
     // usage record of the running task, taken from the task at launch
@@ -927,7 +927,7 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
-        const auto & ptask = task ? task : task_prev;
+        const auto * ptask = task ? task.get() : task_prev.get();
 
         if (ptask) {
             res["id_task"] = ptask->id;
@@ -997,11 +997,17 @@ struct server_metrics {
     uint64_t n_decode_total     = 0;
     uint64_t n_busy_slots_total = 0;
 
+    double prefill_tps = 0; // only measurements for this loaded model and backend
+
     void init() {
+        prefill_tps = 0;
         t_start = ggml_time_us();
     }
 
     void on_prompt_eval(const server_slot & slot) {
+        if (slot.n_prompt_tokens_processed >= server_adaptive_prefill::sample_tokens && slot.t_prompt_processing > 0) {
+            prefill_tps = 1000.0 * slot.n_prompt_tokens_processed / slot.t_prompt_processing;
+        }
         n_prompt_tokens_processed_total += slot.n_prompt_tokens_processed;
         n_prompt_tokens_processed       += slot.n_prompt_tokens_processed;
         t_prompt_processing             += slot.t_prompt_processing;
@@ -1056,6 +1062,7 @@ public:
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
+    server_adaptive_sessions adaptive_sessions;
 
     // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
@@ -1704,6 +1711,7 @@ private:
         });
 
         metrics.init();
+        adaptive_sessions.clear();
 
         // populate webui settings
         {
@@ -2131,7 +2139,7 @@ private:
         slot.alora_invocation_start = task_lora.invocation_start;
 
         slot.usage = std::move(task.usage);
-        slot.task  = std::make_unique<const server_task>(std::move(task));
+        slot.task  = std::make_unique<server_task>(std::move(task));
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -3076,6 +3084,60 @@ private:
         queue_results.send(std::move(result));
     }
 
+    // Called after ordinary cache admission/truncation, before enqueuing any rows of this slot.
+    // Returning true restarts prompt setup because a restore can replace the live KV rows.
+    bool adapt_slow_prefill(server_slot & slot) {
+        auto & task = *slot.task;
+        auto & policy = task.adaptive;
+        if (policy.digest.empty()) return false;
+        if (!prompt_cache || !slot.prompt.adapter_key || !slot.prompt.adapter_key->empty() ||
+                !lora_get_enabled_ids(slot.lora).empty()) {
+            policy = {};
+            return false;
+        }
+
+        const int uncached = task.n_tokens() - slot.n_prompt_tokens_cache;
+        if (metrics.prefill_tps <= 0 && policy.probe_start_us &&
+                slot.n_prompt_tokens_processed >= server_adaptive_prefill::sample_tokens) {
+            llama_synchronize(ctx);
+            const double seconds = (ggml_time_us() - policy.probe_start_us) / 1e6;
+            if (seconds > 0) metrics.prefill_tps = slot.n_prompt_tokens_processed / seconds;
+        }
+        if (!policy.continuing && metrics.prefill_tps <= 0) {
+            if (!policy.probe_start_us) policy.probe_start_us = ggml_time_us();
+            return false; // measure up to 32 real uncached tokens in the regular prompt batch
+        }
+        const double seconds = metrics.prefill_tps > 0 ? uncached / metrics.prefill_tps : 0;
+        if (!policy.continuing) {
+            SLT_INF(slot, "first-turn prefill estimate: %d uncached tokens at %.2f tokens/s, %.2f s\n",
+                    uncached, metrics.prefill_tps, seconds);
+        }
+        auto alternative = std::move(policy);
+        policy = {};
+        if (!alternative.continuing && !alternative.worth_restoring(seconds, task.n_tokens() - slot.prompt.n_tokens())) return false;
+
+        auto published = prompt_cache->published_tokens(alternative.digest);
+        if (published.empty()) return false;
+        const size_t prefix = published.size();
+        if (!alternative.append_turn(published, slot.n_ctx)) return false;
+
+        if (!slot.prompt_load(*prompt_cache, published, false) ||
+                slot.prompt_reuse(published, false) < int64_t(prefix)) {
+            // Incompatible KV layout / allocation refusal: process the intact original request.
+            slot.prompt_load(*prompt_cache, task.tokens, false);
+        } else {
+            SLT_INF(slot, "adaptive %s: %d uncached tokens at %.2f tokens/s, estimated %.2f s; using %zu published tokens\n",
+                    alternative.continuing ? "continuation" : "first turn", uncached, metrics.prefill_tps, seconds, prefix);
+            adaptive_sessions.remember(alternative.conversation);
+            task.tokens = std::move(published);
+            task.points = {};
+            task.points.n_shared = prefix;
+            task.n_conversation_prefix = 0;
+        }
+        slot.state = SLOT_STATE_STARTED;
+        return true;
+    }
+
     void process_single_task(server_task && task) {
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
@@ -4004,6 +4066,8 @@ private:
                         }
                     }
 
+                    if (adapt_slow_prefill(slot)) continue;
+
                     // The cache decision can change again when sequence removal fails.
                     // Reserve only after the remaining prompt length is final.
                     if (slot.task->need_sampling()) {
@@ -4103,7 +4167,9 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
-                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < n_batch) {
+                    const int batch_limit = slot.task->adaptive.probe_start_us
+                        ? std::min(n_batch, n_tokens_prev + server_adaptive_prefill::sample_tokens - slot.n_prompt_tokens_processed) : n_batch;
+                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < batch_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4922,7 +4988,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage) {
+            server_usage_request_ptr usage, const json * chat_body) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4988,6 +5054,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->slot_n_ctx,
                     meta->logit_bias_eog,
                     data);
+            if (chat_body && files.empty() && inputs.size() == 1 && !task.tokens.has_mtmd &&
+                    task.params.cache_prompt && task.params.n_cmpl == 1 && !params.prefix_cache.empty()) {
+                task.adaptive = server_client_prefix(req, *chat_body, meta->chat_params, ctx_server.vocab, ctx_server.adaptive_sessions);
+            }
             task.id_slot = json_value(data, "id_slot", -1);
             task.usage   = usage;
 
@@ -5615,7 +5685,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            usage);
+            usage, &body);
         });
     };
 
@@ -5661,7 +5731,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            usage);
+            usage, raw_body.contains("previous_response_id") && !raw_body.at("previous_response_id").is_null() ? nullptr : &body);
         });
     };
 
@@ -5711,7 +5781,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            usage);
+            usage, &body);
         });
     };
 
