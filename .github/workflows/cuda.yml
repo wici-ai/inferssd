@@ -12,6 +12,7 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - .github/workflows/cuda.yml
+      - .github/actions/windows-compiler-cache/**
       - scripts/inferssd/ci-toolchain.Dockerfile
   push:
     branches: [main]
@@ -20,6 +21,7 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - .github/workflows/cuda.yml
+      - .github/actions/windows-compiler-cache/**
       - scripts/inferssd/ci-toolchain.Dockerfile
   workflow_dispatch:
 
@@ -125,10 +127,10 @@ jobs:
         # The compiler, runtime, CCCL and cuBLAS archives, each checked against NVIDIA's manifest.
         shell: pwsh
         run: scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root (Join-Path $env:RUNNER_TEMP 'cuda') -ArchiveCache .cache/cuda-archives
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Set up Windows compiler cache
+        uses: ./.github/actions/windows-compiler-cache
         with:
-          version: v0.21.0
+          backend: cuda
       - name: Size the CUDA build to the machine
         shell: pwsh
         run: |
