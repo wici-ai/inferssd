@@ -8,10 +8,11 @@ limit they need. A test joins by calling `inferssd_ci_test(<executable target> <
 A missing executable, a skipped test or zero selected tests fails the job.
 
 The `cpu-smoke` job compiles only the SSD sink test target and runs two existing
-checks to give early build feedback. `cpu-unit` still builds and runs the complete
-Linux CI suite. Linux and Windows run portable checks in parallel and keep
-tests labeled `device` serial to preserve their CPU and memory envelopes.
-macOS runs the tests serially because its Metal cases share a GPU.
+checks to give early build feedback. Four independent runners per OS partition
+the complete CTest inventory. Linux and Windows run portable cases in parallel
+within each shard and keep `device` cases serial to preserve their CPU and
+memory envelopes. Each macOS shard runs its tests serially because they share
+the runner's Metal GPU. The `cpu-unit` check waits for all Linux shards.
 The `python` check reports the combined results for Python 3.9, 3.12, and 3.14.
 
 The CI and CUDA workflows accept the optional repository Actions variables
@@ -19,6 +20,10 @@ The CI and CUDA workflows accept the optional repository Actions variables
 `INFERSSD_MACOS_CI_RUNNER` for compatible GitHub-hosted larger runners.
 The native build jobs use sccache and report cache statistics at the end of each job.
 On Windows, Actions archives the local compiler cache in one upload per job.
+For trusted pushes and manual runs, the optional `INFERSSD_LINUX_BUILD_RUNNER`,
+`INFERSSD_MACOS_BUILD_RUNNER`, `INFERSSD_WINDOWS_BUILD_RUNNER`, and
+`INFERSSD_WINDOWS_CUDA_BUILD_RUNNER` variables select dedicated runners. A
+self-hosted runner retains matching CMake and Ninja outputs in its tool cache.
 
 The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2
 build environments. A run from `main` also publishes the images to GHCR and

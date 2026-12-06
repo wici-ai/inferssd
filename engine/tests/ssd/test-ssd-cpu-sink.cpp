@@ -3895,7 +3895,7 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
 // 2048 tokens, a narrow one with an IQ2_XXS up beside an IQ2_S gate and a Q2_0 down (Qwen3.8-Flash-Next UD-IQ1_S's layer
 // 18; the model shapes keep the suites within their time limit), and a BF16 one whose hidden width of 70 leaves a scalar
 // tail at every fixed vector width.
-static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
+static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph_only, const std::string & workspace_shape) {
     const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
     const int cpus = int(test_resources::process_cpus().size());
     std::vector<int> counts = { 1, 2, 3 };
@@ -3948,14 +3948,13 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
     for (const auto & s : shapes) {
         // Keep BF16 in both suites: low-bit down inputs can hide the scalar clamp's rounding difference.
         if (s.type != GGML_TYPE_BF16 && (s.down_type == GGML_TYPE_Q2_0) != q2) { continue; }
+        const bool selected = workspace_shape.empty() || workspace_shape == s.name;
         fixture f;
         f.type = s.type; f.gate_type = s.gate_type; f.down_type = s.down_type;
         f.latent = s.latent; f.hidden = s.hidden; f.experts = s.experts; f.stored = s.stored;
         if (s.layer2[0] != GGML_TYPE_COUNT) {
             f.layer_types[2] = s.layer2[0]; f.layer_gate_types[2] = s.layer2[1]; f.layer_down_types[2] = s.layer2[2];
         }
-        make_synthetic(f, 20261028);
-        tensors meta1(f, 1), meta2(f, 2);
         std::vector<float> x(f.latent);
         for (auto & v : x) { v = s.type == GGML_TYPE_BF16 ? 5.0f * sample(rng) : sample(rng); }
         std::vector<int32_t> ids1, ids2;
@@ -3963,26 +3962,33 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
         route(f, ids1, w1);
         route(f, ids2, w2);
         ids2[4] = -1; w2[4] = 0.0f; // a dropped route, as mass reduction leaves one
+        struct batch { int ntokens; std::vector<float> x, weights, expected; std::vector<int32_t> ids; size_t experts; };
+        std::vector<batch> batches;
+        for (int ntokens : s.prefill_tokens) {
+            batch b = {}; b.ntokens = ntokens;
+            b.x.resize(size_t(ntokens) * f.latent);
+            for (auto & v : b.x) { v = s.type == GGML_TYPE_BF16 ? 5.0f * sample(rng) : sample(rng); }
+            for (int t = 0; t < ntokens; ++t) { route(f, b.ids, b.weights); }
+            if (selected) { batches.push_back(std::move(b)); }
+        }
+        // Consume the original input stream before filtering so the isolated case
+        // has the same inputs as when run as part of the complete suite.
+        if (!selected) { continue; }
+        make_synthetic(f, 20261028);
+        tensors meta1(f, 1), meta2(f, 2);
         const auto layer1 = reference_swiglu_graph(f, 1, x, ids1, w1, 1, 1);
         require(same_bits(layer1, reference_swiglu_graph(f, 1, x, ids1, w1, 1, 4)),
             std::string(s.name) + ": SwiGLU reference output depends on its thread count");
         auto decoded = layer1;
         for (auto & v : decoded) { v *= .5f; }
         decoded = reference_swiglu_graph(f, 2, decoded, ids2, w2, 1, 1);
-        struct batch { int ntokens; std::vector<float> x, weights, expected; std::vector<int32_t> ids; size_t experts; };
-        std::vector<batch> batches;
-        for (int ntokens : s.prefill_tokens) {
-            batch b; b.ntokens = ntokens;
-            b.x.resize(size_t(ntokens) * f.latent);
-            for (auto & v : b.x) { v = s.type == GGML_TYPE_BF16 ? 5.0f * sample(rng) : sample(rng); }
-            for (int t = 0; t < ntokens; ++t) { route(f, b.ids, b.weights); }
-            b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, ntokens, 1);
-            require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, ntokens, 4)),
+        for (auto & b : batches) {
+            b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 1);
+            require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 4)),
                 std::string(s.name) + ": SwiGLU prefill reference output depends on its thread count");
             std::vector<int32_t> distinct(b.ids);
             std::sort(distinct.begin(), distinct.end());
             b.experts = size_t(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
-            batches.push_back(std::move(b));
         }
 
         char error[512] = {};
@@ -4024,7 +4030,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
                 stats.stream.read_requests == 3 * b.experts && !stats.stream.read_errors && !stats.stream.pending_reads,
                 std::string(s.name) + ": SwiGLU prefill counters");
         }
-        if (s.experts == 512) {
+        if (!graph_only && s.experts == 512) {
             // A batch whose route outputs pass the 512 MiB the workspace was once capped at: the host-memory ledger
             // prices the workspace as it grows, so the batch runs where the envelope holds it, and where it does
             // not the ledger refuses it before any read.
@@ -4043,6 +4049,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
                 "by the ledger before its reads: " + error);
             std::printf("case=%s_prefill_workspace_past_512mib tokens=%d status=PASS %s\n", s.name, ntokens,
                 ran ? "ran" : error);
+            if (!workspace_shape.empty()) { return; }
         }
 
         for (int n : counts) {
@@ -4114,6 +4121,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
                 s.name, n, batches.size());
         }
     }
+    require(workspace_shape.empty(), "unknown SwiGLU workspace fixture: " + workspace_shape);
     require(discriminating, "no batch tells the graph's SwiGLU kernel from the scalar clamp kernel at an infinite limit");
     std::printf("CPU_SINK_SWIGLU_OK counts=%zu discriminating=%zu\n", counts.size(), discriminating);
 }
@@ -4875,7 +4883,8 @@ int main(int argc, char ** argv) {
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
         bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false;
-        std::string pack, prefix;
+        bool swiglu_graph_only = false;
+        std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
             auto argument = [&]() { require(i + 1 < argc, "missing option argument"); return argv[++i]; };
             if (!std::strcmp(argv[i], "--fixture")) { inputs.argument(argument()); }
@@ -4919,6 +4928,8 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--threadpool-tests")) { threadpool_mode = true; }
             else if (!std::strcmp(argv[i], "--swiglu-tests")) { swiglu_mode = true; }
             else if (!std::strcmp(argv[i], "--swiglu-q2-tests")) { swiglu_q2_mode = true; }
+            else if (!std::strcmp(argv[i], "--swiglu-graph-only")) { swiglu_graph_only = true; }
+            else if (!std::strcmp(argv[i], "--swiglu-workspace-shape")) { swiglu_workspace_shape = argument(); }
             else if (!std::strcmp(argv[i], "--lookahead-tests")) { lookahead_mode = true; }
             else if (!std::strcmp(argv[i], "--rows-tests")) { rows_mode = true; }
             else { throw std::runtime_error("usage: test-ssd-cpu-sink [--registered-lifecycle|--cache-tests|--cache-pressure] [--threads N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --ring-experts N --repeats N --warmup N --policy fixture|top16|top8|mass085 --jsonl FILE --resident-dir TMPFS]"); }
@@ -4974,7 +4985,11 @@ int main(int argc, char ** argv) {
         if (schedules_mode) { schedule_tests(inputs, options.threads, options.ring_experts, true); return 0; }
         if (schedule_invalid_mode) { schedule_invalid_tests(inputs); return 0; }
         if (threadpool_mode) { threadpool_tests(inputs, ring_set ? options.ring_experts : 2); return 0; }
-        if (swiglu_mode || swiglu_q2_mode) { swiglu_tests(inputs, ring_set ? options.ring_experts : 2, swiglu_q2_mode); return 0; }
+        if (swiglu_mode || swiglu_q2_mode) {
+            require(!swiglu_graph_only || swiglu_workspace_shape.empty(), "SwiGLU graph and workspace modes are exclusive");
+            swiglu_tests(inputs, ring_set ? options.ring_experts : 2, swiglu_q2_mode, swiglu_graph_only, swiglu_workspace_shape);
+            return 0;
+        }
         if (lookahead_mode) { lookahead_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (rows_mode) { rows_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (trace_profile_mode) { trace_profile_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
