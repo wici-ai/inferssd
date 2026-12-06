@@ -45,6 +45,12 @@ int main() {
     changed = *api;
     changed.prefill_release = nullptr;
     if (ssd::cpu::valid(&changed)) { return 11; }
+    changed = *api;
+    changed.vram_device_bytes = nullptr;
+    if (ssd::cpu::valid(&changed)) { return 12; }
+    changed = *api;
+    changed.vram_release = nullptr;
+    if (ssd::cpu::valid(&changed)) { return 13; }
     std::puts("CPU_EXECUTOR_REGISTRY_ABI_PASS");
     return 0;
 }

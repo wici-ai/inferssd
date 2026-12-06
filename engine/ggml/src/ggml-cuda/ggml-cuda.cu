@@ -6035,22 +6035,17 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
     }
 #endif // USE_CUDA_GRAPH
     // A graph that multiplies through cuBLAS creates the context's handle on first use, which allocates device memory
-    // outside the pool: create it here, while the device's cache can still give memory back.
+    // outside the pool: create it here whenever pool_hold is active so OOM returns false cleanly during reserve
+    // (invoking any registered OOM reclaimer first, or letting callers refit/evict homed layers when no tier is active)
+    // instead of aborting inside graph_compute.
     if (needs_cublas && cuda_ctx->pool_hold && !cuda_ctx->cublas_handles[cuda_ctx->device]) {
-        auto & entry = g_cuda_oom_reclaimers[cuda_ctx->device];
-        bool registered;
-        {
-            std::lock_guard<std::mutex> lock(entry.mutex);
-            registered = entry.callback != nullptr;
+        const auto status = cuda_ctx->ensure_cublas_handle(cuda_ctx->device);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("%s: cuBLAS handle reserve failed: %s\n", __func__, cublas_get_error_str(status));
+            return false;
         }
-        if (registered) {
-            const auto status = cuda_ctx->ensure_cublas_handle(cuda_ctx->device);
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                GGML_LOG_ERROR("%s: cuBLAS handle reserve failed: %s\n", __func__, cublas_get_error_str(status));
-                return false;
-            }
-            GGML_LOG_INFO("%s: device %d prepared cuBLAS handle for prefill\n", __func__, cuda_ctx->device);
-        }
+        GGML_LOG_INFO("%s: device %d prepared cuBLAS handle for prefill\n", __func__, cuda_ctx->device);
     }
     return true;
 }

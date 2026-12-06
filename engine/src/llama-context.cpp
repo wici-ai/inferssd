@@ -1632,12 +1632,13 @@ void llama_context::hold_expert_layers(bool reserve_after) {
     const bool has_residency_tier = cpu_sink_runtime->uses_gpu_residency_tier();
     const bool tier_capable = has_residency_tier ||
         (ssd_runtime->probe_mode && vb && vb->tier_bytes(true) > 0 && cpu_sink_runtime->has_gpu_residency_provider());
-    constexpr size_t driver_margin_bytes = 64ULL << 20;
 
     std::map<ggml_backend_dev_t, size_t> dev_avail;
+    std::map<ggml_backend_dev_t, size_t> dev_avail_full_fit;
     std::map<ggml_backend_dev_t, size_t> dev_tier_budget;
     std::map<ggml_backend_dev_t, size_t> dev_free;
-    std::map<ggml_backend_dev_t, size_t> dev_keep;
+    std::map<ggml_backend_dev_t, size_t> dev_keep_full_fit;
+    std::map<const ssd::runtime_services *, size_t> discrete_svc_refs;
     bool any_unified = false;
     for (ggml_backend_dev_t dev : homes->devices()) {
         size_t free = 0, total = 0;
@@ -1647,6 +1648,13 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         }
         const bool shared = ssd::gpu::shares_host_memory(dev);
         any_unified = any_unified || shared;
+        if (!shared) {
+            ++discrete_svc_refs[&ssd_runtime->services_for(dev)];
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char * reg_name_c = reg ? ggml_backend_reg_name(reg) : nullptr;
+        const std::string_view reg_name = reg_name_c ? std::string_view(reg_name_c) : std::string_view{};
+        const size_t driver_margin_bytes = size_t(ssd::place::discrete_driver_margin_bytes(reg_name));
 
         size_t kv_keep = 0;
         if (kv_spilled_layers > 0 && kv_spill_budget) {
@@ -1663,19 +1671,26 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         }
         // On unified-memory GPUs, the host ledger already enforces a 512 MiB floor; keep only a
         // modest 128 MiB GPU working-set guard here instead of double-deducting 512 MiB.
-        // On tiny tier-capable discrete GPUs, keep at least the 64 MiB driver margin so vram-tier
-        // never fails initialize_format after partial homing.
+        // On tiny tier-capable discrete GPUs, keep at least the backend's driver margin so vram-tier
+        // never lacks headroom to initialize after partial homing. Partial-fit retains the 512 MiB
+        // safety cap, while full-fit admission uses backend-aware elastic_full_fit_safety_bytes().
         const size_t safety_cap = shared ? (128ULL << 20) : (512ULL << 20);
         size_t safety = total > 0 ? std::min<size_t>(safety_cap, total / 16) : safety_cap;
         if (!shared && tier_capable && total > 0) {
             safety = std::max<size_t>(safety, std::min<size_t>(driver_margin_bytes, total));
         }
         const size_t keep = ssd_runtime->services.gpu_reserve_bytes + safety + kv_keep;
+        const size_t full_fit_safety = size_t(
+            ssd::place::elastic_full_fit_safety_bytes(shared, tier_capable, reg_name, uint64_t(total)));
+        const size_t keep_full_fit = ssd_runtime->services.gpu_reserve_bytes + full_fit_safety + kv_keep;
         dev_free[dev] = free;
-        dev_keep[dev] = keep;
+        dev_keep_full_fit[dev] = keep_full_fit;
         dev_avail[dev] = (shared && total == 0)
             ? SIZE_MAX
             : (free > keep ? free - keep : 0);
+        dev_avail_full_fit[dev] = (shared && total == 0)
+            ? SIZE_MAX
+            : (free > keep_full_fit ? free - keep_full_fit : 0);
         const size_t tier_keep = ssd_runtime->services.gpu_reserve_bytes +
             std::min<size_t>(safety, driver_margin_bytes) + kv_keep;
         dev_tier_budget[dev] = (shared && total == 0)
@@ -1728,20 +1743,37 @@ void llama_context::hold_expert_layers(bool reserve_after) {
     //    VRAM/RAM to the heat-ranked per-expert caches.
     const size_t unheld_total = homes->total_bytes() - already_held;
     const size_t unheld_unified = homes->unheld_unified_bytes();
+    std::vector<const ssd::runtime_services *> discrete_release_targets;
     bool all_fit_on_devs = homes->eligible_layers() == homes->total_layers() &&
         unheld_total <= budget_remaining &&
         unheld_unified <= host_avail_full_fit;
     if (all_fit_on_devs) {
         for (ggml_backend_dev_t dev : homes->devices()) {
-            const size_t tier_bonus = ssd::gpu::shares_host_memory(dev)
-                ? size_t(std::min<uint64_t>(reclaimable_tier, SIZE_MAX))
-                : 0;
-            const size_t effective_dev = dev_avail[dev] > SIZE_MAX - tier_bonus
+            const bool shared = ssd::gpu::shares_host_memory(dev);
+            uint64_t bonus64 = 0;
+            const ssd::runtime_services * svc = nullptr;
+            if (shared) {
+                bonus64 = reclaimable_tier;
+            } else {
+                svc = &ssd_runtime->services_for(dev);
+                const auto it_ref = discrete_svc_refs.find(svc);
+                if (it_ref != discrete_svc_refs.end() && it_ref->second == 1) {
+                    bonus64 = cpu_sink_runtime->tier_device_bytes_for(svc);
+                }
+            }
+            const size_t tier_bonus = size_t(std::min<uint64_t>(bonus64, SIZE_MAX));
+            const size_t base_avail = dev_avail_full_fit[dev];
+            const size_t effective_dev = base_avail > SIZE_MAX - tier_bonus
                 ? SIZE_MAX
-                : dev_avail[dev] + tier_bonus;
-            if (homes->unheld_bytes_on(dev) > effective_dev) {
+                : base_avail + tier_bonus;
+            const size_t unheld_dev = homes->unheld_bytes_on(dev);
+            if (unheld_dev > effective_dev) {
                 all_fit_on_devs = false;
+                discrete_release_targets.clear();
                 break;
+            }
+            if (!shared && tier_bonus > 0 && unheld_dev > base_avail) {
+                discrete_release_targets.push_back(svc);
             }
         }
     }
@@ -1961,7 +1993,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
                 const auto it_draft = draft_non_routed.find(dev);
                 const uint64_t draft_dev = it_draft != draft_non_routed.end() ? it_draft->second : 0;
                 const uint64_t free_plain = sat_add(uint64_t(dev_free[dev]), draft_dev);
-                const uint64_t keep_dev = uint64_t(dev_keep[dev]);
+                const uint64_t keep_dev = uint64_t(dev_keep_full_fit[dev]);
                 const uint64_t avail_plain = free_plain > keep_dev ? free_plain - keep_dev : 0;
                 if (unheld_dev > avail_plain) {
                     plain_fits = false;
@@ -1978,6 +2010,16 @@ void llama_context::hold_expert_layers(bool reserve_after) {
 
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
+    }
+
+    if (!discrete_release_targets.empty()) {
+        for (const ssd::runtime_services * target : discrete_release_targets) {
+            if (!cpu_sink_runtime->release_tier(target)) {
+                return;
+            }
+        }
+        LLAMA_LOG_INFO("[ssd_expert_homes] event=discrete_full_fit_reclaim target_held=%zu/%zu\n",
+            target_held, homes->total_layers());
     }
 
     ssd::host::allocation_ticket host_ticket;
@@ -2002,6 +2044,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         if (ssd_runtime->host) {
             (void) ssd_runtime->host->set_homes_device_held(homes->held_unified_bytes());
         }
+        sync_cpu_sink_layer_priority();
         return;
     }
 
@@ -2607,8 +2650,12 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 return true;
             }
             const llama_expert_homes * homes = model.expert_homes();
+            const int n_trunk = int(model.hparams.n_layer);
+            const size_t trunk_total = homes ? homes->total_layers_before(n_trunk) : 0;
+            const size_t trunk_held = homes ? homes->held_layers_before(n_trunk) : 0;
+            // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
             const size_t unheld_routed_layers = homes && homes->total_layers() > 0
-                ? homes->total_layers() - homes->held_layers()
+                ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
                 : size_t(1);
             const uint32_t target = llama_prefill_target_ubatch(
                 prefill_tokens,
@@ -5129,13 +5176,43 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     if (!ggml_backend_sched_reserve_prepared(sched.get(), graph)) {
         if (!refit_before_evict) {
             bool evicted = false;
+            // First evict only the actual free-memory deficit on devices short of their compute
+            // buffer growth so needing e.g. 600 MiB with 376 MiB free evicts 1 layer instead of 2.
             for (const auto & [dev, need] : device_growth) {
-                if (need > 0 && give_expert_layers(dev, size_t(std::min<uint64_t>(need, SIZE_MAX)))) {
-                    evicted = true;
+                if (need == 0) {
+                    continue;
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                if (total > 0) {
+                    if (free > total) { free = 0; }
+                    if (need > free) {
+                        const size_t deficit = size_t(std::min<uint64_t>(need - free, SIZE_MAX));
+                        if (give_expert_layers(dev, deficit)) {
+                            evicted = true;
+                        }
+                    }
+                }
+            }
+            // Fall back to `need` when free >= need (e.g. fragmentation or total == 0).
+            if (!evicted) {
+                for (const auto & [dev, need] : device_growth) {
+                    if (need > 0 && give_expert_layers(dev, size_t(std::min<uint64_t>(need, SIZE_MAX)))) {
+                        evicted = true;
+                    }
                 }
             }
             if (!evicted && device_bytes > 0) {
                 evicted = give_expert_layers(nullptr, size_t(std::min<uint64_t>(device_bytes, SIZE_MAX)));
+            }
+            // Handle zero-device_growth reserve failures (e.g. CUDA memory pool or cuBLAS/hipBLAS
+            // handle creation failing while compute buffers themselves did not grow).
+            if (!evicted) {
+                llama_expert_homes * ehomes = model.expert_homes();
+                if (ehomes && ehomes->held_bytes() > 0) {
+                    evicted = give_expert_layers(
+                        nullptr, std::max<size_t>(256ULL << 20, ehomes->largest_layer_bytes()));
+                }
             }
             if (evicted) {
                 sync_cpu_sink_layer_priority();

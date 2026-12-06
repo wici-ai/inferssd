@@ -144,6 +144,7 @@ struct tier {
     // A discrete GPU's tier made at load starts from one block and grows once the device memory nothing counts has
     // stopped moving (observe_settle): settle_free is the free memory the last prefill layer boundary of this phase saw.
     bool growth_deferred=false,settled=false;size_t settle_free=SIZE_MAX;
+    bool init_deferred=false;uint64_t init_deferred_events=0;
     size_t base_slots=0,max_slots=0,elastic_safety_blocks=0,elastic_safety_mib=0,elastic_max_slots=0;
     uint64_t phase_generation=0,grow_events=0,proactive_blocks=0,reactive_blocks=0,base_blocks_reclaimed=0,compaction_moves=0;
     uint64_t phase_reactive_start=0,phase_base_reclaimed_start=0,phase_reclaim_requests=0;
@@ -577,6 +578,7 @@ struct tier {
         if(arena){cuda_check(cudaSetDevice(device));cuda_check(free_dram(arena,capacity_bytes));arena=nullptr;arena_offsets.clear();}
         table.reset();elastic_active=false;decode_growth_done=false;base_slots=max_slots=0;slot_locations.clear();
         capacity_bytes=0;growth_deferred=settled=false;settle_free=SIZE_MAX;adopt_next_decode=false;
+        init_deferred=false;
         publish_storage();
         rebuild_active_priority();
         homed_dirty=false;
@@ -595,6 +597,7 @@ struct tier {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if(next==homed_layers)return;
         homed_layers=std::move(next);
+        init_deferred=false;
         if(!table && !has_storage()){
             rebuild_active_priority();
             homed_dirty=false;
@@ -1025,11 +1028,14 @@ struct tier {
     // after that measure (kernels load on first use, the first decode step's buffers), so a block that does not fit
     // ends the base at the blocks already allocated, as a decode growth ends, and the watermarks hold the margin
     // from the next token boundary on. Only a base without a single block fails.
-    void allocate_base(){
+    bool allocate_base(bool allow_defer=false){
         while(slot_locations.size()<base_slots){
             const size_t count=std::min(elastic_block_slots,base_slots-slot_locations.size());
             if(allocate_block(count,"base"))continue;
-            if(blocks.empty())throw std::runtime_error("elastic VRAM base allocation failed");
+            if(blocks.empty()){
+                if(allow_defer)return false;
+                throw std::runtime_error("elastic VRAM base allocation failed");
+            }
             std::fprintf(stderr,"[ssd_vram_elastic] event=base_short planned_slots=%zu slots=%zu blocks=%zu\n",
                 base_slots,slot_locations.size(),blocks.size());
             base_slots=slot_locations.size();
@@ -1037,6 +1043,7 @@ struct tier {
             break;
         }
         register_oom_reclaimer();
+        return true;
     }
     void prepare_prefill_reclaim(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
@@ -1199,7 +1206,7 @@ struct tier {
         const auto start=clock_type::now();
         growth_deferred=!on_unified;
         initialize_format(active_priority.front(),true);
-        if(!elastic_active){growth_deferred=false;return;}
+        if(!table || !elastic_active){growth_deferred=false;return;}
         if(growth_deferred)return;
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         grow_decode_locked(start);
@@ -1340,6 +1347,7 @@ struct tier {
         if(decode && group){drain();release_group();}
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         reclaimer_armed=false;
+        init_deferred=false;
         if(decode && table)publish_seeds();
         if(decode && prefill_transient_arena){
             if(prefill_live || (table && !quiescent()))
@@ -1413,6 +1421,7 @@ struct tier {
             saved_heat.clear();saved_heat_step=0;
             if(homed_dirty){rebuild_active_priority();homed_dirty=false;}
             growth_deferred=settled=false;settle_free=SIZE_MAX;
+            init_deferred=false;
         }
         if(arena){cuda_check(cudaSetDevice(device));cuda_check(free_dram(arena,capacity_bytes));arena=nullptr;}
         if(prefill_transient_arena){
@@ -1431,6 +1440,7 @@ struct tier {
     }
     void begin(uint64_t e,uint64_t t,bool decode){
         prefill_transient_phase=!decode;
+        if(!decode)init_deferred=false;
         const bool new_prompt=!decode && !prompt_open;
         prompt_count+=new_prompt;prompt_open=!decode;
         if(!decode || !have_token || epoch!=e || token!=t)memory_token_report();
@@ -2029,15 +2039,26 @@ struct tier {
         // A cold prefill only needs the transient slots and the engine's workspace. Defer the large decode arena until
         // the graph has created its cuBLAS handles and finished capture.
         if(!allocate_cache || active_priority.empty())return;
+        const bool auto_elastic=budget==automatic_budget && elastic_requested && configuration.global && keep_across_requests;
+        if(auto_elastic && init_deferred)return;
         // The tier takes memory from here on: what the card offers now, after the first graph's library allocations
         // (kernels, cuBLAS handles) that nothing counts, is what the reserve is kept against.
         ggml_memory_query::instance().anchor(device);
         size_t free_bytes=0,total=0;mem_info(&free_bytes,&total);
         size_t active_stride=0;
         for(int id:active_priority)active_stride=std::max(active_stride,class_bytes[layer_class[size_t(id)]]);
-        if(free_bytes<=safety_bytes || std::min<uint64_t>(budget,free_bytes-safety_bytes)<active_stride)
+        if(free_bytes<=safety_bytes || std::min<uint64_t>(budget,free_bytes-safety_bytes)<active_stride){
+            if(auto_elastic){
+                init_deferred=true;
+                ++init_deferred_events;
+                std::fprintf(stderr,
+                    "[ssd_vram_elastic] event=init_deferred reason=insufficient_free free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes,(unsigned long long)safety_bytes,active_stride);
+                return;
+            }
             throw std::runtime_error("no VRAM cache capacity after safety reserve: "+std::to_string(free_bytes>>20)+" MiB free, "+
                 std::to_string(safety_bytes>>20)+" MiB kept free (vram.reserve_mib plus 64 MiB)");
+        }
         const size_t logical_max=size_t(active_priority.size())*size_t(n_experts);
         const bool global = configuration.global;
         const size_t count=initial_slots(free_bytes,logical_max,global);
@@ -2063,12 +2084,32 @@ struct tier {
         configure_elastic(global,logical_max);
         memory_sample("before_allocate");
         const auto allocate_start=memory_trace?clock_type::now():clock_type::time_point{};
-        if(elastic_active)allocate_base();
+        if(elastic_active){
+            if(!allocate_base(auto_elastic)){
+                save_table_heat();
+                table.reset();
+                elastic_active=false;
+                decode_growth_done=false;
+                base_slots=max_slots=0;
+                slot_locations.clear();
+                blocks.clear();
+                capacity_bytes=0;
+                growth_deferred=false;
+                publish_storage();
+                init_deferred=true;
+                ++init_deferred_events;
+                std::fprintf(stderr,
+                    "[ssd_vram_elastic] event=init_deferred reason=base_alloc_oom free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes,(unsigned long long)safety_bytes,active_stride);
+                return;
+            }
+        }
         else{
             arena_offsets.assign(count+1,0);
             for(size_t i=0;i<count;++i)arena_offsets[i+1]=arena_offsets[i]+slot_bytes(i);
             const size_t bytes=size_t(arena_offsets[count]);cuda_check(allocate_dram(&arena,bytes));capacity_bytes=bytes;
         }
+        init_deferred=false;
         if(memory_trace)memory_sample("after_allocate",micros(allocate_start));
         probe_upload();
         arena_epoch=epoch;table->next_token();adopt_next_decode=!active;
@@ -2903,6 +2944,22 @@ void policy_set_homed_layers(void * p,const int32_t * layers,int count){
     auto * t=static_cast<tier *>(p);if(!t)return;
     try{t->set_homed_layers(layers,count);}catch(const std::exception & x){
         std::fprintf(stderr,"[ssd_vram_tier] event=set_homed_layers status=fail error=%s\n",x.what());}}
+uint64_t policy_device_bytes(void * p){
+    auto * t=static_cast<tier *>(p);if(!t)return 0;
+    std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+    return (t->unified || t->poisoned)?0:t->capacity_bytes;}
+int policy_release_storage(void * p){
+    auto * t=static_cast<tier *>(p);if(!t)return 0;
+    try{
+        std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+        if(!t->table && !t->has_storage())return 0;
+        if(t->poisoned || !t->quiescent())return 1;
+        t->release_table_locked();
+        return 0;
+    }catch(const std::exception & x){
+        std::fprintf(stderr,"[ssd_vram_tier] event=release_storage status=fail error=%s\n",x.what());
+        return 1;
+    }}
 int policy_set_thread_cpus(void * p,const int * cpus,int count,char * e,size_t n){
     auto * t=static_cast<tier *>(p);
     if(!t || !cpus || count<1){if(n)std::snprintf(e,n,"invalid GPU tier thread CPUs");return 1;}
@@ -2961,9 +3018,9 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
 }
 } // namespace
 extern "C" const ssd_vram_policy_api * ssd_vram_policy_get_api(){
-    static const ssd_vram_policy_api api={6,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
+    static const ssd_vram_policy_api api={7,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
         policy_set_host_floor,policy_reclaim_host,policy_host_bytes,policy_set_thread_cpus,policy_set_ram_holds,
-        policy_set_homed_layers};return &api;
+        policy_set_homed_layers,policy_device_bytes,policy_release_storage};return &api;
 }
 extern "C" const ssd_vram_host_api * ssd_vram_host_get_api(){
     static const ssd_vram_host_api api={3,sizeof(ssd_vram_host_api),host_available,host_launch,host_costs,

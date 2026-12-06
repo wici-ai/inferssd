@@ -388,8 +388,13 @@ struct ssd_vram_host_api {
 // tier excludes them from its active slot-class sequence, logical slot cap, and prefill seed divisor so remaining
 // VRAM concentrates on unheld layers; if the table is already initialized and the set changes, it releases and
 // rebuilds lazily on the next use once quiescent.
+// device_bytes (version 7): on a discrete GPU, the reclaimable slot storage bytes currently held by the tier
+// (0 on unified memory, where host_bytes tracks shared DRAM, or when poisoned).
+// release_storage (version 7): releases the tier's quiescent slot storage/table while preserving per-layer heat
+// counters so elastic full-fit homing can reclaim discrete tier VRAM before holding remaining layers.
+// Returns 0 when released or already empty, 1 when not quiescent, poisoned, or release failed.
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 6
+    uint32_t version, size;   // 7
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -398,6 +403,8 @@ struct ssd_vram_policy_api {
     int (*set_thread_cpus)(void * context, const int * cpus, int count, char * error, size_t error_size);
     void (*set_ram_holds)(void * context, int (*holds)(void * arg, int32_t layer, int32_t expert), void * arg);
     void (*set_homed_layers)(void * context, const int32_t * layers, int count);
+    uint64_t (*device_bytes)(void * context);
+    int (*release_storage)(void * context);
 };
 #ifdef __cplusplus
 extern "C" {

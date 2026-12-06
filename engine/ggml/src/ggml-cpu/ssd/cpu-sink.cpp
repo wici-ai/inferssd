@@ -5529,6 +5529,26 @@ extern "C" bool ssd_cpu_sink_vram_reserve(struct ssd_cpu_sink * sink, int expert
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 
+extern "C" uint64_t ssd_cpu_sink_vram_device_bytes(struct ssd_cpu_sink * sink) {
+    if (!sink) { return 0; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    return sink->vram.device_bytes();
+}
+
+extern "C" bool ssd_cpu_sink_vram_release(struct ssd_cpu_sink * sink, char * error, size_t error_size) {
+    sink_error(error, error_size, "");
+    if (!sink) { return true; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
+    try {
+        if (!sink->vram.release_storage(sink->cache)) {
+            sink_error(error, error_size, "GPU tier is not quiescent");
+            return false;
+        }
+        return true;
+    }
+    catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
+}
+
 extern "C" bool ssd_cpu_sink_preload(struct ssd_cpu_sink * sink, char * error, size_t error_size) {
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }

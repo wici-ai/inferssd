@@ -170,6 +170,8 @@ struct vk_tier {
     bool   reclaimer_registered = false, reclaimer_armed = false, poisoned = false;
     bool   decode_growth_done = false;
     bool   growth_deferred = false, settled = false;
+    bool   init_deferred = false;
+    uint64_t init_deferred_events = 0;
     size_t settle_free = SIZE_MAX;
     size_t block_slots = default_block_slots;
     size_t base_slots = 0, max_slots = 0;
@@ -998,6 +1000,7 @@ struct vk_tier {
         growth_deferred = settled = false;
         settle_free = SIZE_MAX;
         adopt_next_decode = false;
+        init_deferred = false;
         rebuild_active_priority();
         homed_dirty = false;
     }
@@ -1016,6 +1019,7 @@ struct vk_tier {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if (next == homed_layers) { return; }
         homed_layers = std::move(next);
+        init_deferred = false;
         if (!table && !has_storage()) {
             rebuild_active_priority();
             homed_dirty = false;
@@ -1095,11 +1099,14 @@ struct vk_tier {
     }
 
     // Requires lifecycle_mutex (or single-threaded init).
-    void allocate_base() {
+    bool allocate_base(bool allow_defer = false) {
         while (slot_locations.size() < base_slots) {
             const size_t count = std::min(block_slots, base_slots - slot_locations.size());
             if (allocate_block(count, "base")) { continue; }
             if (blocks.empty() || !elastic_active) {
+                if (allow_defer && elastic_active && blocks.empty()) {
+                    return false;
+                }
                 throw std::runtime_error("Vulkan VRAM base allocation failed");
             }
             GGML_LOG_INFO("[ssd_vram_elastic] event=base_short planned_slots=%zu slots=%zu blocks=%zu\n",
@@ -1109,6 +1116,7 @@ struct vk_tier {
             break;
         }
         if (elastic_active) { register_oom_reclaimer(); }
+        return true;
     }
 
     void prepare_prefill_reclaim() {
@@ -1552,6 +1560,9 @@ struct vk_tier {
             reserve_prefill_buffers(prefill_wanted_rows);
         }
         if (!allocate_cache || active_priority.empty()) { return; }
+        const bool auto_elastic = budget == automatic_budget && elastic_requested &&
+            configuration.global && keep_across_requests;
+        if (auto_elastic && init_deferred) { return; }
 
         size_t free_bytes = 0, total = 0;
         mem_info(&free_bytes, &total);
@@ -1560,6 +1571,15 @@ struct vk_tier {
             active_stride = std::max(active_stride, class_bytes[layer_class[size_t(id)]]);
         }
         if (free_bytes <= safety_bytes || std::min<uint64_t>(budget, free_bytes - safety_bytes) < active_stride) {
+            if (auto_elastic) {
+                init_deferred = true;
+                ++init_deferred_events;
+                GGML_LOG_INFO(
+                    "[ssd_vram_elastic] event=init_deferred reason=insufficient_free "
+                    "free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes, (unsigned long long) safety_bytes, active_stride);
+                return;
+            }
             throw std::runtime_error("no Vulkan VRAM cache capacity after safety reserve: " +
                 std::to_string(free_bytes >> 20) + " MiB free, " +
                 std::to_string(safety_bytes >> 20) + " MiB kept free");
@@ -1598,8 +1618,26 @@ struct vk_tier {
         configure_elastic(global, logical_max);
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
-            allocate_base();
+            if (!allocate_base(auto_elastic)) {
+                save_table_heat();
+                table.reset();
+                elastic_active = false;
+                decode_growth_done = false;
+                base_slots = max_slots = 0;
+                slot_locations.clear();
+                blocks.clear();
+                capacity_bytes = 0;
+                growth_deferred = false;
+                init_deferred = true;
+                ++init_deferred_events;
+                GGML_LOG_INFO(
+                    "[ssd_vram_elastic] event=init_deferred reason=base_alloc_oom "
+                    "free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes, (unsigned long long) safety_bytes, active_stride);
+                return;
+            }
         }
+        init_deferred = false;
         probe_upload();
         arena_epoch = epoch;
         table->next_token();
@@ -2927,7 +2965,7 @@ struct vk_tier {
         }
         growth_deferred = true;
         initialize_format(active_priority.front(), true);
-        if (!elastic_active) { growth_deferred = false; }
+        if (!table || !elastic_active) { growth_deferred = false; }
     }
 
     size_t preload_slots() {
@@ -3000,6 +3038,7 @@ struct vk_tier {
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         reclaimer_armed = false;
+        init_deferred = false;
         if (decode && table) { publish_seeds(); }
         if (!elastic_active) { return; }
         if (decode && adopt_next_decode && !have_token) { decode_growth_done = false; }
@@ -3052,6 +3091,7 @@ struct vk_tier {
             }
             growth_deferred = settled = false;
             settle_free = SIZE_MAX;
+            init_deferred = false;
         }
         capacity_bytes = 0;
         have_token = false;
@@ -3079,6 +3119,7 @@ struct vk_tier {
 
     void begin(uint64_t e, uint64_t t, bool decode) {
         prefill_transient_phase = !decode;
+        if (!decode) { init_deferred = false; }
         const bool new_prompt = !decode && !prompt_open;
         prompt_count += new_prompt;
         prompt_open = !decode;
@@ -4037,6 +4078,26 @@ void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
         GGML_LOG_INFO("[ssd_vk_vram] event=set_homed_layers status=fail error=%s\n", x.what());
     }
 }
+uint64_t policy_device_bytes(void * p) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return 0; }
+    std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+    return t->poisoned ? 0 : t->capacity_bytes;
+}
+int policy_release_storage(void * p) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return 0; }
+    try {
+        std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+        if (!t->table && !t->has_storage()) { return 0; }
+        if (t->poisoned || !t->quiescent() || !t->deferred_empty()) { return 1; }
+        t->release_table_locked();
+        return 0;
+    } catch (const std::exception & x) {
+        GGML_LOG_INFO("[ssd_vk_vram] event=release_storage status=fail error=%s\n", x.what());
+        return 1;
+    }
+}
 
 void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::runtime_services * services,
                               char * error, size_t size) noexcept {
@@ -4133,10 +4194,10 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    6, sizeof(ssd_vram_policy_api),
+    7, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
-    policy_set_homed_layers,
+    policy_set_homed_layers, policy_device_bytes, policy_release_storage,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,

@@ -581,8 +581,9 @@ int main() {
                 {1,2,3,4});
         const size_t small=stride,big=2*role+((ggml_row_size(GGML_TYPE_Q5_K,256)*256+4095)&~size_t(4095));
         const auto * policy = ssd_vram_policy_get_api();
-        require(policy && policy->version == 6 && policy->size == sizeof(*policy) && policy->set_homed_layers,
-                "policy API v6 set_homed_layers missing");
+        require(policy && policy->version == 7 && policy->size == sizeof(*policy) && policy->set_homed_layers &&
+                policy->device_bytes && policy->release_storage,
+                "policy API v7 set_homed_layers/device_bytes/release_storage missing");
 
         tier t(16*big, inputs.tier_policy());
         t.declare(two.c);
@@ -602,6 +603,13 @@ int main() {
         require(t.table && t.max_slots == 64 && t.table->pool_layers == std::vector<int>({4}) &&
                 t.table->free_slots(4) == t.table->slots.size() && t.table->layers[4].counts[2] > 0.0,
                 "initialized table did not restrict slots and logical_max to unheld layer 4");
+        require(policy->device_bytes(&t) == (unified ? uint64_t(0) : t.capacity_bytes),
+                "policy device_bytes did not match discrete reclaimable slot storage");
+        require(policy->release_storage(&t) == 0 && !t.table && !t.has_storage() && policy->device_bytes(&t) == 0,
+                "policy release_storage did not release quiescent table");
+        t.prepare_format(&r4, 1, &slot); t.finish(output.data(), 256);
+        require(t.table && t.table->layers[4].counts[2] > 1.0,
+                "policy release_storage did not preserve per-layer heat across lazy rebuild");
 
         // plan_sink_seeds must allocate 100% of free slots to layer 4 (left == 1, not diluted by homed layers).
         t.begin(30, 0, false);
@@ -643,6 +651,102 @@ int main() {
         t.prepare_format(&r4, 1, &slot);
         require(slot == -1 && !t.table && !t.has_storage(),
                 "prepare_format on homed layer did not fall back cleanly");
+    }
+
+    // Automatic elastic tier defers initialization cleanly (falling back to CPU RAM cache instead of throwing)
+    // when free VRAM is below safety reserve + active_stride or when base block allocation hits OOM.
+    // Deferral is rate-limited to once per window and resets on phase_complete, set_homed_layers, or prefill begin.
+    {
+        common_environment(inputs);
+        inputs.set("tier.global", "1");
+        inputs.set("tier.safety_mib", "64");
+        inputs.set("tier.margin_mib", "0");
+        inputs.set("tier.max_slots", "64");
+        const auto f = declared_layout::uniform(256, 256, 64, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, {1, 2});
+        const auto * policy = ssd_vram_policy_get_api();
+        const ggml_memory_query saved_query = ggml_memory_query::instance();
+        struct query_guard {
+            ggml_memory_query prev;
+            ~query_guard() { ggml_memory_query::instance() = prev; }
+        } restore_query{saved_query};
+
+        static size_t fake_free = 0;
+        static unsigned mem_queries = 0;
+        fake_free = size_t(32) << 20; // below 64 MiB safety reserve
+        mem_queries = 0;
+        auto & q = ggml_memory_query::instance();
+        q.get = [](int, size_t * free_b, size_t * total_b) {
+            ++mem_queries;
+            *free_b = fake_free;
+            *total_b = size_t(24) << 30;
+        };
+        q.anchor = [](int) {};
+
+        tier t(tier::automatic_budget, inputs.tier_policy());
+        t.declare(f.c);
+        t.reserve();
+        require(!t.table && !t.has_storage() && !t.growth_deferred && t.init_deferred &&
+                t.init_deferred_events == 1 && mem_queries == 1,
+                "reserve under low free VRAM did not defer cleanly");
+
+        int slot = 99;
+        t.begin(31, 1, true);
+        t.prepare_format(&key, 1, &slot);
+        t.finish(output.data(), 256);
+        require(slot == -1 && !t.table && t.init_deferred && t.init_deferred_events == 1 && mem_queries == 1,
+                "decode prepare inside deferred window re-queried mem_info instead of rate-limiting");
+
+        // phase_complete resets the deferred flag, allowing one fresh retry.
+        t.phase_complete(true);
+        require(!t.init_deferred, "phase_complete did not clear init_deferred");
+        t.begin(31, 2, true);
+        t.prepare_format(&key, 1, &slot);
+        t.finish(output.data(), 256);
+        require(slot == -1 && !t.table && t.init_deferred && t.init_deferred_events == 2 && mem_queries == 2,
+                "retry after phase_complete did not defer cleanly once");
+        ssd_vram_request key2 = key; key2.layer = 2;
+        t.prepare_format(&key2, 1, &slot);
+        t.finish(output.data(), 256);
+        require(slot == -1 && !t.table && t.init_deferred_events == 2 && mem_queries == 2,
+                "second layer in same deferred window was not rate-limited");
+
+        // set_homed_layers change clears init_deferred even while table is null.
+        const int32_t homed2[1] = {2};
+        policy->set_homed_layers(&t, homed2, 1);
+        require(!t.init_deferred, "set_homed_layers change did not clear init_deferred");
+        policy->set_homed_layers(&t, nullptr, 0);
+
+        // Prefill begin resets init_deferred; restoring real free VRAM allows lazy init to succeed.
+        t.prepare_format(&key, 1, &slot);
+        t.finish(output.data(), 256);
+        require(t.init_deferred && t.init_deferred_events == 3, "re-deferral after homed change failed");
+        ggml_memory_query::instance() = saved_query;
+        t.begin(31, 0, false);
+        require(!t.init_deferred, "prefill begin did not clear init_deferred");
+        t.begin(31, 3, true);
+        t.prepare_format(&key, 1, &slot);
+        t.finish(output.data(), 256);
+        require(t.table && t.has_storage() && !t.init_deferred,
+                "automatic elastic tier did not recover once free VRAM returned");
+
+        // First base block OOM also defers cleanly for automatic elastic tier, while explicit byte budgets throw.
+        inputs.set("tier.fail_malloc_at", "1");
+        tier auto_oom(tier::automatic_budget, inputs.tier_policy());
+        auto_oom.declare(f.c);
+        auto_oom.begin(32, 1, true);
+        slot = 99;
+        auto_oom.prepare_format(&key, 1, &slot);
+        auto_oom.finish(output.data(), 256);
+        require(slot == -1 && !auto_oom.table && !auto_oom.has_storage() && !auto_oom.elastic_active &&
+                auto_oom.init_deferred && auto_oom.init_deferred_events == 1,
+                "automatic elastic base OOM did not defer cleanly to CPU RAM cache");
+
+        tier fixed_oom(20 * stride, inputs.tier_policy());
+        fixed_oom.declare(f.c);
+        fixed_oom.begin(33, 1, true);
+        rejected([&] { fixed_oom.prepare_format(&key, 1, &slot); });
+        inputs.unset("tier.fail_malloc_at");
+        inputs.unset("tier.safety_mib");
     }
 
     std::printf("REAL_CUDA_ELASTIC_PASS assertions=%d unified=%d\n",assertions,int(unified));

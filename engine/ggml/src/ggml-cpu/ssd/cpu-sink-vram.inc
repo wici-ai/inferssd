@@ -184,10 +184,11 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 6 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 7 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
-                    !policy_api->set_ram_holds || !policy_api->set_homed_layers) {
+                    !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
+                    !policy_api->device_bytes || !policy_api->release_storage) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -431,6 +432,18 @@ struct sink_vram {
     // DRAM the tier holds on unified memory (0 on a discrete GPU).
     uint64_t host_bytes() {
         return context && policy_api ? policy_api->host_bytes(context) : 0;
+    }
+    // Reclaimable slot storage bytes the tier holds on a discrete GPU (0 on unified memory or when poisoned).
+    uint64_t device_bytes() {
+        return context && policy_api ? policy_api->device_bytes(context) : 0;
+    }
+    // Release quiescent slot storage/table while preserving heat counters (for full-fit discrete re-promotion).
+    bool release_storage(sink_cache & cache) {
+        if (!context || !policy_api) { return true; }
+        if (deferred_upload && !deferred.empty()) {
+            collect_deferred(cache, SSD_VRAM_COLLECT_ALL);
+        }
+        return policy_api->release_storage(context) == 0;
     }
     // The tier prices a replacement by whether the RAM cache keeps a copy of the expert it gives up.
     void set_ram_holds(sink_cache & cache) {

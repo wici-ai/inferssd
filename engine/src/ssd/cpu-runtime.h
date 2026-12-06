@@ -219,6 +219,23 @@ struct llama_ssd_cpu_sink_runtime {
         return stats.committed_bytes;
     }
 
+    uint64_t tier_device_bytes() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cpu_api || !cpu_api->vram_device_bytes) { return 0; }
+        return cpu_api->vram_device_bytes(sink);
+    }
+
+    bool release_tier() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cpu_api || !cpu_api->vram_release) { return true; }
+        char error[512] = {};
+        if (!cpu_api->vram_release(sink, error, sizeof(error))) {
+            GGML_LOG_INFO("[ssd_vram_tier] event=release_tier status=skip reason=%s\n", error);
+            return false;
+        }
+        return true;
+    }
+
     // Reorder cache layer priority before the sink initializes (for example, to prioritize
     // unheld tail layers ahead of layers already homed natively on the GPU).
     void set_layer_priority(const std::vector<int32_t> & preferred) {
@@ -616,6 +633,27 @@ struct llama_ssd_executor_group {
             if (executor) { total += executor->cache_committed_bytes(); }
         }
         return total;
+    }
+
+    uint64_t tier_device_bytes_for(const ssd::runtime_services * target) const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            if (executor && (!target || &executor->services == target)) {
+                const uint64_t b = executor->tier_device_bytes();
+                total = b > UINT64_MAX - total ? UINT64_MAX : total + b;
+            }
+        }
+        return total;
+    }
+
+    bool release_tier(const ssd::runtime_services * target = nullptr) {
+        bool ok = true;
+        for (auto & executor : executors) {
+            if (executor && (!target || &executor->services == target)) {
+                if (!executor->release_tier()) { ok = false; }
+            }
+        }
+        return ok;
     }
 
     void set_layer_priority(const std::vector<int32_t> & preferred) {

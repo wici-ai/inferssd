@@ -9,6 +9,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -631,6 +632,40 @@ inline discrete_homing_plan discrete_tier_homing_prefix(
         return build_plan(cov_add, /*mtp_rule=*/false);
     }
     return none;
+}
+
+// Minimum discrete-GPU driver headroom retained by each backend's per-expert VRAM tier:
+//   - Vulkan: 384 MiB (matches vk_tier::driver_margin_mib)
+//   - CUDA / ROCm / MUSA (and default discrete backends): 64 MiB (matches vram-tier's driver_margin_mib)
+inline uint64_t discrete_driver_margin_bytes(std::string_view reg_name) noexcept {
+    if (reg_name == "Vulkan") {
+        return 384ULL << 20;
+    }
+    return 64ULL << 20;
+}
+
+// Per-device safety headroom for elastic full-fit expert homing (`all_fit_on_devs` and `plain_target_fits`):
+//   - Unified memory (UMA): min(128 MiB, total / 16) (host ledger enforces its own floor).
+//   - Discrete Vulkan: min(384 MiB, total / 16), clamped >= min(384 MiB, total) when tier_capable.
+//   - Discrete CUDA / ROCm / MUSA (with elastic give_expert_layers): min(256 MiB, total / 16),
+//     clamped >= min(64 MiB, total) when tier_capable.
+//   - Other discrete backends: min(512 MiB, total / 16), clamped >= min(driver_margin, total) when tier_capable.
+inline uint64_t elastic_full_fit_safety_bytes(
+        bool shared, bool tier_capable, std::string_view reg_name, uint64_t total) noexcept {
+    uint64_t cap = 512ULL << 20;
+    if (shared) {
+        cap = 128ULL << 20;
+    } else if (reg_name == "Vulkan") {
+        cap = 384ULL << 20;
+    } else if (reg_name == "CUDA" || reg_name == "ROCm" || reg_name == "MUSA") {
+        cap = 256ULL << 20;
+    }
+    uint64_t safety = total > 0 ? std::min<uint64_t>(cap, total / 16) : cap;
+    if (!shared && tier_capable && total > 0) {
+        const uint64_t margin = discrete_driver_margin_bytes(reg_name);
+        safety = std::max<uint64_t>(safety, std::min<uint64_t>(margin, total));
+    }
+    return safety;
 }
 
 }} // namespace ssd::place
