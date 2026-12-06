@@ -641,6 +641,38 @@ def link_rates(
     return terms, f"{gpu['name']} host-to-device " + (", ".join(parts) or "not measured")
 
 
+def dram_rate(characteristics: Characteristics, threads: int) -> tuple[Optional[float], str]:
+    """Measured host DRAM read rate in GB/s at THREADS.
+
+    Linearly interpolates positive ``memory.dram_read_Bps`` measurements between
+    the bracketing thread counts around THREADS, clamping to the nearest
+    measured thread count outside them.
+    """
+    measured: dict[int, float] = {}
+    for row in characteristics["memory"]["dram_read_Bps"]:
+        bps = row.get("Bps", 0)
+        if bps > 0 and math.isfinite(bps):
+            count = row["threads"]
+            measured[count] = max(measured.get(count, 0.0), float(bps))
+    if not measured:
+        return None, "no host DRAM read measurement"
+    lower = max((count for count in measured if count <= threads), default=None)
+    upper = min((count for count in measured if count >= threads), default=None)
+    pair = sorted({count for count in (lower, upper) if count is not None})
+    share = (threads - pair[0]) / (pair[1] - pair[0]) if len(pair) == 2 else 0.0
+    bps = measured[pair[0]] + share * (measured[pair[-1]] - measured[pair[0]])
+    rate = bps / GB
+    source = (
+        f"the {pair[0]}-thread measurement"
+        if len(pair) == 1
+        else f"the {pair[0]}- and {pair[1]}-thread measurements"
+    )
+    why = f"host DRAM reads {rate:.2f} GB/s on {threads} threads ({source})"
+    if not (0 < rate <= COST_MAX):
+        return None, why + ", beyond the cost term range"
+    return rate, why
+
+
 def _costs(terms: Mapping[str, float], reasons: Sequence[str]) -> Optional[tuple[str, str]]:
     if not terms:
         return None
@@ -807,6 +839,11 @@ def derive(
             terms["drive_gbps"] = drive
             reasons.append(why)
         notes.append("place.costs: drive " + ("" if drive is not None else "omitted, ") + why)
+        dram, why = dram_rate(characteristics, threads.decode or threads.batch)
+        if dram is not None:
+            terms["dram_gbps"] = dram
+            reasons.append(why)
+        notes.append("place.costs: dram " + ("" if dram is not None else "omitted, ") + why)
         costs = _costs(terms, reasons)
         if costs is not None:
             choices["place.costs"] = costs

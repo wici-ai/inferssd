@@ -26,8 +26,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 // dedup helpers
@@ -1228,9 +1230,57 @@ int64_t llm_graph_result::get_max_nodes() const {
     return max_nodes;
 }
 
-llm_graph_result::~llm_graph_result() = default;
+namespace {
+struct spilled_fa_registry {
+    std::mutex mtx;
+    std::unordered_map<const ggml_cgraph *, int> counts;
+};
+
+spilled_fa_registry & get_spilled_fa_registry() {
+    static spilled_fa_registry reg;
+    return reg;
+}
+
+void set_spilled_fa_count(const ggml_cgraph * gf, int count) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts[gf] = count;
+}
+
+void erase_spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts.erase(gf);
+}
+} // namespace
+
+int llm_graph_result::spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return 0;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    const auto it = reg.counts.find(gf);
+    return it != reg.counts.end() ? it->second : 0;
+}
+
+llm_graph_result::~llm_graph_result() {
+    if (n_spilled_fa > 0) {
+        erase_spilled_fa_count(gf);
+    }
+}
 
 void llm_graph_result::reset() {
+    if (n_spilled_fa > 0) {
+        erase_spilled_fa_count(gf);
+        n_spilled_fa = 0;
+    }
     cpu_sink_nodes.clear();
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
@@ -1405,6 +1455,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
     mtp_argmax       (params.mtp_argmax),
+    kv_cpu_decode_costs (params.kv_cpu_decode_costs),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -2841,11 +2892,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const bool is_spilled_fa = use_flash_attn &&
+        ggml_backend_tensor_is_ssd_kv(k) && ggml_backend_tensor_is_ssd_kv(v);
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
     bool has_unified_gpu = false;
     const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
         llm_spilled_kv_should_use_cpu_decode(
-            sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu);
+            sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs);
     if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
@@ -2915,6 +2969,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur)) {
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+        if (is_spilled_fa && res != nullptr && gf != nullptr) {
+            set_spilled_fa_count(gf, ++res->n_spilled_fa);
         }
         cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 

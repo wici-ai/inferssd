@@ -547,7 +547,228 @@ bool test_routing_policy(ggml_backend_t cpu) {
     return ok;
 }
 
-bool test_scheduler_end_to_end(ggml_backend_t cpu, ggml_backend_t gpu, bool expect_cpu_fa, const char * label) {
+bool test_adaptive_cost_gating(ggml_backend_t cpu) {
+    bool ok = true;
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+
+    // 1. operator== / operator!= (for llm_graph_params::allow_reuse)
+    {
+        llm_spilled_kv_cpu_decode_costs a{ 24.0, 14.0, 80.0, 200.0 };
+        llm_spilled_kv_cpu_decode_costs b = a;
+        llm_spilled_kv_cpu_decode_costs c = a;
+        c.dram_gbps = 64.0;
+        ok = require(a == b && !(a != b), "costs equality") && ok;
+        ok = require(a != c && !(a == c), "costs inequality") && ok;
+        llm_spilled_kv_cpu_decode_costs n{ qnan, 0.0, 80.0, 0.0 };
+        ok = require(!(n == n) && (n != n), "costs NaN conservatively non-equal") && ok;
+    }
+
+    // 2. Default fallback when either H2D or DRAM rate is missing/zero/non-finite
+    {
+        const size_t custom_def = 3ULL << 20;
+        llm_spilled_kv_cpu_decode_costs empty{};
+        llm_spilled_kv_cpu_decode_costs link_only{ 24.0, 0.0, 0.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs page_only{ 0.0, 14.0, 0.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs dram_only{ 0.0, 0.0, 80.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs neg_link{ -10.0, 0.0, 80.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs neg_dram{ 24.0, 0.0, -80.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs nan_link{ qnan, 0.0, 80.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs inf_dram{ 24.0, 0.0, pinf, 0.0 };
+        llm_spilled_kv_cpu_decode_costs ninf_dram{ 24.0, 0.0, ninf, 0.0 };
+        ok = require(!llm_spilled_kv_cpu_decode_is_adaptive(empty), "empty costs not adaptive") && ok;
+        ok = require(!llm_spilled_kv_cpu_decode_is_adaptive(link_only), "link-only not adaptive") && ok;
+        ok = require(!llm_spilled_kv_cpu_decode_is_adaptive(dram_only), "dram-only not adaptive") && ok;
+        for (const auto & c : { empty, link_only, page_only, dram_only, neg_link, neg_dram, nan_link, inf_dram, ninf_dram }) {
+            ok = require(llm_spilled_kv_cpu_decode_min_bytes(c, GGML_TYPE_F16, GGML_TYPE_F16, 8) ==
+                         LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, "missing/invalid cost falls back to 2 MiB") && ok;
+            ok = require(llm_spilled_kv_cpu_decode_min_bytes(c, GGML_TYPE_F16, GGML_TYPE_F16, 8, false, custom_def) ==
+                         custom_def, "missing/invalid cost respects custom default_min_bytes") && ok;
+        }
+    }
+
+    // 3. Slow PCIe clamps eagerly to 1 MiB floor
+    {
+        llm_spilled_kv_cpu_decode_costs slow_pcie{ 3.0, 0.0, 80.0, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(slow_pcie, GGML_TYPE_F16, GGML_TYPE_F16, 8) ==
+                     LLAMA_SPILLED_KV_CPU_ATTN_FLOOR_BYTES, "slow PCIe clamps to 1 MiB floor") && ok;
+    }
+
+    // 4. Balanced RTX 5090 / 3090 break-even and cpu_fixed_us halving + [50, 400] us clamp
+    {
+        // h2d=24, dram=80, F16 GQA=8 -> eff=0.75, cpu_kv=60; sync=100 us -> 100e3 * 24 * 60 / 36 = 4,000,000 B
+        llm_spilled_kv_cpu_decode_costs balanced{ 24.0, 0.0, 80.0, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_is_adaptive(balanced), "balanced costs adaptive") && ok;
+        const size_t mb_5090 = llm_spilled_kv_cpu_decode_min_bytes(balanced, GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        ok = require(mb_5090 >= 4000000 && mb_5090 <= 4000002, "RTX 5090 balanced break-even ~4.0 MB") && ok;
+
+        // Same rate for F32, BF16, Q8_0
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(balanced, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 8) == mb_5090,
+            "Q8_0 matches F16 byte-native efficiency") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(balanced, GGML_TYPE_BF16, GGML_TYPE_F32, 4) == mb_5090,
+            "BF16/F32 match F16 byte-native efficiency") && ok;
+
+        // RTX 3090 style: h2d=12, dram=50 -> cpu_kv=37.5; 100e3 * 12 * 37.5 / 25.5 = 1,764,706 B
+        llm_spilled_kv_cpu_decode_costs rtx3090{ 12.0, 0.0, 50.0, 0.0 };
+        const size_t mb_3090 = llm_spilled_kv_cpu_decode_min_bytes(rtx3090, GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        ok = require(mb_3090 >= 1764705 && mb_3090 <= 1764707, "RTX 3090 balanced break-even ~1.76 MB") && ok;
+
+        // cpu_fixed_us halving and [50, 400] us clamp
+        llm_spilled_kv_cpu_decode_costs low_fixed{ 24.0, 0.0, 80.0, 40.0 };   // 20 -> clamped to 50 us (~2 MB)
+        llm_spilled_kv_cpu_decode_costs mid_fixed{ 24.0, 0.0, 80.0, 300.0 };  // 150 us (~6 MB)
+        llm_spilled_kv_cpu_decode_costs high_fixed{ 24.0, 0.0, 80.0, 2000.0 }; // 1000 -> clamped to 400 us (~16 MB)
+        llm_spilled_kv_cpu_decode_costs nan_fixed{ 24.0, 0.0, 80.0, qnan };   // falls back to 100 us
+        const size_t mb_low  = llm_spilled_kv_cpu_decode_min_bytes(low_fixed,  GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        const size_t mb_mid  = llm_spilled_kv_cpu_decode_min_bytes(mid_fixed,  GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        const size_t mb_high = llm_spilled_kv_cpu_decode_min_bytes(high_fixed, GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        ok = require(mb_low  >= 2000000  && mb_low  <= 2000002,  "cpu_fixed_us lower clamp 50 us") && ok;
+        ok = require(mb_mid  >= 6000000  && mb_mid  <= 6000002,  "cpu_fixed_us halved 150 us") && ok;
+        ok = require(mb_high >= 16000000 && mb_high <= 16000002, "cpu_fixed_us upper clamp 400 us") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(nan_fixed, GGML_TYPE_F16, GGML_TYPE_F16, 8) == mb_5090,
+            "non-finite cpu_fixed_us falls back to 100 us prior") && ok;
+    }
+
+    // 5. Fast PCIe 5.0 + slow DRAM and exact equality return SIZE_MAX
+    {
+        llm_spilled_kv_cpu_decode_costs pcie5_slow_dram{ 55.0, 0.0, 32.0, 0.0 };
+        llm_spilled_kv_cpu_decode_costs tie{ 24.0, 0.0, 32.0, 0.0 }; // 32 * 0.75 == 24
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(pcie5_slow_dram, GGML_TYPE_F16, GGML_TYPE_F16, 8) == SIZE_MAX,
+            "PCIe 5.0 + slow DRAM returns SIZE_MAX") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(tie, GGML_TYPE_F16, GGML_TYPE_F16, 8) == SIZE_MAX,
+            "equal effective CPU and H2D bandwidth returns SIZE_MAX") && ok;
+    }
+
+    // 6. Narrow bandwidth margin raises break-even threshold substantially
+    {
+        // h2d=28, dram=40 -> cpu_kv=30; 100e3 * 28 * 30 / 2 = 42,000,000 B
+        llm_spilled_kv_cpu_decode_costs narrow{ 28.0, 0.0, 40.0, 0.0 };
+        const size_t mb_narrow = llm_spilled_kv_cpu_decode_min_bytes(narrow, GGML_TYPE_F16, GGML_TYPE_F16, 8);
+        ok = require(mb_narrow >= 42000000 && mb_narrow <= 42000002, "narrow bandwidth margin ~42 MB") && ok;
+    }
+
+    // 7. GQA <= 8 vs 9..16 and sub-byte vs byte-native/Q8_0 (including mixed K/V)
+    {
+        llm_spilled_kv_cpu_decode_costs c_gqa{ 24.0, 0.0, 40.0, 0.0 }; // F16 gqa<=8: 30 > 24; gqa>8: 22 <= 24
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(c_gqa, GGML_TYPE_F16, GGML_TYPE_F16, 8) < SIZE_MAX,
+            "F16 GQA=8 beats link at dram=40 link=24") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(c_gqa, GGML_TYPE_F16, GGML_TYPE_F16, 9) == SIZE_MAX,
+            "F16 GQA=9 uses lower 0.55 efficiency -> SIZE_MAX") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(c_gqa, GGML_TYPE_F16, GGML_TYPE_F16, 16) == SIZE_MAX,
+            "F16 GQA=16 uses lower 0.55 efficiency -> SIZE_MAX") && ok;
+
+        llm_spilled_kv_cpu_decode_costs c_sub{ 24.0, 0.0, 45.0, 0.0 }; // F16: 33.75; Q4_0: 27.0
+        const size_t t_f16 = llm_spilled_kv_cpu_decode_min_bytes(c_sub, GGML_TYPE_F16,  GGML_TYPE_F16,  8);
+        const size_t t_q4  = llm_spilled_kv_cpu_decode_min_bytes(c_sub, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 8);
+        const size_t t_q41 = llm_spilled_kv_cpu_decode_min_bytes(c_sub, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, 8);
+        const size_t t_mix = llm_spilled_kv_cpu_decode_min_bytes(c_sub, GGML_TYPE_F16,  GGML_TYPE_Q5_1, 8);
+        ok = require(t_f16 < t_q4 && t_q4 < SIZE_MAX, "sub-byte Q4_0 threshold exceeds F16") && ok;
+        ok = require(t_q41 == t_q4 && t_mix == t_q4, "mixed K/V uses more conservative sub-byte efficiency") && ok;
+
+        // Sub-byte GQA=12 (eff=0.45): dram=55 -> 24.75 > 24; dram=50 -> 22.5 <= 24
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes({ 24.0, 0.0, 55.0, 0.0 }, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 12) < SIZE_MAX,
+            "Q4_0 GQA=12 eff=0.45 beats link=24 at dram=55") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes({ 24.0, 0.0, 50.0, 0.0 }, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 12) == SIZE_MAX,
+            "Q4_0 GQA=12 eff=0.45 loses to link=24 at dram=50") && ok;
+    }
+
+    // 8. prefer_pageable selection and fallback
+    {
+        llm_spilled_kv_cpu_decode_costs both{ 55.0, 12.0, 40.0, 0.0 }; // pinned loses (30<=55), pageable wins (30>12)
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(both, GGML_TYPE_F16, GGML_TYPE_F16, 8, false) == SIZE_MAX,
+            "pinned link_gbps used when prefer_pageable=false") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(both, GGML_TYPE_F16, GGML_TYPE_F16, 8, true) == 2000000,
+            "pageable_gbps used when prefer_pageable=true (100e3*12*30/18=2e6)") && ok;
+
+        llm_spilled_kv_cpu_decode_costs no_page{ 24.0, 0.0, 80.0, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(no_page, GGML_TYPE_F16, GGML_TYPE_F16, 8, true) ==
+                     llm_spilled_kv_cpu_decode_min_bytes(no_page, GGML_TYPE_F16, GGML_TYPE_F16, 8, false),
+            "prefer_pageable falls back to link_gbps when pageable_gbps=0") && ok;
+
+        llm_spilled_kv_cpu_decode_costs page_only_h2d{ 0.0, 12.0, 40.0, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_is_adaptive(page_only_h2d), "pageable_gbps + dram_gbps is adaptive") && ok;
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(page_only_h2d, GGML_TYPE_F16, GGML_TYPE_F16, 8, false) == 2000000,
+            "falls back to pageable_gbps when link_gbps=0") && ok;
+    }
+
+    // 9. Overflow guard on extreme magnitudes
+    {
+        llm_spilled_kv_cpu_decode_costs huge{ 1e300, 0.0, 2e300, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(huge, GGML_TYPE_F16, GGML_TYPE_F16, 8) == SIZE_MAX,
+            "extreme bandwidth overflow safely returns SIZE_MAX") && ok;
+        llm_spilled_kv_cpu_decode_costs tiny_h2d{ 1.0, 0.0, 1e300, 0.0 };
+        ok = require(llm_spilled_kv_cpu_decode_min_bytes(tiny_h2d, GGML_TYPE_F16, GGML_TYPE_F16, 8) ==
+                     LLAMA_SPILLED_KV_CPU_ATTN_FLOOR_BYTES,
+            "extreme CPU>>H2D clamps safely to 1 MiB floor") && ok;
+    }
+
+    // 10. Integration with llm_spilled_kv_should_use_cpu_decode
+    {
+        fake_gpu discrete_gpu;
+        discrete_gpu.init(cpu, /*is_unified=*/ false, GGML_BACKEND_DEVICE_TYPE_GPU);
+        ggml_backend_t backends[2] = { &discrete_gpu.backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, false);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 16, nullptr, true });
+        const int64_t DK = 256, DV = 256, n_head = 16, n_head_kv = 2;
+        ggml_tensor * q_dec  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DK, n_head, 1, 1);
+        ggml_tensor * k_4m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DK, n_head_kv, 2048, 1); // 4 MiB (4,194,304 B)
+        ggml_tensor * v_4m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DV, n_head_kv, 2048, 1);
+        ggml_tensor * k_1p5m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DK, n_head_kv, 768,  1); // 1.5 MiB (< 2 MiB, > 1 MiB)
+        ggml_tensor * v_1p5m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DV, n_head_kv, 768,  1);
+
+        ggml_backend_buffer_t host_buf = ggml_backend_alloc_buffer(cpu, 16ULL * 1024 * 1024);
+        ggml_backend_buffer_set_usage(host_buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        k_4m->buffer = v_4m->buffer = k_1p5m->buffer = v_1p5m->buffer = host_buf;
+
+        const llm_spilled_kv_cpu_decode_costs cpu_wins{ 24.0, 0.0, 80.0, 0.0 };
+        const llm_spilled_kv_cpu_decode_costs gpu_wins{ 55.0, 0.0, 32.0, 0.0 };
+        const llm_spilled_kv_cpu_decode_costs slow_pcie{ 3.0, 0.0, 80.0, 0.0 };
+        const llm_spilled_kv_cpu_decode_costs narrow{ 28.0, 0.0, 40.0, 0.0 };
+        const llm_spilled_kv_cpu_decode_costs page_wins{ 55.0, 12.0, 40.0, 0.0 };
+
+        ok = require(llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &cpu_wins),
+            "adaptive CPU-wins routes 4 MiB decode to CPU") && ok;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &gpu_wins),
+            "adaptive GPU-wins keeps 4 MiB decode on GPU") && ok;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_1p5m, v_1p5m, nullptr, nullptr, 0, false),
+            "default 2 MiB keeps 1.5 MiB on GPU") && ok;
+        ok = require(llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_1p5m, v_1p5m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &slow_pcie),
+            "slow PCIe 1 MiB floor eagerly routes 1.5 MiB to CPU") && ok;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &narrow),
+            "narrow bandwidth margin (~42 MB) keeps 4 MiB on GPU") && ok;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &page_wins, false),
+            "pinned rate keeps 4 MiB on GPU when prefer_pageable=false") && ok;
+        ok = require(llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &page_wins, true),
+            "slower pageable rate routes 4 MiB to CPU when prefer_pageable=true") && ok;
+
+        ggml_backend_buffer_free(host_buf);
+        ggml_free(ctx);
+        ggml_backend_sched_free(sched);
+    }
+
+    return ok;
+}
+
+bool test_scheduler_end_to_end(
+        ggml_backend_t cpu,
+        ggml_backend_t gpu,
+        bool expect_cpu_fa,
+        const char * label,
+        const llm_spilled_kv_cpu_decode_costs * costs = nullptr) {
     std::mt19937 rng(777);
     const int64_t DK = 256, DV = 256, n_head = 16, n_head_kv = 2, n_kv = 2048; // 4 MiB F16 KV
     const float scale = 1.0f / std::sqrt(static_cast<float>(DK));
@@ -586,7 +807,8 @@ bool test_scheduler_end_to_end(ggml_backend_t cpu, ggml_backend_t gpu, bool expe
     ggml_tensor * v_pre  = ggml_view_4d(gctx, v_buf_t, DV, n_head_kv, n_kv, 1, v_buf_t->nb[1], v_buf_t->nb[2], v_buf_t->nb[3], 0);
 
     const bool route_cpu = llm_spilled_kv_should_use_cpu_decode(
-        sched, cpu, q_pre, k_pre, v_pre, kq_mask, nullptr, 0, false);
+        sched, cpu, q_pre, k_pre, v_pre, kq_mask, nullptr, 0, false, nullptr,
+        LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, costs);
 
     ggml_tensor * q_p = ggml_permute(gctx, q_pre, 0, 2, 1, 3);
     ggml_tensor * k_p = ggml_permute(gctx, k_pre, 0, 2, 1, 3);
@@ -694,12 +916,20 @@ int main() {
     bool ok = true;
     ok = test_cpu_fa_numerical_parity(cpu) && ok;
     ok = test_routing_policy(cpu) && ok;
+    ok = test_adaptive_cost_gating(cpu) && ok;
+
+    const llm_spilled_kv_cpu_decode_costs costs_cpu_wins{ 24.0, 0.0, 80.0, 0.0 };
+    const llm_spilled_kv_cpu_decode_costs costs_gpu_wins{ 55.0, 0.0, 32.0, 0.0 };
 
     {
         fake_gpu discrete_gpu;
         discrete_gpu.init(cpu, /*is_unified=*/ false, GGML_BACKEND_DEVICE_TYPE_GPU);
         ok = test_scheduler_end_to_end(cpu, &discrete_gpu.backend, /*expect_cpu_fa=*/ true,
             "fake_discrete_gpu_spilled_decode_cpu") && ok;
+        ok = test_scheduler_end_to_end(cpu, &discrete_gpu.backend, /*expect_cpu_fa=*/ true,
+            "fake_discrete_gpu_adaptive_cpu_wins", &costs_cpu_wins) && ok;
+        ok = test_scheduler_end_to_end(cpu, &discrete_gpu.backend, /*expect_cpu_fa=*/ false,
+            "fake_discrete_gpu_adaptive_gpu_wins", &costs_gpu_wins) && ok;
 
         fake_gpu unified_gpu;
         unified_gpu.init(cpu, /*is_unified=*/ true, GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -721,6 +951,12 @@ int main() {
         const bool is_unified = ssd::gpu::shares_host_memory(dev);
         std::string label = std::string("real_gpu_") + ggml_backend_dev_name(dev) + (is_unified ? "_unified" : "_discrete");
         ok = test_scheduler_end_to_end(cpu, gpu, /*expect_cpu_fa=*/ !is_unified, label.c_str()) && ok;
+        if (!is_unified) {
+            ok = test_scheduler_end_to_end(cpu, gpu, /*expect_cpu_fa=*/ true,
+                (label + "_adaptive_cpu_wins").c_str(), &costs_cpu_wins) && ok;
+            ok = test_scheduler_end_to_end(cpu, gpu, /*expect_cpu_fa=*/ false,
+                (label + "_adaptive_gpu_wins").c_str(), &costs_gpu_wins) && ok;
+        }
         ggml_backend_free(gpu);
         break;
     }

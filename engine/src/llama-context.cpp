@@ -5132,6 +5132,10 @@ bool llama_prefill_refit_protects_homes(
         held_expert_bytes > 0 && ubatch_tokens > LLAMA_PREFILL_REFIT_HOMES_FLOOR;
 }
 
+static void llama_set_spilled_kv_cpu_decode_log_costs(
+        const void * ctx_key,
+        const llm_spilled_kv_cpu_decode_costs & costs);
+
 llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -5163,30 +5167,76 @@ llm_graph_params llama_context::graph_params(
     };
     params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
+    if (ssd_runtime) {
+        if (const auto * costs = ssd_runtime->settings.costs()) {
+            const auto lookup = [&](const char * key) -> double {
+                const auto it = costs->find(key);
+                return it != costs->end() ? it->second : 0.0;
+            };
+            params.kv_cpu_decode_costs.link_gbps     = lookup("link_gbps");
+            params.kv_cpu_decode_costs.pageable_gbps = lookup("pageable_gbps");
+            params.kv_cpu_decode_costs.dram_gbps     = lookup("dram_gbps");
+            params.kv_cpu_decode_costs.cpu_fixed_us  = lookup("cpu_fixed_us");
+        }
+    }
+    llama_set_spilled_kv_cpu_decode_log_costs(this, params.kv_cpu_decode_costs);
     return params;
+}
+
+namespace {
+struct llama_spilled_kv_log_state {
+    uint64_t last_uid      = 0;
+    int      last_cpu_fa   = -1;
+    int      last_total_fa = -1;
+    size_t   last_bytes    = 0;
+    bool     has_costs     = false;
+    llm_spilled_kv_cpu_decode_costs costs = {};
+};
+
+struct llama_spilled_kv_log_registry {
+    std::mutex mtx;
+    std::unordered_map<const void *, llama_spilled_kv_log_state> states;
+};
+
+llama_spilled_kv_log_registry & spilled_kv_log_registry() {
+    static llama_spilled_kv_log_registry reg;
+    return reg;
+}
+} // namespace
+
+static void llama_set_spilled_kv_cpu_decode_log_costs(
+        const void * ctx_key,
+        const llm_spilled_kv_cpu_decode_costs & costs) {
+    auto & reg = spilled_kv_log_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    if (reg.states.size() > 64 && reg.states.find(ctx_key) == reg.states.end()) {
+        reg.states.clear();
+    }
+    auto & st = reg.states[ctx_key];
+    if (!st.has_costs || st.costs != costs) {
+        st.costs         = costs;
+        st.has_costs     = true;
+        st.last_uid      = 0;
+        st.last_cpu_fa   = -1;
+        st.last_total_fa = -1;
+        st.last_bytes    = 0;
+    }
 }
 
 static void llama_log_spilled_kv_cpu_decode_attn(
         const void * ctx_key,
         ggml_backend_sched_t sched,
         ggml_backend_t backend_cpu,
-        ggml_cgraph * gf) {
+        ggml_cgraph * gf,
+        const llm_spilled_kv_cpu_decode_costs * explicit_costs = nullptr) {
     if (!gf || !sched || !backend_cpu) {
         return;
     }
-    struct log_state {
-        uint64_t last_uid      = 0;
-        int      last_cpu_fa   = -1;
-        int      last_total_fa = -1;
-        size_t   last_bytes    = 0;
-    };
-    static std::mutex mtx;
-    static std::unordered_map<const void *, log_state> states;
-
+    auto & reg = spilled_kv_log_registry();
     {
-        std::lock_guard<std::mutex> lock(mtx);
-        auto it = states.find(ctx_key);
-        if (it != states.end() && gf->uid != 0 && it->second.last_uid == gf->uid) {
+        std::lock_guard<std::mutex> lock(reg.mtx);
+        auto it = reg.states.find(ctx_key);
+        if (it != reg.states.end() && gf->uid != 0 && it->second.last_uid == gf->uid) {
             return;
         }
     }
@@ -5211,14 +5261,25 @@ static void llama_log_spilled_kv_cpu_decode_attn(
             avoided_bytes += llm_spilled_kv_active_bytes_fa(node);
         }
     }
+    // ggml_backend_sched_split_graph rewrites GPU-placed FA nodes' K/V srcs to device copy tensors,
+    // clearing SSD_KV buffer usage on src[1]/[2]; include the pre-split spilled FA count.
+    n_spilled_fa = std::max(n_spilled_fa, llm_graph_result::spilled_fa_count(gf));
 
     bool should_log = false;
+    bool adaptive = false;
+    llm_spilled_kv_cpu_decode_costs active_costs = {};
     {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (states.size() > 64 && states.find(ctx_key) == states.end()) {
-            states.clear();
+        std::lock_guard<std::mutex> lock(reg.mtx);
+        if (reg.states.size() > 64 && reg.states.find(ctx_key) == reg.states.end()) {
+            reg.states.clear();
         }
-        auto & st = states[ctx_key];
+        auto & st = reg.states[ctx_key];
+        if (explicit_costs != nullptr) {
+            active_costs = *explicit_costs;
+        } else if (st.has_costs) {
+            active_costs = st.costs;
+        }
+        adaptive = llm_spilled_kv_cpu_decode_is_adaptive(active_costs);
         st.last_uid = gf->uid;
         const size_t delta = avoided_bytes > st.last_bytes ? avoided_bytes - st.last_bytes : st.last_bytes - avoided_bytes;
         if (n_cpu_fa > 0 && (n_cpu_fa != st.last_cpu_fa || n_spilled_fa != st.last_total_fa ||
@@ -5227,6 +5288,12 @@ static void llama_log_spilled_kv_cpu_decode_attn(
             st.last_total_fa = n_spilled_fa;
             st.last_bytes    = avoided_bytes;
             should_log       = true;
+        } else if (n_cpu_fa == 0 && adaptive && n_spilled_fa > 0 &&
+                (st.last_cpu_fa != 0 || n_spilled_fa != st.last_total_fa)) {
+            st.last_cpu_fa   = 0;
+            st.last_total_fa = n_spilled_fa;
+            st.last_bytes    = 0;
+            should_log       = true;
         } else if (n_cpu_fa == 0 && st.last_cpu_fa > 0) {
             st.last_cpu_fa   = 0;
             st.last_total_fa = n_spilled_fa;
@@ -5234,8 +5301,17 @@ static void llama_log_spilled_kv_cpu_decode_attn(
         }
     }
     if (should_log) {
-        LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok\n",
-            n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0);
+        if (adaptive) {
+            const bool has_link = llm_spilled_kv_pos_finite(active_costs.link_gbps);
+            LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok mode=adaptive %s=%.1f dram_gbps=%.1f\n",
+                n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0,
+                has_link ? "link_gbps" : "pageable_gbps",
+                has_link ? active_costs.link_gbps : active_costs.pageable_gbps,
+                active_costs.dram_gbps);
+        } else {
+            LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok\n",
+                n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0);
+        }
     }
 }
 
