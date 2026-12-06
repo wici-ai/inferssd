@@ -31,6 +31,7 @@ from inferssd.machine.characteristics import (
     POSITIVE,
     TEXT,
     array,
+    flag,
     integer,
     nullable,
     record,
@@ -50,13 +51,22 @@ SCHEMA = "inferssd-decode-steps/1"
 VOLATILE = ("--port", "--ssd-telemetry")
 
 STEP = {"ms": NUMBER, "sink_ms": NUMBER, "dense_ms": NUMBER}
+HOMES = record(
+    {
+        "held": COUNT,
+        "target": COUNT,
+        "total": COUNT,
+        "plain_target_fits": flag,
+    }
+)
 MEASUREMENT = record(
     {
         "version": integer(VERSION),
         "steps": POSITIVE,
         "rows": array(record({"rows": POSITIVE, **STEP}), minimum=1),
         "draft": nullable(record(STEP)),
-    }
+    },
+    optional={"homes": HOMES},
 )
 
 

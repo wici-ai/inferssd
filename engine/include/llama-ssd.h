@@ -79,6 +79,18 @@ LLAMA_API bool llama_ssd_preload(struct llama_context * ctx);
 // the sink's part of it is the time of its other work. 0 for a context without an SSD expert executor.
 LLAMA_API double llama_ssd_sink_time_us(const struct llama_context * ctx);
 
+// Snapshot of deferred routed-expert GPU homing state for --ssd-decode-probe.
+struct llama_ssd_homes_status {
+    uint32_t held;              // routed layers currently homed natively on GPU
+    uint32_t target;            // total target routed layers (il < n_layer)
+    uint32_t total;             // total routed layers including any loaded draft layers
+    bool     plain_target_fits; // true on a discrete GPU tier when all target routed layers would fit without draft layers
+};
+
+// Populates *out when the context has deferred routed experts; returns false otherwise.
+LLAMA_API bool llama_ssd_homes_status_get(
+    const struct llama_context * ctx, struct llama_ssd_homes_status * out);
+
 // Keep this reservation alive until allocation and first touch finish. NULL
 // means refusal. A context without the Linux SSD executor returns a valid no-op
 // handle. Finish exactly once before destroying the context; false cancels an

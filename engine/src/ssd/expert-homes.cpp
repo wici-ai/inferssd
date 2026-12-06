@@ -257,6 +257,64 @@ size_t llama_expert_homes::unheld_unified_bytes() const {
     return bytes;
 }
 
+size_t llama_expert_homes::total_layers_before(int max_layer) const {
+    if (max_layer <= 0) {
+        return 0;
+    }
+    const size_t limit = std::min(layers_.size(), size_t(max_layer));
+    size_t count = 0;
+    for (size_t i = 0; i < limit; ++i) {
+        if (layers_[i].present && !layers_[i].matrices.empty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t llama_expert_homes::eligible_layers_before(int max_layer) const {
+    if (max_layer <= 0) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t idx : order_) {
+        if (idx < size_t(max_layer)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t llama_expert_homes::held_layers_before(int max_layer) const {
+    if (max_layer <= 0) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < n_held_; ++i) {
+        if (order_[i] < size_t(max_layer)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t llama_expert_homes::unheld_bytes_before_on(int max_layer, ggml_backend_dev_t dev) const {
+    if (max_layer <= 0) {
+        return 0;
+    }
+    size_t bytes = 0;
+    for (size_t i = n_held_; i < order_.size(); ++i) {
+        const size_t idx = order_[i];
+        if (idx >= size_t(max_layer)) {
+            continue;
+        }
+        const layer & l = layers_[idx];
+        if (!dev || l.dev == dev) {
+            bytes += l.device_bytes;
+        }
+    }
+    return bytes;
+}
+
 size_t llama_expert_homes::next_bytes() const {
     return n_held_ < order_.size() ? layers_[order_[n_held_]].device_bytes : 0;
 }

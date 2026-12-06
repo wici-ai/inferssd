@@ -1256,8 +1256,8 @@ bool test_server_paired_decode_probe(
         }
     }
 
-    // N_PROMPT (32) + (N_WARM_UP + N_MEASURED) (10) * (1 + 2 + 3 + 4) = 132 ingested tokens total.
-    const size_t expected_ingested = 32 + 10 * (1 + 2 + 3 + 4);
+    // N_PROMPT (32) + N_DECODE_WARM_UP (6) + (N_WARM_UP + N_MEASURED) (10) * (1 + 2 + 3 + 4) = 138 ingested tokens total.
+    const size_t expected_ingested = 32 + 6 + 10 * (1 + 2 + 3 + 4);
     const size_t got_ingested = common_speculative_paired_ingested_tokens(ctx_server.get_speculative(0));
     if (got_ingested != expected_ingested) {
         std::fprintf(stderr, "[%s] expected paired decode probe to ingest %zu tokens, got %zu\n",

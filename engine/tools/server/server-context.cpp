@@ -684,7 +684,12 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
-        const int n_draft_max = get_n_draft_max();
+        // When token 0 of a streaming request was held back (incomplete UTF-8 or partial stop
+        // string), the client is still waiting for its first SSE byte: skip speculative drafting
+        // on this single step and leave t_plain_start_us unarmed so spec_adapt stats stay clean.
+        const bool defer_spec_for_first_text =
+            n_decoded == 1 && task && task->params.stream && n_sent_text == 0;
+        const int n_draft_max = defer_spec_for_first_text ? 0 : get_n_draft_max();
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
 
@@ -747,7 +752,7 @@ struct server_slot {
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.n_tokens;
-            if (spec_adaptive) {
+            if (spec_adaptive && !defer_spec_for_first_text) {
                 t_plain_start_us = ggml_time_us();
             }
 
@@ -4457,6 +4462,7 @@ private:
                 }
             }
 
+            std::vector<server_slot *> prefill_done_slots;
             for (auto & slot : slots) {
                 // optionally send prompt processing progress
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -4469,6 +4475,7 @@ private:
                     continue; // continue loop of slots
                 }
 
+                bool finished_prompt = false;
                 if (slot.state == SLOT_STATE_DONE_PROMPT) {
                     if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                         // prompt evaluated for embedding
@@ -4495,14 +4502,9 @@ private:
 
                     GGML_ASSERT(slot.task->need_sampling());
 
-                    // prompt evaluated for next-token prediction
-                    if (!server_moe_phase_report(
-                            slot.ctx, "prefill_done", slot.task ? slot.task->id : -1)) {
-                        send_error(slot, "failed to restore decode memory after prompt processing", ERROR_TYPE_SERVER);
-                        slot.release();
-                        slot.i_batch = -1;
-                        continue;
-                    }
+                    // prompt evaluated for next-token prediction; defer prefill_done until after
+                    // token 0 is sampled and flushed so decode workspace restore stays off TTFT.
+                    finished_prompt = true;
                     slot.state = SLOT_STATE_GENERATING;
 
                     if (slot.can_speculate()) {
@@ -4562,13 +4564,17 @@ private:
                 }
 
                 if (!process_token(result, slot)) {
-                    // release slot because of stop condition
+                    // release slot because of stop condition (end_request reports request_end)
                     slot.print_timings();
                     send_final_response(slot);
                     metrics.on_prediction(slot);
                     slot.release();
 
                     continue;
+                }
+
+                if (finished_prompt) {
+                    prefill_done_slots.push_back(&slot);
                 }
             }
 
@@ -4761,6 +4767,17 @@ private:
                 }
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
+            }
+
+            // Transition prompt-finishing slots into decode phase after all slots in this batch
+            // (including concurrent speculative slots) have read logits and flushed SSE tokens.
+            for (server_slot * slot : prefill_done_slots) {
+                if (!server_moe_phase_report(
+                        slot->ctx, "prefill_done", slot->task ? slot->task->id : -1)) {
+                    send_error(*slot, "failed to restore decode memory after prompt processing", ERROR_TYPE_SERVER);
+                    slot->release();
+                    slot->i_batch = -1;
+                }
             }
         }
 
