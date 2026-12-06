@@ -475,6 +475,9 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
 
 // graph allocator
 
+#define GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES (4ULL << 20)
+#define GGML_GALLOCR_WAVE_DEFER_MAX_TOTAL_BYTES  (8ULL << 20)
+
 struct hash_node {
     int n_children;
     int n_views;
@@ -483,6 +486,8 @@ struct hash_node {
     bool allocated;
     int min_free_node;  // defer freeing until after graph node index min_free_node
     bool deferred_free; // refcount reached 0 while min_free_node > current node
+    bool wave_deferred; // refcount reached 0 in current wave; freed on next wave boundary
+    int write_wave;     // wave id in which this tensor's buffer was last written (0 = none)
 };
 
 struct tensor_alloc {
@@ -810,11 +815,63 @@ static void ggml_gallocr_deferred_push(struct deferred_free_list * list, struct 
     list->items[list->n_items++] = tensor;
 }
 
+static void ggml_gallocr_flush_wave_deferred(
+        ggml_gallocr_t galloc,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
+    for (int d = 0; d < wave_deferred->n_items; d++) {
+        struct ggml_tensor * dt = wave_deferred->items[d];
+        struct hash_node * d_hn = ggml_gallocr_hash_get(galloc, dt);
+        d_hn->wave_deferred = false;
+        if (d_hn->allocated && d_hn->n_children == 0 && d_hn->n_views == 0) {
+            ggml_gallocr_free_node(galloc, dt);
+        }
+    }
+    wave_deferred->n_items = 0;
+    *wave_deferred_bytes = 0;
+}
+
+static void ggml_gallocr_maybe_wave_free_node(
+        ggml_gallocr_t galloc,
+        struct ggml_tensor * node,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
+    if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        AT_PRINTF("not freeing output %s\n", node->name);
+        return;
+    }
+
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+    if (!hn->allocated) {
+        return;
+    }
+
+    // Only defer frees on device (non-host) buffers where GPU backends execute
+    // independent sibling ops concurrently within a wave (e.g. Metal concurrent
+    // encoders). Host/CPU buffers execute nodes strictly sequentially.
+    if (wave_deferred != NULL && !ggml_backend_buft_is_host(galloc->bufts[hn->buffer_id])) {
+        const size_t tensor_bytes = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+        if (tensor_bytes <= GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES &&
+            *wave_deferred_bytes + tensor_bytes <= GGML_GALLOCR_WAVE_DEFER_MAX_TOTAL_BYTES) {
+            if (!hn->wave_deferred) {
+                hn->wave_deferred = true;
+                ggml_gallocr_deferred_push(wave_deferred, node);
+                *wave_deferred_bytes += tensor_bytes;
+            }
+            return;
+        }
+    }
+
+    ggml_gallocr_free_node(galloc, node);
+}
+
 static void ggml_gallocr_maybe_free_node(
         ggml_gallocr_t galloc,
         struct ggml_tensor * node,
         int cur_node_idx,
-        struct deferred_free_list * deferred) {
+        struct deferred_free_list * deferred,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
     if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
         AT_PRINTF("not freeing output %s\n", node->name);
         return;
@@ -833,7 +890,7 @@ static void ggml_gallocr_maybe_free_node(
         return;
     }
 
-    ggml_gallocr_free_node(galloc, node);
+    ggml_gallocr_maybe_wave_free_node(galloc, node, wave_deferred, wave_deferred_bytes);
 }
 
 static void ggml_gallocr_pin_tensor_until(ggml_gallocr_t galloc, struct ggml_tensor * tensor, int end_idx) {
@@ -1058,8 +1115,19 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
     // count number of children and views
     // allocate other graph inputs and leafs first to avoid overwriting them
+    bool enable_wave_defer = true;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
+        int node_buf_id = get_node_buffer_id(node_buffer_ids, i);
+        if (enable_wave_defer &&
+            !ggml_op_is_empty(node->op) && !ggml_is_empty(node) &&
+            (node->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0 &&
+            !ggml_backend_buft_is_host(galloc->bufts[node_buf_id]) &&
+            ggml_backend_buft_get_alloc_size(galloc->bufts[node_buf_id], node) > GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES) {
+            // Large-batch/prefill graphs saturate the GPU per op and must keep peak compute buffers minimal;
+            // disable wave-deferred free to prevent small deferred blocks from fragmenting large tensor reuse.
+            enable_wave_defer = false;
+        }
 
         // TODO: better way to add external dependencies
         // GGML_OP_NONE does not appear normally in the graph nodes, but is used by ggml-backend to add dependencies to
@@ -1107,10 +1175,43 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     struct deferred_free_list deferred;
     ggml_gallocr_deferred_init(&deferred);
 
+    struct deferred_free_list wave_deferred;
+    ggml_gallocr_deferred_init(&wave_deferred);
+    size_t wave_deferred_bytes = 0;
+    int cur_wave = 1;
+
     // allocate tensors
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+        const bool is_compute_node = !ggml_op_is_empty(node->op) && !ggml_is_empty(node);
+
+        // A real RAW dependency on any tensor written in the current wave marks a wave boundary:
+        // flush wave-deferred frees before allocating this node's output so memory is reused
+        // across waves while preventing WAR aliasing between concurrent sibling ops within a wave.
+        if (enable_wave_defer && is_compute_node) {
+            bool has_raw_dep = false;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * parent = node->src[j];
+                if (parent == NULL) {
+                    continue;
+                }
+                struct ggml_tensor * base = parent;
+                while (base->view_src != NULL) {
+                    base = base->view_src;
+                }
+                if (ggml_gallocr_hash_get(galloc, base)->write_wave == cur_wave) {
+                    has_raw_dep = true;
+                    break;
+                }
+            }
+            if (has_raw_dep) {
+                if (wave_deferred.n_items > 0) {
+                    ggml_gallocr_flush_wave_deferred(galloc, &wave_deferred, &wave_deferred_bytes);
+                }
+                cur_wave++;
+            }
+        }
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1123,6 +1224,21 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
         // allocate node
         ggml_gallocr_allocate_node(galloc, node, buffer_id, i);
+
+        if (enable_wave_defer && is_compute_node) {
+            struct ggml_tensor * dst_base = node;
+            while (dst_base->view_src != NULL) {
+                dst_base = dst_base->view_src;
+            }
+            ggml_gallocr_hash_get(galloc, dst_base)->write_wave = cur_wave;
+            if (node->op == GGML_OP_GATED_DELTA_NET && node->src[6] != NULL) {
+                struct ggml_tensor * state_base = node->src[6];
+                while (state_base->view_src != NULL) {
+                    state_base = state_base->view_src;
+                }
+                ggml_gallocr_hash_get(galloc, state_base)->write_wave = cur_wave;
+            }
+        }
 
         AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1157,11 +1273,13 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
                     AT_PRINTF("view_src %s: %d children, %d views\n",
                         view_src->name, view_src_hn->n_children, view_src_hn->n_views);
                     if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
-                        ggml_gallocr_maybe_free_node(galloc, view_src, i, &deferred);
+                        ggml_gallocr_maybe_free_node(galloc, view_src, i, &deferred,
+                            enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
                     }
                 }
                 else if (p_hn->allocated) {
-                    ggml_gallocr_maybe_free_node(galloc, parent, i, &deferred);
+                    ggml_gallocr_maybe_free_node(galloc, parent, i, &deferred,
+                        enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
                 }
             }
             AT_PRINTF("\n");
@@ -1176,7 +1294,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
                 if (d_hn->min_free_node <= i) {
                     d_hn->deferred_free = false;
                     if (d_hn->allocated && d_hn->n_children == 0 && d_hn->n_views == 0) {
-                        ggml_gallocr_free_node(galloc, dt);
+                        ggml_gallocr_maybe_wave_free_node(galloc, dt,
+                            enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
                     }
                 } else {
                     deferred.items[write_idx++] = dt;
@@ -1186,8 +1305,14 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
     }
 
+    if (wave_deferred.n_items > 0) {
+        ggml_gallocr_flush_wave_deferred(galloc, &wave_deferred, &wave_deferred_bytes);
+    }
+
     GGML_ASSERT(deferred.n_items == 0);
+    GGML_ASSERT(wave_deferred.n_items == 0);
     ggml_gallocr_deferred_free(&deferred);
+    ggml_gallocr_deferred_free(&wave_deferred);
 }
 
 static void ggml_gallocr_plan_graph(

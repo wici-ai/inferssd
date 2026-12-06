@@ -3328,6 +3328,44 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
+#ifndef GGML_USE_OPENMP
+    if (threadpool != NULL && n_threads > threadpool->n_threads) {
+        GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
+        n_threads = threadpool->n_threads;
+    }
+#endif
+
+    if (n_threads == 1) {
+        // Run single-threaded graphs directly on the calling thread without locking or
+        // broadcasting a shared threadpool (avoiding wakeup storms on idle workers) or
+        // allocating a disposable threadpool.
+        struct ggml_threadpool local_tp;
+        memset(&local_tp, 0, sizeof(local_tp));
+
+        struct ggml_compute_state local_state;
+        memset(&local_state, 0, sizeof(local_state));
+        local_state.threadpool = &local_tp;
+        local_state.ith        = 0;
+
+        local_tp.cgraph           = cgraph;
+        local_tp.cplan            = cplan;
+        local_tp.n_graph          = 1;
+        local_tp.n_barrier        = 0;
+        local_tp.n_barrier_passed = 0;
+        local_tp.current_chunk    = 0;
+        local_tp.abort            = -1;
+        local_tp.workers          = &local_state;
+        local_tp.n_threads        = 1;
+        local_tp.ec               = GGML_STATUS_SUCCESS;
+
+        ggml_graph_compute_thread(&local_state);
+
+        // don't leave affinity set on the main thread
+        clear_numa_thread_affinity();
+
+        return local_tp.ec;
+    }
+
     bool disposable_threadpool = false;
 
     if (threadpool == NULL) {

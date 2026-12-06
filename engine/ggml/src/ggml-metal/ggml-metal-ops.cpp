@@ -152,6 +152,22 @@ struct ggml_metal_op {
         }
     }
 
+    // Optional extra live destinations written by the current fused op beyond ctx->node(idx + n_fuse - 1),
+    // e.g. match.ids for TOPK_MOE. Cleared before each op dispatch in ggml_metal_op_encode_impl.
+    static constexpr int MAX_FUSED_EXTRA_DSTS = 4;
+    const ggml_tensor * fused_extra_dsts[MAX_FUSED_EXTRA_DSTS] = {};
+    int                 n_fused_extra_dsts = 0;
+
+    void reset_fused_extra_dsts() {
+        n_fused_extra_dsts = 0;
+    }
+
+    void add_fused_extra_dst(const ggml_tensor * t) {
+        if (t && n_fused_extra_dsts < MAX_FUSED_EXTRA_DSTS) {
+            fused_extra_dsts[n_fused_extra_dsts++] = t;
+        }
+    }
+
 private:
     ggml_cgraph * gf;
 
@@ -224,6 +240,216 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+static const ggml_tensor * ggml_metal_base_tensor(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static bool ggml_metal_op_concurrency_check_src(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer) {
+        const uint64_t pb = (uint64_t) base->buffer;
+        const uint64_t p0 = (uint64_t) base->data;
+        const uint64_t p1 = p0 + ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
+        return ggml_mem_ranges_check_src_range(ctx->mem_ranges, pb, p0, p1);
+    }
+
+    return ggml_mem_ranges_check_src_range(ctx->mem_ranges, (uint64_t) base, 0, 1024);
+}
+
+static bool ggml_metal_op_concurrency_add_src(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer) {
+        const uint64_t pb = (uint64_t) base->buffer;
+        const uint64_t p0 = (uint64_t) base->data;
+        const uint64_t p1 = p0 + ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
+        return ggml_mem_ranges_add_src_range(ctx->mem_ranges, pb, p0, p1);
+    }
+
+    return ggml_mem_ranges_add_src_range(ctx->mem_ranges, (uint64_t) base, 0, 1024);
+}
+
+static bool ggml_metal_op_concurrency_check_dst(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer &&
+        base->op != GGML_OP_MUL_MAT_ID &&
+        base->op != GGML_OP_FLASH_ATTN_EXT &&
+        base->op != GGML_OP_TOP_K) {
+        ggml_tensor dst_only = *base;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            dst_only.src[i] = nullptr;
+        }
+        return ggml_mem_ranges_check(ctx->mem_ranges, &dst_only);
+    }
+
+    return ggml_mem_ranges_check(ctx->mem_ranges, base);
+}
+
+static bool ggml_metal_op_concurrency_add_dst(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer &&
+        base->op != GGML_OP_MUL_MAT_ID &&
+        base->op != GGML_OP_FLASH_ATTN_EXT &&
+        base->op != GGML_OP_TOP_K) {
+        ggml_tensor dst_only = *base;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            dst_only.src[i] = nullptr;
+        }
+        return ggml_mem_ranges_add(ctx->mem_ranges, &dst_only);
+    }
+
+    return ggml_mem_ranges_add(ctx->mem_ranges, base);
+}
+
+static bool ggml_metal_op_concurrency_check_srcs(ggml_metal_op_t ctx, const ggml_tensor * node) {
+    if (!ctx->mem_ranges || !node) {
+        return true;
+    }
+
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (node->src[i] && !ggml_metal_op_concurrency_check_src(ctx, node->src[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool ggml_metal_op_may_fuse(ggml_metal_op_t ctx, const ggml_tensor * node) {
+    if (!ctx->use_fusion || !node) {
+        return false;
+    }
+
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SCALE:
+        case GGML_OP_FILL:
+        case GGML_OP_CLAMP:
+        case GGML_OP_LEAKY_RELU:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
+        case GGML_OP_LOG:
+        case GGML_OP_UNARY:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_SSM_CONV:
+        case GGML_OP_CONT:
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_ROPE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_metal_op_is_fused_internal(ggml_metal_op_t ctx, int idx, int n_fuse, const ggml_tensor * t) {
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    for (int k = 0; k < n_fuse - 1; ++k) {
+        if (base == ggml_metal_base_tensor(ctx->node(idx + k))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_metal_op_concurrency_check_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    if (!ctx->mem_ranges) {
+        return;
+    }
+
+    for (int i = 0; i < n_fuse; ++i) {
+        const ggml_tensor * nd = ctx->node(idx + i);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nd->src[s];
+            if (!src || ggml_metal_op_is_fused_internal(ctx, idx, n_fuse, src)) {
+                continue;
+            }
+            if (!ggml_metal_op_concurrency_check_src(ctx, src)) {
+                ggml_metal_op_concurrency_reset(ctx);
+                return;
+            }
+        }
+    }
+
+    if (!ggml_metal_op_concurrency_check_dst(ctx, ctx->node(idx + n_fuse - 1))) {
+        ggml_metal_op_concurrency_reset(ctx);
+        return;
+    }
+
+    for (int k = 0; k < ctx->n_fused_extra_dsts; ++k) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, ctx->fused_extra_dsts[k])) {
+            ggml_metal_op_concurrency_reset(ctx);
+            return;
+        }
+    }
+}
+
+static void ggml_metal_op_concurrency_add_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    for (int i = 0; i < n_fuse; ++i) {
+        const ggml_tensor * nd = ctx->node(idx + i);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nd->src[s];
+            if (!src || ggml_metal_op_is_fused_internal(ctx, idx, n_fuse, src)) {
+                continue;
+            }
+            const ggml_tensor * src_base = ggml_metal_base_tensor(src);
+            bool dup = false;
+            for (int pi = 0; pi <= i && !dup; ++pi) {
+                const ggml_tensor * pnd = ctx->node(idx + pi);
+                const int ps_end = (pi == i) ? s : GGML_MAX_SRC;
+                for (int ps = 0; ps < ps_end; ++ps) {
+                    if (pnd->src[ps] && ggml_metal_base_tensor(pnd->src[ps]) == src_base) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup && !ggml_metal_op_concurrency_add_src(ctx, src)) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+        }
+    }
+
+    const ggml_tensor * final_dst = ctx->node(idx + n_fuse - 1);
+    if (final_dst->op != GGML_OP_MUL_MAT_ID) {
+        ctx->invalidate_mmid_cache_if_overlaps(final_dst);
+    }
+    if (!ggml_metal_op_concurrency_add_dst(ctx, final_dst)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    for (int k = 0; k < ctx->n_fused_extra_dsts; ++k) {
+        const ggml_tensor * extra_dst = ctx->fused_extra_dsts[k];
+        if (extra_dst->op != GGML_OP_MUL_MAT_ID) {
+            ctx->invalidate_mmid_cache_if_overlaps(extra_dst);
+        }
+        if (!ggml_metal_op_concurrency_add_dst(ctx, extra_dst)) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+    }
+}
+
 static int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     if (!ctx->use_fusion || !ggml_metal_device_get_props(ctx->dev)->has_simdgroup_reduction) {
         return 0;
@@ -239,12 +465,8 @@ static int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         return 0;
     }
 
-    for (int i = 1; i < match.n_non_empty; ++i) {
-        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
-            ggml_metal_op_concurrency_reset(ctx);
-            break;
-        }
-    }
+    ctx->add_fused_extra_dst(match.ids);
+    ggml_metal_op_concurrency_check_fused(ctx, idx, match.n_non_empty);
 
     const int32_t n_experts     = (int32_t) match.logits->ne[0];
     const int32_t n_expert_used = (int32_t) match.ids->ne[0];
@@ -326,6 +548,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
 
+    ctx->reset_fused_extra_dsts();
+
     // check if the current node can run concurrently with other nodes before it
     // the condition is that:
     //  - the current node cannot write to any previous src or dst ranges
@@ -334,8 +558,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // if the condition is not satisfied, we put a memory barrier and clear all ranges
     // otherwise, we add the new ranges to the encoding context and process the node concurrently
     //
+    // For potentially-fusable start ops, defer the dst check to the op handler so a dead
+    // intermediate dst tensor does not trigger a phantom barrier when the op fuses.
     {
-        const bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+        const bool is_concurrent = ggml_metal_op_may_fuse(ctx, node)
+            ? ggml_metal_op_concurrency_check_srcs(ctx, node)
+            : ggml_metal_op_concurrency_check(ctx, node);
 
         if (!is_concurrent) {
             ggml_metal_op_concurrency_reset(ctx);
@@ -628,8 +856,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     // update the mem ranges in the encoding context
-    for (int i = 0; i < n_fuse; ++i) {
-        ggml_tensor * nd = ctx->node(idx + i);
+    if (n_fuse == 1) {
+        ggml_tensor * nd = ctx->node(idx);
         if (nd->op != GGML_OP_MUL_MAT_ID) {
             ctx->invalidate_mmid_cache_if_overlaps(nd);
             if (nd->op == GGML_OP_GATED_DELTA_NET && nd->src[6]) {
@@ -639,6 +867,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         if (!ggml_metal_op_concurrency_add(ctx, nd)) {
             ggml_metal_op_concurrency_reset(ctx);
         }
+    } else {
+        ggml_metal_op_concurrency_add_fused(ctx, idx, n_fuse);
     }
 
     return n_fuse;
@@ -1086,9 +1316,6 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 post_scale     = true;
                 post_scale_val = ggml_get_op_params_f32(f2, 0);
                 n_fuse         = 3;
-                if (!ggml_metal_op_concurrency_check(ctx, f1) || !ggml_metal_op_concurrency_check(ctx, f2)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
             }
         }
         if (n_fuse == 1 && ctx->can_fuse(idx, fops2, 2)) {
@@ -1099,9 +1326,6 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 pre_scale     = true;
                 pre_scale_val = ggml_get_op_params_f32(op, 0);
                 n_fuse        = 2;
-                if (!ggml_metal_op_concurrency_check(ctx, f1)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
             }
         }
     }
@@ -1122,14 +1346,18 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 dst = f1;
                 n_fuse = 2;
 
-                if (!ggml_metal_op_concurrency_check(ctx, f1)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
-
                 if (ctx->debug_fusion > 1) {
                     GGML_LOG_DEBUG("%s: fuse: %s + MUL\n", __func__, ggml_op_desc(op));
                 }
             }
+        }
+    }
+
+    if (n_fuse > 1) {
+        ggml_metal_op_concurrency_check_fused(ctx, idx, n_fuse);
+    } else if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -1596,6 +1824,12 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
 
     ggml_tensor * op = ctx->node(idx);
 
+    if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+    }
+
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -1705,14 +1939,18 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
                 fuse_silu = true;
                 n_fuse = 2;
 
-                if (!ggml_metal_op_concurrency_check(ctx, f1)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
-
                 if (ctx->debug_fusion > 1) {
                     GGML_LOG_DEBUG("%s: fuse: SSM_CONV + SILU\n", __func__);
                 }
             }
+        }
+    }
+
+    if (n_fuse > 1) {
+        ggml_metal_op_concurrency_check_fused(ctx, idx, n_fuse);
+    } else if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -2243,11 +2481,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
                 f3->src[0] == f2 && f3->type == op->type && f3->view_src == nullptr &&
                 ggml_are_same_shape(f2, f3) && ggml_is_contiguous_rows(f3) &&
                 ggml_get_op_params_f32(f3, 1) == 0.0f) {
-                if (!ggml_metal_op_concurrency_check(ctx, f1) ||
-                    !ggml_metal_op_concurrency_check(ctx, f2) ||
-                    !ggml_metal_op_concurrency_check(ctx, f3)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
+                ggml_metal_op_concurrency_check_fused(ctx, idx, 4);
                 return ggml_metal_op_unary_emit(ctx, op->src[0], f2, nullptr, f3,
                         true, ggml_get_op_params_f32(f1, 0),
                         true, ggml_get_op_params_f32(f3, 0), 4);
@@ -2259,9 +2493,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
             if (f1->src[0] == op && f1->type == op->type && f1->view_src == nullptr &&
                 ggml_are_same_shape(op, f1) && ggml_get_op_params_f32(f1, 1) == 0.0f &&
                 valid_act(f2, f1)) {
-                if (!ggml_metal_op_concurrency_check(ctx, f1) || !ggml_metal_op_concurrency_check(ctx, f2)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
+                ggml_metal_op_concurrency_check_fused(ctx, idx, 3);
                 return ggml_metal_op_unary_emit(ctx, op->src[0], f2, nullptr, f2,
                         true, ggml_get_op_params_f32(f1, 0), false, 1.0f, 3);
             }
@@ -2273,9 +2505,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
                 (idx + 2 < ctx->n_nodes()) &&
                 (ctx->node(idx + 2)->op == GGML_OP_ARGSORT || ctx->node(idx + 2)->op == GGML_OP_TOP_K || ctx->node(idx + 2)->op == GGML_OP_ADD);
             if (!maybe_topk && valid_act(f1, op)) {
-                if (!ggml_metal_op_concurrency_check(ctx, f1)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
+                ggml_metal_op_concurrency_check_fused(ctx, idx, 2);
                 return ggml_metal_op_unary_emit(ctx, op->src[0], f1, nullptr, f1, false, 1.0f, false, 1.0f, 2);
             }
         }
@@ -2283,11 +2513,15 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
             ggml_tensor * f1 = ctx->node(idx + 1);
             if (f1->src[0] == op && f1->type == op->type && f1->view_src == nullptr &&
                 ggml_are_same_shape(op, f1) && ggml_is_contiguous_rows(f1)) {
-                if (!ggml_metal_op_concurrency_check(ctx, f1)) {
-                    ggml_metal_op_concurrency_reset(ctx);
-                }
+                ggml_metal_op_concurrency_check_fused(ctx, idx, 2);
                 return ggml_metal_op_unary_emit(ctx, op->src[0], f1, nullptr, f1, false, 1.0f, false, 1.0f, 2);
             }
+        }
+    }
+
+    if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -4125,12 +4359,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     if (n_fuse > 1) {
         bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
 
-        for (int i = 1; i < n_fuse; ++i) {
-            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
-                ggml_metal_op_concurrency_reset(ctx);
-
-                break;
-            }
+        ggml_metal_op_concurrency_check_fused(ctx, idx, n_fuse);
+    } else if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -4399,12 +4631,10 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
     if (n_fuse > 1) {
         bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
 
-        for (int i = 1; i < n_fuse; ++i) {
-            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
-                ggml_metal_op_concurrency_reset(ctx);
-
-                break;
-            }
+        ggml_metal_op_concurrency_check_fused(ctx, idx, n_fuse);
+    } else if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -4493,14 +4723,18 @@ int ggml_metal_op_rope(ggml_metal_op_t ctx, int idx) {
             set_rows = match.set_rows;
             n_fuse   = match.n_non_empty;
 
-            if (!ggml_metal_op_concurrency_check(ctx, set_rows)) {
-                ggml_metal_op_concurrency_reset(ctx);
-            }
-
             if (ctx->debug_fusion > 1) {
                 GGML_LOG_DEBUG("%s: fuse: ROPE + SET_ROWS (dst=%s, idx=%s)\n",
                         __func__, ggml_type_name(set_rows->type), ggml_type_name(set_rows->src[1]->type));
             }
+        }
+    }
+
+    if (n_fuse > 1) {
+        ggml_metal_op_concurrency_check_fused(ctx, idx, n_fuse);
+    } else if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
@@ -5552,6 +5786,12 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
     }
 
     ggml_tensor * op = ctx->node(idx);
+
+    if (ggml_metal_op_may_fuse(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
