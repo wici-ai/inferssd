@@ -753,19 +753,30 @@ if (TARGET ggml-cpu)
     # SwiGLU experts (qwen4exp's geometry; a BF16 shape with a scalar tail) in decode and grouped prefill on a
     # ggml threadpool, against build_moe_ffn's graph with ggml_swiglu_split: the production schedule and the
     # ordinary one.
-    add_test(NAME ssd_cpu_sink_swiglu COMMAND test-ssd-cpu-sink --swiglu-tests --ring-experts 8
+    set(swiglu_ready_args --ring-experts 8
         --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
         --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1 --fixture dynamic_chunk_rows=64)
-    add_test(NAME ssd_cpu_sink_swiglu_ordinary COMMAND test-ssd-cpu-sink --swiglu-tests --ring-experts 1
-        --fixture ready_first=0)
+    set(swiglu_ordinary_args --ring-experts 1 --fixture ready_first=0)
+    add_test(NAME ssd_cpu_sink_swiglu COMMAND test-ssd-cpu-sink --swiglu-tests --swiglu-graph-only ${swiglu_ready_args})
+    add_test(NAME ssd_cpu_sink_swiglu_ordinary COMMAND test-ssd-cpu-sink --swiglu-tests --swiglu-graph-only ${swiglu_ordinary_args})
     # Keep the mixed IQ3_XXS/Q2_0 fixture in separate processes so each SwiGLU suite fits the hosted timeout.
-    add_test(NAME ssd_cpu_sink_swiglu_q2 COMMAND test-ssd-cpu-sink --swiglu-q2-tests --ring-experts 8
-        --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
-        --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1 --fixture dynamic_chunk_rows=64)
-    add_test(NAME ssd_cpu_sink_swiglu_q2_ordinary COMMAND test-ssd-cpu-sink --swiglu-q2-tests --ring-experts 1
-        --fixture ready_first=0)
+    add_test(NAME ssd_cpu_sink_swiglu_q2 COMMAND test-ssd-cpu-sink --swiglu-q2-tests --swiglu-graph-only ${swiglu_ready_args})
+    add_test(NAME ssd_cpu_sink_swiglu_q2_ordinary COMMAND test-ssd-cpu-sink --swiglu-q2-tests --swiglu-graph-only ${swiglu_ordinary_args})
     set_tests_properties(ssd_cpu_sink_swiglu ssd_cpu_sink_swiglu_ordinary
         ssd_cpu_sink_swiglu_q2 ssd_cpu_sink_swiglu_q2_ordinary PROPERTIES TIMEOUT 300)
+    # Keep each model's large workspace check independently schedulable under both schedules.
+    foreach(swiglu_shape q8_0_model iq1_s_iq4_nl_model iq3_xxs_q2_0_model)
+        set(swiglu_suite --swiglu-tests)
+        if (swiglu_shape STREQUAL "iq3_xxs_q2_0_model")
+            set(swiglu_suite --swiglu-q2-tests)
+        endif()
+        foreach(swiglu_schedule ready ordinary)
+            set(swiglu_test ssd_cpu_sink_swiglu_workspace_${swiglu_shape}_${swiglu_schedule})
+            add_test(NAME ${swiglu_test} COMMAND test-ssd-cpu-sink ${swiglu_suite}
+                --swiglu-workspace-shape ${swiglu_shape} ${swiglu_${swiglu_schedule}_args})
+            set_tests_properties(${swiglu_test} PROPERTIES TIMEOUT 300)
+        endforeach()
+    endforeach()
     # The grouped prefill's cross-layer read-ahead: layer 2's experts read into the pool during layer 1's call, used
     # bit for bit as reads; injected read failures; a decode run between layers; destruction while it reads. The
     # production schedule with several participants, and one participant with one expert in flight.
@@ -1491,7 +1502,7 @@ foreach(resource_test IN LISTS ssdash_registered_tests)
         else()
             set_property(TEST ${resource_test} APPEND PROPERTY LABELS device)
             set_property(TEST ${resource_test} PROPERTY SKIP_RETURN_CODE 77)
-            if (NOT resource_test MATCHES "^(ssd_cpu_sink|ssd_cpu_sink_schedule_invalid|ssd_cpu_sink_threadpool|ssd_cpu_sink_threadpool_poll|ssd_cpu_sink_swiglu|ssd_cpu_sink_swiglu_ordinary|ssd_cpu_sink_swiglu_q2|ssd_cpu_sink_swiglu_q2_ordinary|ssd_cpu_sink_registered|ssd_cpu_sink_trace_profile|dsv41_q2_cpu_sink_decode|ssd_cpu_prefill|ssd_cpu_prefill_registered)$")
+            if (NOT resource_test MATCHES "^(ssd_cpu_sink|ssd_cpu_sink_schedule_invalid|ssd_cpu_sink_threadpool|ssd_cpu_sink_threadpool_poll|ssd_cpu_sink_swiglu|ssd_cpu_sink_swiglu_ordinary|ssd_cpu_sink_swiglu_q2|ssd_cpu_sink_swiglu_q2_ordinary|ssd_cpu_sink_swiglu_workspace_.*|ssd_cpu_sink_registered|ssd_cpu_sink_trace_profile|dsv41_q2_cpu_sink_decode|ssd_cpu_prefill|ssd_cpu_prefill_registered)$")
                 set_property(TEST ${resource_test} APPEND PROPERTY LABELS ${ssd_envelope_label})
             endif()
         endif()

@@ -8,6 +8,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      large-windows:
+        description: Use the existing 32-core Windows runner if no dedicated runner is configured.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -152,10 +157,14 @@ jobs:
             ctest --test-dir build-linux-cpu --output-on-failure --no-tests=error -R '^ssd_cpu_sink_(schedule_invalid|trace_profile)$' | tee smoke-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' smoke-tests.log; then exit 1; fi
 
-  cpu-unit:
+  cpu-unit-shard:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_LINUX_BUILD_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -164,29 +173,51 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.21.0
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: linux-cpu
       - name: Configure
-        run: cmake --preset linux-cpu -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
       - name: Build
-        run: cmake --build build-linux-cpu --parallel "$(nproc)" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
       - name: Tests
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           set -o pipefail
           # The tests labelled ci (docs/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            bash scripts/inferssd/run-ci-tests.sh build-linux-cpu "$(nproc)" | tee cpu-tests.log
+            bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "$(nproc)" "$SHARD" 4 | tee cpu-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' cpu-tests.log; then exit 1; fi
       - name: CPU probe smoke run
+        if: matrix.shard == 1
         shell: bash
         run: |
-          build-linux-cpu/bin/inferssd-cpuprobe --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+
+  cpu-unit:
+    # Retain the required check after every native Linux shard has finished.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: cpu-unit-shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check every Linux native test shard
+        env:
+          NATIVE_CHECKS: ${{ needs.cpu-unit-shard.result }}
+        run: test "$NATIVE_CHECKS" = success
 
   macos:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
-    runs-on: ${{ vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -199,31 +230,46 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.21.0
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: macos-metal
       - name: Build Metal and the SSD executor tests
         run: |
-          cmake --preset macos-metal -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build-macos-metal --parallel "$(sysctl -n hw.logicalcpu)" --target llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops inferssd-ci-tests
+          cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops inferssd-ci-tests
       - name: SSD executor and Muse rendering tests
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           set -o pipefail
-          # Metal tests share the runner's GPU, including tests labeled unit.
-          ctest --test-dir build-macos-metal --output-on-failure --no-tests=error -L '^ci$' | tee mac-tests.log
+          # Even portable cases can use Metal. Use a separate runner per shard.
+          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" 1 "$SHARD" 4 | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
-          (cd engine && ../build-macos-metal/bin/test-chat --template muse-spark)
-          build-macos-metal/bin/inferssd-cpuprobe --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
-      - name: Quantized CPU operator checks on Apple Silicon
+      - name: Muse rendering and CPU probe smoke run
+        if: matrix.shard == 1
         shell: bash
         run: |
           set -o pipefail
-          build-macos-metal/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
+          (cd engine && "$INFERSSD_BUILD_DIR/bin/test-chat" --template muse-spark)
+          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+      - name: Quantized CPU operator checks on Apple Silicon
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          set -o pipefail
+          "$INFERSSD_BUILD_DIR/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
           grep -q '148/148 tests passed' mac-operators.log
 
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_WINDOWS_BUILD_RUNNER || github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -231,14 +277,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - name: Framework tests
-        run: |
-          python -m pip install pytest==9.1.1 ./framework
-          python -m pytest -q framework/tests
       - name: Set up Windows compiler cache
         uses: ./.github/actions/windows-compiler-cache
         with:
           backend: llvm-cpu
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: windows-llvm
       - name: Build the engine and the SSD executor tests
         # As the packages build it: LLVM clang with the Visual Studio C++ tools' 14.44 toolset. The
         # runner's newest toolset can be one whose standard library requires a newer clang than the
@@ -248,14 +293,39 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-          cmake --preset windows-llvm -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
-          cmake --build build-windows-llvm --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
+          cmake --preset windows-llvm -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
+          cmake --build "%INFERSSD_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
       - name: SSD executor tests
         shell: bash
+        env:
+          PYTHON: python
+          SHARD: ${{ matrix.shard }}
         run: |
           set -o pipefail
           # The tests labelled ci (docs/testing.md).
-          bash scripts/inferssd/run-ci-tests.sh build-windows-llvm "${NUMBER_OF_PROCESSORS:-4}" | tee windows-tests.log
+          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "${NUMBER_OF_PROCESSORS:-4}" "$SHARD" 4 | tee windows-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' windows-tests.log; then exit 1; fi
-          build-windows-llvm/bin/inferssd-cpuprobe --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+      - name: CPU probe smoke run
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          set -o pipefail
+          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+
+  windows-framework:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Framework tests
+        run: |
+          python -m pip install pytest==9.1.1 ./framework
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q framework/tests
