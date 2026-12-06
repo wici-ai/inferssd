@@ -9,8 +9,9 @@ A missing executable, a skipped test or zero selected tests fails the job.
 
 The `cpu-smoke` job compiles only the SSD sink test target and runs two existing
 checks to give early build feedback. `cpu-unit` still builds and runs the complete
-Linux CI suite. The full native jobs run the portable checks in parallel and
-keep tests labeled `device` serial to preserve their CPU and memory envelopes.
+Linux CI suite. Linux and Windows run portable checks in parallel and keep
+tests labeled `device` serial to preserve their CPU and memory envelopes.
+macOS runs the tests serially because its Metal cases share a GPU.
 The `python` check reports the combined results for Python 3.9, 3.12, and 3.14.
 
 The CI and CUDA workflows accept the optional repository Actions variables
