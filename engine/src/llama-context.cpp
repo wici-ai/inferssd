@@ -792,8 +792,9 @@ llama_context::llama_context(
 
         // Register the lowest-priority PLE page-cache warmer alongside the elastic homes
         // reclaimer so host-arbiter admissions reclaim warm file pages first on both unified
-        // and discrete hosts (for both MoE and dense PLE models).
-        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host) {
+        // and discrete hosts (for both MoE and dense PLE models). Skip in --ssd-decode-probe so
+        // background NVMe preads never contend with early 1-row step measurements.
+        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host && !ssd_runtime->probe_mode) {
             std::vector<ssd::ple_warmer_region> regions;
             regions.reserve(model.ple_regions().size());
             for (const auto & reg : model.ple_regions()) {
@@ -851,6 +852,7 @@ llama_context::llama_context(
             sync_cpu_sink_layer_priority();
             cpu_sink_runtime->reserve_tier(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)),
                 int(model.hparams.n_expert_used));
+            vram_tier_reserved = true;
         }
 
         if (!cparams.flash_attn) {
@@ -1600,6 +1602,12 @@ void llama_context::sync_cpu_sink_layer_priority() {
 }
 
 void llama_context::hold_expert_layers(bool reserve_after) {
+    // Preserve the pre-reserve_tier plain-target fit snapshot so subsequent hold_expert_layers()
+    // calls (e.g. after vram-tier allocates discrete VRAM) do not overwrite it with post-tier free VRAM.
+    const bool refresh_plain_fit = !vram_tier_reserved;
+    if (refresh_plain_fit) {
+        expert_homes_plain_target_fits = false;
+    }
     llama_expert_homes * homes = model.expert_homes();
     if (!homes || !homes->has_eligible() || !cpu_sink_enabled || !cpu_sink_runtime || !ssd_runtime) {
         return;
@@ -1607,12 +1615,17 @@ void llama_context::hold_expert_layers(bool reserve_after) {
     const auto * vb = ssd_runtime->settings.vram_budget();
     const uint64_t budget_cap = !vb ? 0 : (vb->automatic ? UINT64_MAX : vb->bytes);
     if (budget_cap == 0) {
+        expert_homes_plain_target_fits = false;
         if (homes->held_layers() > 0 && give_expert_layers(nullptr, SIZE_MAX)) {
             sync_cpu_sink_layer_priority();
         }
         return;
     }
     if (!homes->next_bytes()) {
+        const int n_target = int(model.hparams.n_layer);
+        if (homes->held_layers_before(n_target) >= homes->total_layers_before(n_target)) {
+            expert_homes_plain_target_fits = false;
+        }
         return;
     }
 
@@ -1623,6 +1636,8 @@ void llama_context::hold_expert_layers(bool reserve_after) {
 
     std::map<ggml_backend_dev_t, size_t> dev_avail;
     std::map<ggml_backend_dev_t, size_t> dev_tier_budget;
+    std::map<ggml_backend_dev_t, size_t> dev_free;
+    std::map<ggml_backend_dev_t, size_t> dev_keep;
     bool any_unified = false;
     for (ggml_backend_dev_t dev : homes->devices()) {
         size_t free = 0, total = 0;
@@ -1656,6 +1671,8 @@ void llama_context::hold_expert_layers(bool reserve_after) {
             safety = std::max<size_t>(safety, std::min<size_t>(driver_margin_bytes, total));
         }
         const size_t keep = ssd_runtime->services.gpu_reserve_bytes + safety + kv_keep;
+        dev_free[dev] = free;
+        dev_keep[dev] = keep;
         dev_avail[dev] = (shared && total == 0)
             ? SIZE_MAX
             : (free > keep ? free - keep : 0);
@@ -1876,6 +1893,85 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         }
     }
 
+    if (all_fit_on_devs) {
+        expert_homes_plain_target_fits = false;
+    } else if (refresh_plain_fit && !any_unified) {
+        // In --ssd-decode-probe, cpu_sink_runtime zeroes vram_budget to suppress dynamic tiering,
+        // so uses_gpu_residency_tier() returns false; inspect the configured launch vram.budget
+        // and each device's GPU residency provider directly when probing.
+        bool has_gpu_residency_tier = cpu_sink_runtime->uses_gpu_residency_tier();
+        if (!has_gpu_residency_tier && ssd_runtime->probe_mode && vb->tier_bytes(true) > 0) {
+            for (ggml_backend_dev_t dev : homes->devices()) {
+                const auto & svc = ssd_runtime->services_for(dev);
+                if (svc.gpu && svc.gpu->residency) {
+                    has_gpu_residency_tier = true;
+                    break;
+                }
+            }
+        }
+        const int n_target = int(model.hparams.n_layer);
+        const size_t target_total = homes->total_layers_before(n_target);
+        if (has_gpu_residency_tier &&
+                target_total > 0 &&
+                homes->held_layers_before(n_target) < target_total &&
+                homes->eligible_layers_before(n_target) == target_total &&
+                homes->unheld_bytes_before_on(n_target, nullptr) <= budget_remaining) {
+            // Credit discrete GPU allocations owned by loaded draft layers (il >= n_layer) that
+            // would be absent in a plain launch without the draft head.
+            std::map<ggml_backend_dev_t, uint64_t> draft_non_routed;
+            if (model.hparams.n_mtp > 0) {
+                for (const auto & [name, t] : model.tensors_by_name) {
+                    if (!t || t->view_src != nullptr || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+                        continue;
+                    }
+                    if (name.rfind("blk.", 0) != 0) {
+                        continue;
+                    }
+                    const size_t dot = name.find('.', 4);
+                    if (dot == std::string::npos || dot == 4 || dot - 4 > 6) {
+                        continue;
+                    }
+                    uint32_t il = 0;
+                    bool digits = true;
+                    for (size_t k = 4; k < dot; ++k) {
+                        const char c = name[k];
+                        if (c < '0' || c > '9') {
+                            digits = false;
+                            break;
+                        }
+                        il = il * 10u + uint32_t(c - '0');
+                    }
+                    if (!digits || il < model.hparams.n_layer || homes->is_held(int(il))) {
+                        continue;
+                    }
+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+                    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+                    if (dev) {
+                        const uint64_t sz = uint64_t(ggml_backend_buft_get_alloc_size(buft, t));
+                        draft_non_routed[dev] = sat_add(draft_non_routed[dev], sz);
+                    }
+                }
+            }
+            bool plain_fits = true;
+            for (ggml_backend_dev_t dev : homes->devices()) {
+                const uint64_t unheld_dev = uint64_t(homes->unheld_bytes_before_on(n_target, dev));
+                if (unheld_dev == 0) {
+                    continue;
+                }
+                const auto it_draft = draft_non_routed.find(dev);
+                const uint64_t draft_dev = it_draft != draft_non_routed.end() ? it_draft->second : 0;
+                const uint64_t free_plain = sat_add(uint64_t(dev_free[dev]), draft_dev);
+                const uint64_t keep_dev = uint64_t(dev_keep[dev]);
+                const uint64_t avail_plain = free_plain > keep_dev ? free_plain - keep_dev : 0;
+                if (unheld_dev > avail_plain) {
+                    plain_fits = false;
+                    break;
+                }
+            }
+            expert_homes_plain_target_fits = plain_fits;
+        }
+    }
+
     if (target_held <= homes->held_layers()) {
         return;
     }
@@ -1913,6 +2009,10 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         (void) ssd_runtime->host->set_homes_device_held(homes->held_unified_bytes());
     }
     if (newly_held > 0) {
+        const int n_target = int(model.hparams.n_layer);
+        if (homes->held_layers_before(n_target) >= homes->total_layers_before(n_target)) {
+            expert_homes_plain_target_fits = false;
+        }
         host_ticket.commit();
         expert_homes_bound = true;
         host_note_memory_change();
@@ -2395,6 +2495,13 @@ void llama_context::host_note_memory_change() noexcept {
 
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
     const int64_t transition_start_us = ggml_time_us();
+    if (drop_expert_mmap_pages_pending) {
+        drop_expert_mmap_pages_pending = false;
+        model.drop_expert_mmap_pages_after_prompt();
+    }
+    if (!active) {
+        prefill_phase_active = false;
+    }
     auto complete_vram_phase = [&](bool decode) {
         return !cpu_sink_runtime || !cpu_sink_runtime->primary().vram_budget || cpu_sink_runtime->phase_complete(decode);
     };
@@ -2456,6 +2563,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         if (memory->get_generation() != generation && ple_warmer) {
             ple_warmer->resume();
         }
+    }
+    if (active) {
+        prefill_phase_active = true;
     }
     // Graphs reserved before were sized for the cache's old cells. A prompt's own graph is reserved from the cache as it
     // is now (actual-shape prefill), and the decode graph again as the prompt ends; otherwise decode() reserves them.
@@ -4441,7 +4551,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     if (batch_inp.n_tokens > 1 && !cpu_sink_decode_active &&
             !(model.expert_homes() && model.expert_homes()->all_held())) {
-        model.drop_expert_mmap_pages_after_prompt();
+        if (prefill_phase_active && n_outputs > 0) {
+            // Defer page-cache advice past token-0 sampling/flush when the caller manages explicit
+            // prefill_done / request_end phase transitions (server-context, decode-probe).
+            drop_expert_mmap_pages_pending = true;
+        } else {
+            model.drop_expert_mmap_pages_after_prompt();
+        }
     }
     if (n_outputs == 0 && batch_inp.n_tokens >= 1 &&
             kv_spilled_layers > 0 && kv_spill_budget &&
@@ -5182,6 +5298,21 @@ bool llama_context::ssd_preload() {
 
 double llama_context::ssd_sink_time_us() const {
     return cpu_sink_runtime ? cpu_sink_runtime->total_us() : 0.0;
+}
+
+bool llama_context::ssd_homes_status(llama_ssd_homes_status & out) const {
+    const llama_expert_homes * homes = model.expert_homes();
+    if (!homes || homes->empty()) {
+        return false;
+    }
+    const int n_target = int(model.hparams.n_layer);
+    const size_t target = homes->total_layers_before(n_target);
+    const size_t held_target = homes->held_layers_before(n_target);
+    out.held              = uint32_t(homes->held_layers());
+    out.target            = uint32_t(target);
+    out.total             = uint32_t(homes->total_layers());
+    out.plain_target_fits = expert_homes_plain_target_fits && held_target < target;
+    return true;
 }
 
 uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve) {
@@ -6640,6 +6771,16 @@ double llama_ssd_sink_time_us(const llama_context * ctx) {
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD sink time failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD sink time failed\n"); }
     return 0.0;
+}
+
+bool llama_ssd_homes_status_get(const llama_context * ctx, llama_ssd_homes_status * out) {
+    if (!ctx || !out) {
+        return false;
+    }
+    try { return ctx->ssd_homes_status(*out); }
+    catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD homes status failed: %s\n", failure.what()); }
+    catch (...) { LLAMA_LOG_ERROR("SSD homes status failed\n"); }
+    return false;
 }
 
 uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {

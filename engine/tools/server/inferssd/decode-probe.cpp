@@ -40,9 +40,10 @@ const char * const TEXT =
     "as it always had, but most of them listened, because he had lived beside the water longer than any of them and "
     "had never once been wrong about it.";
 
-constexpr int N_PROMPT   = 32; // tokens of the prompt, decoded first as one batch
-constexpr int N_WARM_UP  = 2;  // steps of each kind before the measured ones
-constexpr int N_MEASURED = 8;
+constexpr int N_PROMPT         = 32; // tokens of the prompt, decoded first as one batch
+constexpr int N_DECODE_WARM_UP = 6;  // untimed 1-row decode steps to settle clocks/caches after prefill
+constexpr int N_WARM_UP        = 2;  // steps of each kind before the measured ones
+constexpr int N_MEASURED       = 8;
 
 // a step's wall time and the CPU expert sink's part of it, in ms
 struct step_time {
@@ -137,7 +138,7 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     const int n_max = paired_draft
             ? common_speculative_n_max(spec, params.speculative)
             : (int) common_speculative_draft_bound(params.speculative);
-    int n_positions = N_PROMPT + (mtp ? N_WARM_UP + N_MEASURED : 0);
+    int n_positions = N_PROMPT + N_DECODE_WARM_UP + (mtp ? N_WARM_UP + N_MEASURED : 0);
     for (int rows = 1; rows <= n_max + 1; ++rows) {
         n_positions += (N_WARM_UP + N_MEASURED) * rows;
     }
@@ -181,6 +182,24 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     }
     if (!server_moe_phase_report(ctx, "prefill_done", -1)) {
         return fail("the decode phase did not start after the prompt");
+    }
+
+    // Run a short untimed 1-row decode warmup after leaving prefill so decode graph capture,
+    // GPU clocks, and expert/page caches settle before timing the 1-row baseline.
+    for (int i = 0; i < N_DECODE_WARM_UP; ++i) {
+        common_batch_clear(batch);
+        common_batch_add(batch, token_at(pos), pos, { 0 }, true);
+        ++pos;
+        if (llama_decode(ctx, batch) != 0) {
+            return fail("a decode warmup step failed");
+        }
+        llama_synchronize(ctx);
+        if (paired_draft) {
+            if (!common_speculative_process(spec, batch, 0)) {
+                return fail("the paired draft failed to ingest decode warmup target features");
+            }
+            common_speculative_synchronize(spec);
+        }
     }
 
     std::vector<step_time> steps;
@@ -274,6 +293,15 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     out["steps"]   = N_MEASURED;
     out["rows"]    = std::move(rows);
     out["draft"]   = std::move(draft);
+    llama_ssd_homes_status homes_status = {};
+    if (llama_ssd_homes_status_get(ctx, &homes_status)) {
+        json homes = json::object();
+        homes["held"]              = homes_status.held;
+        homes["target"]            = homes_status.target;
+        homes["total"]             = homes_status.total;
+        homes["plain_target_fits"] = homes_status.plain_target_fits;
+        out["homes"]               = std::move(homes);
+    }
     const std::string line = out.dump();
     if (json_out != nullptr) {
         *json_out = line;

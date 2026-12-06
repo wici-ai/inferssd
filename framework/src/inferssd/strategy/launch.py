@@ -26,7 +26,7 @@ from inferssd.launch.types import State, Threads
 from inferssd.machine.characteristics import loads
 from inferssd.strategy.derive import Strategy, derive, tier_backends
 from inferssd.strategy.drafting import drafting, routed_ms
-from inferssd.strategy.estimate import Estimate, decode_estimate
+from inferssd.strategy.estimate import Estimate, decode_estimate, tier_gpu
 from inferssd.strategy.inputs import ModelFacts, cuda_device_order, runtime_facts_from, visible_gpus
 from inferssd.strategy.merge import apply, server_arguments
 
@@ -53,6 +53,10 @@ class Planned:
 DRAFT_MAX = 3
 # Upper bound for parallel paired drafters when the model does not report a smaller block bound.
 PAIRED_DRAFT_MAX = 16
+# Maximum required mean draft acceptance fraction (accepted / n) for admitting a draft head.
+# Requiring > 88% mean acceptance across speculative steps yields negative net speedup in practice
+# once acceptance variance, expert-cache displacement, and adaptive reprobe overhead are included.
+MAX_BREAKEVEN_ACCEPTANCE = 0.88
 
 
 @dataclass(frozen=True)
@@ -297,8 +301,12 @@ def plan(
         )
         layers = facts.experts.layers if facts.experts is not None else 0
         draft_layers = 0 if candidate.parallel else facts.draft_layers
+        raw_dense = [row["dense_ms"] for row in rows]
+        # Enforce a monotonic lower envelope so a cold lower-row outlier (D(1) > D(k)) cannot
+        # fabricate fake per-token dense savings; keep the raw measured timings in logs below.
+        effective_dense = [min(raw_dense[i:]) for i in range(len(raw_dense))]
         choice = drafting(
-            [row["dense_ms"] for row in rows],
+            effective_dense,
             draft_step_ms,
             probe_plain_ms,
             head_ms,
@@ -329,14 +337,39 @@ def plan(
             "(its one-row step stands for the launch without the head, which would save only the "
             f"cache writes the head adds to it); {experts}"
         )
+        if not target_gpu_homed:
+            homes = measured.get("homes")
+            if homes is not None:
+                if homes["held"] < homes["target"] and homes["plain_target_fits"]:
+                    rejections.append(
+                        f"draft head: {label} left out; loading it breaks full GPU homing of the "
+                        f"target model's routed experts ({homes['held']}/{homes['target']} held); "
+                        + numbers
+                    )
+                    continue
+            else:
+                gpu, gpu_room, _ = tier_gpu(characteristics, runtime, 0)
+                if gpu is not None and model.experts is not None and facts.experts is not None:
+                    plain_bytes = model.dense_bytes + model.experts.routed_bytes
+                    loaded_bytes = facts.dense_bytes + facts.experts.routed_bytes
+                    if plain_bytes <= gpu_room < loaded_bytes:
+                        rejections.append(
+                            f"draft head: {label} left out; loading it breaks full GPU homing of "
+                            f"the target model's routed experts ({plain_bytes / (1 << 30):.2f} GiB "
+                            f"plain vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
+                            f"{gpu_room / (1 << 30):.2f} GiB VRAM); " + numbers
+                        )
+                        continue
+        best_breakeven: Optional[float] = None
         if choice.length is not None:
-            cost = choice.costs_ms[choice.length - 1]
-            win_note = (
-                f"draft head: loaded; drafting {choice.length} a step, all accepted, costs "
-                f"{cost:.2f} ms a token against {choice.plain_ms:.2f} ms without it; " + numbers
-            )
-            admitted.append((cost, label, drafted, head, expert_source, win_note))
-        else:
+            be_values = [
+                be
+                for n, cost_n in enumerate(choice.costs_ms, start=1)
+                if cost_n < choice.plain_ms and (be := choice.breakeven_acceptance(n)) is not None
+            ]
+            if be_values:
+                best_breakeven = min(be_values)
+        if choice.length is None:
             least = min(choice.costs_ms, default=None)
             rejections.append(
                 f"draft head: {label} left out; no draft length costs less than the "
@@ -345,6 +378,19 @@ def plan(
                 + "; "
                 + numbers
             )
+        elif best_breakeven is not None and best_breakeven > MAX_BREAKEVEN_ACCEPTANCE:
+            limit_pct = MAX_BREAKEVEN_ACCEPTANCE * 100
+            rejections.append(
+                f"draft head: {label} left out; requires {best_breakeven * 100:.1f}% mean draft "
+                f"acceptance to break even (above {limit_pct:.0f}% threshold); " + numbers
+            )
+        else:
+            cost = choice.costs_ms[choice.length - 1]
+            win_note = (
+                f"draft head: loaded; drafting {choice.length} a step, all accepted, costs "
+                f"{cost:.2f} ms a token against {choice.plain_ms:.2f} ms without it; " + numbers
+            )
+            admitted.append((cost, label, drafted, head, expert_source, win_note))
 
     if admitted:
         best_index = min(range(len(admitted)), key=lambda i: admitted[i][0])

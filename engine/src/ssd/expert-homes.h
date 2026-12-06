@@ -73,6 +73,13 @@ public:
     size_t unheld_unified_bytes() const;
     size_t largest_layer_bytes() const { return largest_layer_bytes_; }
 
+    // Counts and unheld bytes restricted to routed layers with index il < max_layer
+    // (e.g. target model layers excluding appended MTP draft layers).
+    size_t total_layers_before(int max_layer) const;
+    size_t eligible_layers_before(int max_layer) const;
+    size_t held_layers_before(int max_layer) const;
+    size_t unheld_bytes_before_on(int max_layer, ggml_backend_dev_t dev) const;
+
     size_t next_bytes() const;
     ggml_backend_dev_t next_device() const;
     size_t order_layer_bytes(size_t order_idx) const;

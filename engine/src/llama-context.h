@@ -123,6 +123,8 @@ struct llama_context {
     bool ssd_preload();
     // the wall time the CPU expert sink's calls took, in microseconds (llama_ssd_sink_time_us)
     double ssd_sink_time_us() const;
+    // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
+    bool ssd_homes_status(llama_ssd_homes_status & out) const;
     // up, gate and down of every routed layer, in layer order
 
     // room in host memory for an allocation outside the RAM expert cache (llama_host_reserve)
@@ -382,6 +384,8 @@ private:
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     bool expert_homes_bound = false;
+    bool expert_homes_plain_target_fits = false;
+    bool vram_tier_reserved = false;
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
     uint32_t memory_generation_reserved = 0;
     // smallest reserve horizon (n_ubatch times a power of two, at most n_ctx) that holds n_pos
@@ -446,6 +450,8 @@ private:
     uint32_t sched_reserve_n_outputs = 0; // prompt outputs covered by the current scheduler
     uint32_t reserve_horizon_min = 0; // smallest horizon: the configured ubatch
     bool cpu_sink_decode_active = false;
+    bool prefill_phase_active = false;
+    bool drop_expert_mmap_pages_pending = false;
     uint64_t n_state_resource_refusals = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
