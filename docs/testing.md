@@ -8,8 +8,9 @@ limit they need. A test joins by calling `inferssd_ci_test(<executable target> <
 A missing executable, a skipped test or zero selected tests fails the job.
 
 The `cpu-smoke` job compiles only the SSD sink test target and runs two existing
-checks to give early build feedback. Four independent runners per OS partition
-the complete CTest inventory. Linux and Windows run portable cases in parallel
+checks to give early build feedback. Four independent jobs per OS partition the
+complete CTest inventory. The dedicated Linux runner pool uses eight jobs.
+Linux and Windows run portable cases in parallel
 within each shard and keep `device` cases serial to preserve their CPU and
 memory envelopes. Each macOS shard runs its tests serially because they share
 the runner's Metal GPU. The `cpu-unit` check waits for all Linux shards.

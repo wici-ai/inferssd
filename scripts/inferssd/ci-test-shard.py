@@ -7,10 +7,14 @@ import sys
 
 
 def estimate(name: str) -> int:
+    if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
+        return 95
+    if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
+        return 75
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 110
+        return 30
     if name.startswith("ssd_cpu_sink_swiglu"):
-        return 35
+        return 55
     if name.startswith("ssd_cpu_sink_activation_"):
         return 10
     return {
