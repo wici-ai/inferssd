@@ -1,15 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kv-backing.h"
+#include "llama-impl.h"
+
+#include "ggml-ssd/io/read-ring.h"
+#if defined(__linux__)
+#include "ggml-ssd/io/pool-ring.h"
+#endif
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -17,23 +28,35 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
-#include <atomic>
 #include <chrono>
+#include <fcntl.h>
+#include <io.h>
 #include <malloc.h>
 #else
-#include <cerrno>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <linux/falloc.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 #endif
 
 namespace ssd {
 
 namespace {
 
-constexpr size_t k_max_bounce_bytes = size_t(4) << 20; // 4 MiB reusable aligned bounce buffer
+constexpr size_t   k_max_bounce_bytes    = size_t(4) << 20;   // 4 MiB reusable aligned bounce buffer
+constexpr unsigned k_async_ring_depth    = 32;                // io_uring / Windows IoRing queue depth
+constexpr unsigned k_pool_ring_depth     = 16;                // pool_ring reader concurrency (macOS / fallback)
+constexpr size_t   k_ring_min_sync_bytes = size_t(2) << 20;   // parallel read_ring threshold for sync read_direct
+constexpr size_t   k_ring_warm_min_bytes = size_t(256) << 10; // sync read_direct threshold once ring is initialized
+constexpr size_t   k_ring_chunk_small    = size_t(1) << 20;   // 1 MiB chunks for 2..16 MiB parallel direct reads
+constexpr size_t   k_ring_chunk_large    = size_t(2) << 20;   // 2 MiB chunks for > 16 MiB parallel direct reads
+constexpr unsigned k_max_chunk_retries   = 8;
+constexpr uint64_t k_noop_async_token    = 1;
+
+void noop_ring_completion(void *, const io::completion &) noexcept {}
 
 size_t system_page_size() noexcept {
 #ifdef _WIN32
@@ -155,16 +178,87 @@ struct kv_backing::impl {
     void * bounce_buf = nullptr;
     size_t bounce_cap = 0;
 
+    // Async/parallel direct-read ring state guarded by reader_mutex (enforces single-owner contract
+    // on ssd::io::read_ring; never held simultaneously with bounce_mutex).
+    enum class ring_kind {
+        none,
+#if defined(__linux__)
+        linux_uring,
+        pool,
+#elif defined(_WIN32)
+        win,
+#else
+        pool,
+#endif
+    };
+
+    struct async_op {
+        uint64_t  token           = 0;
+        size_t    offset          = 0;
+        uint8_t * dst             = nullptr;
+        size_t    bytes           = 0;
+        size_t    next_off        = 0;
+        size_t    chunk_size      = 0;
+        size_t    done_bytes      = 0;
+        size_t    inflight_chunks = 0;
+        size_t    retry_chunks    = 0;
+        size_t    page_start      = 0;
+        size_t    page_len        = 0;
+        bool      direct_ready    = false;
+        bool      sync_done       = false;
+        bool      ok              = true;
+    };
+
+    struct chunk_req {
+        bool     active  = false;
+        uint64_t token   = 0;
+        size_t   rel_off = 0;
+        size_t   len     = 0;
+        unsigned retries = 0;
+    };
+
+    std::mutex reader_mutex;
+    bool       ring_initialized = false;
+    ring_kind  active_kind      = ring_kind::none;
+    unsigned   ring_depth       = 0;
+    size_t     active_chunks    = 0;
+    uint64_t   next_token       = k_noop_async_token + 1;
+    std::vector<chunk_req>                slots;
+    std::deque<chunk_req>                 retry_queue;
+    std::unordered_map<uint64_t, async_op> ops;
+#if defined(__linux__)
+    std::unique_ptr<io::linux_ring> linux_reader;
+    std::unique_ptr<io::pool_ring>  pool_reader;
+#elif defined(_WIN32)
+    std::unique_ptr<io::win_ring>   win_reader;
+#else
+    std::unique_ptr<io::pool_ring>  pool_reader;
+#endif
+    std::atomic<bool>         ring_ready{false};
+    std::atomic<const char *> ring_backend_name{"uninitialized"};
+    std::atomic<uint64_t>     stat_async_reads{0};
+    std::atomic<uint64_t>     stat_ring_sync_reads{0};
+    std::atomic<uint64_t>     stat_ring_bytes{0};
+    std::atomic<uint64_t>     stat_fallback_reads{0};
+
 #ifdef _WIN32
-    HANDLE file        = INVALID_HANDLE_VALUE;
-    HANDLE direct_file = INVALID_HANDLE_VALUE;
-    HANDLE mapping     = nullptr;
+    HANDLE file          = INVALID_HANDLE_VALUE;
+    HANDLE direct_file   = INVALID_HANDLE_VALUE; // borrowed alias when direct_crt_fd >= 0
+    int    direct_crt_fd = -1;                   // owns direct_file when >= 0; close ONLY via _close()
+    HANDLE mapping       = nullptr;
 
     ~impl() {
+        close_async_ring();
         if (bounce_buf) { _aligned_free(bounce_buf); }
         if (address) { UnmapViewOfFile(address); }
         if (mapping) { CloseHandle(mapping); }
-        if (direct_file != INVALID_HANDLE_VALUE) { CloseHandle(direct_file); }
+        if (direct_crt_fd >= 0) {
+            _close(direct_crt_fd);
+            direct_crt_fd = -1;
+            direct_file   = INVALID_HANDLE_VALUE;
+        } else if (direct_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(direct_file);
+        }
         if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); }
     }
 #else
@@ -172,12 +266,588 @@ struct kv_backing::impl {
     int direct_file = -1; // companion O_DIRECT fd on Linux; -1 on macOS (F_NOCACHE is set on `file`)
 
     ~impl() {
+        close_async_ring();
         if (bounce_buf) { std::free(bounce_buf); }
         if (address) { munmap(address, alloc_bytes); }
         if (direct_file >= 0) { close(direct_file); }
         if (file >= 0) { close(file); }
     }
 #endif
+
+    int ring_fd() const noexcept {
+#if defined(__linux__)
+        return (direct_io && direct_file >= 0) ? direct_file : -1;
+#elif defined(_WIN32)
+        return (direct_io && direct_crt_fd >= 0) ? direct_crt_fd : -1;
+#else
+        return file;
+#endif
+    }
+
+    bool is_ring_aligned(size_t offset, const void * dst, size_t bytes) const noexcept {
+        if (!dst || bytes == 0) {
+            return false;
+        }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+#if defined(__linux__) || defined(_WIN32)
+        const size_t align = std::max<size_t>(direct_align, size_t(4096));
+        const size_t mask  = align - 1;
+        return ((addr & mask) == 0) && ((offset & mask) == 0) && ((bytes & mask) == 0);
+#else
+        (void) offset;
+        // pool_ring (ring_core::queue) requires 4096-byte aligned destination addresses even when
+        // F_NOCACHE allows arbitrary file offsets and lengths.
+        return (addr & size_t(4095)) == 0;
+#endif
+    }
+
+    size_t choose_chunk_size(size_t bytes) const noexcept {
+        if (bytes < k_ring_min_sync_bytes) {
+            return bytes;
+        }
+        const size_t target  = bytes <= (size_t(16) << 20) ? k_ring_chunk_small : k_ring_chunk_large;
+        const size_t align   = std::max<size_t>(direct_align, size_t(4096));
+        const size_t max_len = size_t(std::numeric_limits<int32_t>::max()) & ~(align - 1);
+        const size_t aligned = std::min(align_up(target, align), max_len);
+        return std::min(bytes, aligned);
+    }
+
+    bool ring_active_locked() const noexcept {
+        return active_kind != ring_kind::none && ring_depth > 0;
+    }
+
+    uint64_t ring_pending_locked() const noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) { return linux_reader->pending(); }
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->pending(); }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) { return win_reader->pending(); }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->pending(); }
+#endif
+        return 0;
+    }
+
+    result<void> ring_queue_locked(const io::read_range & src, void * dst, uint64_t tag) noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) {
+            return linux_reader->queue(src, dst, tag, /*fixed=*/false);
+        }
+        if (active_kind == ring_kind::pool && pool_reader) {
+            return pool_reader->queue(src, dst, tag, /*fixed=*/false);
+        }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) {
+            return win_reader->queue(src, dst, tag, /*fixed=*/false);
+        }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) {
+            return pool_reader->queue(src, dst, tag, /*fixed=*/false);
+        }
+#endif
+        result<void> err;
+        err.code = status::invalid;
+        return err;
+    }
+
+    result<void> ring_submit_locked(unsigned count) noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) { return linux_reader->submit(count); }
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->submit(count); }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) { return win_reader->submit(count); }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->submit(count); }
+#endif
+        result<void> err;
+        err.code = status::invalid;
+        return err;
+    }
+
+    result<bool> ring_pop_locked(io::completion & cqe) noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) { return linux_reader->pop(cqe); }
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->pop(cqe); }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) { return win_reader->pop(cqe); }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->pop(cqe); }
+#endif
+        result<bool> err;
+        err.code = status::invalid;
+        return err;
+    }
+
+    result<void> ring_wait_locked() noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) { return linux_reader->wait(); }
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->wait(); }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) { return win_reader->wait(); }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) { return pool_reader->wait(); }
+#endif
+        result<void> err;
+        err.code = status::invalid;
+        return err;
+    }
+
+    void ring_drain_locked(void * ud, void (*cb)(void *, const io::completion &)) noexcept {
+#if defined(__linux__)
+        if (active_kind == ring_kind::linux_uring && linux_reader) { (void) linux_reader->drain(ud, cb); }
+        else if (active_kind == ring_kind::pool && pool_reader) { (void) pool_reader->drain(ud, cb); }
+#elif defined(_WIN32)
+        if (active_kind == ring_kind::win && win_reader) { (void) win_reader->drain(ud, cb); }
+#else
+        if (active_kind == ring_kind::pool && pool_reader) { (void) pool_reader->drain(ud, cb); }
+#endif
+    }
+
+    void ensure_ring_locked() noexcept {
+        if (ring_initialized) {
+            return;
+        }
+        ring_initialized = true;
+        const char * name = "sync";
+        unsigned depth = 0;
+
+        try {
+#if defined(__linux__)
+            (void) k_pool_ring_depth;
+            auto lr = std::make_unique<io::linux_ring>();
+            if (lr->init(k_async_ring_depth, /*fixed=*/false)) {
+                linux_reader = std::move(lr);
+                active_kind  = ring_kind::linux_uring;
+                depth        = k_async_ring_depth;
+                name         = "io_uring";
+            } else {
+                auto pr = std::make_unique<io::pool_ring>();
+                if (pr->init(k_pool_ring_depth, /*fixed=*/false)) {
+                    pool_reader = std::move(pr);
+                    active_kind = ring_kind::pool;
+                    depth       = k_pool_ring_depth;
+                    name        = "pool_ring";
+                }
+            }
+#elif defined(_WIN32)
+            (void) k_pool_ring_depth;
+            if (direct_crt_fd >= 0) {
+                auto wr = std::make_unique<io::win_ring>();
+                if (wr->init(k_async_ring_depth, /*fixed=*/false)) {
+                    name        = wr->backend_name();
+                    win_reader  = std::move(wr);
+                    active_kind = ring_kind::win;
+                    depth       = k_async_ring_depth;
+                }
+            }
+#else
+            (void) k_async_ring_depth;
+            auto pr = std::make_unique<io::pool_ring>();
+            if (pr->init(k_pool_ring_depth, /*fixed=*/false)) {
+                pool_reader = std::move(pr);
+                active_kind = ring_kind::pool;
+                depth       = k_pool_ring_depth;
+                name        = "pool_ring";
+            }
+#endif
+            if (depth > 0) {
+                slots.assign(size_t(depth) * 2, chunk_req{});
+                ring_depth = depth;
+                ring_ready.store(true, std::memory_order_release);
+            }
+        } catch (...) {
+            active_kind = ring_kind::none;
+            ring_depth  = 0;
+            slots.clear();
+#if defined(__linux__)
+            linux_reader.reset();
+            pool_reader.reset();
+#elif defined(_WIN32)
+            win_reader.reset();
+#else
+            pool_reader.reset();
+#endif
+            name = "sync";
+        }
+
+        ring_backend_name.store(name, std::memory_order_release);
+        LLAMA_LOG_INFO("[ssd_kv_reader] backend=%s depth=%u direct_io=%d align=%zu\n",
+                name, ring_depth, direct_io ? 1 : 0, direct_align);
+    }
+
+    void close_async_ring() noexcept {
+        std::lock_guard<std::mutex> lock(reader_mutex);
+        if (ring_pending_locked() > 0) {
+            ring_drain_locked(nullptr, noop_ring_completion);
+        }
+        const uint64_t n_async = stat_async_reads.load(std::memory_order_relaxed);
+        const uint64_t n_sync  = stat_ring_sync_reads.load(std::memory_order_relaxed);
+        if (ring_initialized && (n_async > 0 || n_sync > 0)) {
+            const double mib = double(stat_ring_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+            LLAMA_LOG_INFO("[ssd_kv_reader] summary backend=%s async_reads=%llu ring_sync_reads=%llu fallback_reads=%llu ring_mib=%.2f\n",
+                    ring_backend_name.load(std::memory_order_relaxed),
+                    static_cast<unsigned long long>(n_async),
+                    static_cast<unsigned long long>(n_sync),
+                    static_cast<unsigned long long>(stat_fallback_reads.load(std::memory_order_relaxed)),
+                    mib);
+        }
+#if defined(__linux__)
+        if (linux_reader) { linux_reader->close_ring(); linux_reader.reset(); }
+        if (pool_reader)  { pool_reader->close_ring();  pool_reader.reset(); }
+#elif defined(_WIN32)
+        if (win_reader)   { win_reader->close_ring();   win_reader.reset(); }
+#else
+        if (pool_reader)  { pool_reader->close_ring();  pool_reader.reset(); }
+#endif
+        active_kind   = ring_kind::none;
+        ring_depth    = 0;
+        active_chunks = 0;
+        slots.clear();
+        retry_queue.clear();
+        ops.clear();
+        ring_ready.store(false, std::memory_order_release);
+    }
+
+    uint64_t alloc_token_locked() noexcept {
+        uint64_t tok = next_token++;
+        if (tok <= k_noop_async_token) {
+            tok = k_noop_async_token + 1;
+            next_token = tok + 1;
+        }
+        while (ops.find(tok) != ops.end()) {
+            tok = next_token++;
+            if (tok <= k_noop_async_token) {
+                tok = k_noop_async_token + 1;
+                next_token = tok + 1;
+            }
+        }
+        return tok;
+    }
+
+    size_t find_free_slot_locked() const noexcept {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (!slots[i].active) {
+                return i;
+            }
+        }
+        return slots.size();
+    }
+
+    void fail_and_drain_all_locked() noexcept {
+        if (ring_pending_locked() > 0) {
+            ring_drain_locked(nullptr, noop_ring_completion);
+        }
+        for (auto & sl : slots) {
+            sl.active = false;
+        }
+        active_chunks = 0;
+        retry_queue.clear();
+        for (auto & kv : ops) {
+            if (!kv.second.sync_done) {
+                kv.second.ok              = false;
+                kv.second.inflight_chunks = 0;
+                kv.second.retry_chunks    = 0;
+            }
+        }
+    }
+
+    void pump_submit_locked(uint64_t prefer_token) noexcept {
+        if (!ring_active_locked()) {
+            return;
+        }
+        const int fd = ring_fd();
+        if (fd < 0) {
+            fail_and_drain_all_locked();
+            return;
+        }
+
+        unsigned queued = 0;
+        auto queue_one = [&](async_op & op, size_t rel_off, size_t len, unsigned retries) -> bool {
+            const size_t sidx = find_free_slot_locked();
+            if (sidx >= slots.size()) {
+                return false;
+            }
+            const io::read_range range{fd, uint64_t(op.offset + rel_off), len};
+            if (!ring_queue_locked(range, op.dst + rel_off, uint64_t(sidx))) {
+                return false;
+            }
+            slots[sidx] = chunk_req{true, op.token, rel_off, len, retries};
+            ++active_chunks;
+            ++op.inflight_chunks;
+            ++queued;
+            return true;
+        };
+
+        // Drain queued retries first (dropping retries for already-failed or erased ops).
+        while (!retry_queue.empty() && active_chunks < size_t(ring_depth)) {
+            chunk_req r = retry_queue.front();
+            retry_queue.pop_front();
+            auto it = ops.find(r.token);
+            if (it == ops.end()) {
+                continue;
+            }
+            async_op & op = it->second;
+            if (op.retry_chunks > 0) {
+                --op.retry_chunks;
+            }
+            if (!op.ok || op.sync_done) {
+                continue;
+            }
+            if (!queue_one(op, r.rel_off, r.len, r.retries)) {
+                op.ok = false;
+            }
+        }
+
+        auto queue_op_chunks = [&](async_op & op) {
+            while (op.ok && !op.sync_done && op.next_off < op.bytes && active_chunks < size_t(ring_depth)) {
+                const size_t len = std::min(op.chunk_size, op.bytes - op.next_off);
+                if (!queue_one(op, op.next_off, len, 0)) {
+                    op.ok = false;
+                    break;
+                }
+                op.next_off += len;
+            }
+        };
+
+        if (prefer_token != 0) {
+            auto it = ops.find(prefer_token);
+            if (it != ops.end()) {
+                queue_op_chunks(it->second);
+            }
+        }
+        if (active_chunks < size_t(ring_depth)) {
+            for (auto & kv : ops) {
+                if (kv.first == prefer_token) {
+                    continue;
+                }
+                queue_op_chunks(kv.second);
+                if (active_chunks >= size_t(ring_depth)) {
+                    break;
+                }
+            }
+        }
+
+        if (queued > 0) {
+            if (!ring_submit_locked(queued)) {
+                fail_and_drain_all_locked();
+            }
+        }
+    }
+
+    void handle_completion_locked(const io::completion & cqe) noexcept {
+        if (cqe.user_data >= slots.size()) {
+            return;
+        }
+        chunk_req & sl = slots[size_t(cqe.user_data)];
+        if (!sl.active) {
+            return;
+        }
+        const chunk_req req = sl;
+        sl.active = false;
+        if (active_chunks > 0) {
+            --active_chunks;
+        }
+
+        auto it = ops.find(req.token);
+        if (it == ops.end()) {
+            return;
+        }
+        async_op & op = it->second;
+        if (op.inflight_chunks > 0) {
+            --op.inflight_chunks;
+        }
+
+        if (cqe.res > 0) {
+            const size_t got = static_cast<size_t>(cqe.res);
+            if (got == req.len) {
+                op.done_bytes += got;
+            } else if (got < req.len) {
+                op.done_bytes += got;
+                const size_t rem_off = req.rel_off + got;
+                const size_t rem_len = req.len - got;
+                if (op.ok && req.retries < k_max_chunk_retries &&
+                        is_ring_aligned(op.offset + rem_off, op.dst + rem_off, rem_len)) {
+                    try {
+                        retry_queue.push_back(chunk_req{true, req.token, rem_off, rem_len, req.retries + 1});
+                        ++op.retry_chunks;
+                    } catch (...) {
+                        op.ok = false;
+                    }
+                } else {
+                    op.ok = false;
+                }
+            } else {
+                op.ok = false;
+            }
+        } else if ((cqe.res == -EINTR || cqe.res == -EAGAIN) && op.ok && req.retries < k_max_chunk_retries) {
+            try {
+                retry_queue.push_back(chunk_req{true, req.token, req.rel_off, req.len, req.retries + 1});
+                ++op.retry_chunks;
+            } catch (...) {
+                op.ok = false;
+            }
+        } else {
+            op.ok = false;
+        }
+    }
+
+    static bool op_finished_locked(const async_op & op) noexcept {
+        if (op.sync_done) {
+            return true;
+        }
+        return op.inflight_chunks == 0 && op.retry_chunks == 0 && (!op.ok || op.next_off == op.bytes);
+    }
+
+    bool read_direct_sync(size_t offset, void * dst, size_t bytes, bool direct_ready) noexcept {
+        const size_t page_start = align_down(offset, page_size);
+        const size_t page_end   = std::min(alloc_bytes, align_up(offset + bytes, page_size));
+        const size_t page_len   = page_end - page_start;
+#if defined(__APPLE__)
+        (void) direct_ready;
+        const bool ok = pread_exact_fd(file, dst, bytes, offset);
+        flush_and_evict_covering(page_start, page_len);
+        return ok;
+#elif defined(__linux__)
+        if (direct_ready && direct_io && direct_file >= 0) {
+            const size_t align = direct_align;
+            const size_t mask  = align - 1;
+            if (((offset & mask) == 0) && ((bytes & mask) == 0) &&
+                ((reinterpret_cast<uintptr_t>(dst) & mask) == 0)) {
+                if (pread_exact_fd(direct_file, dst, bytes, offset)) {
+                    return true;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(bounce_mutex);
+            void * bounce = ensure_bounce_locked(bytes + 2 * align);
+            if (bounce && bounce_cap >= align) {
+                auto * out = static_cast<uint8_t *>(dst);
+                size_t done = 0;
+                bool direct_ok = true;
+                while (done < bytes) {
+                    const size_t cur_off   = offset + done;
+                    const size_t blk_start = align_down(cur_off, align);
+                    const size_t head_pad  = cur_off - blk_start;
+                    const size_t max_pay   = bounce_cap - head_pad;
+                    const size_t pay       = std::min(bytes - done, max_pay);
+                    const size_t blk_end   = align_up(cur_off + pay, align);
+                    const size_t blk_len   = blk_end - blk_start;
+
+                    if (!pread_exact_fd(direct_file, bounce, blk_len, blk_start)) {
+                        direct_ok = false;
+                        break;
+                    }
+                    std::memcpy(out + done, static_cast<const uint8_t *>(bounce) + head_pad, pay);
+                    done += pay;
+                }
+                if (direct_ok) {
+                    return true;
+                }
+            }
+        }
+
+        const bool ok = pread_exact_fd(file, dst, bytes, offset);
+        (void) posix_fadvise(file, off_t(page_start), off_t(page_len), POSIX_FADV_DONTNEED);
+        return ok;
+#elif defined(_WIN32)
+        if (direct_ready && direct_io && direct_file != INVALID_HANDLE_VALUE) {
+            const size_t align = direct_align;
+            const size_t mask  = align - 1;
+            if (((offset & mask) == 0) && ((bytes & mask) == 0) &&
+                ((reinterpret_cast<uintptr_t>(dst) & mask) == 0)) {
+                if (win_pread_exact(direct_file, dst, bytes, uint64_t(offset))) {
+                    return true;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(bounce_mutex);
+            void * bounce = ensure_bounce_locked(bytes + 2 * align);
+            if (bounce && bounce_cap >= align) {
+                auto * out = static_cast<uint8_t *>(dst);
+                size_t done = 0;
+                bool direct_ok = true;
+                while (done < bytes) {
+                    const size_t cur_off   = offset + done;
+                    const size_t blk_start = align_down(cur_off, align);
+                    const size_t head_pad  = cur_off - blk_start;
+                    const size_t max_pay   = bounce_cap - head_pad;
+                    const size_t pay       = std::min(bytes - done, max_pay);
+                    const size_t blk_end   = align_up(cur_off + pay, align);
+                    const size_t blk_len   = blk_end - blk_start;
+
+                    if (!win_pread_exact(direct_file, bounce, blk_len, uint64_t(blk_start))) {
+                        direct_ok = false;
+                        break;
+                    }
+                    std::memcpy(out + done, static_cast<const uint8_t *>(bounce) + head_pad, pay);
+                    done += pay;
+                }
+                if (direct_ok) {
+                    return true;
+                }
+            }
+        }
+
+        std::memcpy(dst, static_cast<const uint8_t *>(address) + offset, bytes);
+        (void) VirtualUnlock(static_cast<uint8_t *>(address) + page_start, page_len);
+        return true;
+#else
+        (void) direct_ready;
+        (void) page_start;
+        (void) page_len;
+        return pread_exact_fd(file, dst, bytes, offset);
+#endif
+    }
+
+    uint64_t begin_read_internal(size_t offset, void * dst, size_t bytes, bool direct_ready, bool count_async) noexcept {
+        const size_t page_start = align_down(offset, page_size);
+        const size_t page_end   = std::min(alloc_bytes, align_up(offset + bytes, page_size));
+        const size_t page_len   = page_end - page_start;
+
+        if (direct_ready && ring_fd() >= 0 && is_ring_aligned(offset, dst, bytes)) {
+            std::lock_guard<std::mutex> lock(reader_mutex);
+            ensure_ring_locked();
+            if (ring_active_locked()) {
+                try {
+                    const uint64_t tok = alloc_token_locked();
+                    async_op op{};
+                    op.token        = tok;
+                    op.offset       = offset;
+                    op.dst          = static_cast<uint8_t *>(dst);
+                    op.bytes        = bytes;
+                    op.chunk_size   = choose_chunk_size(bytes);
+                    op.page_start   = page_start;
+                    op.page_len     = page_len;
+                    op.direct_ready = direct_ready;
+                    ops.emplace(tok, op);
+                    pump_submit_locked(tok);
+                    if (count_async) {
+                        stat_async_reads.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        stat_ring_sync_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    return tok;
+                } catch (...) {
+                    // Fall through to synchronous direct/bounce path below.
+                }
+            }
+        }
+
+        const bool sync_ok = read_direct_sync(offset, dst, bytes, direct_ready);
+        stat_fallback_reads.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(reader_mutex);
+        try {
+            const uint64_t tok = alloc_token_locked();
+            async_op op{};
+            op.token     = tok;
+            op.sync_done = true;
+            op.ok        = sync_ok;
+            ops.emplace(tok, op);
+            return tok;
+        } catch (...) {
+            return 0;
+        }
+    }
 
     void * ensure_bounce_locked(size_t need_bytes) noexcept {
         const size_t align = std::max<size_t>(direct_align, 4096);
@@ -311,10 +981,16 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
             }
         }
 #endif
-        pimpl->direct_file  = dh;
-        pimpl->direct_align = sector;
-        pimpl->direct_io    = true;
-        pimpl->nocache      = true;
+        pimpl->direct_file   = dh;
+        // Wrap dh in a CRT fd so ssd::io::win_ring can recover it via ssd::platform::native_handle().
+        // When _open_osfhandle succeeds, direct_crt_fd owns dh and ~impl() closes ONLY via _close().
+        const int dfd = _open_osfhandle(reinterpret_cast<intptr_t>(dh), _O_RDONLY | _O_BINARY);
+        if (dfd >= 0) {
+            pimpl->direct_crt_fd = dfd;
+        }
+        pimpl->direct_align  = sector;
+        pimpl->direct_io     = true;
+        pimpl->nocache       = true;
     }
 
     const size_t effective_align = std::max(pimpl->page_size, pimpl->direct_align);
@@ -486,7 +1162,60 @@ size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page
 bool   kv_backing::is_direct_io() const noexcept { return pimpl->direct_io; }
 bool   kv_backing::is_nocache() const noexcept { return pimpl->nocache; }
 
-bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes) noexcept {
+bool kv_backing::contains(const void * ptr, size_t bytes, size_t * out_offset) const noexcept {
+    if (!ptr || !pimpl->address) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(pimpl->address);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < base) {
+        return false;
+    }
+    const size_t off = static_cast<size_t>(addr - base);
+    if (off >= pimpl->logical_bytes || bytes > pimpl->logical_bytes - off) {
+        return false;
+    }
+    if (out_offset) {
+        *out_offset = off;
+    }
+    return true;
+}
+
+const char * kv_backing::async_backend_name() const noexcept {
+    return pimpl->ring_backend_name.load(std::memory_order_acquire);
+}
+
+bool kv_backing::flush_for_direct_read(size_t offset, size_t bytes) noexcept {
+    if (bytes == 0) {
+        return true;
+    }
+    if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+        return false;
+    }
+    const size_t page_start = align_down(offset, pimpl->page_size);
+    const size_t page_end   = std::min(pimpl->alloc_bytes, align_up(offset + bytes, pimpl->page_size));
+    const size_t page_len   = page_end - page_start;
+#if defined(__APPLE__)
+    pimpl->flush_covering(page_start, page_len);
+    return true;
+#elif defined(__linux__)
+    pimpl->flush_and_evict_covering(page_start, page_len);
+    return true;
+#elif defined(_WIN32)
+    // FlushViewOfFile is asynchronous on Windows; FlushFileBuffers guarantees mapped writes
+    // have reached storage before unbuffered ReadFile(FILE_FLAG_NO_BUFFERING) reads from disk.
+    pimpl->flush_covering(page_start, page_len);
+    if (pimpl->direct_io && pimpl->direct_file != INVALID_HANDLE_VALUE) {
+        return FlushFileBuffers(pimpl->file) != 0;
+    }
+    return true;
+#else
+    pimpl->flush_and_evict_covering(page_start, page_len);
+    return true;
+#endif
+}
+
+bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes, bool already_flushed) noexcept {
     if (bytes == 0) {
         return true;
     }
@@ -505,14 +1234,18 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes) noe
     // and synchronously invalidate UBC pages before and after pwrite(). Even with F_NOCACHE=1,
     // XNU cluster_write_ext on an active MAP_SHARED mapping (or unaligned user pointer / fresh
     // APFS extent) can leave transient UBC pages unless synchronously invalidated with MS_SYNC.
-    pimpl->flush_and_evict_covering(page_start, page_len);
+    if (!already_flushed) {
+        pimpl->flush_and_evict_covering(page_start, page_len);
+    }
     const bool ok = pwrite_exact_fd(pimpl->file, src, bytes, offset);
     pimpl->flush_and_evict_covering(page_start, page_len);
     return ok;
 #elif defined(__linux__)
     // Flush any dirty mmap pages (also ensuring unwritten extent conversions complete cleanly)
     // and drop page-cache entries before Direct I/O so mmap and O_DIRECT stay 100% coherent.
-    pimpl->flush_and_evict_covering(page_start, page_len);
+    if (!already_flushed) {
+        pimpl->flush_and_evict_covering(page_start, page_len);
+    }
 
     if (pimpl->direct_io && pimpl->direct_file >= 0) {
         const size_t align = pimpl->direct_align;
@@ -576,6 +1309,7 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes) noe
     pimpl->flush_and_evict_covering(page_start, page_len);
     return ok;
 #elif defined(_WIN32)
+    (void) already_flushed;
     // Windows cannot purge resident pages of an active MapViewOfFile section on non-cached
     // WriteFile(FILE_FLAG_NO_BUFFERING), so writing through a companion unbuffered handle would
     // leave stale bytes visible in the mapped view. Write coherently through the mapping in
@@ -594,14 +1328,107 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes) noe
     }
     return true;
 #else
-    pimpl->flush_and_evict_covering(page_start, page_len);
+    if (!already_flushed) {
+        pimpl->flush_and_evict_covering(page_start, page_len);
+    }
     const bool ok = pwrite_exact_fd(pimpl->file, src, bytes, offset);
     pimpl->flush_and_evict_covering(page_start, page_len);
     return ok;
 #endif
 }
 
-bool kv_backing::read_direct(size_t offset, void * dst, size_t bytes) noexcept {
+bool kv_backing::zero_direct(size_t offset, size_t bytes) noexcept {
+    if (bytes == 0) {
+        return true;
+    }
+    if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+        return false;
+    }
+
+#if defined(_WIN32)
+    auto * mapped = static_cast<uint8_t *>(pimpl->address);
+    size_t done = 0;
+    while (done < bytes) {
+        const size_t cur_off = offset + done;
+        const size_t chunk   = std::min(bytes - done, k_max_bounce_bytes);
+        std::memset(mapped + cur_off, 0, chunk);
+        const size_t cs = align_down(cur_off, pimpl->page_size);
+        const size_t ce = std::min(pimpl->alloc_bytes, align_up(cur_off + chunk, pimpl->page_size));
+        pimpl->flush_and_evict_covering(cs, ce - cs);
+        done += chunk;
+    }
+    return true;
+#else
+    const size_t page_start = align_down(offset, pimpl->page_size);
+    const size_t page_end   = std::min(pimpl->alloc_bytes, align_up(offset + bytes, pimpl->page_size));
+    const size_t page_len   = page_end - page_start;
+    const size_t align      = std::max(pimpl->page_size, pimpl->direct_align);
+
+    // Flush dirty mapped pages and drop OS page-cache entries once across the entire target range.
+    pimpl->flush_and_evict_covering(page_start, page_len);
+
+    auto write_zeros_range = [&](size_t z_off, size_t z_bytes) noexcept -> bool {
+        if (z_bytes == 0) {
+            return true;
+        }
+        const size_t buf_sz = std::min(k_max_bounce_bytes, std::max(align, align_up(z_bytes, align)));
+        void * zbuf = nullptr;
+        if (posix_memalign(&zbuf, align, buf_sz) != 0 || !zbuf) {
+            return false;
+        }
+        std::memset(zbuf, 0, buf_sz);
+        bool ok = true;
+        size_t done = 0;
+        while (done < z_bytes) {
+            const size_t chunk = std::min(z_bytes - done, buf_sz);
+#if defined(__APPLE__)
+            if (!pwrite_exact_fd(pimpl->file, zbuf, chunk, z_off + done)) {
+                ok = false;
+                break;
+            }
+#else
+            if (!write_direct(z_off + done, zbuf, chunk, /*already_flushed=*/true)) {
+                ok = false;
+                break;
+            }
+#endif
+            done += chunk;
+        }
+        std::free(zbuf);
+        return ok;
+    };
+
+#if defined(__linux__) && defined(FALLOC_FL_ZERO_RANGE) && defined(FALLOC_FL_KEEP_SIZE)
+    const size_t mid_start = align_up(offset, align);
+    const size_t mid_end   = align_down(offset + bytes, align);
+    if (mid_end > mid_start) {
+        const size_t mid_len = mid_end - mid_start;
+        int rc = -1;
+        do {
+            rc = ::fallocate(pimpl->file, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE,
+                             off_t(mid_start), off_t(mid_len));
+        } while (rc < 0 && errno == EINTR);
+        if (rc == 0) {
+            if (pimpl->address) {
+                (void) madvise(static_cast<uint8_t *>(pimpl->address) + mid_start, mid_len, MADV_DONTNEED);
+            }
+            (void) posix_fadvise(pimpl->file, off_t(mid_start), off_t(mid_len), POSIX_FADV_DONTNEED);
+            const bool head_ok = write_zeros_range(offset, mid_start - offset);
+            const bool tail_ok = head_ok && write_zeros_range(mid_end, (offset + bytes) - mid_end);
+            return tail_ok;
+        }
+    }
+#endif
+
+    const bool ok = write_zeros_range(offset, bytes);
+#if defined(__APPLE__)
+    pimpl->flush_and_evict_covering(page_start, page_len);
+#endif
+    return ok;
+#endif
+}
+
+bool kv_backing::read_direct(size_t offset, void * dst, size_t bytes, bool already_flushed) noexcept {
     if (bytes == 0) {
         return true;
     }
@@ -609,114 +1436,138 @@ bool kv_backing::read_direct(size_t offset, void * dst, size_t bytes) noexcept {
         return false;
     }
 
-    const size_t page_start = align_down(offset, pimpl->page_size);
-    const size_t page_end   = std::min(pimpl->alloc_bytes, align_up(offset + bytes, pimpl->page_size));
-    const size_t page_len   = page_end - page_start;
+    const bool direct_ready = already_flushed ? true : flush_for_direct_read(offset, bytes);
+    const bool want_ring =
+        direct_ready &&
+        pimpl->ring_fd() >= 0 &&
+        pimpl->is_ring_aligned(offset, dst, bytes) &&
+        (bytes >= k_ring_min_sync_bytes ||
+         (pimpl->ring_ready.load(std::memory_order_acquire) && bytes >= k_ring_warm_min_bytes));
 
+    if (want_ring) {
+        const uint64_t tok = pimpl->begin_read_internal(offset, dst, bytes, direct_ready, /*count_async=*/false);
+        if (tok != 0) {
+            return wait_read_direct(tok);
+        }
+    }
+
+    return pimpl->read_direct_sync(offset, dst, bytes, direct_ready);
+}
+
+uint64_t kv_backing::begin_read_direct(size_t offset, void * dst, size_t bytes, bool already_flushed) noexcept {
+    if (!dst || offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+        return 0;
+    }
+    if (bytes == 0) {
+        return k_noop_async_token;
+    }
+    const bool direct_ready = already_flushed ? true : flush_for_direct_read(offset, bytes);
+    return pimpl->begin_read_internal(offset, dst, bytes, direct_ready, /*count_async=*/true);
+}
+
+bool kv_backing::wait_read_direct(uint64_t token) noexcept {
+    if (token == 0) {
+        return false;
+    }
+    if (token == k_noop_async_token) {
+        return true;
+    }
+
+    impl::async_op done_op{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(pimpl->reader_mutex);
+        auto it = pimpl->ops.find(token);
+        if (it == pimpl->ops.end()) {
+            return false;
+        }
+        found = true;
+
+        while (!impl::op_finished_locked(it->second)) {
+            if (!pimpl->ring_active_locked()) {
+                it->second.ok              = false;
+                it->second.inflight_chunks = 0;
+                it->second.retry_chunks    = 0;
+                break;
+            }
+            pimpl->pump_submit_locked(token);
+            it = pimpl->ops.find(token);
+            if (it == pimpl->ops.end() || impl::op_finished_locked(it->second)) {
+                break;
+            }
+
+            bool popped_any = false;
+            io::completion cqe{};
+            for (;;) {
+                const auto popped = pimpl->ring_pop_locked(cqe);
+                if (!popped) {
+                    pimpl->fail_and_drain_all_locked();
+                    break;
+                }
+                if (!popped.value) {
+                    break;
+                }
+                popped_any = true;
+                pimpl->handle_completion_locked(cqe);
+            }
+
+            it = pimpl->ops.find(token);
+            if (it == pimpl->ops.end() || impl::op_finished_locked(it->second)) {
+                break;
+            }
+            if (popped_any) {
+                pimpl->pump_submit_locked(token);
+                it = pimpl->ops.find(token);
+                if (it == pimpl->ops.end() || impl::op_finished_locked(it->second)) {
+                    break;
+                }
+            }
+            if (pimpl->active_chunks == 0) {
+                // Defensive guard: avoid blocking in ring_wait with nothing in flight.
+                pimpl->pump_submit_locked(token);
+                it = pimpl->ops.find(token);
+                if (it == pimpl->ops.end() || impl::op_finished_locked(it->second)) {
+                    break;
+                }
+                if (pimpl->active_chunks == 0) {
+                    it->second.ok           = false;
+                    it->second.retry_chunks = 0;
+                    break;
+                }
+            }
+            if (!pimpl->ring_wait_locked()) {
+                pimpl->fail_and_drain_all_locked();
+                it = pimpl->ops.find(token);
+                break;
+            }
+        }
+
+        if (it != pimpl->ops.end()) {
+            done_op = it->second;
+            pimpl->ops.erase(it);
+        } else {
+            found = false;
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+    if (done_op.sync_done) {
+        return done_op.ok;
+    }
+    if (done_op.ok && done_op.done_bytes == done_op.bytes) {
+        pimpl->stat_ring_bytes.fetch_add(done_op.bytes, std::memory_order_relaxed);
 #if defined(__APPLE__)
-    // Flush any dirty mapped pages first so recent in-place mmap writes are visible to pread(),
-    // then synchronously invalidate any transient UBC pages populated by unaligned/mapped I/O.
-    pimpl->flush_covering(page_start, page_len);
-    const bool ok = pread_exact_fd(pimpl->file, dst, bytes, offset);
-    pimpl->flush_and_evict_covering(page_start, page_len);
-    return ok;
-#elif defined(__linux__)
-    // Flush dirty mapped pages (ensuring in-place mmap writes are on disk and extents converted)
-    // and drop page-cache entries before O_DIRECT pread().
-    pimpl->flush_and_evict_covering(page_start, page_len);
-
-    if (pimpl->direct_io && pimpl->direct_file >= 0) {
-        const size_t align = pimpl->direct_align;
-        const size_t mask  = align - 1;
-        if (((offset & mask) == 0) && ((bytes & mask) == 0) &&
-            ((reinterpret_cast<uintptr_t>(dst) & mask) == 0)) {
-            if (pread_exact_fd(pimpl->direct_file, dst, bytes, offset)) {
-                return true;
-            }
-        }
-
-        std::lock_guard<std::mutex> lock(pimpl->bounce_mutex);
-        void * bounce = pimpl->ensure_bounce_locked(bytes + 2 * align);
-        if (bounce && pimpl->bounce_cap >= align) {
-            auto * out = static_cast<uint8_t *>(dst);
-            size_t done = 0;
-            bool direct_ok = true;
-            while (done < bytes) {
-                const size_t cur_off   = offset + done;
-                const size_t blk_start = align_down(cur_off, align);
-                const size_t head_pad  = cur_off - blk_start;
-                const size_t max_pay   = pimpl->bounce_cap - head_pad;
-                const size_t pay       = std::min(bytes - done, max_pay);
-                const size_t blk_end   = align_up(cur_off + pay, align);
-                const size_t blk_len   = blk_end - blk_start;
-
-                if (!pread_exact_fd(pimpl->direct_file, bounce, blk_len, blk_start)) {
-                    direct_ok = false;
-                    break;
-                }
-                std::memcpy(out + done, static_cast<const uint8_t *>(bounce) + head_pad, pay);
-                done += pay;
-            }
-            if (direct_ok) {
-                return true;
-            }
-        }
-    }
-
-    const bool ok = pread_exact_fd(pimpl->file, dst, bytes, offset);
-    (void) posix_fadvise(pimpl->file, off_t(page_start), off_t(page_len), POSIX_FADV_DONTNEED);
-    return ok;
-#elif defined(_WIN32)
-    // FlushViewOfFile is asynchronous on Windows; FlushFileBuffers guarantees mapped writes
-    // have reached storage before unbuffered ReadFile(FILE_FLAG_NO_BUFFERING) reads from disk.
-    pimpl->flush_covering(page_start, page_len);
-
-    if (pimpl->direct_io && pimpl->direct_file != INVALID_HANDLE_VALUE &&
-            FlushFileBuffers(pimpl->file)) {
-        const size_t align = pimpl->direct_align;
-        const size_t mask  = align - 1;
-        if (((offset & mask) == 0) && ((bytes & mask) == 0) &&
-            ((reinterpret_cast<uintptr_t>(dst) & mask) == 0)) {
-            if (win_pread_exact(pimpl->direct_file, dst, bytes, uint64_t(offset))) {
-                return true;
-            }
-        }
-
-        std::lock_guard<std::mutex> lock(pimpl->bounce_mutex);
-        void * bounce = pimpl->ensure_bounce_locked(bytes + 2 * align);
-        if (bounce && pimpl->bounce_cap >= align) {
-            auto * out = static_cast<uint8_t *>(dst);
-            size_t done = 0;
-            bool direct_ok = true;
-            while (done < bytes) {
-                const size_t cur_off   = offset + done;
-                const size_t blk_start = align_down(cur_off, align);
-                const size_t head_pad  = cur_off - blk_start;
-                const size_t max_pay   = pimpl->bounce_cap - head_pad;
-                const size_t pay       = std::min(bytes - done, max_pay);
-                const size_t blk_end   = align_up(cur_off + pay, align);
-                const size_t blk_len   = blk_end - blk_start;
-
-                if (!win_pread_exact(pimpl->direct_file, bounce, blk_len, uint64_t(blk_start))) {
-                    direct_ok = false;
-                    break;
-                }
-                std::memcpy(out + done, static_cast<const uint8_t *>(bounce) + head_pad, pay);
-                done += pay;
-            }
-            if (direct_ok) {
-                return true;
-            }
-        }
-    }
-
-    std::memcpy(dst, static_cast<const uint8_t *>(pimpl->address) + offset, bytes);
-    (void) VirtualUnlock(static_cast<uint8_t *>(pimpl->address) + page_start, page_len);
-    return true;
-#else
-    pimpl->flush_and_evict_covering(page_start, page_len);
-    return pread_exact_fd(pimpl->file, dst, bytes, offset);
+        // Synchronously invalidate any transient UBC pages populated by pool_ring pread()
+        // on active MAP_SHARED APFS extents so XNU UBC residency stays deterministically 0.
+        pimpl->flush_and_evict_covering(done_op.page_start, done_op.page_len);
 #endif
+        return true;
+    }
+
+    pimpl->stat_fallback_reads.fetch_add(1, std::memory_order_relaxed);
+    return pimpl->read_direct_sync(done_op.offset, done_op.dst, done_op.bytes, done_op.direct_ready);
 }
 
 void kv_backing::evict_pages(size_t offset, size_t bytes, bool dirty) noexcept {
