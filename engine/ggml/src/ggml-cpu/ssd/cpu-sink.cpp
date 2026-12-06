@@ -618,6 +618,20 @@ struct ssd_cpu_sink {
     uint64_t ledger_refusals = 0; // make_room answers that were no
     bool margin_boundary = false; // the last token boundary the margin saw was a decode token
     uint64_t margin_epoch = 0, margin_token = 0;
+    // Bounded in-place unified-memory GPUs (Vulkan UMA) require storage buffer offsets aligned to
+    // minStorageBufferOffsetAlignment (typically 64B or 256B), whereas GGUF tensor data_start is only
+    // 32B-aligned. When enabled for a layout with non-256B-aligned file offsets, each completed Direct
+    // I/O role is shifted in place to offset 0 of its 4096B-aligned cache/ring target before publication
+    // so every GPU role binding lands on a 256B/4096B boundary for true zero-copy execution.
+    bool payload_align_zero = false;
+    size_t role_offset(const ssd_cpu_sink_source & s) const {
+        return payload_align_zero ? size_t(0) : s.data_offset;
+    }
+    void align_completed_role(void * target, const ssd_cpu_sink_source & s) const {
+        if (payload_align_zero && s.data_offset > 0 && s.payload_nbytes > 0) {
+            std::memmove(target, static_cast<const char *>(target) + s.data_offset, s.payload_nbytes);
+        }
+    }
 
     // A role's read (`role` of expert `expert` of the layout's layer `index`): the layout's extent, read by the one
     // rule (ssd_expert_read_of), with its file's identity. One layer reads dozens of roles and reading the identity
@@ -871,9 +885,9 @@ struct ssd_cpu_sink {
     // In-place reads of the RAM cache's slots, on a GPU that reads host memory in place once it is shown the memory
     // (ssd_vram_host_costs::in_place_only: the graph lane on unified memory). Zero-residency backends (Metal) keep
     // each registered slot persistently mapped until discard/teardown. Non-persistent backends whose imports consume
-    // device residency budget (Vulkan UMA) coalesce adjacent needed slots into exact contiguous runs up to 256 MiB
-    // under a strictly bounded LRU cap (cleared on decode, discard, or teardown), starting with a small <= 64 MiB
-    // probe pass so drivers with high host-import latency disable promptly without pinning pressure.
+    // device residency budget (Vulkan UMA) use bounded coalesced runs in prefill (<= 256 MiB) and fixed non-overlapping
+    // ~64 MiB hot-region windows in decode (strictly <= slot_import_region_cap(), with LRU thrash protection and
+    // clean release on phase switch, discard, or teardown).
     struct imported_region {
         size_t first = 0;
         size_t end = 0;
@@ -881,21 +895,28 @@ struct ssd_cpu_sink {
         size_t bytes = 0;
         uint64_t last_used = 0;
         bool in_pass = false;
+        uint64_t registered_seq = 0;
+        uint32_t hits = 0;
     };
     struct slot_import_state {
         bool decided = false, enabled = false, persistent = false, probed = false, pass_disabled = false, report = false;
         bool decode_disabled = false;
-        std::vector<uint8_t> imported;         // per cache entry (persistent backends, or bounded hot slots in decode)
-        std::vector<uint8_t> decode_hits;      // per cache entry RAM hit counter for bounded decode rent-or-buy
-        std::vector<imported_region> regions;  // coalesced contiguous runs (non-persistent prefill only)
+        std::vector<uint8_t> imported;               // per cache entry (persistent backends only)
+        std::vector<imported_region> regions;        // coalesced contiguous runs (non-persistent prefill only)
+        std::vector<imported_region> decode_regions; // windowed contiguous hot regions (non-persistent decode only)
+        std::vector<uint32_t> decode_window_hits;    // per fixed decode window RAM hit counter (all RAM hits)
+        size_t decode_window_slots = 0;              // slots per fixed decode window
         uint64_t region_bytes = 0, peak_region_bytes = 0, region_seq = 0;
-        uint64_t decode_bytes = 0, peak_decode_bytes = 0;
+        uint64_t decode_bytes = 0, peak_decode_bytes = 0, decode_seq = 0;
+        size_t peak_decode_windows = 0;
         uint64_t decode_registered = 0, decode_failures = 0, decode_register_bytes = 0;
+        uint64_t decode_hits = 0;                    // decode experts served zero-copy from imported slots/windows
         double decode_register_us = 0;
         uint32_t decode_layer_regs = 0;
         uint64_t registered = 0, released = 0, failures = 0;
         uint64_t pass_hits = 0, pass_served_bytes = 0;
         uint64_t pass_released_count = 0, pass_released_bytes = 0;
+        double pass_register_us = 0, pass_release_us = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
     // A diagnostic switch for A/B runs; on by default.
@@ -1065,6 +1086,22 @@ struct ssd_cpu_sink {
             throw std::runtime_error("DYNAMIC_ROWS and ROW_WEIGHTS are mutually exclusive row schedulers");
         }
         vram.initialize(ready_first, configuration, layout);
+        if (vram.context && vram.host_api && vram.host_api->version >= 3) {
+            ssd_vram_host_costs c = {};
+            vram.host_api->costs2(vram.context, &c);
+            if (c.in_place && c.in_place_only == SSD_VRAM_IN_PLACE_BOUNDED) {
+                for (int i = 0; i < layout.n_layers && !payload_align_zero; ++i) {
+                    const auto * x = layout.layers[i].extents;
+                    for (size_t j = 0; j < size_t(layout.experts) * SSD_EXPERT_ROLES; ++j) {
+                        if ((x[j].offset & 255u) != 0) {
+                            payload_align_zero = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        vram.payload_align_zero = payload_align_zero;
         if (vram.holds_experts()) {
             cache.tier_held = [](void * p, int32_t layer, const int32_t * experts, int count, uint8_t * out) {
                 static_cast<const sink_vram *>(p)->held(layer, experts, count, out); };
@@ -1212,6 +1249,7 @@ struct ssd_cpu_sink {
                 done += size_t(got);
                 if (source.payload_nbytes && done >= source.data_offset + source.payload_nbytes) { break; }
             }
+            if (ok) { align_completed_role(target, source); }
             lock.lock();
             if (self.spill) { prefetch_end_spill(self, sink_clock::now()); }
             self.job = nullptr;
@@ -2037,7 +2075,7 @@ struct ssd_cpu_sink {
             for (auto & r : batch) {
                 if (r.failed) { ++failed; continue; }
                 const void * data[3];
-                for (int role = 0; role < 3; ++role) { data[role] = r.target[role] + r.expert.role[role].data_offset; }
+                for (int role = 0; role < 3; ++role) { data[role] = r.target[role] + role_offset(r.expert.role[role]); }
                 tier_experts += vram.preload(r.layer, r.expert, data);
             }
             batch.clear();
@@ -2109,10 +2147,15 @@ struct ssd_cpu_sink {
                 if (cqe.user_data >= total || !inflight) { throw std::runtime_error("invalid CPU sink preload CQE"); }
                 --inflight; ++done;
                 auto & r = batch[size_t(cqe.user_data / 3)];
-                const auto & range = r.expert.role[cqe.user_data % 3];
+                const int role = int(cqe.user_data % 3);
+                const auto & range = r.expert.role[role];
                 const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
                 if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
-                else { r.ready |= 1u << (cqe.user_data % 3); bytes += uint64_t(cqe.res); }
+                else {
+                    align_completed_role(r.target[role], range);
+                    r.ready |= 1u << role;
+                    bytes += uint64_t(cqe.res);
+                }
                 popped = sink_io_value(ring_.pop(cqe));
             }
         }
@@ -2253,18 +2296,32 @@ struct ssd_cpu_sink {
         plan.valid = false;
         plan.gpu.assign(requests.size(), 0);
         slot_imports.decode_layer_regs = 0;
-        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready() || !(learning.cpu_expert_us > 0)) { return; }
+        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready()) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         const bool in_place = c.in_place != 0;
         const bool multi_row_host = c.in_place_only != 0;
+        if (in_place && multi_row_host) { slot_import_decode_layer(c); }
+        if (!(learning.cpu_expert_us > 0)) { return; }
         const bool ring_wraps = io_requests.size() > slots.size();
         if ((run_rows > 1 || ring_wraps) && !multi_row_host) { return; }
         if (!in_place) { host_lock_decide(); }
         if (!in_place && !host_lock.enabled) { return; }
+        const bool bounded_in_place = in_place && multi_row_host && !slot_imports.persistent;
         auto reserved = [&](size_t i) { return i < 64 && ((c.reserved_rows >> i) & 1u); };
         auto items = vram.place_items(requests, [&](size_t i) { return int(route_begin[i + 1] - route_begin[i]); },
-            [&](size_t i) { return !ring_wraps || requests[i].cache_hit >= 0; },
+            [&](size_t i) {
+                if (bounded_in_place) {
+                    const auto & r = requests[i];
+                    // Bounded Vulkan UMA only prices GPU decode at zero-copy speed: sending uncovered
+                    // RAM cache slots triggers multi-GB staging memcpy and saturates the shared UMA bus.
+                    // Allow only already-covered cache slots or Direct I/O ring slots (registered once).
+                    if (r.cache_hit >= 0) { return slot_import_is_covered(r.cache_hit); }
+                    if (r.cache_admit >= 0) { return slot_import_is_covered(r.cache_admit); }
+                    return !ring_wraps && (ring_pages.locked() || !ring_pages.tried);
+                }
+                return !ring_wraps || requests[i].cache_hit >= 0;
+            },
             [&](size_t i) { return !reserved(i); });
         const auto pending = prefetch_pending_mb();
         ssd::place::describe_decode(plan, items, pending);
@@ -2280,7 +2337,26 @@ struct ssd_cpu_sink {
         // from is locked, whose registration measures the copy (the tier times one copy of the first range). On an
         // RTX 5090 a registration in the server takes 2-8 ms against a move's 0.1-0.4 ms: only slots the plan keeps
         // wanting are locked, and a short decode locks few.
-        if (in_place) { return; }
+        if (in_place) {
+            // For bounded in-place backends (Vulkan UMA), swap cost-equivalent RAM hits (same routes,
+            // already landed in host RAM) so experts inside active zero-copy windows go to the GPU
+            // ahead of unimported copy-backed RAM hits without altering makespan or move count.
+            if (multi_row_host && !slot_imports.persistent && !slot_imports.decode_regions.empty() && plan.moves > 0) {
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    if (!plan.gpu[i] || requests[i].vram_slot >= 0 || requests[i].cache_hit < 0) { continue; }
+                    if (!items[i].movable || pending[i] > 0.0 || slot_import_is_covered(requests[i].cache_hit)) { continue; }
+                    for (size_t j = 0; j < requests.size(); ++j) {
+                        if (plan.gpu[j] || requests[j].vram_slot >= 0 || requests[j].cache_hit < 0) { continue; }
+                        if (!items[j].movable || pending[j] > 0.0 || items[j].routes != items[i].routes) { continue; }
+                        if (!slot_import_is_covered(requests[j].cache_hit)) { continue; }
+                        plan.gpu[i] = 0;
+                        plan.gpu[j] = 1;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
         const auto wanted = ssd::place::plan_locks(table, slots.size(), items, limits, placed.time);
         if (!wanted.considered) { return; }
         std::vector<size_t> missed;
@@ -2409,26 +2485,33 @@ struct ssd_cpu_sink {
             cache.entries.size(), [&](size_t i) { return cache.entries[i].resident; });
     }
     // sink_cache::before_discard: unlock entries [first, first + count) before their pages go, and unregister any
-    // persistent slots or coalesced regions overlapping them (else the device would keep stale pages).
+    // persistent slots, prefill regions, or decode windows overlapping them (else the device would keep stale pages).
     void host_unlock(size_t first, size_t count) {
         host_lock.unlock(first, count, cache.arena, cache.offsets.data());
         auto & imported = slot_imports.imported;
         for (size_t s = first; s < imported.size() && s - first < count; ++s) {
-            if (s < slot_imports.decode_hits.size()) { slot_imports.decode_hits[s] = 0; }
             if (!imported[s]) { continue; }
             imported[s] = 0;
-            if (!slot_imports.persistent) {
-                const uint64_t slot_b = cache.slot_bytes(s);
-                slot_imports.decode_bytes = slot_imports.decode_bytes >= slot_b ? slot_imports.decode_bytes - slot_b : 0;
-            }
             if (vram.unregister_host(cache.arena + cache.offsets[s])) { ++slot_imports.released; }
             else { ++slot_imports.failures; }
         }
-        if (count > 0 && !slot_imports.regions.empty()) {
-            const size_t limit = first + count;
+        if (count > 0) {
+            const size_t limit = count > std::numeric_limits<size_t>::max() - first
+                ? std::numeric_limits<size_t>::max() : first + count;
             for (size_t i = slot_imports.regions.size(); i > 0; --i) {
                 const auto & r = slot_imports.regions[i - 1];
                 if (r.end > first && r.first < limit) { slot_import_unregister_region(i - 1); }
+            }
+            for (size_t i = slot_imports.decode_regions.size(); i > 0; --i) {
+                const auto & r = slot_imports.decode_regions[i - 1];
+                if (r.end > first && r.first < limit) { slot_import_unregister_decode_region(i - 1); }
+            }
+            if (slot_imports.decode_window_slots > 0 && !slot_imports.decode_window_hits.empty()) {
+                const size_t w_first = first / slot_imports.decode_window_slots;
+                const size_t w_last = (limit - 1) / slot_imports.decode_window_slots;
+                for (size_t w = w_first; w <= w_last && w < slot_imports.decode_window_hits.size(); ++w) {
+                    slot_imports.decode_window_hits[w] = 0;
+                }
             }
         }
     }
@@ -2437,6 +2520,62 @@ struct ssd_cpu_sink {
     uint64_t slot_import_region_cap() const {
         const uint64_t quarter = cache.stats.committed_bytes / 4;
         return std::min<uint64_t>(uint64_t(1) << 30, std::max<uint64_t>(uint64_t(256) << 20, quarter));
+    }
+    uint64_t slot_import_decode_window_target_bytes() const {
+        if (!configuration.production && configuration.policy.decode_import_window_bytes > 0) {
+            return configuration.policy.decode_import_window_bytes;
+        }
+        return uint64_t(64) << 20;
+    }
+    uint64_t slot_import_decode_cap() const {
+        if (!configuration.production && configuration.policy.decode_import_cap_bytes > 0) {
+            return configuration.policy.decode_import_cap_bytes;
+        }
+        return slot_import_region_cap();
+    }
+    uint64_t slot_import_decode_probe_min_bytes() const {
+        if (!configuration.production && configuration.policy.decode_import_probe_min_bytes > 0) {
+            return configuration.policy.decode_import_probe_min_bytes;
+        }
+        return uint64_t(16) << 20;
+    }
+    size_t slot_import_decode_window_slots() const {
+        if (!cache.stride) { return 1; }
+        const uint64_t slots_per_win = slot_import_decode_window_target_bytes() / uint64_t(cache.stride);
+        return slots_per_win > 0
+            ? size_t(std::min<uint64_t>(slots_per_win, std::numeric_limits<size_t>::max()))
+            : size_t(1);
+    }
+    bool slot_import_is_covered(int entry) const {
+        if (entry < 0 || !slot_imports.enabled) { return false; }
+        const size_t s = size_t(entry);
+        if (slot_imports.persistent) {
+            return s < slot_imports.imported.size() && slot_imports.imported[s] != 0;
+        }
+        for (const auto & r : slot_imports.decode_regions) {
+            if (s >= r.first && s < r.end) { return true; }
+        }
+        return false;
+    }
+    void slot_import_unregister_decode_region(size_t idx) {
+        const auto r = slot_imports.decode_regions[idx];
+        slot_imports.decode_regions.erase(slot_imports.decode_regions.begin() + std::ptrdiff_t(idx));
+        slot_imports.decode_bytes = slot_imports.decode_bytes >= r.bytes ? slot_imports.decode_bytes - r.bytes : 0;
+        if (slot_imports.decode_window_slots > 0 && r.end > r.first) {
+            const size_t w_first = r.first / slot_imports.decode_window_slots;
+            const size_t w_last = (r.end - 1) / slot_imports.decode_window_slots;
+            for (size_t w = w_first; w <= w_last && w < slot_imports.decode_window_hits.size(); ++w) {
+                slot_imports.decode_window_hits[w] = 0;
+            }
+        }
+        const auto start = sink_clock::now();
+        if (vram.unregister_host(r.base)) {
+            ++slot_imports.released;
+        } else {
+            ++slot_imports.failures;
+        }
+        slot_imports.release_us += elapsed_us(start);
+        slot_imports.report = true;
     }
     void slot_import_unregister_region(size_t idx) {
         const auto r = slot_imports.regions[idx];
@@ -2450,7 +2589,9 @@ struct ssd_cpu_sink {
         } else {
             ++slot_imports.failures;
         }
-        slot_imports.release_us += elapsed_us(start);
+        const double dt = elapsed_us(start);
+        slot_imports.pass_release_us += dt;
+        slot_imports.release_us += dt;
     }
     void slot_import_evict_regions(uint64_t target_bytes, bool include_in_pass) {
         while (slot_imports.region_bytes > target_bytes) {
@@ -2479,99 +2620,211 @@ struct ssd_cpu_sink {
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
         // Zero-residency persistent backends (Metal: SSD_VRAM_IN_PLACE_PERSISTENT) keep RAM cache slots mapped
         // until discard/teardown (even when NNLS clamps decode_call_us to 0); bounded in-place backends
-        // (Vulkan UMA: SSD_VRAM_IN_PLACE_BOUNDED) use bounded prefill region imports and rent-or-buy bounded
-        // hot-slot imports in decode.
+        // (Vulkan UMA: SSD_VRAM_IN_PLACE_BOUNDED) use bounded prefill region imports and windowed hot-region
+        // imports in decode.
         slot_imports.persistent = slot_imports.enabled && c.in_place_only >= SSD_VRAM_IN_PLACE_PERSISTENT;
-        GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d persistent=%d in_place=%d in_place_only=%d stride=%zu\n",
-            int(slot_imports.enabled), int(slot_imports.persistent), int(c.in_place), int(c.in_place_only), cache.stride);
+        GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d persistent=%d payload_align_zero=%d in_place=%d in_place_only=%d stride=%zu\n",
+            int(slot_imports.enabled), int(slot_imports.persistent), int(payload_align_zero), int(c.in_place), int(c.in_place_only), cache.stride);
     }
-    // Unregisters all non-persistent bounded decode hot-slot imports (e.g. before entering grouped prefill so
-    // coalesced prefill region imports never overlap individual decode slot registrations).
+    // Unregisters all non-persistent bounded decode hot-window imports (e.g. before entering grouped prefill so
+    // coalesced prefill region imports never overlap decode window registrations).
     void slot_import_release_decode() {
-        if (slot_imports.persistent || !cache.arena || slot_imports.imported.empty()) {
-            slot_imports.decode_bytes = 0;
-            return;
-        }
-        const auto start = sink_clock::now();
-        auto & imported = slot_imports.imported;
-        size_t count = 0;
-        for (size_t s = 0; s < imported.size(); ++s) {
-            if (!imported[s]) { continue; }
-            imported[s] = 0;
-            if (vram.unregister_host(cache.arena + cache.offsets[s])) {
-                ++slot_imports.released;
-                ++count;
-            } else {
-                ++slot_imports.failures;
-            }
+        if (slot_imports.persistent) { return; }
+        while (!slot_imports.decode_regions.empty()) {
+            slot_import_unregister_decode_region(slot_imports.decode_regions.size() - 1);
         }
         slot_imports.decode_bytes = 0;
-        if (count) {
-            slot_imports.release_us += elapsed_us(start);
-            slot_imports.report = true;
-        }
+        std::fill(slot_imports.decode_window_hits.begin(), slot_imports.decode_window_hits.end(), uint32_t(0));
     }
-    // Ensures a RAM cache slot is registered for zero-copy in-place GPU reads in decode.
-    // Persistent backends (Metal) register on first use until discard/teardown.
-    // Non-persistent backends (Vulkan UMA) use rent-or-buy bounded registration on repeated RAM hits
-    // (<= 1 new registration per decode layer, strictly capped at slot_import_region_cap(), disabled if
-    // driver registration exceeds 500 us/MB or fails initially); unimported slots use async copy fallback.
-    void slot_import_ensure(int entry, bool is_admit) {
-        if (entry < 0) { return; }
+    // Tracks per-window decode RAM hits across ALL RAM hits in the current decode layer (breaking the
+    // chicken-and-egg deadlock when gpu_batch initially takes 0 experts) and promotes at most one hot
+    // contiguous committed window (~64 MiB) per layer for non-persistent bounded backends (Vulkan UMA).
+    void slot_import_decode_layer(const ssd_vram_host_costs & costs) {
         slot_import_decide();
-        if (!slot_imports.enabled) { return; }
-        auto & imported = slot_imports.imported;
-        if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
-        if (size_t(entry) >= imported.size()) { return; }
-        if (slot_imports.persistent) {
-            if (imported[size_t(entry)]) { return; }
-            const auto start = sink_clock::now();
-            if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
-                imported[size_t(entry)] = 1;
-                ++slot_imports.registered;
-            } else {
-                ++slot_imports.failures;
+        if (!slot_imports.enabled || slot_imports.persistent) { return; }
+        if (!cache.arena || !cache.stride || cache.entries.empty()) { return; }
+        if (!slot_imports.regions.empty()) { slot_import_release_all_regions(); }
+
+        const size_t n_entries = cache.entries.size();
+        const size_t win_slots = slot_import_decode_window_slots();
+        const size_t n_windows = (n_entries + win_slots - 1) / win_slots;
+        if (slot_imports.decode_window_hits.size() != n_windows ||
+                slot_imports.decode_window_slots != win_slots) {
+            slot_imports.decode_window_hits.assign(n_windows, 0);
+            slot_imports.decode_window_slots = win_slots;
+        }
+
+        const uint64_t seq = ++slot_imports.decode_seq;
+        std::vector<size_t> uncovered_slots;
+        uncovered_slots.reserve(requests.size());
+        for (const auto & r : requests) {
+            if (r.vram_slot >= 0 || r.cache_hit < 0) { continue; }
+            const size_t slot = size_t(r.cache_hit);
+            if (slot >= n_entries || !cache.entries[slot].resident) { continue; }
+            bool covered = false;
+            for (auto & reg : slot_imports.decode_regions) {
+                if (slot >= reg.first && slot < reg.end) {
+                    reg.last_used = seq;
+                    if (reg.hits < std::numeric_limits<uint32_t>::max()) { ++reg.hits; }
+                    covered = true;
+                    break;
+                }
             }
-            slot_imports.register_us += elapsed_us(start);
-            slot_imports.report = true;
+            if (!covered) {
+                const size_t w = slot / win_slots;
+                if (slot_imports.decode_window_hits[w] < std::numeric_limits<uint32_t>::max()) {
+                    ++slot_imports.decode_window_hits[w];
+                }
+                uncovered_slots.push_back(slot);
+            }
+        }
+
+        if (slot_imports.decode_disabled || slot_imports.decode_layer_regs >= 1 || uncovered_slots.empty()) {
             return;
         }
-        auto & hits = slot_imports.decode_hits;
-        if (hits.size() != cache.entries.size()) { hits.resize(cache.entries.size(), 0); }
-        if (is_admit) {
-            hits[size_t(entry)] = 0;
+        // Stop paying driver host-import overhead when measured GPU fixed launch latency alone exceeds
+        // running the full layer on CPU (e.g., many-core CPU on compact quantized weights).
+        if (learning.cpu_expert_us > 0.0 && costs.host_call_us > 0.0 &&
+                costs.host_call_us >= double(std::max<size_t>(1, requests.size())) * learning.cpu_expert_us * 1.5) {
             return;
         }
-        if (imported[size_t(entry)] || slot_imports.decode_disabled) { return; }
-        if (hits[size_t(entry)] < 255) { ++hits[size_t(entry)]; }
-        int threshold = 2;
+
+        uint32_t threshold = 2;
         if (slot_imports.decode_register_bytes > 0) {
             const double us_per_mb = slot_imports.decode_register_us /
                 (double(slot_imports.decode_register_bytes) / 1e6);
-            const double ratio = std::ceil(us_per_mb / 30.0);
-            threshold = ratio >= 8.0 ? 8 : (ratio <= 2.0 ? 2 : int(ratio));
+            const double ratio = std::ceil(us_per_mb / 50.0);
+            threshold = ratio >= 16.0 ? 16u : (ratio <= 2.0 ? 2u : uint32_t(ratio));
         }
-        if (int(hits[size_t(entry)]) < threshold || slot_imports.decode_layer_regs >= 1) { return; }
-        const uint64_t slot_b = cache.slot_bytes(size_t(entry));
-        const uint64_t cap = slot_import_region_cap();
-        if (slot_b == 0 || slot_imports.decode_bytes + slot_b > cap) { return; }
+
+        size_t best_slot = std::numeric_limits<size_t>::max();
+        size_t best_w = 0;
+        uint32_t best_hits = 0;
+        for (size_t slot : uncovered_slots) {
+            const size_t w = slot / win_slots;
+            const uint32_t hits = slot_imports.decode_window_hits[w];
+            if (hits >= threshold && (best_slot == std::numeric_limits<size_t>::max() || hits > best_hits)) {
+                best_slot = slot;
+                best_w = w;
+                best_hits = hits;
+            }
+        }
+        if (best_slot == std::numeric_limits<size_t>::max()) { return; }
+
+        const uint64_t cap = slot_import_decode_cap();
+        const uint64_t max_win_bytes = std::min(slot_import_decode_window_target_bytes(), cap);
+        const size_t win_lo = best_w * win_slots;
+        const size_t win_hi = std::min(n_entries, win_lo + win_slots);
+        size_t w_first = best_slot;
+        size_t w_end = best_slot + 1;
+        while (w_first > win_lo && cache.entries[w_first - 1].resident &&
+                (cache.offsets[w_end] - cache.offsets[w_first - 1]) <= max_win_bytes) {
+            --w_first;
+        }
+        while (w_end < win_hi && cache.entries[w_end].resident &&
+                (cache.offsets[w_end + 1] - cache.offsets[w_first]) <= max_win_bytes) {
+            ++w_end;
+        }
+        const uint64_t reg_bytes = cache.offsets[w_end] - cache.offsets[w_first];
+        if (reg_bytes == 0 || reg_bytes > cap) { return; }
+
+        // Collect any existing partial regions in this same window that overlap [w_first, w_end),
+        // plus the minimal set of cold LRU victims (idle >= max(32, 4 * n_layers)) needed to stay within cap.
+        const uint64_t min_idle_layers = std::max<uint64_t>(32, uint64_t(std::max(1, layout.n_layers)) * 4);
+        std::vector<size_t> to_evict;
+        uint64_t overlap_bytes = 0;
+        uint64_t newest_overlap_seq = 0;
+        uint32_t overlap_hits = 0;
+        for (size_t i = 0; i < slot_imports.decode_regions.size(); ++i) {
+            const auto & r = slot_imports.decode_regions[i];
+            if (r.end > w_first && r.first < w_end) {
+                overlap_bytes += r.bytes;
+                newest_overlap_seq = std::max(newest_overlap_seq, std::max(r.registered_seq, r.last_used));
+                const uint64_t sum_hits = uint64_t(overlap_hits) + uint64_t(r.hits);
+                overlap_hits = sum_hits >= std::numeric_limits<uint32_t>::max()
+                    ? std::numeric_limits<uint32_t>::max() : uint32_t(sum_hits);
+                to_evict.push_back(i);
+            }
+        }
+        // Avoid rapid partial-window re-registration churn (and driver drain stalls) while a window populates:
+        // wait at least one full token since the partial region was last registered/used unless it grew materially.
+        if (overlap_bytes > 0) {
+            const uint64_t upgrade_cooldown = uint64_t(std::max(1, layout.n_layers));
+            const uint64_t min_growth = std::min<uint64_t>(max_win_bytes / 4, uint64_t(cache.stride) * 4);
+            const bool cooled = seq >= newest_overlap_seq && (seq - newest_overlap_seq) >= upgrade_cooldown;
+            const bool grew = reg_bytes >= overlap_bytes + min_growth;
+            if (!cooled && !grew) { return; }
+        }
+        const uint64_t effective_bytes = slot_imports.decode_bytes >= overlap_bytes
+            ? slot_imports.decode_bytes - overlap_bytes : 0;
+        if (effective_bytes + reg_bytes > cap) {
+            std::vector<size_t> cold;
+            for (size_t i = 0; i < slot_imports.decode_regions.size(); ++i) {
+                const auto & r = slot_imports.decode_regions[i];
+                if (r.end > w_first && r.first < w_end) { continue; }
+                const uint64_t idle = seq >= r.last_used ? (seq - r.last_used) : 0;
+                if (idle >= min_idle_layers * 2 || (idle >= min_idle_layers && best_hits > r.hits)) {
+                    cold.push_back(i);
+                }
+            }
+            std::sort(cold.begin(), cold.end(), [&](size_t a, size_t b) {
+                return slot_imports.decode_regions[a].last_used < slot_imports.decode_regions[b].last_used;
+            });
+            uint64_t projected = effective_bytes;
+            for (size_t idx : cold) {
+                if (projected + reg_bytes <= cap) { break; }
+                to_evict.push_back(idx);
+                projected = projected >= slot_imports.decode_regions[idx].bytes
+                    ? projected - slot_imports.decode_regions[idx].bytes : 0;
+            }
+            if (projected + reg_bytes > cap) { return; }
+        }
+        std::sort(to_evict.begin(), to_evict.end(), std::greater<size_t>());
+        for (size_t idx : to_evict) {
+            slot_import_unregister_decode_region(idx);
+        }
+
+        const char * base = cache.arena + cache.offsets[w_first];
         const auto start = sink_clock::now();
-        const bool ok = vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(slot_b));
-        const double dt = elapsed_us(start);
+        bool ok = vram.register_host(base, size_t(reg_bytes));
+        double dt = elapsed_us(start);
         slot_imports.register_us += dt;
+        if (!ok && !slot_imports.decode_regions.empty()) {
+            // Retry once after evicting the oldest cold window if device heap is tighter than cap.
+            size_t oldest_idx = std::numeric_limits<size_t>::max();
+            uint64_t oldest_used = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < slot_imports.decode_regions.size(); ++i) {
+                const auto & r = slot_imports.decode_regions[i];
+                const uint64_t idle = seq >= r.last_used ? (seq - r.last_used) : 0;
+                if ((idle >= min_idle_layers * 2 || (idle >= min_idle_layers && best_hits > r.hits)) &&
+                        r.last_used < oldest_used) {
+                    oldest_used = r.last_used;
+                    oldest_idx = i;
+                }
+            }
+            if (oldest_idx != std::numeric_limits<size_t>::max()) {
+                slot_import_unregister_decode_region(oldest_idx);
+                const auto retry_start = sink_clock::now();
+                ok = vram.register_host(base, size_t(reg_bytes));
+                dt = elapsed_us(retry_start);
+                slot_imports.register_us += dt;
+            }
+        }
         ++slot_imports.decode_layer_regs;
+        slot_imports.decode_window_hits[best_w] = 0;
         if (ok) {
-            imported[size_t(entry)] = 1;
-            slot_imports.decode_bytes += slot_b;
+            slot_imports.decode_regions.push_back({ w_first, w_end, base, size_t(reg_bytes), seq, false, seq, overlap_hits });
+            slot_imports.decode_bytes += reg_bytes;
             slot_imports.peak_decode_bytes = std::max(slot_imports.peak_decode_bytes, slot_imports.decode_bytes);
+            slot_imports.peak_decode_windows = std::max(slot_imports.peak_decode_windows, slot_imports.decode_regions.size());
             ++slot_imports.registered;
             ++slot_imports.decode_registered;
             slot_imports.decode_register_us += dt;
-            slot_imports.decode_register_bytes += slot_b;
-            if (slot_imports.decode_register_bytes >= (uint64_t(4) << 20)) {
+            slot_imports.decode_register_bytes += reg_bytes;
+            if (slot_imports.decode_register_bytes >= slot_import_decode_probe_min_bytes()) {
                 const double us_per_mb = slot_imports.decode_register_us /
                     (double(slot_imports.decode_register_bytes) / 1e6);
-                if (us_per_mb > 500.0) {
+                if (us_per_mb > 2500.0) {
                     slot_imports.decode_disabled = true;
                     GGML_LOG_INFO("[ssd_host_import] reason=slow_decode_import registered=%llu bytes=%llu us_per_mb=%.1f\n",
                         (unsigned long long) slot_imports.decode_registered,
@@ -2587,13 +2840,37 @@ struct ssd_cpu_sink {
         }
         slot_imports.report = true;
     }
+    // Ensures a RAM cache slot is persistently registered for zero-copy in-place GPU reads in decode
+    // (Metal: SSD_VRAM_IN_PLACE_PERSISTENT). Non-persistent bounded backends (Vulkan UMA) manage
+    // windowed coalesced hot regions in slot_import_decode_layer() across all decode RAM hits.
+    void slot_import_ensure(int entry) {
+        if (entry < 0) { return; }
+        slot_import_decide();
+        if (!slot_imports.enabled || !slot_imports.persistent) { return; }
+        auto & imported = slot_imports.imported;
+        if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
+        if (size_t(entry) >= imported.size() || imported[size_t(entry)]) { return; }
+        const auto start = sink_clock::now();
+        if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
+            imported[size_t(entry)] = 1;
+            ++slot_imports.registered;
+        } else {
+            ++slot_imports.failures;
+        }
+        slot_imports.register_us += elapsed_us(start);
+        slot_imports.report = true;
+    }
     // Before a prefill pass launches on the GPU: register the RAM cache slots it moves experts from for in-place
     // reads. Persistent backends register each slot once; non-persistent backends coalesce adjacent needed slots
     // into exact contiguous runs (<= 256 MiB) under a strict active cap (<= 1 GiB, or <= 64 MiB during the initial
     // speed probe). Any unimported or refused experts fall back to the lane's parallel double-buffered copy.
     void slot_import_pass() {
         slot_import_decide();
-        if (!slot_imports.enabled || slot_imports.pass_disabled) { return; }
+        if (!slot_imports.enabled) { return; }
+        if (!slot_imports.persistent && !slot_imports.decode_regions.empty()) {
+            slot_import_release_decode();
+        }
+        if (slot_imports.pass_disabled) { return; }
         if (slot_imports.persistent) {
             auto & imported = slot_imports.imported;
             if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
@@ -2619,7 +2896,6 @@ struct ssd_cpu_sink {
 
         constexpr uint64_t max_region_bytes = uint64_t(256) << 20;
         constexpr uint64_t probe_budget_bytes = uint64_t(64) << 20;
-        if (slot_imports.decode_bytes > 0) { slot_import_release_decode(); }
         for (auto & r : slot_imports.regions) { r.in_pass = false; }
         std::vector<size_t> needed;
         for (const auto & t : vram.prefill_transient) {
@@ -2695,7 +2971,9 @@ struct ssd_cpu_sink {
             const char * base = cache.arena + cache.offsets[c.first];
             const auto start = sink_clock::now();
             bool ok = vram.register_host(base, size_t(reg_bytes));
-            slot_imports.register_us += elapsed_us(start);
+            double dt = elapsed_us(start);
+            slot_imports.pass_register_us += dt;
+            slot_imports.register_us += dt;
             if (!ok) {
                 // Retry once after evicting all non-pass cached regions in case device heap is tight.
                 const size_t before = slot_imports.regions.size();
@@ -2703,7 +2981,9 @@ struct ssd_cpu_sink {
                 if (slot_imports.regions.size() < before) {
                     const auto retry_start = sink_clock::now();
                     ok = vram.register_host(base, size_t(reg_bytes));
-                    slot_imports.register_us += elapsed_us(retry_start);
+                    dt = elapsed_us(retry_start);
+                    slot_imports.pass_register_us += dt;
+                    slot_imports.register_us += dt;
                 }
             }
             if (ok) {
@@ -2737,7 +3017,7 @@ struct ssd_cpu_sink {
             (slot_imports.pass_released_count >= 2 && slot_imports.pass_released_bytes >= (uint64_t(256) << 20)) ||
             slot_imports.pass_released_count >= 32;
         if (!slot_imports.pass_disabled && enough_samples && slot_imports.pass_served_bytes > 0) {
-            const double us_per_mb = (slot_imports.register_us + slot_imports.release_us) /
+            const double us_per_mb = (slot_imports.pass_register_us + slot_imports.pass_release_us) /
                 (double(slot_imports.pass_served_bytes) / 1e6);
             if (us_per_mb > 30.0) {
                 slot_imports.pass_disabled = true;
@@ -2753,8 +3033,7 @@ struct ssd_cpu_sink {
     // shrinks a prompt ubatch under device working-set pressure, reclaiming GPU working set without evicting RAM).
     void slot_import_release_all() {
         slot_import_release_all_regions();
-        slot_imports.decode_bytes = 0;
-        std::fill(slot_imports.decode_hits.begin(), slot_imports.decode_hits.end(), uint8_t(0));
+        slot_import_release_decode();
         if (!cache.arena || slot_imports.imported.empty()) { return; }
         const auto start = sink_clock::now();
         auto & imported = slot_imports.imported;
@@ -2780,18 +3059,20 @@ struct ssd_cpu_sink {
         slot_imports.report = false;
         GGML_LOG_INFO(
             "[ssd_host_import] reason=%s registered=%llu released=%llu failures=%llu hits=%llu served_bytes=%llu "
-            "active_regions=%zu active_bytes=%llu peak_bytes=%llu decode_bytes=%llu decode_peak_bytes=%llu "
-            "register_us=%.0f release_us=%.0f\n",
+            "active_regions=%zu active_bytes=%llu peak_bytes=%llu decode_windows=%zu decode_hits=%llu "
+            "decode_bytes=%llu decode_peak_bytes=%llu register_us=%.0f release_us=%.0f\n",
             reason, (unsigned long long) slot_imports.registered, (unsigned long long) slot_imports.released,
             (unsigned long long) slot_imports.failures, (unsigned long long) slot_imports.pass_hits,
             (unsigned long long) slot_imports.pass_served_bytes, slot_imports.regions.size(),
             (unsigned long long) slot_imports.region_bytes, (unsigned long long) slot_imports.peak_region_bytes,
+            slot_imports.decode_regions.size(), (unsigned long long) slot_imports.decode_hits,
             (unsigned long long) slot_imports.decode_bytes, (unsigned long long) slot_imports.peak_decode_bytes,
             slot_imports.register_us, slot_imports.release_us);
     }
     void host_lock_stop() {
         host_lock.stop();
         slot_import_release_all_regions();
+        slot_import_release_decode();
         if (cache.arena) { host_unlock(0, std::max(host_lock.snapshot().size(), slot_imports.imported.size())); }
         if (host_lock.decided) {
             std::lock_guard<std::mutex> lock(host_lock.mutex);
@@ -2800,11 +3081,13 @@ struct ssd_cpu_sink {
         if (slot_imports.decided) {
             GGML_LOG_INFO(
                 "[ssd_host_import] reason=destroy enabled=%d registered=%llu released=%llu failures=%llu "
-                "hits=%llu served_bytes=%llu peak_bytes=%llu decode_peak_bytes=%llu\n",
+                "hits=%llu served_bytes=%llu peak_bytes=%llu decode_windows=%zu decode_peak_windows=%zu "
+                "decode_hits=%llu decode_peak_bytes=%llu\n",
                 int(slot_imports.enabled), (unsigned long long) slot_imports.registered,
                 (unsigned long long) slot_imports.released, (unsigned long long) slot_imports.failures,
                 (unsigned long long) slot_imports.pass_hits, (unsigned long long) slot_imports.pass_served_bytes,
-                (unsigned long long) slot_imports.peak_region_bytes,
+                (unsigned long long) slot_imports.peak_region_bytes, slot_imports.decode_regions.size(),
+                slot_imports.peak_decode_windows, (unsigned long long) slot_imports.decode_hits,
                 (unsigned long long) slot_imports.peak_decode_bytes);
         }
         cache.before_discard = nullptr;
@@ -3255,7 +3538,7 @@ struct ssd_cpu_sink {
             --io_inflight;
             const size_t index = cqe.user_data / 3;
             const unsigned role = static_cast<unsigned>(cqe.user_data % 3);
-            std::lock_guard<std::mutex> lock(io_mutex);
+            std::unique_lock<std::mutex> lock(io_mutex);
             sink_slot & slot = slots[index];
             if (timeline_active) { timeline[slot.request].io[3 + role] = ggml_time_us(); }
             const auto & range = requests[slot.request].role[role];
@@ -3273,6 +3556,13 @@ struct ssd_cpu_sink {
                                " expected=" + std::to_string(expected);
                 }
             } else {
+                if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
+                    void * target = requests[slot.request].read_target[role];
+                    const ssd_cpu_sink_source copy = range;
+                    lock.unlock();
+                    align_completed_role(target, copy);
+                    lock.lock();
+                }
                 slot.ready_roles |= 1u << role;
             }
             if (!--slot.remaining) { slot.state = sink_slot::ready; }
@@ -3426,7 +3716,7 @@ struct ssd_cpu_sink {
         --lookahead.inflight;
         const size_t index = size_t(tag / 3);
         const int role = int(tag % 3);
-        std::lock_guard<std::mutex> lock(io_mutex);
+        std::unique_lock<std::mutex> lock(io_mutex);
         auto & read = lookahead.plan[index];
         if (!read.issued || !read.remaining) { throw std::runtime_error("CPU sink read-ahead CQE for an expert not being read"); }
         const auto & range = read.role[role];
@@ -3440,6 +3730,13 @@ struct ssd_cpu_sink {
             }
             read.failed = true;
         } else {
+            if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
+                void * target = read.target[role];
+                const ssd_cpu_sink_source copy = range;
+                lock.unlock();
+                align_completed_role(target, copy);
+                lock.lock();
+            }
             read.ready_roles |= 1u << role;
         }
         if (--read.remaining) { return; }
@@ -4135,7 +4432,7 @@ struct ssd_cpu_sink {
         auto payload = [&](size_t i, int role) {
             const auto & r = requests[i];
             return static_cast<const char *>(r.cache_hit >= 0 ? cache.data(r.cache_hit, role) : r.read_target[role]) +
-                r.role[role].data_offset;
+                role_offset(r.role[role]);
         };
         std::vector<size_t> batch;           // the experts of the next phase, in request order
         std::vector<uint8_t> source_whole;   // up/gate work: the expert's three roles are in memory
@@ -4241,7 +4538,7 @@ struct ssd_cpu_sink {
                 for (size_t i : gpu_batch) {
                     const auto & r = requests[i];
                     const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
-                    if (entry >= 0) { slot_import_ensure(entry, r.cache_hit < 0); }
+                    if (entry >= 0) { slot_import_ensure(entry); }
                     else if (!ring_pages.tried) { needs_ring_import = true; }
                     const std::array<const void *, 3> roles = { payload(i, 0), payload(i, 1), payload(i, 2) };
                     payloads.push_back(roles);
@@ -4260,6 +4557,8 @@ struct ssd_cpu_sink {
                     for (size_t k = 0; k < gpu_batch.size(); ++k) {
                         const size_t i = gpu_batch[k];
                         const auto & r = requests[i];
+                        const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
+                        if (entry >= 0 && slot_import_is_covered(entry)) { ++slot_imports.decode_hits; }
                         // Tier admission as on the CPU path, from the same complete payload, after the launch: a discrete
                         // GPU's job may have taken the expert's reservation, and then this admit has nothing to do.
                         const bool borrow = r.cache_hit >= 0 || r.cache_admit >= 0;
@@ -4457,6 +4756,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->begin_participants(false);
         // The default remains ring-only. CACHE_PREFILL_READ may borrow retained
         // decode entries under explicit leases after the phase headroom check.
+        if (!sink->slot_imports.persistent && !sink->slot_imports.decode_regions.empty()) {
+            sink->slot_import_release_decode();
+        }
         sink->refresh_floor("prefill");
         sink->vram.begin(0, 0, false, sink->cache);
         sink->cache.begin(0, 0, false);
@@ -4649,9 +4951,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             for (size_t i : ssd_transient_requests) {
                 const auto & request = sink->requests[i];
                 const void * data[3] = {
-                    static_cast<const char *>(request.read_target[0]) + request.role[0].data_offset,
-                    static_cast<const char *>(request.read_target[1]) + request.role[1].data_offset,
-                    static_cast<const char *>(request.read_target[2]) + request.role[2].data_offset,
+                    static_cast<const char *>(request.read_target[0]) + sink->role_offset(request.role[0]),
+                    static_cast<const char *>(request.read_target[1]) + sink->role_offset(request.role[1]),
+                    static_cast<const char *>(request.read_target[2]) + sink->role_offset(request.role[2]),
                 };
                 sink->vram.bind_prefill_ssd_transient(i, data, streaming_stage, sink);
             }
@@ -4727,7 +5029,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             const double cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0.0;
             const void * data[3];
             for (int role = 0; role < 3; ++role) {
-                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + request.role[role].data_offset;
+                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + sink->role_offset(request.role[role]);
             }
             // a seed's copy reads the payload beside the compute; it is done before the payload goes back
             sink->vram.seed_host(expert, data);
@@ -5052,7 +5354,7 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         if (decode) {
             sink->lookahead_quiesce();
             sink->slot_import_release_all_regions();
-        } else if (!sink->slot_imports.persistent && sink->slot_imports.decode_bytes > 0) {
+        } else if (!sink->slot_imports.persistent && !sink->slot_imports.decode_regions.empty()) {
             sink->slot_import_release_decode();
         }
         sink->refresh_floor(decode ? "decode" : "prefill");
@@ -5370,7 +5672,7 @@ static bool sink_run_decode(
             compute_start = sink_clock::now();
             const void * data[3];
             for (int role = 0; role < 3; ++role) {
-                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + request.role[role].data_offset;
+                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + sink->role_offset(request.role[role]);
             }
             const bool borrow_upload = request.cache_hit >= 0 || request.cache_admit >= 0;
             // A cache hit has all three roles. A cache admission is also an I/O

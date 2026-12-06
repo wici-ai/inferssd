@@ -68,6 +68,7 @@ struct decode_sample {
     double count = 0.0;
     double extra_rows = 0.0;
     double us = 0.0;
+    bool in_place = true;
 };
 
 void fit_decode_costs(const std::deque<decode_sample> & samples, double prior_call, double prior_expert,
@@ -141,6 +142,56 @@ void fit_decode_costs(const std::deque<decode_sample> & samples, double prior_ca
     out_call = m[0][3];
     out_expert = m[1][3];
     out_extra = m[2][3];
+}
+
+// Selects the relevant subset of decode samples for non-persistent UMA backends (Vulkan UMA) where
+// early batches are copy-backed (copy_bytes > 0) before hot RAM windows are imported zero-copy.
+// Once in-place execution is established, fits strictly from in-place samples so stale memcpy overhead
+// does not inflate host_costs2(); if all recent batches revert to copy-backed execution, fits from
+// copy-backed samples so fallback planning stays accurate. Persistent zero-residency backends (Metal)
+// pass prefer_in_place=false and fit identically over all samples.
+void fit_decode_costs_window(const std::deque<decode_sample> & samples, bool prefer_in_place,
+        double prior_call, double prior_expert,
+        double & out_call, double & out_expert, double & out_extra) {
+    if (!prefer_in_place || samples.empty()) {
+        fit_decode_costs(samples, prior_call, prior_expert, out_call, out_expert, out_extra);
+        return;
+    }
+    size_t total_in_place = 0;
+    for (const auto & sm : samples) {
+        if (sm.in_place) { ++total_in_place; }
+    }
+    if (total_in_place == 0 || total_in_place == samples.size()) {
+        fit_decode_costs(samples, prior_call, prior_expert, out_call, out_expert, out_extra);
+        return;
+    }
+    constexpr size_t recent_span = 8;
+    const size_t recent_begin = samples.size() > recent_span ? samples.size() - recent_span : 0;
+    size_t recent_in_place = 0;
+    for (size_t i = recent_begin; i < samples.size(); ++i) {
+        if (samples[i].in_place) { ++recent_in_place; }
+    }
+    size_t tail_in_place = 0;
+    for (size_t i = samples.size(); i > 0 && samples[i - 1].in_place; --i) {
+        ++tail_in_place;
+    }
+    if ((total_in_place >= 4 && recent_in_place > 0) || tail_in_place >= 2) {
+        std::deque<decode_sample> filtered;
+        for (const auto & sm : samples) {
+            if (sm.in_place) { filtered.push_back(sm); }
+        }
+        fit_decode_costs(filtered, prior_call, prior_expert, out_call, out_expert, out_extra);
+        return;
+    }
+    if (recent_in_place == 0 && samples.size() >= recent_span) {
+        std::deque<decode_sample> filtered;
+        for (const auto & sm : samples) {
+            if (!sm.in_place) { filtered.push_back(sm); }
+        }
+        fit_decode_costs(filtered, prior_call, prior_expert, out_call, out_expert, out_extra);
+        return;
+    }
+    fit_decode_costs(samples, prior_call, prior_expert, out_call, out_expert, out_extra);
 }
 
 #if defined(_MSC_VER)
@@ -696,6 +747,7 @@ struct lane {
         bool can_get_rows = false;
         bool can_post_norm = false;
         std::set<std::pair<int, size_t>> warmed = {};
+        std::set<std::pair<int, size_t>> decode_warmed = {};
     };
     std::vector<known_format> formats;
     std::vector<int> layer_format;
@@ -732,6 +784,7 @@ struct lane {
         lane_clock::time_point compute_start = {};
         double build_us = 0.0;
         double submit_us = 0.0;
+        bool in_place = true;
         bool active = false;
     };
     std::mutex work_mutex;
@@ -781,7 +834,7 @@ struct lane {
     bool decode_costs_measured = false;
     double decode_call_us = 0.0, decode_expert_us = 0.0, decode_route_us = 0.0;
     double decode_build_us = 0.0, decode_submit_us = 0.0, decode_compute_us = 0.0, decode_out_us = 0.0, decode_wait_us = 0.0;
-    uint64_t decode_batches = 0, decode_experts = 0, decode_total_routes = 0;
+    uint64_t decode_batches = 0, decode_in_place_batches = 0, decode_experts = 0, decode_total_routes = 0;
 
     ~lane() {
         drain();
@@ -795,15 +848,16 @@ struct lane {
         GGML_LOG_INFO("[graph_lane] experts=%llu routes=%llu copied_bytes=%llu prefill_batches=%llu "
             "prefill_overlaps=%llu prefill_get_rows=%llu prefill_post_norm=%llu prefill_prep_ms=%.1f "
             "prefill_compute_ms=%.1f prefill_sync_ms=%.1f prefill_add_ms=%.1f prefill_out_ms=%.1f "
-            "decode_batches=%llu decode_experts=%llu decode_routes=%llu decode_call_us=%.1f decode_expert_us=%.1f "
-            "decode_route_us=%.1f decode_build_ms=%.1f decode_submit_ms=%.1f decode_compute_ms=%.1f "
-            "decode_out_ms=%.1f decode_wait_ms=%.1f\n",
+            "decode_batches=%llu decode_in_place_batches=%llu decode_experts=%llu decode_routes=%llu "
+            "decode_call_us=%.1f decode_expert_us=%.1f decode_route_us=%.1f decode_build_ms=%.1f "
+            "decode_submit_ms=%.1f decode_compute_ms=%.1f decode_out_ms=%.1f decode_wait_ms=%.1f\n",
             (unsigned long long) total_experts, (unsigned long long) total_routes, (unsigned long long) copied_bytes,
             (unsigned long long) prefill_batches, (unsigned long long) prefill_async_overlaps,
             (unsigned long long) prefill_get_rows_batches, (unsigned long long) prefill_post_norm_batches,
             prefill_prep_us / 1e3, prefill_compute_us / 1e3, prefill_sync_us / 1e3, prefill_add_us / 1e3, prefill_out_us / 1e3,
-            (unsigned long long) decode_batches, (unsigned long long) decode_experts,
-            (unsigned long long) decode_total_routes, decode_call_us, decode_expert_us, decode_route_us,
+            (unsigned long long) decode_batches, (unsigned long long) decode_in_place_batches,
+            (unsigned long long) decode_experts, (unsigned long long) decode_total_routes,
+            decode_call_us, decode_expert_us, decode_route_us,
             decode_build_us / 1e3, decode_submit_us / 1e3, decode_compute_us / 1e3, decode_out_us / 1e3,
             decode_wait_us / 1e3);
         release_work();
@@ -1622,12 +1676,14 @@ struct lane {
         const size_t row_size = size_t(latent) * sizeof(float);
         size_t end = pos;
         size_t used_bytes = 0;
+        size_t sub_copy_bytes = 0;
         uint64_t sub_rows = 0;
         while (end < items.size()) {
             const size_t need = items[end].n_urows * row_bytes() + items[end].copy_bytes +
                 tensors_per_expert * pad;
             if (end > pos && used_bytes + need > work_slots[0].bytes) { break; }
             used_bytes += need;
+            sub_copy_bytes += items[end].copy_bytes;
             sub_rows += items[end].n_urows;
             ++end;
         }
@@ -1712,6 +1768,7 @@ struct lane {
         out.compute_start = compute_start;
         out.build_us = build_us;
         out.submit_us = submit_us;
+        out.in_place = (sub_copy_bytes == 0);
         out.active = true;
         guard.c = nullptr;
     }
@@ -1756,16 +1813,17 @@ struct lane {
         auto & known = formats[size_t(current_format)];
         size_t new_shapes = 0;
         for (size_t i = 0; i < count; ++i) {
-            new_shapes += known.warmed.emplace(decode_activation.kind, in.items[in.pos + i].n_urows).second;
+            new_shapes += known.decode_warmed.emplace(decode_activation.kind, in.items[in.pos + i].n_urows).second;
         }
         if (!new_shapes) {
             const double extra_rows = in.sub_rows > count ? double(in.sub_rows - count) : 0.0;
-            decode_samples.push_back({ double(count), extra_rows, batch_us });
+            decode_samples.push_back({ double(count), extra_rows, batch_us, in.in_place });
             if (decode_samples.size() > 64) { decode_samples.pop_front(); }
             const double prior_call = 200.0;
             const double prior_expert = decode_prior_expert_us();
             double call = prior_call, expert = prior_expert, extra = 0.0;
-            fit_decode_costs(decode_samples, prior_call, prior_expert, call, expert, extra);
+            fit_decode_costs_window(decode_samples, import_no_res == nullptr, prior_call, prior_expert,
+                call, expert, extra);
             std::lock_guard<std::mutex> lock(costs_mutex);
             decode_call_us = call;
             decode_expert_us = expert;
@@ -1773,6 +1831,7 @@ struct lane {
             decode_costs_measured = true;
         }
         ++decode_batches;
+        if (in.in_place) { ++decode_in_place_batches; }
         decode_experts += count;
         decode_total_routes += in.sub_rows;
         in.active = false;

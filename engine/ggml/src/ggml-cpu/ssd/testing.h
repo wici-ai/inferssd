@@ -33,6 +33,7 @@ struct execution_policy {
     std::map<int32_t, size_t> cache_layer_quotas;
     uint64_t vram_budget = 0;
     bool vram_async = false, vram_deferred = false, vram_prefill = false;
+    uint64_t decode_import_window_bytes = 0, decode_import_cap_bytes = 0, decode_import_probe_min_bytes = 0;
     ssd::gpu::testing::tier_options tier;
     std::map<std::string, double> place_costs;
 };

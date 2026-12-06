@@ -14,6 +14,7 @@
 #include <cmath>
 #include <chrono>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -98,7 +99,7 @@ static void put_bytes(std::ofstream & f, const void * data, size_t n) {
     f.write(static_cast<const char *>(data), n); require(bool(f), "fixture write failed");
 }
 
-static void make_synthetic(fixture & f) {
+static void make_synthetic(fixture & f, size_t data_offset_shift = 0) {
     f.path = test_resources::temp_file("ssd-cpu-prefill-test"); f.remove_on_destroy = true;
     std::mt19937 rng(20260908);
     std::normal_distribution<float> sample(0.0f, 0.06f);
@@ -119,8 +120,9 @@ static void make_synthetic(fixture & f) {
         }
     }
     const uint64_t n = f.entries.size();
-    uint64_t off = aligned(40 + n * 152), data_start = off;
-    for (auto & kv : f.entries) { kv.second.offset = off; off += kv.second.read_bytes; }
+    const uint64_t data_start = aligned(40 + n * 152);
+    uint64_t off = data_start + data_offset_shift;
+    for (auto & kv : f.entries) { kv.second.offset = off; off += aligned(data_offset_shift + kv.second.raw_bytes); }
     std::ofstream file(f.path, std::ios::binary | std::ios::trunc);
     char magic[16] = {}; std::memcpy(magic, "GGMLMOEPACKv1", 12); uint32_t version = 1, header_bytes = 40;
     put_bytes(file, magic, sizeof(magic)); put_bytes(file, &version, 4); put_bytes(file, &header_bytes, 4);
@@ -138,6 +140,7 @@ static void make_synthetic(fixture & f) {
     };
     pad_to(data_start);
     for (const auto & kv : f.entries) { pad_to(kv.second.offset); put_bytes(file, kv.second.data.data(), kv.second.raw_bytes); pad_to(kv.second.offset + kv.second.read_bytes); }
+    if (data_offset_shift > 0) { pad_to(aligned(off)); }
     file.close(); require(bool(file), "fixture close failed");
     f.fd = test_resources::open_direct(f.path);
 }
@@ -484,6 +487,8 @@ static ssd_cpu_prefill_stats fail_case(fixture_inputs & inputs, const std::strin
     return stats;
 }
 
+static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f, int threads, int depth);
+
 static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
     fixture small; make_synthetic(small);
     // the union's last expert of `late` reads its down from a file the test shrinks while the sink runs
@@ -651,6 +656,7 @@ static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
     compare_case(inputs, "recovery_after_last_expert_short_read", small, e, 2, synthetic_batch(small, 25));
     executor serial(inputs, small, 2, 1);
     compare_case(inputs, "one_compute_ring1", small, serial, 1, synthetic_batch(small, 25));
+    bounded_decode_hot_import_tests(inputs, small, threads, depth);
     std::printf("SYNTHETIC_CPU_PREFILL_OK\n");
 }
 
@@ -681,6 +687,722 @@ static sample_result decode_cache_case(fixture_inputs & inputs, const std::strin
     auto result = run_checked(inputs, name, f, e, layer, b, expected, false, 25, hits, admitted);
     print_sample(name, b, result);
     return result;
+}
+
+static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f, int threads, int depth) {
+    struct mock_decode_state {
+        struct range { const char * base; size_t bytes; };
+        std::vector<range> active;
+        uint64_t cache_regs = 0, cache_unregs = 0, reg_attempts = 0;
+        uint64_t active_cache_bytes = 0, peak_cache_bytes = 0;
+        size_t last_cache_reg_bytes = 0;
+        size_t min_cache_bytes = 0;
+        uint64_t host_launches = 0, prefill_launches = 0;
+        size_t last_batch_size = 0, last_batch_covered = 0;
+        double host_call_us = 0.0, host_expert_us = 1e6;
+        bool accept_host_launch = false;
+        bool fail_regs = false;
+        int reg_delay_us = 0;
+        bool overlap_error = false;
+        std::vector<int32_t> accepted_rows;
+        std::vector<int32_t> prepared_experts;
+        const fixture * verify_fixture = nullptr;
+        int verify_layer = 1;
+        uint64_t host_role_checks = 0, prefill_ram_role_checks = 0, prefill_ssd_role_checks = 0;
+        uint64_t align_errors = 0, payload_errors = 0;
+        int latent = 0;
+    };
+    static mock_decode_state * active_mock = nullptr;
+    struct mock_scope {
+        mock_decode_state *& slot;
+        mock_scope(mock_decode_state *& s, mock_decode_state * v) : slot(s) { slot = v; }
+        ~mock_scope() { slot = nullptr; }
+    };
+    static int mock_ctx = 0;
+
+    static const ssd_vram_tier_api api = { 3, sizeof(ssd_vram_tier_api),
+        [](uint64_t, char *, size_t) -> void * { return &mock_ctx; }, [](void *) {},
+        [](void *, const ssd_expert_layout * lay, char *, size_t) {
+            if (active_mock && lay) { active_mock->latent = lay->latent; }
+            return 0;
+        },
+        [](void *, uint64_t, uint64_t, int, char *, size_t) { return 0; },
+        [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; },
+        [](void *, float * contrib, size_t stride, char *, size_t) {
+            if (active_mock && contrib && active_mock->latent > 0) {
+                for (int32_t row : active_mock->accepted_rows) {
+                    if (row >= 0) {
+                        std::fill_n(contrib + size_t(row) * stride, size_t(active_mock->latent), 0.0f);
+                    }
+                }
+                active_mock->accepted_rows.clear();
+            }
+            return 0;
+        },
+        [](void *, char *, size_t) {
+            if (active_mock) { active_mock->accepted_rows.clear(); }
+            return 0;
+        } };
+    static const ssd_vram_format_api format_api = { 5, sizeof(ssd_vram_format_api),
+        [](void *, const ssd_vram_request * reqs, int count, int * slots, char *, size_t) {
+            std::fill(slots, slots + count, -1);
+            if (active_mock) {
+                active_mock->accepted_rows.clear();
+                active_mock->prepared_experts.resize(size_t(count));
+                for (int i = 0; i < count; ++i) { active_mock->prepared_experts[size_t(i)] = reqs[i].expert; }
+            }
+            return 0;
+        },
+        [](void *, const void *, size_t, const ssd_vram_activation *, char *, size_t) { return 0; },
+        [](void *, const ssd_vram_request * reqs, int count, int, int * slots, char *, size_t) {
+            std::fill(slots, slots + count, -1);
+            if (active_mock) {
+                active_mock->accepted_rows.clear();
+                active_mock->prepared_experts.resize(size_t(count));
+                for (int i = 0; i < count; ++i) { active_mock->prepared_experts[size_t(i)] = reqs[i].expert; }
+            }
+            return 0;
+        },
+        [](void *, const void *, size_t, const int32_t *, const int32_t *, const float *, int,
+           const ssd_vram_activation *, char *, size_t) { return 0; } };
+    static const ssd_vram_prefill_api prefill_api = { 12, sizeof(ssd_vram_prefill_api),
+        [](void *, const ssd_vram_request * reqs, int count, int * slots, char *, size_t) {
+            std::fill(slots, slots + count, -1);
+            if (active_mock) {
+                active_mock->prepared_experts.resize(size_t(count));
+                for (int i = 0; i < count; ++i) { active_mock->prepared_experts[size_t(i)] = reqs[i].expert; }
+            }
+            return 0;
+        },
+        [](void *) { return 1; },
+        [](void *, const void *, size_t, const int32_t *, const float *, int, int,
+           const ssd_vram_prefill_transient * transient, int count, const ssd_vram_prefill_launch *,
+           char *, size_t) {
+            ++active_mock->prefill_launches;
+            for (int i = 0; i < count; ++i) {
+                const auto & t = transient[i];
+                if (t.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
+                    for (int r = 0; r < 3; ++r) {
+                        const char * p = static_cast<const char *>(t.role[r]);
+                        bool covered = false;
+                        for (const auto & rg : active_mock->active) {
+                            if (p >= rg.base && p < rg.base + rg.bytes) { covered = true; break; }
+                        }
+                        if (!covered) { return 1; }
+                        if (active_mock->verify_fixture) {
+                            ++active_mock->prefill_ram_role_checks;
+                            if ((uintptr_t(p) & 255u) != 0) { ++active_mock->align_errors; }
+                            if (t.request_index >= 0 && size_t(t.request_index) < active_mock->prepared_experts.size()) {
+                                const int32_t eid = active_mock->prepared_experts[size_t(t.request_index)];
+                                const auto it = active_mock->verify_fixture->entries.find(
+                                    { tensor_name(active_mock->verify_layer, r), eid });
+                                if (it == active_mock->verify_fixture->entries.end() ||
+                                        std::memcmp(p, it->second.data.data(), it->second.raw_bytes) != 0) {
+                                    ++active_mock->payload_errors;
+                                }
+                            } else {
+                                ++active_mock->payload_errors;
+                            }
+                        }
+                    }
+                }
+                if (t.stage) {
+                    if (t.stage(t.stage_context, t.request_index, 0)) {
+                        if (t.source == SSD_VRAM_PREFILL_TRANSIENT_SSD && active_mock->verify_fixture) {
+                            for (int r = 0; r < 3; ++r) {
+                                const void * p = t.role[r];
+                                ++active_mock->prefill_ssd_role_checks;
+                                if ((uintptr_t(p) & 255u) != 0) { ++active_mock->align_errors; }
+                                if (t.request_index >= 0 && size_t(t.request_index) < active_mock->prepared_experts.size()) {
+                                    const int32_t eid = active_mock->prepared_experts[size_t(t.request_index)];
+                                    const auto it = active_mock->verify_fixture->entries.find(
+                                        { tensor_name(active_mock->verify_layer, r), eid });
+                                    if (it == active_mock->verify_fixture->entries.end() ||
+                                            std::memcmp(p, it->second.data.data(), it->second.raw_bytes) != 0) {
+                                        ++active_mock->payload_errors;
+                                    }
+                                } else {
+                                    ++active_mock->payload_errors;
+                                }
+                            }
+                        }
+                        t.stage(t.stage_context, t.request_index, 1);
+                    }
+                }
+            }
+            return 0;
+        },
+        [](void *, float *, size_t, ssd_vram_prefill_stats * st, char *, size_t) {
+            if (st) { *st = {}; }
+            return 0;
+        },
+        [](void *, char *, size_t) { return 0; },
+        [](void *) { return 0; },
+        [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * a, char *, size_t) {
+            if (a) { *a = 0; } return 0; },
+        [](void *, ssd_vram_prefill_lane * out) {
+            *out = {};
+            out->engine = SSD_VRAM_PREFILL_ENGINE_BATCHED;
+            out->vector_tokens = 1;
+            out->in_place = 1;
+            out->post_norm = 1;
+        },
+        [](void *, const int32_t *, int, char *, size_t) { return 0; },
+        [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
+        [](void *, int32_t, char *, size_t) { return 0; } };
+    static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+        [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
+        [](void *, char *, size_t) { return 0; },
+        [](void *, int * s, char *, size_t) { *s = 0; return 0; },
+        [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
+            *c = 0; return 0; },
+        [](void *, int, char *, size_t) { return 0; } };
+    static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
+        [](void *) { return 1; },
+        [](void *, const ssd_vram_host_job * jobs, int count, int * accepted, char *, size_t) {
+            ++active_mock->host_launches;
+            active_mock->last_batch_size = size_t(count);
+            active_mock->last_batch_covered = 0;
+            for (int i = 0; i < count; ++i) {
+                bool covered = true;
+                for (int r = 0; r < 3; ++r) {
+                    const char * p = static_cast<const char *>(jobs[i].role[r]);
+                    if (active_mock->verify_fixture) {
+                        ++active_mock->host_role_checks;
+                        if ((uintptr_t(p) & 255u) != 0) { ++active_mock->align_errors; }
+                        if (jobs[i].row >= 0 && size_t(jobs[i].row) < active_mock->prepared_experts.size()) {
+                            const int32_t eid = active_mock->prepared_experts[size_t(jobs[i].row)];
+                            const auto it = active_mock->verify_fixture->entries.find(
+                                { tensor_name(active_mock->verify_layer, r), eid });
+                            if (it == active_mock->verify_fixture->entries.end() ||
+                                    std::memcmp(p, it->second.data.data(), it->second.raw_bytes) != 0) {
+                                ++active_mock->payload_errors;
+                            }
+                        } else {
+                            ++active_mock->payload_errors;
+                        }
+                    }
+                    bool role_ok = false;
+                    for (const auto & rg : active_mock->active) {
+                        if (p >= rg.base && p < rg.base + rg.bytes) { role_ok = true; break; }
+                    }
+                    if (!role_ok) { covered = false; }
+                }
+                if (covered) { ++active_mock->last_batch_covered; }
+            }
+            if (active_mock->accept_host_launch) {
+                for (int i = 0; i < count; ++i) { active_mock->accepted_rows.push_back(jobs[i].row); }
+                if (accepted) { *accepted = 1; }
+            } else {
+                if (accepted) { *accepted = 0; }
+            }
+            return 0;
+        },
+        [](void *, double * r, double * h) {
+            *r = 0.0;
+            *h = active_mock ? active_mock->host_expert_us : 1e6;
+        },
+        [](void *, const void * p, size_t bytes, char *, size_t) {
+            const bool is_cache = bytes >= active_mock->min_cache_bytes;
+            if (is_cache) { ++active_mock->reg_attempts; }
+            if (active_mock->reg_delay_us > 0 && is_cache) {
+                const auto until = std::chrono::steady_clock::now() +
+                    std::chrono::microseconds(active_mock->reg_delay_us);
+                while (std::chrono::steady_clock::now() < until) {}
+            }
+            if (active_mock->fail_regs && is_cache) { return 1; }
+            const char * b = static_cast<const char *>(p);
+            for (const auto & rg : active_mock->active) {
+                if (b < rg.base + rg.bytes && rg.base < b + bytes) {
+                    active_mock->overlap_error = true;
+                    return 1;
+                }
+            }
+            active_mock->active.push_back({ b, bytes });
+            if (is_cache) {
+                ++active_mock->cache_regs;
+                active_mock->last_cache_reg_bytes = bytes;
+                active_mock->active_cache_bytes += bytes;
+                active_mock->peak_cache_bytes = std::max(active_mock->peak_cache_bytes, active_mock->active_cache_bytes);
+            }
+            return 0;
+        },
+        [](void *, const void * p, char *, size_t) {
+            const char * b = static_cast<const char *>(p);
+            for (size_t i = 0; i < active_mock->active.size(); ++i) {
+                if (active_mock->active[i].base == b) {
+                    const size_t bytes = active_mock->active[i].bytes;
+                    active_mock->active.erase(active_mock->active.begin() + std::ptrdiff_t(i));
+                    if (bytes >= active_mock->min_cache_bytes) {
+                        ++active_mock->cache_unregs;
+                        active_mock->active_cache_bytes = active_mock->active_cache_bytes >= bytes
+                            ? active_mock->active_cache_bytes - bytes : 0;
+                    }
+                    return 0;
+                }
+            }
+            return 1;
+        },
+        [](void *, ssd_vram_host_costs * c) {
+            *c = {};
+            c->vector_tokens = 1;
+            c->in_place = 1;
+            c->in_place_only = SSD_VRAM_IN_PLACE_BOUNDED;
+            c->host_call_us = active_mock ? active_mock->host_call_us : 0.0;
+            c->host_expert_us = active_mock ? active_mock->host_expert_us : 1e6;
+        } };
+    static const ssd::gpu::settings_api settings_api = {};
+    static const ssd::gpu::testing::api testing_api = { 3, sizeof(ssd::gpu::testing::api),
+        [](uint64_t, const ssd::gpu::testing::tier_options *, char *, size_t) noexcept -> void * {
+            return &mock_ctx; } };
+    static const ssd::gpu::provider_v1 provider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, &format_api,
+        &prefill_api, &elastic_api, nullptr, &host_api, nullptr, &settings_api, &testing_api, nullptr,
+        [](int) { return true; }, [](ggml_backend_t) { return 0; },
+        [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+        [](ggml_backend_t) -> void * { return nullptr; } };
+
+    // On Linux without a finite cgroup envelope (default ctest), supply an isolated 4 GiB mock host arbiter
+    // so bounded decode hot-window tests run unconditionally on Linux, macOS, and Windows.
+    ssd::host::context_client * host_client = inputs.runtime.host;
+#if defined(__linux__)
+    std::shared_ptr<ssd::host::process_arbiter> mock_arbiter;
+    std::unique_ptr<ssd::host::context_client> mock_client;
+    if (!host_client) {
+        constexpr uint64_t MiB = 1ull << 20;
+        mock_arbiter = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(4096ull * MiB) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.current") { out = "0\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+            if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+            if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+            if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+            if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+            return false;
+        });
+        auto made = mock_arbiter->make_client();
+        require(bool(made), "bounded decode test host arbiter client failed: " + made.error);
+        mock_client = std::move(made.value);
+        host_client = mock_client.get();
+    }
+#endif
+
+    const uint64_t unit = count_routes(f, 1, one_token(f, { 0 }, { 1 }), false).bytes;
+    const uint64_t page = uint64_t(ssd::platform::page_size());
+    const uint64_t slot_unit = ((unit + page - 1) / page) * page;
+
+    auto make_local = [&](uint64_t probe_min_bytes) {
+        fixture_inputs local = inputs;
+        local.set("ready_first", "1");
+        local.set("early_up_gate", "1");
+        local.set("role_major", "1");
+        local.set("nonblocking_down_sched", "1");
+        local.set("cache_policy", "count_decay2");
+        local.set("cache_allocation", "uniform");
+        local.set("cache_keep", "1");
+        local.set("cache_prefill_read", "1");
+        local.set("cache_partial_reclaim", "1");
+        local.set("vram_budget", "1");
+        local.set("vram_prefill", "1");
+        local.set("decode_import_window_bytes", std::to_string(2 * slot_unit).c_str());
+        local.set("decode_import_cap_bytes", std::to_string(4 * slot_unit).c_str());
+        local.set("decode_import_probe_min_bytes", std::to_string(probe_min_bytes).c_str());
+        ssd::runtime_services services;
+        services.host = host_client;
+        services.gpu = &provider;
+        services.gpu_device = 0;
+        local.set_runtime_services(services);
+        return local;
+    };
+
+    double est_cpu_exp_us = 0.0;
+    auto run_decode_step = [&](executor & ex, uint64_t epoch, uint64_t token, int layer,
+            const std::vector<int32_t> & ids, uint64_t expected_hits, uint64_t expected_admit) {
+        begin_decode(ex, epoch, token);
+        std::vector<float> weights(ids.size(), 1.0f / float(ids.size()));
+        const auto b = one_token(f, ids, weights);
+        std::vector<float> out(size_t(f.latent), 0.0f);
+        ssd_cpu_sink_stats st = {};
+        char err[512] = {};
+        require(ssd_cpu_sink_run(ex.sink.get(), layer, b.x.data(), b.ids.data(), b.weights.data(),
+                b.slots, 4.0f, 25.0f, out.data(), &st, err, sizeof(err)),
+                std::string("bounded decode step failed: ") + err);
+        require(st.cache_hits == expected_hits && st.cache_admitted == expected_admit,
+                "bounded decode step cache hit/admit mismatch");
+        if (expected_admit == 0 && st.experts > 0) {
+            const double per = (st.up_gate_us + st.hidden_quantize_us + st.down_reduce_us) / double(st.experts);
+            if (per > 0.0) {
+                for (uint64_t k = 0; k < st.experts; ++k) {
+                    est_cpu_exp_us = est_cpu_exp_us > 0.0 ? 0.9 * est_cpu_exp_us + 0.1 * per : per;
+                }
+            }
+        }
+    };
+
+    // Sub-tests A-D: ALL-hit tracking with 0 gpu_batch, committed-only partial-window upgrade,
+    // prioritized zero-copy GPU placement, strict cap + thrash protection + cold LRU eviction,
+    // prefill transition cleanup, before_discard/host_unlock unregistration, and teardown cleanup.
+    {
+        mock_decode_state mock;
+        mock.min_cache_bytes = size_t(slot_unit);
+        mock_scope guard(active_mock, &mock);
+        fixture_inputs local = make_local(0);
+        uint64_t tok = 1;
+        {
+            executor ge(local, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(ge.sink.get(), 12 * slot_unit, layers.data(),
+                    int(layers.size()), 6, error, sizeof(error)),
+                    std::string("bounded decode cache configure: ") + error);
+
+            // A1: Admit only slot 0 (expert 1); slot 1 in window 0 is NOT committed yet.
+            // With host_expert_us=1e6, gpu_batch takes 0 experts, yet ALL-hit tracking must promote [0, 1)
+            // on hit 2 without including uncommitted slot 1.
+            run_decode_step(ge, 21, tok++, 1, { 1 }, 0, 1);
+            run_decode_step(ge, 21, tok++, 1, { 1 }, 1, 0);
+            require(mock.cache_regs == 0 && mock.host_launches == 0,
+                    "bounded decode registered before reaching initial hit threshold 2");
+            run_decode_step(ge, 21, tok++, 1, { 1 }, 1, 0);
+            require(mock.host_launches == 0 && mock.cache_regs == 1 &&
+                    mock.last_cache_reg_bytes == size_t(slot_unit) &&
+                    mock.active_cache_bytes == slot_unit && !mock.overlap_error,
+                    "ALL-hit tracking failed to promote committed-only span [0,1) while gpu_batch=0");
+
+            // A2: Admit slot 1 (expert 2); once uncovered hits in window 0 reach adaptive threshold,
+            // window 0 must upgrade cleanly from [0, 1) to coalesced [0, 2) with zero overlap.
+            run_decode_step(ge, 21, tok++, 1, { 2 }, 0, 1);
+            const uint64_t regs_before_upgrade = mock.cache_regs;
+            for (int rep = 0; rep < 16 && mock.cache_regs == regs_before_upgrade; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 2 }, 1, 0);
+            }
+            require(!mock.overlap_error && mock.cache_regs == regs_before_upgrade + 1 &&
+                    mock.cache_unregs == 1 && mock.last_cache_reg_bytes == size_t(2 * slot_unit) &&
+                    mock.active_cache_bytes == 2 * slot_unit,
+                    "window 0 did not upgrade cleanly from [0,1) to coalesced [0,2)");
+
+            // B: Seed windows 1 ([2,4)={3,4}) and 2 ([4,6)={5,6}), promote window 1 to reach cap (4*slot_unit),
+            // and verify plan_decode_layer prioritizes covered RAM hits ({1,2}) ahead of uncovered ({5,6}).
+            run_decode_step(ge, 21, tok++, 1, { 3, 4, 5, 6 }, 0, 4);
+            const uint64_t regs_before_w1 = mock.cache_regs;
+            for (int rep = 0; rep < 16 && mock.cache_regs == regs_before_w1; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
+            }
+            require(mock.cache_regs == regs_before_w1 + 1 &&
+                    mock.last_cache_reg_bytes == size_t(2 * slot_unit) &&
+                    mock.active_cache_bytes == 4 * slot_unit,
+                    "window 1 did not coalesce [2,4) into 2-slot decode window");
+
+            run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
+            run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
+            mock.host_call_us = 0.0;
+            mock.host_expert_us = std::max(0.1, est_cpu_exp_us > 0.0 ? est_cpu_exp_us : 10.0);
+            mock.accept_host_launch = true;
+            mock.last_batch_size = mock.last_batch_covered = 0;
+            run_decode_step(ge, 21, tok++, 1, { 5, 6, 1, 2 }, 4, 0);
+            require(mock.host_launches >= 1 && mock.last_batch_size >= 1 &&
+                    mock.last_batch_covered == std::min<size_t>(mock.last_batch_size, 2),
+                    "plan_decode_layer did not prioritize zero-copy covered RAM hits ahead of uncovered hits");
+            mock.host_expert_us = 1e6;
+            mock.accept_host_launch = false;
+
+            // C: Strict cap enforcement + LRU thrash protection + cold LRU eviction.
+            // Refresh windows 0 and 1, then hit window 2 for 12 layers (24 hits >= max threshold 16):
+            // both windows 0 and 1 are < 32 layers old, so neither may be evicted.
+            run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
+            run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
+            const uint64_t regs_at_cap = mock.cache_regs;
+            const uint64_t unregs_at_cap = mock.cache_unregs;
+            for (int rep = 0; rep < 12; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 5, 6 }, 2, 0);
+            }
+            require(mock.cache_regs == regs_at_cap && mock.cache_unregs == unregs_at_cap &&
+                    mock.active_cache_bytes == 4 * slot_unit && mock.peak_cache_bytes <= 4 * slot_unit,
+                    "bounded decode thrashed hot working-set windows or exceeded cap");
+
+            // Keep window 1 hot for 22 more layers while window 0 ages past 32 idle layers (12 + 22 + 1 = 35 >= 32).
+            for (int rep = 0; rep < 22; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
+            }
+            require(mock.cache_regs == regs_at_cap && mock.cache_unregs == unregs_at_cap,
+                    "keeping window 1 hot unexpectedly modified decode registrations");
+
+            // Next hit to window 2 must evict cold LRU victim window 0 and promote window 2 while keeping window 1.
+            run_decode_step(ge, 21, tok++, 1, { 5, 6 }, 2, 0);
+            require(!mock.overlap_error && mock.cache_unregs == unregs_at_cap + 1 &&
+                    mock.cache_regs == regs_at_cap + 1 &&
+                    mock.last_cache_reg_bytes == size_t(2 * slot_unit) &&
+                    mock.active_cache_bytes == 4 * slot_unit && mock.peak_cache_bytes <= 4 * slot_unit,
+                    "cold LRU eviction did not replace window 0 with window 2 within cap");
+
+            // Verify exact LRU residency: windows 1 ({3,4}) and 2 ({5,6}) are covered; evicted window 0 ({1,2}) is not.
+            mock.host_call_us = 0.0;
+            mock.host_expert_us = 0.01;
+            mock.accept_host_launch = true;
+            mock.last_batch_size = mock.last_batch_covered = 0;
+            run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
+            require(mock.last_batch_size >= 1 && mock.last_batch_covered == mock.last_batch_size,
+                    "hot window 1 was unexpectedly evicted instead of cold window 0");
+            mock.last_batch_size = mock.last_batch_covered = 0;
+            run_decode_step(ge, 21, tok++, 1, { 5, 6 }, 2, 0);
+            require(mock.last_batch_size >= 1 && mock.last_batch_covered == mock.last_batch_size,
+                    "newly promoted window 2 was not covered zero-copy");
+            mock.last_batch_size = mock.last_batch_covered = 0;
+            run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
+            require(mock.last_batch_size == 0 && mock.last_batch_covered == 0,
+                    "evicted cold window 0 was unexpectedly launched copy-backed to GPU");
+            mock.host_expert_us = 1e6;
+            mock.accept_host_launch = false;
+
+            // C2: Hotter-victim protection: window 1 accumulated >= 50 active hits, so after 35 idle layers
+            // (>= min_idle_layers=32, < 2*min_idle_layers=64), a cooler challenger window 0 (<= 18 hits) must NOT evict it.
+            const uint64_t regs_before_c2 = mock.cache_regs;
+            const uint64_t unregs_before_c2 = mock.cache_unregs;
+            for (int rep = 0; rep < 35; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 5, 6 }, 2, 0);
+            }
+            for (int rep = 0; rep < 8; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
+            }
+            require(mock.cache_regs == regs_before_c2 && mock.cache_unregs == unregs_before_c2,
+                    "cooler challenger window evicted a hotter active window before 2*min_idle_layers");
+
+            // D1: Prefill transition releases all decode windows cleanly before registering prefill regions (zero overlap).
+            auto grp = synthetic_batch(f, 32, 4);
+            for (int t = 0; t < 32; ++t) {
+                for (int s = 0; s < 4; ++s) {
+                    grp.ids[size_t(t) * 4 + size_t(s)] = s + 1;
+                    grp.weights[size_t(t) * 4 + size_t(s)] = 0.25f;
+                }
+            }
+            tensors meta(f, 1);
+            std::vector<float> prefill_out(size_t(grp.tokens) * f.latent, 0.0f);
+            ssd_cpu_prefill_stats pst = {};
+            require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, prefill_out.data(), &pst, error, sizeof(error)),
+                    std::string("prefill after bounded decode windows failed: ") + error);
+            require(!mock.overlap_error && mock.prefill_launches == 1,
+                    "prefill transition overlapped decode windows or skipped GPU prefill");
+
+            // D2: Returning to decode releases prefill regions; re-promoting window 0 then cache_reset exercises
+            // before_discard -> host_unlock overlap unregistration directly.
+            begin_decode(ge, 21, tok++);
+            require(mock.active_cache_bytes == 0, "decode transition did not release prefill regions");
+            for (int rep = 0; rep < 16 && mock.active_cache_bytes == 0; ++rep) {
+                run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
+            }
+            require(mock.active_cache_bytes == 2 * slot_unit,
+                    "failed to re-promote decode window before before_discard check");
+            ssd_cpu_sink_cache_reset(ge.sink.get());
+            require(mock.active_cache_bytes == 0 && mock.cache_regs == mock.cache_unregs,
+                    "before_discard / host_unlock did not unregister active decode windows");
+
+            // D3: Re-seed and promote a decode window, then destroy sink to verify teardown releases all windows.
+            run_decode_step(ge, 22, 1, 1, { 1, 2 }, 0, 2);
+            for (int rep = 0; rep < 16 && mock.active_cache_bytes == 0; ++rep) {
+                run_decode_step(ge, 22, uint64_t(2 + rep), 1, { 1, 2 }, 2, 0);
+            }
+            require(mock.active_cache_bytes == 2 * slot_unit,
+                    "failed to re-promote decode window before teardown check");
+        }
+        require(!mock.overlap_error && mock.cache_regs == mock.cache_unregs && mock.active.empty(),
+                "bounded decode teardown leaked an imported host window or ring buffer");
+        std::printf("BOUNDED_DECODE_WINDOW_IMPORT_OK regs=%llu unregs=%llu peak_bytes=%llu\n",
+            (unsigned long long) mock.cache_regs, (unsigned long long) mock.cache_unregs,
+            (unsigned long long) mock.peak_cache_bytes);
+    }
+
+    // Sub-test E: Slow-driver (> 2500 us/MB) graceful disable after bulk probe registration.
+    {
+        mock_decode_state mock;
+        mock.min_cache_bytes = size_t(slot_unit);
+        mock.reg_delay_us = 2000; // >= 2000 us for <= 0.20 MB -> >= 10000 us/MB > 2500 us/MB
+        mock_scope guard(active_mock, &mock);
+        fixture_inputs local = make_local(2 * slot_unit);
+        {
+            executor ge(local, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(ge.sink.get(), 8 * slot_unit, layers.data(),
+                    int(layers.size()), 4, error, sizeof(error)),
+                    std::string("slow decode cache configure: ") + error);
+            uint64_t tok = 1;
+            run_decode_step(ge, 23, tok++, 1, { 1, 2, 3, 4 }, 0, 4);
+            // First window probe (2 hits in one layer == threshold 2) registers window 0 and trips > 2500 us/MB.
+            run_decode_step(ge, 23, tok++, 1, { 1, 2 }, 2, 0);
+            require(mock.cache_regs == 1 && mock.reg_attempts == 1,
+                    "slow decode driver probe did not register initial window");
+            // Subsequent hot hits on window 1 must not register once decode_disabled is tripped.
+            for (int rep = 0; rep < 20; ++rep) {
+                run_decode_step(ge, 23, tok++, 1, { 3, 4 }, 2, 0);
+            }
+            require(mock.cache_regs == 1 && mock.reg_attempts == 1,
+                    "slow decode driver (> 2500 us/MB) did not disable further decode window imports");
+        }
+        require(mock.cache_regs == 1 && mock.cache_unregs == 1 && mock.active.empty(),
+                "slow decode driver teardown leaked imported window");
+    }
+
+    // Sub-test F: Initial registration failure streak (decode_registered == 0 && decode_failures >= 2) disables cleanly.
+    {
+        mock_decode_state mock;
+        mock.min_cache_bytes = size_t(slot_unit);
+        mock.fail_regs = true;
+        mock_scope guard(active_mock, &mock);
+        fixture_inputs local = make_local(0);
+        {
+            executor ge(local, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(ge.sink.get(), 8 * slot_unit, layers.data(),
+                    int(layers.size()), 4, error, sizeof(error)),
+                    std::string("failing decode cache configure: ") + error);
+            uint64_t tok = 1;
+            run_decode_step(ge, 24, tok++, 1, { 1, 2 }, 0, 2);
+            for (int rep = 0; rep < 10; ++rep) {
+                run_decode_step(ge, 24, tok++, 1, { 1, 2 }, 2, 0);
+            }
+            require(mock.reg_attempts == 2 && mock.cache_regs == 0,
+                    "decode window imports did not disable after 2 initial registration failures");
+        }
+        require(mock.active.empty(), "failing decode import test left active ranges");
+    }
+
+    // Sub-test G: payload_align_zero for GGUF-like 32B-shifted file offsets on SSD_VRAM_IN_PLACE_BOUNDED.
+    // Verifies 256B alignment and byte-exact payloads for GPU decode (RAM hit & ring SSD read), GPU prefill
+    // (RAM & SSD transients), and exact numerical parity for CPU decode (cold admit & hot hit) and CPU prefill.
+    {
+        fixture shifted;
+        make_synthetic(shifted, 32);
+        require((shifted.entries.at({ tensor_name(1, 0), 0 }).offset & 255u) == 32u,
+                "shifted fixture did not produce non-256B-aligned extent offsets");
+        mock_decode_state mock;
+        mock.min_cache_bytes = size_t(slot_unit);
+        mock.verify_fixture = &shifted;
+        mock.verify_layer = 1;
+        mock_scope guard(active_mock, &mock);
+        fixture_inputs local = make_local(0);
+        {
+            executor ge(local, shifted, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(ge.sink.get(), 8 * slot_unit, layers.data(),
+                    int(layers.size()), 4, error, sizeof(error)),
+                    std::string("shifted decode cache configure: ") + error);
+            uint64_t tok = 1;
+
+            auto check_cpu_decode = [&](const std::vector<int32_t> & ids, uint64_t exp_hits, uint64_t exp_admit) {
+                begin_decode(ge, 25, tok++);
+                std::vector<float> w(ids.size(), 1.0f / float(ids.size()));
+                const auto b = one_token(shifted, ids, w);
+                const auto expected = reference_batch(shifted, 1, b);
+                std::vector<float> out(size_t(shifted.latent), 0.0f);
+                ssd_cpu_sink_stats st = {};
+                require(ssd_cpu_sink_run(ge.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(),
+                        b.slots, 4.0f, 25.0f, out.data(), &st, error, sizeof(error)),
+                        std::string("shifted CPU decode failed: ") + error);
+                require(st.cache_hits == exp_hits && st.cache_admitted == exp_admit,
+                        "shifted CPU decode cache accounting mismatch");
+                for (size_t i = 0; i < out.size(); ++i) {
+                    require(std::fabs(out[i] - expected[i]) < 1e-4f,
+                            "shifted CPU decode output mismatch under payload_align_zero");
+                }
+            };
+
+            // Cold admit + hot RAM hit on CPU (window 0 reaches threshold 2 on the hot hit and promotes).
+            check_cpu_decode({ 1, 2 }, 0, 2);
+            check_cpu_decode({ 1, 2 }, 2, 0);
+            require(mock.cache_regs == 1 && mock.active_cache_bytes == 2 * slot_unit,
+                    "shifted fixture did not promote decode window 0");
+            // Fill the remaining 2 slots in layer 1's 4-slot quota with {3, 4} (uncovered window 1) so
+            // subsequent {5, 6} misses go through the Direct I/O read ring.
+            check_cpu_decode({ 3, 4 }, 0, 2);
+
+            // GPU decode host_launch: covered zero-copy RAM hit ({1,2}) must launch together 256B-aligned
+            // with byte-exact payloads; uncovered RAM hit ({3}, 1 hit < threshold 2) and uncovered cache
+            // admission ({5,6}) must stay on CPU instead of launching copy-backed. (Direct I/O ring
+            // alignment under payload_align_zero is verified right below via GPU prefill SSD transients.)
+            mock.host_call_us = 0.0;
+            mock.host_expert_us = 0.01;
+            mock.accept_host_launch = true;
+            {
+                const uint64_t launches_before = mock.host_launches;
+                begin_decode(ge, 25, tok++);
+                const auto b = one_token(shifted, { 3 }, { 1.0f });
+                std::vector<float> out(size_t(shifted.latent), 0.0f);
+                ssd_cpu_sink_stats st = {};
+                require(ssd_cpu_sink_run(ge.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(),
+                        b.slots, 4.0f, 25.0f, out.data(), &st, error, sizeof(error)),
+                        std::string("shifted uncovered decode failed: ") + error);
+                require(mock.host_launches == launches_before,
+                        "bounded UMA launched uncovered copy-backed RAM hit {3} to GPU");
+            }
+            {
+                begin_decode(ge, 25, tok++);
+                const auto b = one_token(shifted, { 1, 2 }, { 0.5f, 0.5f });
+                std::vector<float> out(size_t(shifted.latent), 0.0f);
+                ssd_cpu_sink_stats st = {};
+                mock.last_batch_size = mock.last_batch_covered = 0;
+                const uint64_t checks_before = mock.host_role_checks;
+                require(ssd_cpu_sink_run(ge.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(),
+                        b.slots, 4.0f, 25.0f, out.data(), &st, error, sizeof(error)),
+                        std::string("shifted GPU decode failed: ") + error);
+                require(mock.host_role_checks == checks_before + 6,
+                        "shifted GPU decode did not launch all 6 expert role pointers");
+                require(mock.last_batch_size == 2 && mock.last_batch_covered == 2,
+                        "shifted RAM hit window 0 was not launched together zero-copy");
+            }
+            require(mock.host_role_checks >= 6 && mock.align_errors == 0 && mock.payload_errors == 0,
+                    "shifted GPU decode passed unaligned or corrupted role pointers");
+            mock.host_expert_us = 1e6;
+            mock.accept_host_launch = false;
+
+            // 1-token CPU prefill math check (mix of RAM hit {1,2} and SSD miss {7,8}).
+            {
+                const auto b = one_token(shifted, { 1, 2, 7, 8 }, { 0.25f, 0.25f, 0.25f, 0.25f });
+                const auto expected = reference_batch(shifted, 1, b);
+                tensors meta(shifted, 1);
+                std::vector<float> out(size_t(shifted.latent), 0.0f);
+                ssd_cpu_prefill_stats pst = {};
+                require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, b.x.data(), b.ids.data(), b.weights.data(),
+                        b.slots, 1, 4, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string("shifted 1-token CPU prefill failed: ") + error);
+                require(mock.prefill_launches == 0,
+                        "1-token shifted prefill unexpectedly launched on GPU instead of CPU");
+                for (size_t i = 0; i < out.size(); ++i) {
+                    require(std::fabs(out[i] - expected[i]) < 1e-4f,
+                            "shifted CPU prefill output mismatch under payload_align_zero");
+                }
+            }
+
+            // 32-token GPU prefill check (RAM transients {1,2} + SSD misses {7,8}): all GPU pointers 256B-aligned & exact.
+            {
+                auto grp = synthetic_batch(shifted, 32, 4);
+                for (int t = 0; t < 32; ++t) {
+                    grp.ids[size_t(t) * 4 + 0] = 1; grp.weights[size_t(t) * 4 + 0] = 0.25f;
+                    grp.ids[size_t(t) * 4 + 1] = 2; grp.weights[size_t(t) * 4 + 1] = 0.25f;
+                    grp.ids[size_t(t) * 4 + 2] = 7; grp.weights[size_t(t) * 4 + 2] = 0.25f;
+                    grp.ids[size_t(t) * 4 + 3] = 8; grp.weights[size_t(t) * 4 + 3] = 0.25f;
+                }
+                tensors meta(shifted, 1);
+                std::vector<float> out(size_t(grp.tokens) * shifted.latent, 0.0f);
+                ssd_cpu_prefill_stats pst = {};
+                require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                        grp.slots, grp.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string("shifted 32-token GPU prefill failed: ") + error);
+                require(mock.prefill_launches >= 1 && mock.prefill_ram_role_checks >= 6 &&
+                        mock.align_errors == 0 && mock.payload_errors == 0,
+                        "shifted GPU prefill passed unaligned or corrupted role pointers");
+            }
+        }
+        require(!mock.overlap_error && mock.cache_regs == mock.cache_unregs && mock.active.empty(),
+                "shifted payload_align_zero teardown leaked an imported host region");
+        std::printf("BOUNDED_PAYLOAD_ALIGN_ZERO_OK decode_roles=%llu prefill_ram_roles=%llu prefill_ssd_roles=%llu\n",
+            (unsigned long long) mock.host_role_checks,
+            (unsigned long long) mock.prefill_ram_role_checks,
+            (unsigned long long) mock.prefill_ssd_role_checks);
+    }
+    std::printf("BOUNDED_DECODE_HOT_IMPORT_SUITE_OK\n");
 }
 
 static void require_cache_counters_unchanged(const ssd_cpu_sink_cache_stats & before, executor & e) {
@@ -1084,6 +1806,7 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
         std::printf("PERSISTENT_HOST_IMPORT_OK regs=%llu unregs=%llu\n",
             (unsigned long long) pmock.cache_regs, (unsigned long long) pmock.cache_unregs);
     }
+    bounded_decode_hot_import_tests(inputs, f, threads, depth);
     std::printf("CACHE_PREFILL_READ_ONLY_OK hits=2 misses=2 lease_error_recovery=1\n");
 }
 

@@ -43,6 +43,7 @@ struct sink_vram {
     // ring is (B3: registered when a GPU lane copies from it).
     std::function<bool(int)> ram_slot_locked;
     bool ring_locked = false;
+    bool payload_align_zero = false;
     std::vector<ssd_vram_prefill_transient> prefill_transient;
     std::vector<ssd::place::prefill_expert> prefill_policy_experts;
     ssd_vram_prefill_stats prefill_stats = {};
@@ -623,7 +624,8 @@ struct sink_vram {
             selected.source = item.source;
             if (item.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
                 for (int role = 0; role < 3; ++role) {
-                    selected.role[role] = static_cast<const char *>(cache.data(source[index].cache_hit, role)) + source[index].role[role].data_offset;
+                    const size_t offset = payload_align_zero ? size_t(0) : source[index].role[role].data_offset;
+                    selected.role[role] = static_cast<const char *>(cache.data(source[index].cache_hit, role)) + offset;
                 }
                 ++ram_selected;
                 ram_selected_routes += uint64_t(routes);

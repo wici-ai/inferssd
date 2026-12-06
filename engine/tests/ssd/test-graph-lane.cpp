@@ -127,6 +127,7 @@ struct fake_uma_device {
     const char *             track_range_lo      = nullptr;
     const char *             track_range_hi      = nullptr;
     int                      extra_row_delay_us  = 0;
+    int                      copied_weight_delay_us = 0;
     bool                     quad_row_delay      = false;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
@@ -300,9 +301,11 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
     auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
     ++ctx->dev->graph_launches;
     const int delay_us = ctx->dev->extra_row_delay_us;
+    const int copied_delay_us = ctx->dev->copied_weight_delay_us;
     // Defer graph execution until synchronize() so ping-pong double-buffering truly prepares the next batch
     // in slot 1 while this batch's inputs/weights still reside unread in slot 0.
-    ctx->queued.push_back([ctx, graph, delay_us] {
+    ctx->queued.push_back([ctx, graph, delay_us, copied_delay_us] {
+        int64_t copied_weights = 0;
         if (ctx->dev->track_range_lo && ctx->dev->track_range_hi) {
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
                 const ggml_tensor * n = ggml_graph_node(graph, i);
@@ -310,19 +313,28 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
                     const char * p = static_cast<const char *>(n->src[0]->data);
                     if (p >= ctx->dev->track_range_lo && p < ctx->dev->track_range_hi) {
                         ++ctx->dev->in_place_weights;
+                    } else {
+                        ++copied_weights;
                     }
                 }
             }
         }
+        int64_t total_delay_us = 0;
         if (delay_us > 0) {
             int64_t total_rows = 0;
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
                 const ggml_tensor * n = ggml_graph_node(graph, i);
                 if (n->op == GGML_OP_MUL_MAT && n->ne[0] == latent) { total_rows += n->ne[1]; }
             }
-            // Busy-wait rather than sleep_for so delay resolution is accurate on Windows (15.6 ms default timer tick).
             const int64_t mult = ctx->dev->quad_row_delay ? total_rows * total_rows : total_rows;
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us * mult);
+            total_delay_us += int64_t(delay_us) * mult;
+        }
+        if (copied_delay_us > 0 && copied_weights > 0) {
+            total_delay_us += int64_t(copied_delay_us) * copied_weights;
+        }
+        if (total_delay_us > 0) {
+            // Busy-wait rather than sleep_for so delay resolution is accurate on Windows (15.6 ms default timer tick).
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(total_delay_us);
             while (std::chrono::steady_clock::now() < until) {}
         }
         if (ggml_backend_graph_compute(ctx->cpu, graph) != GGML_STATUS_SUCCESS) {
@@ -1646,6 +1658,212 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         provider->api->destroy(lane);
         std::printf("UMA_VULKAN_DECODE_HOST_PASS call_us=%.1f expert_us=%.1f in_place=%d\n",
             c1.host_call_us, c1.host_expert_us, dev.in_place_weights);
+    }
+
+    // 12. Separate in-place vs copy-backed decode cost calibration (SSD_VRAM_IN_PLACE_BOUNDED / Vulkan UMA):
+    //     1. Initial slow copy-backed batches calibrate host_expert_us to copy-backed speed.
+    //     2. Once hot windows are registered and 4 fast in-place batches run, host_costs2() converges
+    //        promptly to the fast in-place host_expert_us without being dragged up by stale copied samples.
+    //     3. An occasional copy-backed batch while in-place mode is active does not pollute in-place cost.
+    //     4. Reverting to 8 consecutive copy-backed batches cleanly restores copy-backed cost calibration.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/100, /*allow_host_ptr=*/true);
+        dev.copied_weight_delay_us = 500;
+        dev.track_range_lo = weights.at(0);
+        dev.track_range_hi = weights.at(5 * expert_bytes);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0 || !provider->device_is_unified(ord)) {
+            fail("synthetic Vulkan UMA calibration device rejected");
+        }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 5, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+
+        std::vector<ssd_vram_request> reqs(5);
+        for (int e = 0; e < 5; ++e) { reqs[size_t(e)].expert = e; }
+        std::vector<int> sl(5, -1);
+        const ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+        std::vector<float> contrib(size_t(5) * latent, 0.0f);
+
+        auto run_one = [&](const std::vector<int> & eids) {
+            if (provider->format->prepare(lane, reqs.data(), 5, sl.data(), error, sizeof(error))) { fail(error); }
+            if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+            std::vector<ssd_vram_host_job> jobs;
+            for (int e : eids) {
+                const char * base = weights.at(size_t(e) * expert_bytes);
+                jobs.push_back({ e, 1.0f / float(eids.size()), { base, base + up_bytes, base + 2 * up_bytes } });
+            }
+            int acc = 0;
+            if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+                fail("Vulkan UMA calibration decode launch failed");
+            }
+            if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        };
+
+        // Warm 1-row shape once (cold sample skipped), then run 8 slow copy-backed batches.
+        run_one({ 0 });
+        for (int iter = 0; iter < 2; ++iter) {
+            run_one({ 0 });
+            run_one({ 0, 1 });
+            run_one({ 0, 1, 2, 3 });
+            run_one({ 0, 1 });
+        }
+        ssd_vram_host_costs c_copied = {};
+        provider->host->costs2(lane, &c_copied);
+        if (c_copied.in_place_only != SSD_VRAM_IN_PLACE_BOUNDED || !(c_copied.host_expert_us > 800.0)) {
+            fail("copy-backed decode calibration did not reflect slow copied weight cost");
+        }
+
+        // Register experts 0..3 and run 4 fast in-place batches: host_expert_us must drop promptly.
+        if (provider->host->register_host(lane, weights.data, 4 * expert_bytes, error, sizeof(error))) { fail(error); }
+        run_one({ 0 });
+        run_one({ 0, 1 });
+        run_one({ 0, 1, 2, 3 });
+        run_one({ 0, 1 });
+        ssd_vram_host_costs c_inplace = {};
+        provider->host->costs2(lane, &c_inplace);
+        if (dev.in_place_weights == 0 || !(c_inplace.host_expert_us > 0.0) ||
+                !(c_inplace.host_expert_us < c_copied.host_expert_us * 0.45)) {
+            std::fprintf(stderr, "test-graph-lane: in-place decode calibration lagged (copied=%.1f inplace=%.1f)\n",
+                c_copied.host_expert_us, c_inplace.host_expert_us);
+            std::exit(1);
+        }
+
+        // A single occasional copy-backed batch (unregistered expert 4) must not drag up in-place cost.
+        run_one({ 4 });
+        ssd_vram_host_costs c_mixed = {};
+        provider->host->costs2(lane, &c_mixed);
+        if (!(c_mixed.host_expert_us < c_copied.host_expert_us * 0.5)) {
+            std::fprintf(stderr, "test-graph-lane: single copied batch polluted in-place calibration (copied=%.1f mixed=%.1f)\n",
+                c_copied.host_expert_us, c_mixed.host_expert_us);
+            std::exit(1);
+        }
+
+        // Unregister and run 8 consecutive copy-backed batches: calibration must cleanly revert to copy-backed speed.
+        if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+        for (int iter = 0; iter < 2; ++iter) {
+            run_one({ 0 });
+            run_one({ 0, 1 });
+            run_one({ 0, 1, 2, 3 });
+            run_one({ 0, 1 });
+        }
+        ssd_vram_host_costs c_reverted = {};
+        provider->host->costs2(lane, &c_reverted);
+        if (!(c_reverted.host_expert_us > c_inplace.host_expert_us * 2.0)) {
+            std::fprintf(stderr, "test-graph-lane: copy-backed fallback calibration did not revert (inplace=%.1f reverted=%.1f)\n",
+                c_inplace.host_expert_us, c_reverted.host_expert_us);
+            std::exit(1);
+        }
+
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+        if (dev.allocated_mem != 0) { fail("Vulkan UMA calibration test leaked device memory"); }
+        provider->api->destroy(lane);
+        std::printf("UMA_DECODE_INPLACE_CAL_PASS copied=%.1f inplace=%.1f mixed=%.1f reverted=%.1f\n",
+            c_copied.host_expert_us, c_inplace.host_expert_us, c_mixed.host_expert_us, c_reverted.host_expert_us);
+    }
+
+    // 13. Independent prefill vs decode cold-shape warming (decode_warmed):
+    //     Warming (SWIGLU, 1) during grouped prefill must NOT skip cold-filtering on the first decode batch
+    //     of (SWIGLU, 1), preventing a cold decode transition stall from poisoning decode_call_us.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/100, /*allow_host_ptr=*/true);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0 || !provider->device_is_unified(ord)) {
+            fail("synthetic Vulkan UMA decode_warmed device rejected");
+        }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 4, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+
+        std::vector<ssd_vram_request> reqs(4);
+        for (int e = 0; e < 4; ++e) { reqs[size_t(e)].expert = e; }
+        std::vector<int> sl(4, -1);
+        const ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+
+        // Step 1: Run a 1-token, 1-expert grouped prefill pass to warm (SWIGLU, 1) in known.warmed.
+        if (provider->prefill->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->elastic->reserve_accumulate(lane, 1, error, sizeof(error))) { fail(error); }
+        const char * base0 = weights.at(0);
+        const ssd_vram_prefill_transient tr0 = {
+            0, SSD_VRAM_PREFILL_TRANSIENT_RAM, { base0, base0 + up_bytes, base0 + 2 * up_bytes }, nullptr, nullptr
+        };
+        const int32_t rt0[1] = { 0 };
+        const float rw0[1] = { 1.0f };
+        const ssd_vram_prefill_launch opt = { act, nullptr, 0.0f, 1 };
+        std::vector<float> pout(size_t(latent), 0.0f);
+        ssd_vram_prefill_stats pst = {};
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float),
+                rt0, rw0, 1, 1, &tr0, 1, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, pout.data(), latent, &pst, error, sizeof(error))) { fail(error); }
+        if (dev.graph_launches != 1) { fail("prefill warmup pass did not launch on GPU"); }
+        if (provider->elastic->phase_complete(lane, 0, error, sizeof(error))) { fail(error); }
+
+        // Step 2: Register weights and run the FIRST decode batch with a 25 ms simulated cold stall.
+        if (provider->host->register_host(lane, weights.data, 4 * expert_bytes, error, sizeof(error))) { fail(error); }
+        std::vector<float> contrib(size_t(4) * latent, 0.0f);
+        auto run_decode = [&](const std::vector<int> & eids) {
+            if (provider->format->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+            if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+            std::vector<ssd_vram_host_job> jobs;
+            for (int e : eids) {
+                const char * base = weights.at(size_t(e) * expert_bytes);
+                jobs.push_back({ e, 1.0f / float(eids.size()), { base, base + up_bytes, base + 2 * up_bytes } });
+            }
+            int acc = 0;
+            if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+                fail("decode_warmed isolation launch failed");
+            }
+            if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        };
+
+        dev.extra_row_delay_us = 25000;
+        run_decode({ 0 });
+        ssd_vram_host_costs c_cold = {};
+        provider->host->costs2(lane, &c_cold);
+        if (c_cold.host_call_us != 200.0) {
+            std::fprintf(stderr, "test-graph-lane: prefill warm skipped decode cold filter (call_us=%.1f)\n",
+                c_cold.host_call_us);
+            std::exit(1);
+        }
+
+        // Step 3: Subsequent steady decode batches must calibrate cleanly without the 25 ms stall.
+        dev.extra_row_delay_us = 100;
+        run_decode({ 0 });
+        run_decode({ 0, 1 });
+        run_decode({ 0, 1, 2, 3 });
+        run_decode({ 0, 1 });
+        ssd_vram_host_costs c_steady = {};
+        provider->host->costs2(lane, &c_steady);
+        if (!(c_steady.host_call_us < 1000.0) || !(c_steady.host_expert_us > 0.0 && c_steady.host_expert_us < 600.0)) {
+            std::fprintf(stderr, "test-graph-lane: decode calibration poisoned by first-decode stall (call=%.1f expert=%.1f)\n",
+                c_steady.host_call_us, c_steady.host_expert_us);
+            std::exit(1);
+        }
+
+        if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+        if (dev.allocated_mem != 0) { fail("decode_warmed isolation test leaked device memory"); }
+        provider->api->destroy(lane);
+        std::printf("UMA_DECODE_WARM_ISOLATION_PASS call_us=%.1f expert_us=%.1f\n",
+            c_steady.host_call_us, c_steady.host_expert_us);
     }
 }
 } // namespace
