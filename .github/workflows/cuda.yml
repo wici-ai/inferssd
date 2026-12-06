@@ -133,6 +133,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.21.0
+      - name: Size the CUDA build to the machine
+        shell: pwsh
+        run: |
+          $cores = [Environment]::ProcessorCount
+          $memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $jobs = [Math]::Max(1, [Math]::Min($cores, [Math]::Floor($memory / 3GB)))
+          "CUDA_BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
       - name: Configure and build
         # CUDA 12.9 needs the VS 2022-era host toolset, not the runner's default VS 2026 compiler.
         shell: cmd
@@ -141,4 +148,4 @@ jobs:
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
           set "PATH=%ProgramFiles%\LLVM\bin;%CUDA_PATH%\bin;%PATH%"
           cmake --preset windows-cuda -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=120a "-DCUDAToolkit_ROOT=%CUDA_PATH:\=/%" "-DCMAKE_CUDA_COMPILER=%CUDA_PATH:\=/%/bin/nvcc.exe" || exit /b 1
-          cmake --build build-windows-cuda --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server || exit /b 1
+          cmake --build build-windows-cuda --parallel %CUDA_BUILD_JOBS% --target inferssd-server || exit /b 1
