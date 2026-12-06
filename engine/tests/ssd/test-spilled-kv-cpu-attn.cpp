@@ -595,14 +595,16 @@ bool test_scheduler_end_to_end(ggml_backend_t cpu, ggml_backend_t gpu, bool expe
     ggml_tensor * fa = ggml_flash_attn_ext(gctx, q_p, k_p, v_p, kq_mask, scale, 0.0f, 0.0f);
     ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
     ggml_set_output(fa);
+    const bool gpu_supports_fa = ggml_backend_supports_op(gpu, fa);
     if (route_cpu && ggml_backend_supports_op(cpu, fa)) {
         ggml_backend_sched_set_tensor_backend(sched, fa, cpu);
-    } else if (ggml_backend_supports_op(gpu, fa)) {
+    } else if (gpu_supports_fa) {
         ggml_backend_sched_set_tensor_backend(sched, fa, gpu);
     }
 
     ggml_tensor * fa_2d = ggml_reshape_2d(gctx, fa, DV * n_head, 1);
     ggml_tensor * out   = ggml_mul_mat(gctx, wo, fa_2d);
+    const bool gpu_supports_out = ggml_backend_supports_op(gpu, out);
 
     ggml_cgraph * gf = ggml_new_graph(gctx);
     ggml_build_forward_expand(gf, out);
@@ -613,9 +615,12 @@ bool test_scheduler_end_to_end(ggml_backend_t cpu, ggml_backend_t gpu, bool expe
         ggml_backend_t fa_backend   = ggml_backend_sched_get_tensor_backend(sched, fa);
         ggml_backend_t mask_backend = ggml_backend_sched_get_tensor_backend(sched, kq_mask);
         ggml_backend_t out_backend  = ggml_backend_sched_get_tensor_backend(sched, out);
-        ok = require(fa_backend == (expect_cpu_fa ? cpu : gpu), "fa backend placement") && ok;
+        // Paravirtual GPUs (e.g., virtualized Metal CI runners without simdgroup_mm) may report
+        // supports_op == false for FLASH_ATTN_EXT or MUL_MAT and legitimately fall back to CPU.
+        const bool effective_cpu_fa = expect_cpu_fa || !gpu_supports_fa;
+        ok = require(fa_backend == (effective_cpu_fa ? cpu : gpu), "fa backend placement") && ok;
         ok = require(mask_backend == cpu, "kq_mask stays on CPU") && ok;
-        ok = require(out_backend == gpu, "downstream wo stays on GPU") && ok;
+        ok = require(out_backend == (gpu_supports_out ? gpu : cpu), "downstream wo backend placement") && ok;
         if (expect_cpu_fa) {
             // Confirm fa directly reads the original SSD_KV tensors without GPU copy substitution.
             ok = require(ggml_backend_tensor_is_ssd_kv(fa->src[1]) && ggml_backend_tensor_is_ssd_kv(fa->src[2]),
