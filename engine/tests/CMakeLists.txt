@@ -354,6 +354,8 @@ if (NOT GGML_METAL AND NOT GGML_VULKAN)
     target_compile_definitions(test-graph-lane PRIVATE SSD_TEST_GRAPH_LANE_DIRECT=1)
 endif()
 add_test(NAME graph_lane COMMAND test-graph-lane)
+# The decode cost fit compares timed GPU runs at different row counts.
+set_tests_properties(graph_lane PROPERTIES RUN_SERIAL TRUE)
 # Hosted Linux and Windows runners have no GPU for the lane; the test passes there without running it.
 if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
@@ -421,7 +423,8 @@ add_executable(test-ssd-platform-threads ssd/test-ssd-platform-threads.cpp)
 target_include_directories(test-ssd-platform-threads PRIVATE ../ggml/src)
 target_link_libraries(test-ssd-platform-threads PRIVATE ggml-ssd-platform)
 add_test(NAME ssd_platform_threads COMMAND test-ssd-platform-threads)
-set_tests_properties(ssd_platform_threads PROPERTIES LABELS main TIMEOUT 60)
+# This test measures CPU busy time across the process CPU set.
+set_tests_properties(ssd_platform_threads PROPERTIES LABELS main TIMEOUT 60 RUN_SERIAL TRUE)
 inferssd_ci_test(test-ssd-platform-threads ssd_platform_threads)
 add_executable(test-ssd-platform-memory ssd/test-ssd-platform-memory.cpp)
 target_include_directories(test-ssd-platform-memory PRIVATE ../ggml/src)
