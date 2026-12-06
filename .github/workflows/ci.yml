@@ -207,8 +207,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          # The tests labelled ci (docs/testing.md).
-          bash scripts/inferssd/run-ci-tests.sh build-macos-metal "$(sysctl -n hw.logicalcpu)" | tee mac-tests.log
+          # Metal tests share the runner's GPU, including tests labeled unit.
+          ctest --test-dir build-macos-metal --output-on-failure --no-tests=error -L '^ci$' | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
           (cd engine && ../build-macos-metal/bin/test-chat --template muse-spark)
           build-macos-metal/bin/inferssd-cpuprobe --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
