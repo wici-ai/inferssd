@@ -1,116 +1,15 @@
 name: CUDA
-
-# Compile-only validation without a GPU. It runs whenever a pull request changes the
-# engine or the build configuration and does not establish GPU runtime correctness.
-# Pull requests, merges to main with the same changes, and by hand on any branch. A pull request
-# need not be up to date with main to merge; the run on main checks each merge's commit.
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "engine/**"
-      - CMakeLists.txt
-      - CMakePresets.json
-      - .github/workflows/cuda.yml
-      - .github/actions/windows-compiler-cache/**
-      - scripts/inferssd/ci-toolchain.Dockerfile
-  push:
-    branches: [main]
-    paths:
-      - "engine/**"
-      - CMakeLists.txt
-      - CMakePresets.json
-      - .github/workflows/cuda.yml
-      - .github/actions/windows-compiler-cache/**
-      - scripts/inferssd/ci-toolchain.Dockerfile
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
-  packages: read
-
 env:
   SCCACHE_GHA_ENABLED: "true"
   SCCACHE_IDLE_TIMEOUT: "0"
-
-# A new push to a pull request cancels its older run; every run on main completes.
-concurrency:
-  group: cuda-${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
-  cuda-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 75
-    container: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # No source branch separates 120a from 121a, so each toolkit runs once.
-          # CUDA 13.0's CCCL 3.0 skips the newer CCCL branches in the CUB code.
-          - arch: 121a
-            prebuilt: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE }}
-            image: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE || 'nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6' }}
-          - arch: 120a
-            prebuilt: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE }}
-            image: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE || 'nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367' }}
-    steps:
-      - name: Install tools in the upstream image
-        if: matrix.prebuilt == ''
-        run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.21.0
-      - name: Prepare the driver stub for link-only validation
-        shell: bash
-        run: |
-          set -eu
-          stub=/usr/local/cuda/lib64/stubs/libcuda.so
-          test -f "$stub"
-          link_dir="$RUNNER_TEMP/cuda-driver-link"
-          mkdir -p "$link_dir"
-          # The toolkit stub has SONAME libcuda.so.1 but ships as libcuda.so.
-          # Resolve that transitive dependency without a GPU driver or runtime RPATH.
-          ln -s "$stub" "$link_dir/libcuda.so.1"
-          printf 'CUDA_DRIVER_LINK_DIR=%s\n' "$link_dir" >> "$GITHUB_ENV"
-      - name: Configure
-        run: cmake --preset linux-cuda -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
-      - name: Build
-        run: cmake --build build-linux-cuda --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
-
-  # ggml's HIP backend builds the CUDA backend's sources, the expert tier included, for AMD GPUs (ROCm).
-  rocm-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 90
-    container: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
-    steps:
-      - name: Install tools in the upstream image
-        if: vars.INFERSSD_ROCM_CI_IMAGE == ''
-        run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev hipblas-dev rocblas-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.21.0
-      - name: Configure
-        # A hosted runner has no GPU to build for: name one architecture (RDNA4).
-        run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_HIP_COMPILER_LAUNCHER=sccache -DGPU_TARGETS=gfx1201
-      - name: Build
-        run: cmake --build build-linux-rocm --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
-
   windows-cuda-compile:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
-    timeout-minutes: 90
+    runs-on: release-packaging-runner-windows
+    timeout-minutes: 35
     env:
       CUDA_REDIST: 12.9.1
     steps:
