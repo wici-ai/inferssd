@@ -536,6 +536,13 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_api COMMAND test-ssd-cpu-api)
     set_property(TEST ssd_cpu_api PROPERTY LABELS main)
     inferssd_ci_test(test-ssd-cpu-api ssd_cpu_api)
+
+    add_executable(test-ssd-bf16-dot ssd/test-ssd-bf16-dot.cpp)
+    target_compile_features(test-ssd-bf16-dot PRIVATE cxx_std_17)
+    target_link_libraries(test-ssd-bf16-dot PRIVATE ggml-cpu ggml-base)
+    add_test(NAME ssd_bf16_dot COMMAND test-ssd-bf16-dot)
+    set_property(TEST ssd_bf16_dot PROPERTY LABELS unit)
+    inferssd_ci_test(test-ssd-bf16-dot ssd_bf16_dot)
 endif()
 
 # The RAM cache's lease metadata against real file identities, on every OS.

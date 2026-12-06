@@ -191,6 +191,9 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
     k.input_row_bytes = ggml_row_size(k.input_type, f.role[SSD_EXPERT_UP].columns);
     k.hidden_row_bytes = ggml_row_size(k.hidden_type, f.role[SSD_EXPERT_DOWN].columns);
     k.mxfp4 = f.role[0].type == GGML_TYPE_MXFP4 && f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
+    for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+        k.bf16[r] = f.role[r].type == GGML_TYPE_BF16 && traits[r]->vec_dot_type == GGML_TYPE_BF16;
+    }
     return k;
 }
 
@@ -983,6 +986,7 @@ struct ssd_cpu_sink {
     // Selected from the expert tensor types by prepare(); up and gate share one quantized input.
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
+    bool bf16_up_gate = false, bf16_down = false;
 
     ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input = {}) :
         configuration(input), ring_experts(depth), layout(ssd::store::checked_layout(experts)), slots(depth),
@@ -1710,7 +1714,46 @@ struct ssd_cpu_sink {
             parallel_fn(parallel_userdata, ith, active_threads);
         } else {
             auto compute_range = [&](const sink_work_item & w, int begin, int end) {
-                if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+                if (!is_down && bf16_up_gate) {
+                    const int act_kind = activation_kind;
+                    const float limit = swiglu_limit;
+                    auto apply_up_gate = [&](int row, float u, float g) {
+                        if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+                            // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
+                            // (gate=src0, up=src1): each row is bit-identical to the graph op.
+                            const float gate_value = std::min(g, limit);
+                            const float up_value = std::clamp(u, -limit, limit);
+                            w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
+                        } else if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
+                            // g and u as they are: the coordinator gates the whole row (quantize_activation)
+                            w.hidden_up[row] = u;
+                            w.hidden[row] = g;
+                        } else {
+                            const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
+                            if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
+                            w.hidden[row] = a * u;
+                        }
+                    };
+                    const auto * input_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.input);
+                    int row = begin;
+                    for (; row + 1 < end; row += 2) {
+                        float ug4[4];
+                        ggml_vec_dot_bf16_4x(latent, ug4, input_bf16,
+                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
+                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate),
+                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row + 1) * row_bytes_up),
+                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row + 1) * row_bytes_gate));
+                        apply_up_gate(row, ug4[0], ug4[1]);
+                        apply_up_gate(row + 1, ug4[2], ug4[3]);
+                    }
+                    if (row < end) {
+                        float ug2[2];
+                        ggml_vec_dot_bf16_2x(latent, ug2, input_bf16,
+                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
+                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate));
+                        apply_up_gate(row, ug2[0], ug2[1]);
+                    }
+                } else if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
                     // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
                     // (gate=src0, up=src1): each row is bit-identical to the graph op.
                     const float limit = swiglu_limit;
@@ -1738,14 +1781,48 @@ struct ssd_cpu_sink {
                         w.hidden[row] = a * u;
                     }
                 } else {
-                    for (int row = begin; row < end; ++row) {
-                        float value;
-                        dot_down(hidden, &value, 0, w.down + row * row_bytes_down, 0, w.down_quant, 0, 1);
+                    auto store_down = [&](int row, float value) {
                         // Preserve the separate multiply followed by the graph's slot-order
                         // addition even when the compiler enables floating point contraction.
                         volatile float scaled = post_exp_norm ? value : value * w.weight;
                         if (ready_first || first_down) { w.output[row] = scaled; }
                         else { w.output[row] += scaled; }
+                    };
+                    if (bf16_down) {
+                        const auto * down_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.down_quant);
+                        int row = begin;
+                        for (; row + 3 < end; row += 4) {
+                            float vals[4];
+                            ggml_vec_dot_bf16_4x(hidden, vals, down_bf16,
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down),
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 2) * row_bytes_down),
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 3) * row_bytes_down));
+                            store_down(row, vals[0]);
+                            store_down(row + 1, vals[1]);
+                            store_down(row + 2, vals[2]);
+                            store_down(row + 3, vals[3]);
+                        }
+                        if (row + 1 < end) {
+                            float vals[2];
+                            ggml_vec_dot_bf16_2x(hidden, vals, down_bf16,
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
+                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down));
+                            store_down(row, vals[0]);
+                            store_down(row + 1, vals[1]);
+                            row += 2;
+                        }
+                        if (row < end) {
+                            float value;
+                            dot_down(hidden, &value, 0, w.down + size_t(row) * row_bytes_down, 0, w.down_quant, 0, 1);
+                            store_down(row, value);
+                        }
+                    } else {
+                        for (int row = begin; row < end; ++row) {
+                            float value;
+                            dot_down(hidden, &value, 0, w.down + row * row_bytes_down, 0, w.down_quant, 0, 1);
+                            store_down(row, value);
+                        }
                     }
                 }
             };
@@ -3908,6 +3985,8 @@ struct ssd_cpu_sink {
         const int32_t layer = layout.layers[index].id;
         dot_up = k.dot[SSD_EXPERT_UP]; dot_gate = k.dot[SSD_EXPERT_GATE]; dot_down = k.dot[SSD_EXPERT_DOWN];
         quantize_input = k.quantize_input; quantize_hidden = k.quantize_hidden;
+        bf16_up_gate = k.bf16[SSD_EXPERT_UP] && k.bf16[SSD_EXPERT_GATE];
+        bf16_down = k.bf16[SSD_EXPERT_DOWN];
         row_bytes_up = k.row_bytes[SSD_EXPERT_UP]; row_bytes_gate = k.row_bytes[SSD_EXPERT_GATE];
         row_bytes_down = k.row_bytes[SSD_EXPERT_DOWN];
         requests.clear();

@@ -38,6 +38,7 @@ struct ssd_cpu_expert_kernels {
     size_t row_bytes[SSD_EXPERT_ROLES];               // a weight row of each role
     size_t input_row_bytes, hidden_row_bytes;         // a quantized latent row, a quantized hidden row
     bool mxfp4;                                       // every role is MXFP4
+    bool bf16[SSD_EXPERT_ROLES];                      // role weight (and its vec_dot_type) is BF16
 };
 // The sink's expert layout, and the kernels of routed layer `layer`'s format (null for any other layer).
 const ssd_expert_layout & ssd_cpu_sink_layout(const struct ssd_cpu_sink * sink) noexcept;

@@ -41,6 +41,8 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
+GGML_BACKEND_API void ggml_vec_dot_bf16_2x(int n, float * GGML_RESTRICT s, const ggml_bf16_t * GGML_RESTRICT x, const ggml_bf16_t * GGML_RESTRICT y0, const ggml_bf16_t * GGML_RESTRICT y1);
+GGML_BACKEND_API void ggml_vec_dot_bf16_4x(int n, float * GGML_RESTRICT s, const ggml_bf16_t * GGML_RESTRICT x, const ggml_bf16_t * GGML_RESTRICT y0, const ggml_bf16_t * GGML_RESTRICT y1, const ggml_bf16_t * GGML_RESTRICT y2, const ggml_bf16_t * GGML_RESTRICT y3);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
