@@ -57,7 +57,7 @@ jobs:
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
     # The CUDA package, the longest build by far, builds on the organization's larger runner.
-    runs-on: ${{ matrix.backend == 'cuda' && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ matrix.backend == 'cuda' && 'release-packaging-runner-windows' || 'windows-2025' }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
