@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -476,10 +477,10 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
-#if !defined(_WIN32)
 // A growable host buffer (ggml_backend_dev_buffer_type_growable): its whole address range is reserved at once and
-// holds memory for the pages written; ggml_backend_buffer_set_committed gives back the pages past a prefix, which read
-// zero again. Nothing in it moves.
+// holds memory for its committed prefix; ggml_backend_buffer_set_committed grows the prefix (on Windows via
+// VirtualAlloc(MEM_COMMIT)) and gives back pages past a smaller prefix (on Windows via VirtualFree(MEM_DECOMMIT),
+// on POSIX via MAP_FIXED anonymous mmap), which read zero again. Nothing in it moves.
 struct ggml_backend_cpu_growable {
     void * data      = nullptr;
     size_t reserved  = 0; // page aligned
@@ -487,9 +488,20 @@ struct ggml_backend_cpu_growable {
 };
 
 static size_t ggml_backend_cpu_growable_page() {
-    return (size_t) sysconf(_SC_PAGESIZE);
+#if defined(_WIN32)
+    static const size_t page = []() {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+    }();
+    return page;
+#else
+    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    return page;
+#endif
 }
 
+#if !defined(_WIN32)
 static void * ggml_backend_cpu_growable_map(void * at, size_t size) {
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0);
 #ifdef MAP_NORESERVE
@@ -498,10 +510,20 @@ static void * ggml_backend_cpu_growable_map(void * at, size_t size) {
     void * data = mmap(at, size, PROT_READ | PROT_WRITE, flags, -1, 0);
     return data == MAP_FAILED ? nullptr : data;
 }
+#endif
 
 static void ggml_backend_cpu_growable_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_cpu_growable *) buffer->context;
-    munmap(ctx->data, ctx->reserved);
+#if defined(_WIN32)
+    if (ctx->data && !VirtualFree(ctx->data, 0, MEM_RELEASE)) {
+        GGML_LOG_ERROR("%s: releasing growable buffer failed (error %lu)\n",
+                __func__, (unsigned long) GetLastError());
+    }
+#else
+    if (ctx->data) {
+        munmap(ctx->data, ctx->reserved);
+    }
+#endif
     delete ctx;
 }
 
@@ -510,23 +532,32 @@ static void * ggml_backend_cpu_growable_get_base(ggml_backend_buffer_t buffer) {
 }
 
 static void ggml_backend_cpu_growable_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
-    memset((char *) tensor->data + offset, value, size);
+    if (size > 0) {
+        memset((char *) tensor->data + offset, value, size);
+    }
     GGML_UNUSED(buffer);
 }
 
 static void ggml_backend_cpu_growable_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    memcpy((char *) tensor->data + offset, data, size);
+    if (size > 0) {
+        memcpy((char *) tensor->data + offset, data, size);
+    }
     GGML_UNUSED(buffer);
 }
 
 static void ggml_backend_cpu_growable_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    memcpy(data, (const char *) tensor->data + offset, size);
+    if (size > 0) {
+        memcpy(data, (const char *) tensor->data + offset, size);
+    }
     GGML_UNUSED(buffer);
 }
 
 static bool ggml_backend_cpu_growable_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_host(src->buffer)) {
-        memcpy(dst->data, src->data, ggml_nbytes(src));
+        const size_t nbytes = ggml_nbytes(src);
+        if (nbytes > 0) {
+            memcpy(dst->data, src->data, nbytes);
+        }
         return true;
     }
     return false;
@@ -535,7 +566,9 @@ static bool ggml_backend_cpu_growable_cpy_tensor(ggml_backend_buffer_t buffer, c
 
 static void ggml_backend_cpu_growable_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = (ggml_backend_cpu_growable *) buffer->context;
-    memset(ctx->data, value, ctx->committed);
+    if (ctx->committed > 0) {
+        memset(ctx->data, value, ctx->committed);
+    }
 }
 
 static const ggml_backend_buffer_i ggml_backend_cpu_growable_i = {
@@ -559,15 +592,41 @@ static const char * ggml_backend_cpu_growable_type_get_name(ggml_backend_buffer_
 
 static ggml_backend_buffer_t ggml_backend_cpu_growable_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     const size_t page = ggml_backend_cpu_growable_page();
-    auto * ctx = new ggml_backend_cpu_growable;
+    if (size > SIZE_MAX - (page - 1)) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses failed (size overflow)\n", __func__, size/1024.0/1024.0);
+        return nullptr;
+    }
+    auto * ctx = new (std::nothrow) ggml_backend_cpu_growable;
+    if (!ctx) {
+        return nullptr;
+    }
     ctx->reserved = std::max(page, (size + page - 1)/page*page);
+#if defined(_WIN32)
+    ctx->data = VirtualAlloc(nullptr, ctx->reserved, MEM_RESERVE, PAGE_NOACCESS);
+#else
     ctx->data = ggml_backend_cpu_growable_map(nullptr, ctx->reserved);
+#endif
     if (!ctx->data) {
+#if defined(_WIN32)
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses failed (error %lu)\n",
+                __func__, size/1024.0/1024.0, (unsigned long) GetLastError());
+#else
         GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses failed\n", __func__, size/1024.0/1024.0);
+#endif
         delete ctx;
         return nullptr;
     }
-    return ggml_backend_buffer_init(buft, ggml_backend_cpu_growable_i, ctx, size);
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_cpu_growable_i, ctx, size);
+    if (!buffer) {
+#if defined(_WIN32)
+        VirtualFree(ctx->data, 0, MEM_RELEASE);
+#else
+        munmap(ctx->data, ctx->reserved);
+#endif
+        delete ctx;
+        return nullptr;
+    }
+    return buffer;
 }
 
 static size_t ggml_backend_cpu_growable_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -606,12 +665,28 @@ static bool ggml_backend_cpu_buffer_set_committed(ggml_backend_buffer_t buffer, 
     }
     auto * ctx = (ggml_backend_cpu_growable *) buffer->context;
     const size_t page = ggml_backend_cpu_growable_page();
-    const size_t target = std::min(ctx->reserved, (bytes + page - 1)/page*page);
+    const size_t target = bytes >= ctx->reserved ? ctx->reserved : ((bytes + page - 1)/page*page);
+#if defined(_WIN32)
+    if (target > ctx->committed) {
+        if (!VirtualAlloc((char *) ctx->data + ctx->committed, target - ctx->committed, MEM_COMMIT, PAGE_READWRITE)) {
+            GGML_LOG_ERROR("%s: committing %.2f MiB more failed (error %lu)\n",
+                    __func__, (target - ctx->committed)/1024.0/1024.0, (unsigned long) GetLastError());
+            return false;
+        }
+    } else if (target < ctx->committed) {
+        if (!VirtualFree((char *) ctx->data + target, ctx->committed - target, MEM_DECOMMIT)) {
+            GGML_LOG_ERROR("%s: decommitting %.2f MiB failed (error %lu)\n",
+                    __func__, (ctx->committed - target)/1024.0/1024.0, (unsigned long) GetLastError());
+            return false;
+        }
+    }
+#else
     if (target < ctx->committed &&
             !ggml_backend_cpu_growable_map((char *) ctx->data + target, ctx->committed - target)) {
         return false;
     }
-    ctx->committed = target; // a larger prefix takes its pages as they are written
+#endif
+    ctx->committed = target; // on POSIX, a larger prefix takes its pages as they are written
     return true;
 }
 
@@ -620,7 +695,6 @@ static size_t ggml_backend_cpu_buffer_get_committed(ggml_backend_buffer_t buffer
     return buffer->iface.free_buffer == ggml_backend_cpu_growable_free_buffer ?
         ((ggml_backend_cpu_growable *) buffer->context)->committed : ggml_backend_buffer_get_size(buffer);
 }
-#endif
 
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
@@ -949,7 +1023,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cpu_get_features;
     }
-#if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_cpu_device_buffer_type_growable;
     }
@@ -959,7 +1032,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_cpu_buffer_get_committed;
     }
-#endif
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;
     }
