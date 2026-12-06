@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "llama-io.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <functional>
@@ -38,11 +40,18 @@ struct llama_kv_spill_budget {
     // Available bytes for growable KV caches, net of fixed non-spillable state.
     size_t host_limit = 0;
     std::map<ggml_backend_dev_t, size_t> device_limit;
+    // Optional proactive soft ceilings for uncompressed F16 KV residency when dynamic_q8 is enabled
+    // and elastic weight/expert caches (VRAM expert tier, elastic expert/dense homes, or RAM expert cache)
+    // compete for the same memory pool. Crossing the soft ceiling triggers in-place RESIDENT F16 -> Q8_0
+    // compression (~47% KV savings, zero PCIe/SSD cost) while hard Host/SSD spill keeps host_limit/device_limit.
+    // SIZE_MAX disables the separate soft ceiling (compress only at the hard limit).
+    size_t host_q8_limit = SIZE_MAX;
+    std::map<ggml_backend_dev_t, size_t> device_q8_limit;
     // Whether each GPU device shares host RAM (Apple Silicon, GB10, UMA).
     std::map<ggml_backend_dev_t, bool> device_shared;
-    // Max single-layer K+V staging bytes per cell on each GPU device.
+    // Max single-layer K+V staging bytes per logical cell on each GPU device.
     std::map<ggml_backend_dev_t, size_t> stage_row_bytes;
-    // Current cell count of the active growable caches sharing this budget.
+    // Current logical cell count of the active growable caches sharing this budget.
     uint32_t active_cells = 0;
 
     // Live bytes currently committed in memory by all registered growable KV caches.
@@ -52,11 +61,31 @@ struct llama_kv_spill_budget {
     std::map<ggml_backend_dev_t, uint32_t> device_spilled_layers;
     uint32_t total_spilled_layers = 0;
 
+    // Transient flag set by a growing KV cache around commit() when that cache still has
+    // compressible resident F16 layers on device, signaling commit/reclaimer paths to defer
+    // evicting GPU-homed expert or dense weights until in-place F16 -> Q8_0 compression runs.
+    bool defer_homes_evict = false;
+
     // Called before rebinding any layer's backing storage.
     // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,
     // 0 on HOST<->SSD, -k on HOST/SSD->RESIDENT).
     std::function<void(int32_t spilled_delta)> synchronize;
 };
+
+// Proactive F16 -> Q8_0 soft ceiling for a KV memory pool of `hard_limit` bytes shared with
+// elastic weight/expert caches having total demand `elastic_demand` and currently held bytes
+// `elastic_held`. Reserves min(elastic_demand, 75% of hard_limit), or `elastic_held` when
+// larger (e.g. tight full-fit homed expert/dense layers), so dynamic Q8_0 compresses KV in-place
+// before uncompressed F16 KV cannibalizes hot experts. Returns SIZE_MAX when no elastic weights
+// compete (exact hard-limit behavior). Monotonically non-increasing in demand and held bytes.
+inline size_t llama_kv_soft_q8_limit(size_t hard_limit, size_t elastic_demand, size_t elastic_held) {
+    if (hard_limit == SIZE_MAX || (elastic_demand == 0 && elastic_held == 0)) {
+        return SIZE_MAX;
+    }
+    const size_t demand_protect = std::min(elastic_demand, (hard_limit / 4) * 3);
+    const size_t protect        = std::min(hard_limit, std::max(demand_protect, elastic_held));
+    return hard_limit - protect;
+}
 
 struct llama_memory_params {
     // kv cache
@@ -234,6 +263,12 @@ struct llama_memory_i {
     // whether set_kv_spill can move the memory's growing cells to the SSD: context fitting admits a context past
     // memory only for a memory that can (a cache without it keeps the context that fits memory)
     virtual bool can_spill() const { return false; }
+
+    // Whether at least one resident GPU F16 layer can currently compress in-place to Q8_0 (+Hadamard).
+    virtual bool has_compressible_device_f16_layers() const { return false; }
+
+    // Compress one resident GPU F16 KV layer in-place to RESIDENT Q8_0 (+Hadamard) without spilling off-device.
+    virtual bool compress_one_device_f16_layer() { return false; }
 
     // Spill one resident GPU KV layer to Host RAM or SSD to free device VRAM for compute/staging reservation.
     virtual bool spill_one_device_layer() { return false; }

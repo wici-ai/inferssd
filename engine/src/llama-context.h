@@ -357,6 +357,9 @@ private:
     std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
     uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
+    // Update proactive F16 -> Q8_0 soft ceilings on kv_spill_budget so growing KV compresses
+    // in-place before cannibalizing hot expert caches or GPU-homed layer weights.
+    void update_kv_q8_limits(bool log_quota = false);
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and

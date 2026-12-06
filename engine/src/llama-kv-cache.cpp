@@ -261,10 +261,11 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
               const char * name_tag,
                  uint32_t   n_grow,
-       ggml_backend_dev_t   dev_override) :
+       ggml_backend_dev_t   dev_override,
+                 uint32_t   cell_ratio) :
     model(model), hparams(hparams), orig_type_k(type_k), orig_type_v(type_v), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
-    size_max(kv_size) {
+    size_max(kv_size), cell_ratio(std::max<uint32_t>(1u, cell_ratio)) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
 
@@ -843,7 +844,8 @@ size_t llama_kv_cache::device_stage_reserve(ggml_backend_dev_t dev, uint32_t n) 
     }
     const auto it = spill_budget->stage_row_bytes.find(dev);
     const size_t row = it != spill_budget->stage_row_bytes.end() ? it->second : 0;
-    return row * n + sizeof(float) * n;
+    const size_t logical_n = size_t(n) * size_t(cell_ratio);
+    return row * logical_n + sizeof(float) * logical_n;
 }
 
 size_t llama_kv_cache::host_stage_reserve(uint32_t n, ggml_backend_dev_t extra_spilled_dev) const {
@@ -853,7 +855,8 @@ size_t llama_kv_cache::host_stage_reserve(uint32_t n, ggml_backend_dev_t extra_s
     if (spill_budget->total_spilled_layers == 0 && extra_spilled_dev == nullptr) {
         return 0;
     }
-    size_t bytes = sizeof(float) * n;
+    const size_t logical_n = size_t(n) * size_t(cell_ratio);
+    size_t bytes = sizeof(float) * logical_n;
     for (const auto & [dev, shared] : spill_budget->device_shared) {
         if (!shared) {
             continue;
@@ -1028,10 +1031,12 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
         // A fixed-size sub-cache (e.g. a small SWA window no larger than one growth step) stays resident.
         return size_max <= n_grow_default;
     }
-    if (budget->resident_cells > 0 && budget->resident_cells >= size_max) {
+    const uint64_t logical_size_max = uint64_t(size_max) * uint64_t(cell_ratio);
+    const uint64_t logical_size     = uint64_t(get_size()) * uint64_t(cell_ratio);
+    if (budget->resident_cells > 0 && budget->resident_cells >= logical_size_max) {
         return true;
     }
-    if (budget->resident_cells > 0 && budget->resident_cells < get_size()) {
+    if (cell_ratio == 1 && budget->resident_cells > 0 && budget->resident_cells < logical_size) {
         return false;
     }
     if (budget->host_spill && !budget->host_buft) {
@@ -1072,11 +1077,13 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
     for (const auto & layer : layers) {
         if (layer.home_dev && !layer.home_is_host) {
             auto & stage = spill_budget->stage_row_bytes[layer.home_dev];
-            stage = std::max(stage, layer.row_bytes);
+            const size_t logical_row = (layer.row_bytes + size_t(cell_ratio) - 1) / size_t(cell_ratio);
+            stage = std::max(stage, logical_row);
         }
         budget_account(layer, kv_tier::RESIDENT, 0, layer.tier, layer.n_committed);
     }
-    spill_budget->active_cells = std::max(spill_budget->active_cells, get_size());
+    const uint32_t logical_active = uint32_t(std::min<uint64_t>(UINT32_MAX, logical_size));
+    spill_budget->active_cells = std::max(spill_budget->active_cells, logical_active);
     return true;
 }
 
@@ -1417,7 +1424,11 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                         ? spill_budget->device_spilled_layers.at(layer.home_dev) : 0;
                     const uint32_t new_dev_sp = (old_tier != kv_tier::RESIDENT && dev_sp > 0) ? (dev_sp - 1) : dev_sp;
                     const size_t stage_res = new_dev_sp > 0 ? device_stage_reserve(layer.home_dev, cur_n) : 0;
-                    const size_t cap = lim_it->second > stage_res ? lim_it->second - stage_res : 0;
+                    size_t cap = lim_it->second > stage_res ? lim_it->second - stage_res : 0;
+                    const auto q8_it = spill_budget->device_q8_limit.find(layer.home_dev);
+                    if (q8_it != spill_budget->device_q8_limit.end()) {
+                        cap = std::min(cap, q8_it->second);
+                    }
                     const size_t used = spill_budget->device_used.count(layer.home_dev)
                         ? spill_budget->device_used.at(layer.home_dev) : 0;
                     const size_t old_dev = (old_tier == kv_tier::RESIDENT) ? old_row * old_c : 0;
@@ -1430,7 +1441,8 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                 const uint32_t new_total_sp = (old_tier != kv_tier::RESIDENT && spill_budget->total_spilled_layers > 0)
                     ? (spill_budget->total_spilled_layers - 1) : spill_budget->total_spilled_layers;
                 const size_t host_oh  = new_total_sp > 0 ? host_stage_reserve(cur_n) : 0;
-                const size_t host_cap = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
+                size_t host_cap = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
+                host_cap = std::min(host_cap, spill_budget->host_q8_limit);
                 const size_t old_host = (old_tier == kv_tier::RESIDENT || old_tier == kv_tier::HOST) ? old_row * old_c : 0;
                 if (spill_budget->host_used - old_host + new_row * cur_n > host_cap) {
                     return false;
@@ -1445,7 +1457,7 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
             }
             const size_t host_oh = spill_budget->total_spilled_layers > 0
                 ? host_stage_reserve(cur_n)
-                : sizeof(float) * cur_n;
+                : sizeof(float) * size_t(cur_n) * size_t(cell_ratio);
             const size_t host_cap = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
             const size_t old_host = (old_tier == kv_tier::HOST) ? old_row * old_c : 0;
             return spill_budget->host_used - old_host + new_row * cur_n <= host_cap;
@@ -1879,7 +1891,7 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
         if (proj_total_spilled == 0 && extra_shared_dev == nullptr) {
             return 0;
         }
-        size_t bytes = sizeof(float) * n;
+        size_t bytes = sizeof(float) * size_t(n) * size_t(cell_ratio);
         for (const auto & [dev, shared] : spill_budget->device_shared) {
             if (!shared) {
                 continue;
@@ -1925,10 +1937,16 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
         const uint32_t dev_sp = proj_dev_spilled.count(dev) ? proj_dev_spilled.at(dev) : 0;
         const size_t stage_res = device_stage_reserve(dev, n);
 
-        // Phase 1a: Dynamic VRAM F16 -> VRAM Q8_0 (when dev_sp == 0, full limit_dev is available without staging).
-        const size_t compress_cap = (dev_sp == 0)
+        // Phase 1a: Dynamic VRAM F16 -> VRAM Q8_0 (when dev_sp == 0, full limit_dev is available without staging;
+        // if device_q8_limit sets a tighter soft ceiling to protect hot expert/dense caches, compress proactively
+        // while leaving hard Host/SSD spill in Phase 1b governed by the full limit_dev).
+        const size_t base_compress_cap = (dev_sp == 0)
             ? limit_dev
             : (limit_dev > stage_res ? limit_dev - stage_res : 0);
+        const auto q8_it = spill_budget->device_q8_limit.find(dev);
+        const size_t compress_cap = (q8_it != spill_budget->device_q8_limit.end())
+            ? std::min(base_compress_cap, q8_it->second)
+            : base_compress_cap;
         if (dyn_q8 && proj_dev[dev] > compress_cap) {
             std::vector<size_t> f16_candidates;
             for (size_t i = 0; i < layers.size(); ++i) {
@@ -2012,12 +2030,14 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
             }
             const size_t overhead = proj_total_spilled > 0
                 ? current_host_overhead(extra_shared_dev)
-                : (sizeof(float) * n + (extra_shared_dev ? device_stage_reserve(extra_shared_dev, n) : 0));
+                : (sizeof(float) * size_t(n) * size_t(cell_ratio) +
+                   (extra_shared_dev ? device_stage_reserve(extra_shared_dev, n) : 0));
             return limit_host > overhead ? limit_host - overhead : 0;
         };
 
-        // Phase 2a: Compress resident host-backed / unified-memory layers from F16 -> Q8_0 first.
-        const size_t host_compress_cap = host_cap_for(false);
+        // Phase 2a: Compress resident host-backed / unified-memory layers from F16 -> Q8_0 first
+        // (respecting host_q8_limit when MoE expert caches compete for unified/host memory).
+        const size_t host_compress_cap = std::min(host_cap_for(false), spill_budget->host_q8_limit);
         if (dyn_q8 && proj_host > host_compress_cap) {
             std::vector<size_t> f16_host_candidates;
             for (size_t i = 0; i < layers.size(); ++i) {
@@ -2179,6 +2199,38 @@ bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restori
         }
     }
     return false;
+}
+
+bool llama_kv_cache::has_compressible_device_f16_layers() const {
+    if (!can_dynamic_q8()) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        if (layer.tier == kv_tier::RESIDENT && !layer.quantized && !layer.home_is_host &&
+                layer.k_store.buf && layer.v_store.buf) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_kv_cache::compress_one_device_f16_layer() {
+    if (!can_dynamic_q8() || layers.empty()) {
+        return false;
+    }
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const kv_layer & l = layers[i];
+        if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+            continue;
+        }
+        if (best == SIZE_MAX ||
+            l.reuse_count < layers[best].reuse_count ||
+            (l.reuse_count == layers[best].reuse_count && i > best)) {
+            best = i;
+        }
+    }
+    return best != SIZE_MAX && compress_layers_to_q8({best}, /*restoring=*/false);
 }
 
 bool llama_kv_cache::spill_one_device_layer() {
@@ -2354,7 +2406,8 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     const uint32_t n_old = get_size();
     if (spill_budget) {
-        spill_budget->active_cells = std::max(spill_budget->active_cells, n);
+        const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
+        spill_budget->active_cells = std::max(spill_budget->active_cells, logical_n);
         plan_and_apply_spills(n_old, n, restoring);
     }
 
@@ -2418,7 +2471,27 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             return true;
         };
 
-        if (commit ? commit(host, device, restoring, allocate) : allocate()) {
+        bool committed = false;
+        if (commit) {
+            struct defer_homes_guard {
+                llama_kv_spill_budget * budget = nullptr;
+                bool prev = false;
+                ~defer_homes_guard() {
+                    if (budget) {
+                        budget->defer_homes_evict = prev;
+                    }
+                }
+            } guard;
+            if (spill_budget && has_compressible_device_f16_layers()) {
+                guard.budget = spill_budget.get();
+                guard.prev   = spill_budget->defer_homes_evict;
+                spill_budget->defer_homes_evict = true;
+            }
+            committed = commit(host, device, restoring, allocate);
+        } else {
+            committed = allocate();
+        }
+        if (committed) {
             break;
         }
 
@@ -2539,7 +2612,8 @@ void llama_kv_cache::trim_cells(uint32_t n) {
     }
 
     if (spill_budget) {
-        spill_budget->active_cells = n;
+        const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
+        spill_budget->active_cells = logical_n;
         promote_layers(n);
     }
 }

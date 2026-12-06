@@ -1332,6 +1332,217 @@ bool test_ineligible_caches_and_fit_context() {
     return ok;
 }
 
+// Test 7: KV <-> expert-cache VRAM/host quota coordination:
+//   7a. llama_kv_soft_q8_limit formula invariants (dense, full-fit, partial-fit, tight held, monotonicity).
+//   7b. Proactive device_q8_limit on discrete GPU compresses F16 -> Q8_0 in-place with zero premature spill.
+//   7c. Proactive host_q8_limit on shared-memory / UMA GPU compresses F16 -> Q8_0 before cannibalizing RAM cache.
+//   7d. compress_one_device_f16_layer() and defer_homes_evict protocol protect homed experts before eviction.
+bool test_quota_coordination_and_proactive_q8(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr uint32_t n_layer  = 4;
+    constexpr uint32_t n_head   = 2;
+    constexpr uint32_t head_dim = 64;
+    constexpr int64_t  row      = int64_t(n_head) * int64_t(head_dim);
+    constexpr uint32_t grow     = 16;
+    constexpr uint32_t kv_size  = 64;
+
+    const size_t f16_row = 2 * ggml_row_size(GGML_TYPE_F16, row);  // 512 B/cell/layer
+    const size_t q8_row  = 2 * ggml_row_size(GGML_TYPE_Q8_0, row); // 272 B/cell/layer
+    using T = llama_kv_cache::kv_tier;
+
+    // 7a. Formula invariants for llama_kv_soft_q8_limit.
+    {
+        constexpr size_t GiB = size_t(1) << 30;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 0, 0) == SIZE_MAX,
+                     "7a: dense non-streaming (demand=0, held=0) returns SIZE_MAX") && ok;
+        ok = require(llama_kv_soft_q8_limit(SIZE_MAX, 40 * GiB, 10 * GiB) == SIZE_MAX,
+                     "7a: unlimited hard_limit returns SIZE_MAX") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 8 * GiB, 8 * GiB) == 8 * GiB,
+                     "7a: full-fit surplus protects all 8 GiB held") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 40 * GiB, 0) == 4 * GiB,
+                     "7a: partial-fit MoE protects 75% (12 GiB) for vram-tier/cache, leaving 4 GiB soft F16 cap") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 14 * GiB, 14 * GiB) == 2 * GiB,
+                     "7a: tight full-fit held weights protect all 14 GiB held (> 75%)") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 20 * GiB, 18 * GiB) == 0,
+                     "7a: held > hard clamps safely to 0 without underflow") && ok;
+
+        // Monotonically non-increasing in demand (at fixed held=0) and in held (at fixed demand=10 GiB).
+        size_t prev = 16 * GiB;
+        for (size_t d = 1; d <= 32; ++d) {
+            const size_t cur = llama_kv_soft_q8_limit(16 * GiB, d * GiB, 0);
+            ok = require(cur <= prev, "7a: soft limit monotonically non-increasing in demand") && ok;
+            prev = cur;
+        }
+        prev = 16 * GiB;
+        for (size_t h = 0; h <= 20; ++h) {
+            const size_t cur = llama_kv_soft_q8_limit(16 * GiB, 10 * GiB, h * GiB);
+            ok = require(cur <= prev, "7a: soft limit monotonically non-increasing in held") && ok;
+            prev = cur;
+        }
+    }
+
+    // 7b. Proactive device_q8_limit on discrete GPU:
+    //     hard device_limit = 80,000 B; soft device_q8_limit = 40,000 B (protecting 40,000 B for hot experts).
+    //     - n=16: 4 F16 = 32,768 <= 40,000 -> lossless F16.
+    //     - n=32: 4 F16 = 65,536 > 40,000 (yet <= 80,000 hard) -> proactive VRAM F16 -> VRAM Q8_0 (34,816 B), 0 spill!
+    //     - n=64: 4 Q8  = 69,632 > 40,000 (yet <= 80,000 hard) -> stays 100% RESIDENT Q8_0, 0 premature HOST/SSD spill!
+    //     - clear() at n=64: 131,072 > 40,000 -> no thrash back to F16; trim_cells(16) -> restores lossless F16!
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        int32_t spilled_count = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = true;
+        budget->device_limit[&gpu.device]    = 80000;
+        budget->device_q8_limit[&gpu.device] = 40000;
+        budget->device_shared[&gpu.device]   = false;
+        budget->host_limit                   = 200000;
+        budget->synchronize = [&](int32_t delta) { spilled_count += delta; };
+
+        ok = require(kv.set_kv_spill(budget), "7b: discrete soft-quota budget accepted") && ok;
+        ok = require(kv.get_n_layers_quantized() == 0, "7b: starts pure F16 at n=16 <= soft") && ok;
+
+        ok = require(kv.grow_cells(2 * grow) && kv.get_size() == 2 * grow, "7b: grew 16 -> 32") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::RESIDENT) == n_layer &&
+                     kv.get_n_layers_quantized() == n_layer &&
+                     spilled_count == 0 && budget->host_used == 0 && !kv.has_ssd_backing() &&
+                     budget->device_used[&gpu.device] == n_layer * (2 * grow) * q8_row,
+                     "7b: soft quota proactively compressed F16 -> Q8_0 in-place with zero spill") && ok;
+
+        ok = require(kv.grow_cells(4 * grow) && kv.get_size() == 4 * grow, "7b: grew 32 -> 64") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::RESIDENT) == n_layer &&
+                     kv.get_n_layers_quantized() == n_layer &&
+                     spilled_count == 0 && budget->host_used == 0 && !kv.has_ssd_backing(),
+                     "7b: above soft but <= hard stays RESIDENT Q8_0 with zero premature Host/SSD spill") && ok;
+
+        kv.clear(true);
+        ok = require(kv.get_n_layers_quantized() == n_layer,
+                     "7b: clear() at n=64 does not thrash back to F16 above soft limit") && ok;
+        kv.trim_cells(grow);
+        ok = require(kv.get_size() == grow && kv.get_n_layers_quantized() == 0 &&
+                     kv.get_n_layers_in_tier(T::RESIDENT) == n_layer &&
+                     budget->device_used[&gpu.device] == n_layer * grow * f16_row,
+                     "7b: trim_cells(16) restored lossless RESIDENT F16 once below soft limit") && ok;
+    }
+
+    // 7c. Proactive host_q8_limit on shared-memory / UMA GPU (device_limit == SIZE_MAX).
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        int32_t spilled_count = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = false;
+        budget->dynamic_q8                 = true;
+        budget->device_limit[&gpu.device]  = SIZE_MAX;
+        budget->device_shared[&gpu.device] = true;
+        budget->host_limit                 = 80000;
+        budget->host_q8_limit              = 40000;
+        budget->synchronize = [&](int32_t delta) { spilled_count += delta; };
+
+        ok = require(kv.set_kv_spill(budget), "7c: UMA soft-quota budget accepted") && ok;
+        ok = require(kv.grow_cells(2 * grow) && kv.get_n_layers_quantized() == n_layer &&
+                     kv.get_n_layers_in_tier(T::RESIDENT) == n_layer && spilled_count == 0 && !kv.has_ssd_backing(),
+                     "7c: UMA host_q8_limit compressed F16 -> Q8_0 in-place with zero SSD spill") && ok;
+        ok = require(kv.grow_cells(4 * grow) && kv.get_n_layers_in_tier(T::RESIDENT) == n_layer &&
+                     spilled_count == 0 && !kv.has_ssd_backing(),
+                     "7c: UMA above host_q8_limit but <= host_limit stays RESIDENT Q8_0") && ok;
+        kv.clear(true);
+        ok = require(kv.get_n_layers_quantized() == n_layer, "7c: UMA clear() at n=64 does not thrash F16") && ok;
+        kv.trim_cells(grow);
+        ok = require(kv.get_n_layers_quantized() == 0 && budget->host_used == n_layer * grow * f16_row,
+                     "7c: UMA trim_cells(16) cleanly restored lossless F16") && ok;
+    }
+
+    // 7d. compress_one_device_f16_layer() order and defer_homes_evict protocol.
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        int32_t spilled_count = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8                 = true;
+        budget->device_limit[&gpu.device]  = size_t(1) << 20;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = size_t(1) << 20;
+        budget->synchronize = [&](int32_t delta) { spilled_count += delta; };
+
+        ok = require(kv.set_kv_spill(budget), "7d: budget accepted") && ok;
+        ok = require(kv.has_compressible_device_f16_layers(), "7d: has compressible F16 layers") && ok;
+        for (int32_t expected_il = int32_t(n_layer) - 1; expected_il >= 0; --expected_il) {
+            ok = require(kv.compress_one_device_f16_layer(), "7d: compress_one_device_f16_layer succeeded") && ok;
+            ok = require(kv.is_layer_quantized(expected_il) && kv.get_layer_tier(expected_il) == T::RESIDENT,
+                         "7d: compressed highest-index F16 layer in-place") && ok;
+        }
+        ok = require(!kv.has_compressible_device_f16_layers() && !kv.compress_one_device_f16_layer() && spilled_count == 0,
+                     "7d: stops cleanly when 0 F16 layers remain without spilling off GPU") && ok;
+    }
+
+    {
+        // Simulate commit_cb with GPU-homed experts: grow 16->32 fails under F16 delta (32,768 B)
+        // when live_cap = 20,000 B; commit_cb checks budget->defer_homes_evict and refuses WITHOUT
+        // evicting homed experts -> grow_cells compresses to Q8_0 (17,408 B <= 20,000 B) with 0 evictions!
+        // Then grow 32->64 (34,816 B > 20,000 B): defer_homes_evict is false (0 F16 left), so commit_cb
+        // evicts one homed expert layer (raising live_cap by 20,000 B) and growth succeeds!
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8                 = true;
+        budget->device_limit[&gpu.device]  = size_t(1) << 20;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = size_t(1) << 20;
+
+        size_t live_cap = 20000;
+        int homed_experts = 2;
+        int deferred_calls = 0;
+        kv.set_commit([&](size_t /*h*/, size_t d, bool /*r*/, const std::function<bool()> & alloc) {
+            if (d <= live_cap) {
+                return alloc();
+            }
+            if (d > 0 && budget->defer_homes_evict) {
+                ++deferred_calls;
+                return false;
+            }
+            while (homed_experts > 0 && d > live_cap) {
+                --homed_experts;
+                live_cap += 20000;
+            }
+            return d <= live_cap ? alloc() : false;
+        });
+
+        ok = require(kv.set_kv_spill(budget), "7d-defer: budget accepted") && ok;
+        ok = require(kv.grow_cells(2 * grow) && kv.get_size() == 2 * grow, "7d-defer: grew 16 -> 32") && ok;
+        ok = require(deferred_calls >= 1 && homed_experts == 2 && !budget->defer_homes_evict &&
+                     kv.get_n_layers_quantized() == n_layer && kv.get_n_layers_in_tier(T::RESIDENT) == n_layer,
+                     "7d-defer: compressed KV to Q8_0 with ZERO homed expert evictions") && ok;
+
+        ok = require(kv.grow_cells(4 * grow) && kv.get_size() == 4 * grow, "7d-defer: grew 32 -> 64") && ok;
+        ok = require(homed_experts == 1 && !budget->defer_homes_evict &&
+                     kv.get_n_layers_in_tier(T::RESIDENT) == n_layer,
+                     "7d-defer: once 0 F16 layers remain, evicted 1 homed expert to keep Q8_0 KV resident") && ok;
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1357,6 +1568,7 @@ int main() {
         ok = test_clear_and_seq_rm_restore(cpu, gpu, directory) && ok;
         ok = test_state_checkpoint_roundtrip() && ok;
         ok = test_ineligible_caches_and_fit_context() && ok;
+        ok = test_quota_coordination_and_proactive_q8(cpu, gpu, directory) && ok;
     }
 
     std::filesystem::remove_all(directory, error);

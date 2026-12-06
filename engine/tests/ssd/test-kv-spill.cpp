@@ -12,6 +12,7 @@
 
 #include "llama-context.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-model.h"
 #include "llama-model-saver.h"
 #include "llama-ssd.h"
@@ -1026,6 +1027,389 @@ bool test_fit_context_ssd_spill_under_system_pressure(const std::filesystem::pat
     return ok;
 }
 
+std::unique_ptr<llama_model, decltype(&llama_model_free)> make_real_tiny_dsv41(
+        ggml_backend_dev_t dev, uint32_t layers_count, uint32_t n_ctx_train,
+        const std::vector<uint32_t> & compress_ratios,
+        uint32_t key_length, uint32_t indexer_key_length, bool no_alloc = false) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_DEEPSEEK41, gguf.get());
+    const uint32_t n_vocab = 64;
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,                llm_arch_name(LLM_ARCH_DEEPSEEK41));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                          n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,                      n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,                    uint32_t(256));
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                         layers_count);
+    ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,           uint32_t(1));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,                 uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,                uint32_t(4));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,             uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,                key_length);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,              key_length);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,                uint32_t(32));
+    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,               uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,        uint32_t(4));
+    ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,          uint32_t(32));
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,            uint32_t(256));
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,           compress_ratios);
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,   160000.0f);
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        indexer_key_length);
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,             uint32_t(8));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,         1e-5f);
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,              uint32_t(4));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,            1e-6f);
+    ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                    uint32_t(0));
+    ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                    10.0f);
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,          uint32_t(512));
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                        uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                   uint32_t(1));
+    ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,                 uint32_t(1));
+    ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,                  uint32_t(4));
+    ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                1.0f);
+    ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                 true);
+    {
+        const LLM_KV kv(LLM_ARCH_DEEPSEEK41);
+        std::vector<int32_t> token_map(n_vocab);
+        for (uint32_t i = 0; i < n_vocab; ++i) { token_map[i] = int32_t(i % 31); }
+        const std::vector<uint64_t> mults   = { 76632096046245ull, 4839876093313ull, 35959672319349ull };
+        const std::vector<uint64_t> primes  = { 101, 103, 107, 109 };
+        const std::vector<uint64_t> offsets = { 0, 101, 204, 311 };
+        ms.add_kv(LLM_KV_ENGRAM_LAYER_IDS,      std::vector<uint32_t>{1});
+        ms.add_kv(LLM_KV_ENGRAM_HEAD_COUNT,     uint32_t(2));
+        ms.add_kv(LLM_KV_ENGRAM_KEY_LENGTH,     uint32_t(64));
+        ms.add_kv(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, uint32_t(3));
+        ms.add_kv(LLM_KV_ENGRAM_PAD_ID,         uint32_t(2));
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ENGRAM_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, mults.data(),     mults.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ENGRAM_PRIMES).c_str(),      GGUF_TYPE_UINT64, primes.data(),    primes.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ENGRAM_OFFSETS).c_str(),     GGUF_TYPE_UINT64, offsets.data(),   offsets.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ENGRAM_TOKEN_MAP).c_str(),   GGUF_TYPE_INT32,  token_map.data(), token_map.size());
+    }
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,                     "no_vocab");
+
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { dev, nullptr };
+    mparams.devices = devs;
+    mparams.n_gpu_layers = 999;
+    mparams.no_alloc = no_alloc;
+
+    return std::unique_ptr<llama_model, decltype(&llama_model_free)>(
+        llama_model_init_from_user(gguf.get(), no_alloc ? [](ggml_tensor *, void *) {} : zero_init_tensor, nullptr, mparams),
+        llama_model_free);
+}
+
+// Test 10: DeepSeek-V4 / V4.1 llama_kv_cache_dsv4 3-tier KV spill (VRAM -> Host RAM -> SSD -> VRAM),
+// cell_ratio accounting across compressed sub-caches, rollback on refusal, and end-to-end fit_context admission.
+bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    using T = llama_kv_cache::kv_tier;
+
+    // 10a. Direct llama_kv_cache_dsv4 3-tier progression on a discrete fake GPU:
+    //      4 compressed layers (il = 2, 3, 4, 5), ratio = 16:
+    //        - kv_csa: key_length=512 F16 -> 1024 B/comp-cell (initial 256 cells = 256 KiB/layer, 1024 KiB total)
+    //        - kv_lid: idx_length=128 F16 ->  256 B/comp-cell (initial 256 cells =  64 KiB/layer,  256 KiB total)
+    //        - kv_raw: fixed SWA window (512 <= 8192) stays resident
+    {
+        fake_fit_gpu dgpu("FakeDSV4GPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(64) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_dsv41(&dgpu.device, /*layers=*/6, /*n_train=*/32768,
+            {0, 0, 16, 16, 16, 16}, /*key_len=*/512, /*idx_len=*/128, /*no_alloc=*/false);
+        ok = require(model != nullptr, "10a: synthetic DSV4.1 model created") && ok;
+        if (!model) {
+            return false;
+        }
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        int32_t spilled_count = 0;
+        {
+            llama_kv_cache_dsv4 dsv4(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/true,
+                /*swa_full=*/false, /*unified=*/false, /*kv_size=*/32768, /*n_seq_max=*/1,
+                /*n_ubatch=*/128, /*n_pad=*/1, nullptr, nullptr);
+
+            ok = require(dsv4.can_spill(), "10a: DSV4 cache reports can_spill() == true") && ok;
+            ok = require(dsv4.memory_breakdown_dynamic_q8().empty(),
+                         "10a: DSV4 cache keeps dynamic Q8_0 disabled (K-only compressed latent)") && ok;
+            ok = require(!dsv4.has_compressible_device_f16_layers() && !dsv4.compress_one_device_f16_layer(),
+                         "10a: DSV4 cache reports no dynamic-Q8 compressible layers") && ok;
+
+            // kv_stage_bytes must reflect 1 full CSA layer (2048 comp cells * 1024 B = 2 MiB),
+            // without adding fixed-size kv_raw (size_max = 512 <= 8192).
+            const auto stage = dsv4.kv_stage_bytes();
+            ok = require(stage.count(&dgpu.device) == 1 && stage.at(&dgpu.device) == size_t(2048) * 1024,
+                         "10a: DSV4 kv_stage_bytes equals 1 compressed CSA layer") && ok;
+
+            budget->spill_directory = directory.u8string();
+            budget->host_spill      = true;
+            budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+            budget->dynamic_q8      = true; // must remain a no-op on DSV4
+            budget->resident_cells  = 8192;
+            // Device limit 2600 KiB:
+            //  - Initial 256 comp cells: 4 CSA (1024 KiB) + 4 LID (256 KiB) = 1280 KiB -> all RESIDENT.
+            //  - Grow to 768 comp cells (reserve_cells(1) -> n_pos=8192 -> 513 -> pad 768):
+            //    4 LID (768 KiB) grow first (all RESIDENT); stage_res at 768*16=12288 logical cells = 816 KiB
+            //    -> cap = 1784 KiB -> 1 CSA layer (768 KiB) stays RESIDENT, 3 CSA layers spill to HOST!
+            //  - Grow to 1792 comp cells (reserve_cells(16385) -> n_pos=24576 -> 1537 -> pad 1792):
+            //    4 LID (1792 KiB), 4 CSA (7168 KiB total -> 1792 KiB each):
+            //    with host_limit = 3800 KiB, CSA layers span HOST + SSD while LID stays protected!
+            budget->device_limit[&dgpu.device]  = 2600 * 1024;
+            budget->device_shared[&dgpu.device] = false;
+            budget->host_limit                  = 3800 * 1024;
+            budget->synchronize = [&](int32_t delta) { spilled_count += delta; };
+
+            ok = require(dsv4.set_kv_spill(budget), "10a: DSV4 set_kv_spill accepted") && ok;
+            ok = require(budget->device_used[&dgpu.device] == size_t(1280) * 1024 &&
+                         budget->stage_row_bytes[&dgpu.device] == 64 &&
+                         budget->active_cells == 256 * 16,
+                         "10a: cell_ratio-scaled initial device_used, stage_row_bytes, and active_cells exact") && ok;
+
+            // Write deterministic FP16 patterns into cells 0..255 of all 4 CSA and 4 LID layers.
+            auto write_k_layer = [](llama_kv_cache * kv, int32_t il, uint32_t n_cells, uint32_t seed_base) {
+                ggml_tensor * t = kv->get_k_storage(il);
+                const size_t ne0 = size_t(t->ne[0]);
+                std::vector<ggml_fp16_t> buf(ne0 * n_cells);
+                for (uint32_t c = 0; c < n_cells; ++c) {
+                    for (size_t j = 0; j < ne0; ++j) {
+                        buf[c * ne0 + j] = ggml_fp32_to_fp16(float(((seed_base + c * 17 + j * 3) % 251) - 125) * 0.25f);
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+            };
+            auto check_k_layer = [&](llama_kv_cache * kv, int32_t il, uint32_t n_cells, uint32_t seed_base, const char * label) {
+                ggml_tensor * t = kv->get_k_storage(il);
+                const size_t ne0 = size_t(t->ne[0]);
+                std::vector<ggml_fp16_t> buf(ne0 * n_cells);
+                ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+                for (uint32_t c = 0; c < n_cells; ++c) {
+                    for (size_t j = 0; j < ne0; ++j) {
+                        const ggml_fp16_t want = ggml_fp32_to_fp16(float(((seed_base + c * 17 + j * 3) % 251) - 125) * 0.25f);
+                        if (buf[c * ne0 + j] != want) {
+                            std::fprintf(stderr, "FAIL: 10a %s il=%d cell=%u idx=%zu mismatch\n", label, il, c, j);
+                            ok = false;
+                            return;
+                        }
+                    }
+                }
+            };
+
+            for (int32_t il = 2; il <= 5; ++il) {
+                write_k_layer(dsv4.get_csa(), il, 256, uint32_t(1000 + il * 100));
+                write_k_layer(dsv4.get_lid(), il, 256, uint32_t(2000 + il * 100));
+            }
+
+            // Step 1: Grow to 768 comp cells -> all 4 LID stay RESIDENT, CSA spills partially to HOST.
+            ok = require(dsv4.reserve_cells(1) && dsv4.get_csa()->get_size() == 768 && dsv4.get_lid()->get_size() == 768,
+                         "10a: grew compressed caches 256 -> 768") && ok;
+            ok = require(dsv4.get_lid()->get_n_layers_in_tier(T::RESIDENT) == 4,
+                         "10a: all 4 hot LID layers stayed RESIDENT ahead of bulky CSA") && ok;
+            ok = require(dsv4.get_csa()->get_layer_tier(2) == T::RESIDENT &&
+                         dsv4.get_csa()->get_layer_tier(3) == T::HOST &&
+                         dsv4.get_csa()->get_layer_tier(4) == T::HOST &&
+                         dsv4.get_csa()->get_layer_tier(5) == T::HOST &&
+                         dsv4.get_csa()->get_n_layers_quantized() == 0 &&
+                         !dsv4.get_csa()->has_ssd_backing() && spilled_count == 3,
+                         "10a: 3 bulky CSA layers spilled VRAM -> HOST losslessly (0 Q8, 0 SSD)") && ok;
+            for (int32_t il = 2; il <= 5; ++il) {
+                check_k_layer(dsv4.get_csa(), il, 256, uint32_t(1000 + il * 100), "after VRAM->HOST CSA");
+                check_k_layer(dsv4.get_lid(), il, 256, uint32_t(2000 + il * 100), "after VRAM->HOST LID");
+            }
+
+            // Step 2: Grow further to 1792 comp cells -> CSA spills to HOST + SSD, bit-exact preserved.
+            ok = require(dsv4.reserve_cells(16385) && dsv4.get_csa()->get_size() == 1792 && dsv4.get_lid()->get_size() == 1792,
+                         "10a: grew compressed caches 768 -> 1792") && ok;
+            ok = require(dsv4.get_csa()->has_ssd_backing() &&
+                         dsv4.get_csa()->get_n_layers_in_tier(T::SSD) > 0 &&
+                         dsv4.get_csa()->get_n_layers_in_tier(T::HOST) > 0 &&
+                         dsv4.get_csa()->get_n_layers_quantized() == 0,
+                         "10a: CSA spans HOST + SSD tiers at 1792 comp cells with 0 Q8") && ok;
+            for (int32_t il = 2; il <= 5; ++il) {
+                check_k_layer(dsv4.get_csa(), il, 256, uint32_t(1000 + il * 100), "after HOST->SSD CSA");
+                check_k_layer(dsv4.get_lid(), il, 256, uint32_t(2000 + il * 100), "after HOST->SSD LID");
+            }
+
+            // Step 3: fit_cells(0) trims back to 256 comp cells -> promotes all layers back to RESIDENT & releases SSD.
+            ok = require(dsv4.fit_cells(0) && dsv4.get_csa()->get_size() == 256 && dsv4.get_lid()->get_size() == 256,
+                         "10a: fit_cells(0) trimmed compressed caches back to 256") && ok;
+            ok = require(dsv4.get_csa()->get_n_layers_in_tier(T::RESIDENT) == 4 &&
+                         dsv4.get_lid()->get_n_layers_in_tier(T::RESIDENT) == 4 &&
+                         !dsv4.get_csa()->has_ssd_backing() && !dsv4.get_lid()->has_ssd_backing() &&
+                         spilled_count == 0 && budget->total_spilled_layers == 0 && budget->host_used == 0,
+                         "10a: all CSA and LID layers promoted back to RESIDENT and SSD released") && ok;
+            for (int32_t il = 2; il <= 5; ++il) {
+                check_k_layer(dsv4.get_csa(), il, 256, uint32_t(1000 + il * 100), "after full promote CSA");
+                check_k_layer(dsv4.get_lid(), il, 256, uint32_t(2000 + il * 100), "after full promote LID");
+            }
+
+            // Step 4: spill_one_device_layer() spills CSA before touching LID.
+            ok = require(dsv4.spill_one_device_layer(), "10a: spill_one_device_layer succeeded") && ok;
+            ok = require(dsv4.get_csa()->get_n_layers_in_tier(T::HOST) == 1 &&
+                         dsv4.get_lid()->get_n_layers_in_tier(T::RESIDENT) == 4,
+                         "10a: spill_one_device_layer evicted CSA ahead of LID") && ok;
+            ok = require(dsv4.fit_cells(0) && dsv4.get_csa()->get_n_layers_in_tier(T::RESIDENT) == 4,
+                         "10a: promoted CSA back after spill_one_device_layer") && ok;
+
+            // Step 5: Rollback when a later sub-cache refuses growth (allow LID's 256 KiB, refuse CSA's larger delta).
+            dsv4.set_commit([](size_t /*h*/, size_t d, bool /*r*/, const std::function<bool()> & alloc) {
+                if (d > size_t(600) * 1024) {
+                    return false;
+                }
+                return alloc();
+            });
+            // Disable spill paths temporarily so refusal propagates cleanly to rollback.
+            budget->host_spill = false;
+            budget->spill_directory.clear();
+            ok = require(!dsv4.reserve_cells(1), "10a: reserve_cells returns false on refused CSA growth") && ok;
+            ok = require(dsv4.get_lid()->get_size() == 256 && dsv4.get_csa()->get_size() == 256,
+                         "10a: rollback restored LID back to 256 after CSA refused") && ok;
+        }
+        ok = require(budget->device_used[&dgpu.device] == 0 && budget->host_used == 0 && budget->total_spilled_layers == 0,
+                     "10a: DSV4 destructor returned all shared budget bytes") && ok;
+    }
+
+    // 10b. High compression ratio (ratio = 64 -> initial 256 * 64 = 16384 logical cells > resident_cells = 8192):
+    //      set_kv_spill must still succeed because cell_ratio > 1 chunks span more than one 8192-token step.
+    {
+        fake_fit_gpu dgpu("FakeDSV4Ratio64", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(64) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_dsv41(&dgpu.device, /*layers=*/6, /*n_train=*/65536,
+            {0, 0, 64, 64, 64, 64}, /*key_len=*/512, /*idx_len=*/128, /*no_alloc=*/false);
+        ok = require(model != nullptr, "10b: ratio-64 DSV4.1 model created") && ok;
+        if (model) {
+            llama_kv_cache_dsv4 dsv4(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/true,
+                /*swa_full=*/false, /*unified=*/false, /*kv_size=*/65536, /*n_seq_max=*/1,
+                /*n_ubatch=*/128, /*n_pad=*/1, nullptr, nullptr);
+            auto budget = std::make_shared<llama_kv_spill_budget>();
+            budget->host_spill = true;
+            budget->host_buft  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+            budget->resident_cells = 8192;
+            budget->device_limit[&dgpu.device]  = 1600 * 1024;
+            budget->device_shared[&dgpu.device] = false;
+            budget->host_limit                  = size_t(64) << 20;
+            ok = require(dsv4.set_kv_spill(budget),
+                         "10b: set_kv_spill accepted when ratio=64 initial logical_size (16384) > resident_cells (8192)") && ok;
+            ok = require(dsv4.reserve_cells(32768) && dsv4.get_csa()->get_n_layers_in_tier(T::HOST) > 0,
+                         "10b: ratio-64 DSV4 spilled CSA layers to HOST on growth") && ok;
+        }
+    }
+
+    // 10c. End-to-end llama_context::fit_context with synthetic LLM_ARCH_DEEPSEEK41:
+    //      8 compressed layers (key_len=512 F16 -> 1 KiB/comp-cell, ratio=16):
+    //      at 65536 tokens (4096 comp cells), 8 CSA = 32 MiB + 8 LID = 8 MiB > 22 MiB VRAM,
+    //      while 1-layer staging (4 MiB) + fixed kv_raw (~5 MiB) + mask fits comfortably in 22 MiB VRAM.
+    //      Verify discrete GPU admits full 65536 via Host-RAM spill, and unified GPU under
+    //      zero system surplus admits full 65536 via SSD spill!
+    {
+        constexpr uint32_t n_train = 65536;
+        const std::vector<uint32_t> ratios = {0, 0, 16, 16, 16, 16, 16, 16, 16, 16};
+        auto make_opts = [&](bool with_spill, bool force_zero_surplus) {
+            char err[256] = {};
+            std::string spill_json = "[\"" + directory.u8string() + "\"]";
+            std::vector<llama_ssd_override> ovs;
+            if (with_spill) {
+                ovs.push_back({ "kv.spill_directory", spill_json.c_str() });
+            }
+            if (force_zero_surplus) {
+                ovs.push_back({ "host.headroom_mib", "1048576" });
+            }
+            return std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)>(
+                llama_ssd_options_create(nullptr, ovs.empty() ? nullptr : ovs.data(), ovs.size(), nullptr, err, sizeof(err)),
+                llama_ssd_options_free);
+        };
+        auto base_cparams = [](const llama_ssd_options * opts, bool swa_full = false) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 256;
+            cp.n_ubatch        = 256;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.swa_full        = swa_full;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+            return cp;
+        };
+
+        // Discrete GPU without spill_directory -> admits 65536 via Host-RAM spill.
+        {
+            fake_fit_gpu dgpu("FakeDSV4FitDiscrete", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(22) << 20, size_t(256) << 20);
+            auto model = make_real_tiny_dsv41(&dgpu.device, 10, n_train, ratios, 512, 128);
+            auto opts  = make_opts(/*with_spill=*/false, /*force_zero_surplus=*/false);
+            ok = require(model != nullptr && opts != nullptr, "10c-disc: DSV4.1 model and opts created") && ok;
+            if (model && opts) {
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+                ok = require(ctx != nullptr, "10c-disc: DSV4.1 context created") && ok;
+                if (ctx) {
+                    ok = require(llama_n_ctx(ctx.get()) == n_train,
+                                 "10c-disc: fit_context admitted full 65536 DSV4 context via Host-RAM spill") && ok;
+                    auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(ctx->get_memory());
+                    ok = require(dsv4 != nullptr && dsv4->can_spill(), "10c-disc: context memory is spillable DSV4") && ok;
+                    if (dsv4) {
+                        ok = require(dsv4->reserve_cells(49152) &&
+                                     dsv4->get_csa()->get_n_layers_in_tier(T::HOST) > 0 &&
+                                     dsv4->get_csa()->get_n_layers_quantized() == 0,
+                                     "10c-disc: DSV4 growth spilled CSA layers to Host RAM without Q8") && ok;
+                    }
+                }
+            }
+        }
+
+        // Unified GPU under zero system surplus + spill_directory -> admits 65536 via SSD spill
+        // (with fixed SWA window, swa_full=false).
+        {
+            fake_fit_gpu igpu("FakeDSV4FitUnified", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
+            ok = require(model != nullptr && opts != nullptr, "10c-uma: DSV4.1 model and SSD opts created") && ok;
+            if (model && opts) {
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), base_cparams(opts.get(), /*swa_full=*/false)), llama_free);
+                ok = require(ctx != nullptr, "10c-uma: DSV4.1 context created with SSD spill dir") && ok;
+                if (ctx) {
+                    ok = require(llama_n_ctx(ctx.get()) == n_train,
+                                 "10c-uma: fit_context admitted full 65536 DSV4 context via SSD spill") && ok;
+                    auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(ctx->get_memory());
+                    ok = require(dsv4 != nullptr, "10c-uma: context memory is DSV4") && ok;
+                    if (dsv4) {
+                        ok = require(dsv4->reserve_cells(16384) &&
+                                     dsv4->get_csa()->has_ssd_backing() &&
+                                     dsv4->get_csa()->get_n_layers_in_tier(T::SSD) == 8,
+                                     "10c-uma: DSV4 growth spilled all 8 CSA layers to SSD when host_limit == 0") && ok;
+                    }
+                }
+            }
+        }
+
+        // Unified GPU with swa_full=true: kv_stage_bytes accounts for simultaneous raw + compressed
+        // staging (at 65536: 64 MiB raw + 4 MiB CSA > 64 MiB), capping safely at 57344 and spilling
+        // kv_raw, kv_lid, and kv_csa cleanly to SSD.
+        {
+            fake_fit_gpu igpu("FakeDSV4FitSwaFull", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
+            ok = require(model != nullptr && opts != nullptr, "10c-swafull: DSV4.1 model and SSD opts created") && ok;
+            if (model && opts) {
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), base_cparams(opts.get(), /*swa_full=*/true)), llama_free);
+                ok = require(ctx != nullptr, "10c-swafull: DSV4.1 context created") && ok;
+                if (ctx) {
+                    ok = require(llama_n_ctx(ctx.get()) == 57344,
+                                 "10c-swafull: fit_context capped at 57344 for simultaneous raw+CSA staging") && ok;
+                    auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(ctx->get_memory());
+                    ok = require(dsv4 != nullptr, "10c-swafull: context memory is DSV4") && ok;
+                    if (dsv4) {
+                        ok = require(dsv4->reserve_cells(16384) &&
+                                     dsv4->get_raw()->get_swa()->get_n_layers_in_tier(T::SSD) == 10 &&
+                                     dsv4->get_lid()->get_n_layers_in_tier(T::SSD) == 8 &&
+                                     dsv4->get_csa()->get_n_layers_in_tier(T::SSD) == 8,
+                                     "10c-swafull: raw, lid, and csa all spilled cleanly to SSD") && ok;
+                    }
+                }
+            }
+        }
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1053,6 +1437,7 @@ int main() {
         ok = test_mixed_tier_scheduler_graph(cpu, gpu, directory) && ok;
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
+        ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         for (size_t i = 0; i < ggml_backend_dev_count() && ok; ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {

@@ -142,7 +142,8 @@ public:
         const  layer_reuse_cb & reuse,
               const char * name_tag = "",
                  uint32_t   n_grow = n_grow_default,
-       ggml_backend_dev_t   dev_override = nullptr);
+       ggml_backend_dev_t   dev_override = nullptr,
+                 uint32_t   cell_ratio = 1);
 
     ~llama_kv_cache();
 
@@ -187,6 +188,8 @@ public:
     uint32_t max_context_cells() const override;
     // a cache that grows (or would, sized with no_alloc) can spill layers as it grows past memory
     bool can_spill() const override { return get_can_grow(); }
+    bool has_compressible_device_f16_layers() const override;
+    bool compress_one_device_f16_layer() override;
     bool spill_one_device_layer() override;
     bool get_can_grow() const override;
     bool cells_short(uint32_t n_tokens) const override;
@@ -532,6 +535,9 @@ private:
 
     // the cells each stream may grow to
     const uint32_t size_max;
+
+    // logical tokens represented by one cache cell (> 1 for DSV4 compressed caches)
+    const uint32_t cell_ratio = 1;
 
     // the cells allocated at a time; 0: all of them were allocated at once
     uint32_t n_grow = 0;
