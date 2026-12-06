@@ -384,8 +384,12 @@ struct ssd_vram_host_api {
 // set_ram_holds (version 5): the sink's RAM cache, which keeps its copy of an expert the tier takes (a backup it
 // drops first when it needs the slot): holds(arg, layer, expert) is nonzero while it has a copy. The tier asks it on
 // the sink's thread, in a decode layer's prepare, to price a replacement (vram_slot_table::ram_copy).
+// set_homed_layers (version 6): layer IDs natively homed on the GPU outside the CPU sink (count == 0 clears). The
+// tier excludes them from its active slot-class sequence, logical slot cap, and prefill seed divisor so remaining
+// VRAM concentrates on unheld layers; if the table is already initialized and the set changes, it releases and
+// rebuilds lazily on the next use once quiescent.
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 5
+    uint32_t version, size;   // 6
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -393,6 +397,7 @@ struct ssd_vram_policy_api {
     uint64_t (*host_bytes)(void * context);
     int (*set_thread_cpus)(void * context, const int * cpus, int count, char * error, size_t error_size);
     void (*set_ram_holds)(void * context, int (*holds)(void * arg, int32_t layer, int32_t expert), void * arg);
+    void (*set_homed_layers)(void * context, const int32_t * layers, int count);
 };
 #ifdef __cplusplus
 extern "C" {

@@ -184,9 +184,10 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 5 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 6 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
-                    !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus || !policy_api->set_ram_holds) {
+                    !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
+                    !policy_api->set_ram_holds || !policy_api->set_homed_layers) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -436,6 +437,13 @@ struct sink_vram {
         if (!context || !policy_api) { return; }
         policy_api->set_ram_holds(context, [](void * p, int32_t layer, int32_t expert) {
             return int(static_cast<const sink_cache *>(p)->holds(layer, expert)); }, &cache);
+    }
+    void set_homed_layers(sink_cache & cache, const int32_t * layers, size_t count) {
+        if (!context || !policy_api) { return; }
+        if (deferred_upload && !deferred.empty()) {
+            collect_deferred(cache, SSD_VRAM_COLLECT_ALL);
+        }
+        policy_api->set_homed_layers(context, layers, int(count));
     }
     void set_miss_cost(double ram_us, double drive_us) {
         if (context && policy_api && decode && (ram_us > 0 || drive_us > 0)) { policy_api->set_miss_cost(context, ram_us, drive_us); }

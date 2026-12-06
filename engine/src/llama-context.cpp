@@ -1613,7 +1613,13 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         return;
     }
 
+    const bool has_residency_tier = cpu_sink_runtime->uses_gpu_residency_tier();
+    const bool tier_capable = has_residency_tier ||
+        (ssd_runtime->probe_mode && vb && vb->tier_bytes(true) > 0 && cpu_sink_runtime->has_gpu_residency_provider());
+    constexpr size_t driver_margin_bytes = 64ULL << 20;
+
     std::map<ggml_backend_dev_t, size_t> dev_avail;
+    std::map<ggml_backend_dev_t, size_t> dev_tier_budget;
     bool any_unified = false;
     for (ggml_backend_dev_t dev : homes->devices()) {
         size_t free = 0, total = 0;
@@ -1639,12 +1645,22 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         }
         // On unified-memory GPUs, the host ledger already enforces a 512 MiB floor; keep only a
         // modest 128 MiB GPU working-set guard here instead of double-deducting 512 MiB.
+        // On tiny tier-capable discrete GPUs, keep at least the 64 MiB driver margin so vram-tier
+        // never fails initialize_format after partial homing.
         const size_t safety_cap = shared ? (128ULL << 20) : (512ULL << 20);
-        const size_t safety = total > 0 ? std::min<size_t>(safety_cap, total / 16) : safety_cap;
+        size_t safety = total > 0 ? std::min<size_t>(safety_cap, total / 16) : safety_cap;
+        if (!shared && tier_capable && total > 0) {
+            safety = std::max<size_t>(safety, std::min<size_t>(driver_margin_bytes, total));
+        }
         const size_t keep = ssd_runtime->services.gpu_reserve_bytes + safety + kv_keep;
         dev_avail[dev] = (shared && total == 0)
             ? SIZE_MAX
             : (free > keep ? free - keep : 0);
+        const size_t tier_keep = ssd_runtime->services.gpu_reserve_bytes +
+            std::min<size_t>(safety, driver_margin_bytes) + kv_keep;
+        dev_tier_budget[dev] = (shared && total == 0)
+            ? SIZE_MAX
+            : (free > tier_keep ? free - tier_keep : 0);
     }
 
     uint64_t host_avail = UINT64_MAX;
@@ -1677,13 +1693,19 @@ void llama_context::hold_expert_layers(bool reserve_after) {
     // 1. Full-fit (all GPU backends): if every routed layer is GPU-eligible and all remaining
     //    layers fit within GPU and host budgets (including reclaimable CPU-sink caches that
     //    become unused once all layers are homed), hold every layer on the GPU (0 CPU-sink splits).
-    // 2. Partial-fit (non-tier backends outside decode-probe): on discrete GPUs without a per-expert
-    //    VRAM tier (e.g., discrete Vulkan), fill free VRAM with prefix layers (0 host RAM cost); on
-    //    unified memory without a VRAM tier (e.g., Metal), apply a continuous residual-cache coverage
-    //    rule picking the largest prefix K fitting min(B_host, dev_avail) that either achieves full-fit
-    //    or preserves >= 70% RAM cache coverage for the unheld tail U(K).
-    // 3. Otherwise (deeply SSD-spilled UMA where B_host < 0.70 * total, or partial-fit on CUDA/ROCm
-    //    with heat-ranked vram-tier): hold 0 new layers and leave VRAM/RAM to the per-expert caches.
+    // 2. Partial-fit:
+    //    - Discrete without a per-expert VRAM tier: fill free VRAM greedily with prefix layers
+    //      outside decode-probe (in decode-probe, hold only when every trunk layer fits and only
+    //      draft/MTP layers remain unheld so probe timing never double-counts split trunk layers).
+    //    - Discrete with a per-expert VRAM tier (CUDA/ROCm/Vulkan): apply continuous residual
+    //      coverage-preserving prefix homing (>= 70% VRAM coverage of the unheld tail per active
+    //      device against tier VRAM budget), plus the MTP-only tail rule (admit full trunk when
+    //      every remaining unheld layer is a draft/NextN layer covered >= 70% by host RAM or tier
+    //      VRAM). In decode-probe, allow only full-trunk holds (only draft tail unheld).
+    //    - Unified memory (outside decode-probe): apply uma_homing_prefix (>= 70% host coverage),
+    //      including reclaimable VRAM tier bytes in b_host when uses_gpu_residency_tier() is true.
+    // 3. Otherwise (deeply SSD-spilled regimes below 70% coverage): hold 0 new layers and leave
+    //    VRAM/RAM to the heat-ranked per-expert caches.
     const size_t unheld_total = homes->total_bytes() - already_held;
     const size_t unheld_unified = homes->unheld_unified_bytes();
     bool all_fit_on_devs = homes->eligible_layers() == homes->total_layers() &&
@@ -1711,50 +1733,142 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         target_held = homes->eligible_layers();
         planned_unified = unheld_unified;
         uma_reclaim_cache = any_unified && planned_unified > host_avail;
-    } else if (!ssd_runtime->probe_mode && !cpu_sink_runtime->uses_gpu_residency_tier()) {
-        if (!any_unified) {
-            target_held = homes->plan_hold(dev_avail, budget_remaining, homes->eligible_layers(), &planned_unified);
-        } else {
-            const uint64_t b_host = sat_add(host_avail, reclaimable_cache);
-            std::map<ggml_backend_dev_t, size_t> effective_avail = dev_avail;
-            for (auto & [dev, avail] : effective_avail) {
-                if (ssd::gpu::shares_host_memory(dev)) {
-                    avail = std::min<size_t>(avail, size_t(std::min<uint64_t>(b_host, SIZE_MAX)));
+    } else if (!any_unified) {
+        const size_t held = homes->held_layers();
+        const size_t eligible = homes->eligible_layers();
+        if (!tier_capable) {
+            const size_t max_fit = homes->plan_hold(dev_avail, budget_remaining, eligible, nullptr);
+            if (max_fit > held) {
+                bool allow = !ssd_runtime->probe_mode;
+                if (!allow && eligible == homes->total_layers()) {
+                    allow = true;
+                    for (size_t i = max_fit; i < eligible; ++i) {
+                        if (homes->order_layer_id(i) < int(model.hparams.n_layer)) {
+                            allow = false;
+                            break;
+                        }
+                    }
+                }
+                if (allow) {
+                    target_held = homes->plan_hold(dev_avail, budget_remaining, max_fit, &planned_unified);
                 }
             }
-            const size_t held = homes->held_layers();
-            const size_t eligible = homes->eligible_layers();
-            const size_t max_fit = homes->plan_hold(effective_avail, budget_remaining, eligible, nullptr);
+        } else {
+            const size_t max_fit = homes->plan_hold(dev_avail, budget_remaining, eligible, nullptr);
             if (max_fit > held) {
-                std::map<ggml_backend_dev_t, size_t> unlimited;
-                for (ggml_backend_dev_t dev : homes->devices()) { unlimited[dev] = SIZE_MAX; }
-                std::vector<uint64_t> unheld_layer_bytes;
-                unheld_layer_bytes.reserve(eligible - held);
-                size_t prev_cum = 0;
-                for (size_t k = held + 1; k <= eligible; ++k) {
-                    size_t cum = 0;
-                    (void) homes->plan_hold(unlimited, SIZE_MAX, k, &cum);
-                    unheld_layer_bytes.push_back(uint64_t(cum - prev_cum));
-                    prev_cum = cum;
+                const auto devs = homes->devices();
+                std::map<ggml_backend_dev_t, size_t> dev_index;
+                std::vector<uint64_t> avail_vec;
+                std::vector<uint64_t> tier_vec;
+                avail_vec.reserve(devs.size());
+                tier_vec.reserve(devs.size());
+                for (size_t d = 0; d < devs.size(); ++d) {
+                    dev_index[devs[d]] = d;
+                    avail_vec.push_back(uint64_t(dev_avail[devs[d]]));
+                    tier_vec.push_back(uint64_t(dev_tier_budget[devs[d]]));
                 }
-                const uint64_t ineligible_unheld = homes->total_layers() > eligible
-                    ? uint64_t(homes->total_layers() - eligible) * uint64_t(homes->largest_layer_bytes())
+                std::vector<ssd::place::discrete_homing_layer> unheld_layers;
+                unheld_layers.reserve(eligible - held);
+                for (size_t i = held; i < eligible; ++i) {
+                    const int il = homes->order_layer_id(i);
+                    const ggml_backend_dev_t d = homes->order_layer_dev(i);
+                    const auto it = dev_index.find(d);
+                    if (it == dev_index.end()) {
+                        unheld_layers.clear();
+                        break;
+                    }
+                    unheld_layers.push_back({
+                        uint64_t(homes->order_layer_bytes(i)),
+                        it->second,
+                        il >= int(model.hparams.n_layer),
+                    });
+                }
+                if (!unheld_layers.empty()) {
+                    uint64_t draft_host_budget = 0;
+                    if (ssd_runtime->host) {
+                        const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
+                        const uint64_t surplus = measured ? measured.value.surplus() : 0;
+                        draft_host_budget = sat_add(surplus, cpu_sink_runtime->cache_committed_bytes());
+                    }
+                    const uint64_t ineligible_unheld = homes->total_layers() > eligible
+                        ? uint64_t(homes->total_layers() - eligible) * uint64_t(homes->largest_layer_bytes())
+                        : 0;
+                    const uint64_t n_exp = std::max<uint64_t>(1, uint64_t(model.hparams.n_expert));
+                    const uint64_t est_expert_bytes = homes->largest_layer_bytes() > 0
+                        ? ((uint64_t(homes->largest_layer_bytes()) + n_exp - 1) / n_exp) + (3ULL * 4096ULL)
+                        : 0;
+                    const auto plan = ssd::place::discrete_tier_homing_prefix(
+                        unheld_layers,
+                        avail_vec,
+                        tier_vec,
+                        uint64_t(budget_remaining),
+                        draft_host_budget,
+                        0.70,
+                        ineligible_unheld,
+                        est_expert_bytes,
+                        /*full_trunk_only=*/ssd_runtime->probe_mode);
+                    if (plan.add > 0) {
+                        target_held = homes->plan_hold(dev_avail, budget_remaining, held + plan.add, &planned_unified);
+                        if (target_held > held) {
+                            LLAMA_LOG_INFO(
+                                "[ssd_expert_homes] discrete_elastic_prefix held=%zu->%zu/%zu rule=%s "
+                                "planned_mib=%.1f tail_mib=%.1f tier_residual_mib=%.1f tail_coverage=%.1f%% "
+                                "host_mib=%.1f probe=%d\n",
+                                held, target_held, homes->total_layers(),
+                                plan.mtp_tail_rule ? "mtp_tail" : "coverage",
+                                plan.planned_bytes / 1048576.0, plan.tail_bytes / 1048576.0,
+                                plan.tier_residual_bytes / 1048576.0,
+                                plan.tail_bytes ? (100.0 * double(plan.tier_residual_bytes) / double(plan.tail_bytes)) : 100.0,
+                                draft_host_budget / 1048576.0,
+                                ssd_runtime->probe_mode ? 1 : 0);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (!ssd_runtime->probe_mode) {
+        const uint64_t b_host = has_residency_tier
+            ? sat_add(host_avail, sat_add(reclaimable_cache, reclaimable_tier))
+            : sat_add(host_avail, reclaimable_cache);
+        std::map<ggml_backend_dev_t, size_t> effective_avail = dev_avail;
+        for (auto & [dev, avail] : effective_avail) {
+            if (ssd::gpu::shares_host_memory(dev)) {
+                const size_t tier_bonus = has_residency_tier
+                    ? size_t(std::min<uint64_t>(reclaimable_tier, SIZE_MAX))
                     : 0;
-                const size_t add = ssd::place::uma_homing_prefix(
-                    unheld_layer_bytes, b_host, max_fit - held, 0.70, ineligible_unheld);
-                if (add > 0) {
-                    target_held = homes->plan_hold(effective_avail, budget_remaining, held + add, &planned_unified);
-                    uma_reclaim_cache = planned_unified > host_avail;
-                    const uint64_t tail_unified = unheld_unified >= planned_unified ? unheld_unified - planned_unified : 0;
-                    const uint64_t residual = b_host >= planned_unified ? b_host - planned_unified : 0;
-                    LLAMA_LOG_INFO(
-                        "[ssd_expert_homes] uma_elastic_prefix held=%zu->%zu/%zu planned_mib=%.1f "
-                        "tail_mib=%.1f residual_mib=%.1f tail_coverage=%.1f%% reclaim_cache=%d\n",
-                        held, target_held, homes->total_layers(),
-                        planned_unified / 1048576.0, tail_unified / 1048576.0, residual / 1048576.0,
-                        tail_unified ? (100.0 * double(residual) / double(tail_unified)) : 100.0,
-                        uma_reclaim_cache ? 1 : 0);
-                }
+                const size_t dev_with_tier = avail > SIZE_MAX - tier_bonus
+                    ? SIZE_MAX
+                    : avail + tier_bonus;
+                avail = std::min<size_t>(dev_with_tier, size_t(std::min<uint64_t>(b_host, SIZE_MAX)));
+            }
+        }
+        const size_t held = homes->held_layers();
+        const size_t eligible = homes->eligible_layers();
+        const size_t max_fit = homes->plan_hold(effective_avail, budget_remaining, eligible, nullptr);
+        if (max_fit > held) {
+            std::vector<uint64_t> unheld_layer_bytes;
+            unheld_layer_bytes.reserve(eligible - held);
+            for (size_t i = held; i < eligible; ++i) {
+                const bool shared_dev = ssd::gpu::shares_host_memory(homes->order_layer_dev(i));
+                unheld_layer_bytes.push_back(shared_dev ? uint64_t(homes->order_layer_bytes(i)) : 0);
+            }
+            const uint64_t ineligible_unheld = homes->total_layers() > eligible
+                ? uint64_t(homes->total_layers() - eligible) * uint64_t(homes->largest_layer_bytes())
+                : 0;
+            const size_t add = ssd::place::uma_homing_prefix(
+                unheld_layer_bytes, b_host, max_fit - held, 0.70, ineligible_unheld);
+            if (add > 0) {
+                target_held = homes->plan_hold(effective_avail, budget_remaining, held + add, &planned_unified);
+                uma_reclaim_cache = planned_unified > host_avail;
+                const uint64_t tail_unified = unheld_unified >= planned_unified ? unheld_unified - planned_unified : 0;
+                const uint64_t residual = b_host >= planned_unified ? b_host - planned_unified : 0;
+                LLAMA_LOG_INFO(
+                    "[ssd_expert_homes] uma_elastic_prefix held=%zu->%zu/%zu planned_mib=%.1f "
+                    "tail_mib=%.1f residual_mib=%.1f tail_coverage=%.1f%% reclaim_cache=%d\n",
+                    held, target_held, homes->total_layers(),
+                    planned_unified / 1048576.0, tail_unified / 1048576.0, residual / 1048576.0,
+                    tail_unified ? (100.0 * double(residual) / double(tail_unified)) : 100.0,
+                    uma_reclaim_cache ? 1 : 0);
             }
         }
     }

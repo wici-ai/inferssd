@@ -402,9 +402,9 @@ inline expert_use_costs miss_costs(size_t ssd, double cpu_expert_us, double io_u
     return { compute, ssd ? std::max(compute, io_us / double(ssd)) : 0.0 };
 }
 
-// Coverage-preserving elastic prefix homing on unified memory without a per-expert residency tier:
+// Coverage-preserving elastic prefix homing on unified memory:
 // returns the largest additional prefix `add` in [0, min(max_fit, unheld_layer_bytes.size())] whose
-// unified bytes fit `host_budget` (free headroom + reclaimable RAM cache) and either reach full-fit
+// unified bytes fit `host_budget` (free headroom + reclaimable caches) and either reach full-fit
 // (tail == 0) or leave residual host budget R(add) = host_budget - H(add) >= min_tail_coverage * U(add)
 // for the remaining unheld unified tail (including any `ineligible_unheld_bytes`).
 inline size_t uma_homing_prefix(
@@ -433,6 +433,204 @@ inline size_t uma_homing_prefix(
         }
     }
     return 0;
+}
+
+struct discrete_homing_layer {
+    uint64_t bytes = 0;
+    size_t   device = 0;
+    bool     is_draft = false;
+};
+
+struct discrete_homing_plan {
+    size_t   add = 0;
+    uint64_t planned_bytes = 0;
+    uint64_t tail_bytes = 0;
+    uint64_t tier_residual_bytes = 0;
+    bool     mtp_tail_rule = false;
+};
+
+// Coverage-preserving elastic prefix homing on discrete GPU(s) with a per-expert VRAM residency tier.
+// Each layer in `unheld_layers` belongs to a device in [0, n_devs). A prefix [0, add) must fit every
+// device's `dev_avail` and the aggregate `total_budget`, and leave either zero tail on each active device
+// or residual tier VRAM >= `min_tail_coverage` of that device's unheld tail (and at least
+// `min_tier_headroom_bytes` of raw VRAM so tier initialization never fails). When `max_fit` holds every
+// trunk routed layer and only appended draft/NextN layer(s) remain unheld (with no ineligible layers),
+// `max_fit` is also admitted if either tier VRAM or `host_ram_budget` covers >= `min_tail_coverage` of
+// those draft bytes (preserving `min_tier_headroom_bytes` per draft device). When `full_trunk_only` is
+// true (decode probe), partial trunk prefixes are rejected so probe timing never double-counts split
+// trunk layers, while a full-trunk hold with only draft tail unheld is still allowed.
+inline discrete_homing_plan discrete_tier_homing_prefix(
+        const std::vector<discrete_homing_layer> & unheld_layers,
+        const std::vector<uint64_t> & dev_avail,
+        const std::vector<uint64_t> & dev_tier_budget,
+        uint64_t total_budget,
+        uint64_t host_ram_budget = 0,
+        double min_tail_coverage = 0.70,
+        uint64_t ineligible_unheld_bytes = 0,
+        uint64_t min_tier_headroom_bytes = 0,
+        bool full_trunk_only = false) {
+    discrete_homing_plan none{};
+    const size_t n = unheld_layers.size();
+    const size_t n_devs = std::min(dev_avail.size(), dev_tier_budget.size());
+    if (n == 0 || n_devs == 0) { return none; }
+
+    const auto sat_add = [](uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; };
+    std::vector<uint64_t> total_on_dev(n_devs, 0);
+    uint64_t total_unheld = ineligible_unheld_bytes;
+    for (const auto & l : unheld_layers) {
+        if (l.device >= n_devs) { return none; }
+        total_on_dev[l.device] = sat_add(total_on_dev[l.device], l.bytes);
+        total_unheld = sat_add(total_unheld, l.bytes);
+    }
+
+    std::vector<uint64_t> used_dev(n_devs, 0);
+    uint64_t used_total = 0;
+    size_t max_fit = 0;
+    while (max_fit < n) {
+        const auto & l = unheld_layers[max_fit];
+        if (l.bytes > total_budget - used_total) { break; }
+        if (l.bytes > dev_avail[l.device] - used_dev[l.device]) { break; }
+        used_total += l.bytes;
+        used_dev[l.device] += l.bytes;
+        ++max_fit;
+    }
+    if (max_fit == 0) { return none; }
+
+    const auto tail_is_draft_only = [&](size_t add) {
+        if (ineligible_unheld_bytes > 0) { return false; }
+        for (size_t i = add; i < n; ++i) {
+            if (!unheld_layers[i].is_draft) { return false; }
+        }
+        return true;
+    };
+
+    const auto build_plan = [&](size_t add, bool mtp_rule) {
+        discrete_homing_plan out{};
+        out.add = add;
+        out.mtp_tail_rule = mtp_rule;
+        std::vector<uint64_t> added_dev(n_devs, 0);
+        for (size_t i = 0; i < add; ++i) {
+            out.planned_bytes = sat_add(out.planned_bytes, unheld_layers[i].bytes);
+            added_dev[unheld_layers[i].device] = sat_add(added_dev[unheld_layers[i].device], unheld_layers[i].bytes);
+        }
+        out.tail_bytes = total_unheld >= out.planned_bytes ? total_unheld - out.planned_bytes : 0;
+        if (out.tail_bytes > 0) {
+            uint64_t sum_res = 0;
+            for (size_t d = 0; d < n_devs; ++d) {
+                const bool has_tail = total_on_dev[d] > added_dev[d] || (n_devs == 1 && ineligible_unheld_bytes > 0);
+                if (!has_tail) { continue; }
+                const uint64_t res_d = dev_tier_budget[d] > added_dev[d] ? dev_tier_budget[d] - added_dev[d] : 0;
+                sum_res = sat_add(sum_res, res_d);
+            }
+            const uint64_t rem_total = total_budget >= out.planned_bytes ? total_budget - out.planned_bytes : 0;
+            out.tier_residual_bytes = std::min(sum_res, rem_total);
+        }
+        return out;
+    };
+
+    size_t cov_add = 0;
+    if (n_devs == 1) {
+        std::vector<uint64_t> bytes(n, 0);
+        for (size_t i = 0; i < n; ++i) { bytes[i] = unheld_layers[i].bytes; }
+        const uint64_t tier_cap = std::min(dev_tier_budget[0], total_budget);
+        size_t cand = uma_homing_prefix(bytes, tier_cap, max_fit, min_tail_coverage, ineligible_unheld_bytes);
+        while (cand > 0) {
+            const uint64_t added = build_plan(cand, false).planned_bytes;
+            const uint64_t tail = total_unheld >= added ? total_unheld - added : 0;
+            const uint64_t raw_res = dev_tier_budget[0] > added ? dev_tier_budget[0] - added : 0;
+            if (tail == 0 || raw_res >= min_tier_headroom_bytes) {
+                cov_add = cand;
+                break;
+            }
+            cand = uma_homing_prefix(bytes, tier_cap, cand - 1, min_tail_coverage, ineligible_unheld_bytes);
+        }
+    } else {
+        std::vector<uint64_t> added_dev = used_dev;
+        uint64_t added_total = used_total;
+        uint64_t agg_tier = 0;
+        for (size_t d = 0; d < n_devs; ++d) { agg_tier = sat_add(agg_tier, dev_tier_budget[d]); }
+        agg_tier = std::min(agg_tier, total_budget);
+
+        for (size_t add = max_fit; add > 0; --add) {
+            const uint64_t rem_total = total_budget >= added_total ? total_budget - added_total : 0;
+            bool ok = true;
+            uint64_t partial_res = 0;
+            uint64_t partial_tail = 0;
+            for (size_t d = 0; d < n_devs; ++d) {
+                if (added_dev[d] == 0) { continue; }
+                const uint64_t tail_d = total_on_dev[d] >= added_dev[d] ? total_on_dev[d] - added_dev[d] : 0;
+                if (tail_d == 0) { continue; }
+                if (added_dev[d] > dev_tier_budget[d]) { ok = false; break; }
+                const uint64_t raw_res_d = dev_tier_budget[d] - added_dev[d];
+                const uint64_t eff_res_d = std::min(raw_res_d, rem_total);
+                if (raw_res_d < min_tier_headroom_bytes ||
+                        double(eff_res_d) < min_tail_coverage * double(tail_d)) {
+                    ok = false;
+                    break;
+                }
+                partial_res = sat_add(partial_res, raw_res_d);
+                partial_tail = sat_add(partial_tail, tail_d);
+            }
+            if (ok && partial_tail > 0 &&
+                    double(std::min(partial_res, rem_total)) < min_tail_coverage * double(partial_tail)) {
+                ok = false;
+            }
+            if (ok && ineligible_unheld_bytes > 0) {
+                const uint64_t agg_tail = total_unheld >= added_total ? total_unheld - added_total : 0;
+                if (added_total > agg_tier ||
+                        double(agg_tier - added_total) < min_tail_coverage * double(agg_tail)) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                cov_add = add;
+                break;
+            }
+            const auto & drop = unheld_layers[add - 1];
+            added_total -= drop.bytes;
+            added_dev[drop.device] -= drop.bytes;
+        }
+    }
+
+    // MTP-only tail rule: when `max_fit` holds every trunk routed layer and every remaining unheld
+    // layer is a draft/NextN layer, admit `max_fit` if host RAM (or tier VRAM) covers >= min_tail_coverage
+    // of those draft bytes while preserving `min_tier_headroom_bytes` per draft device.
+    if (max_fit > cov_add && max_fit < n && tail_is_draft_only(max_fit)) {
+        std::vector<uint64_t> draft_tail_dev(n_devs, 0);
+        uint64_t draft_tail_total = 0;
+        for (size_t i = max_fit; i < n; ++i) {
+            const auto & l = unheld_layers[i];
+            draft_tail_dev[l.device] = sat_add(draft_tail_dev[l.device], l.bytes);
+            draft_tail_total = sat_add(draft_tail_total, l.bytes);
+        }
+        const uint64_t rem_total = total_budget >= used_total ? total_budget - used_total : 0;
+        bool headroom_ok = true;
+        bool tier_covers = true;
+        uint64_t sum_draft_res = 0;
+        for (size_t d = 0; d < n_devs; ++d) {
+            if (draft_tail_dev[d] == 0) { continue; }
+            const uint64_t raw_res_d = dev_tier_budget[d] > used_dev[d] ? dev_tier_budget[d] - used_dev[d] : 0;
+            const uint64_t eff_res_d = std::min(raw_res_d, rem_total);
+            if (raw_res_d < min_tier_headroom_bytes) { headroom_ok = false; }
+            if (double(eff_res_d) < min_tail_coverage * double(draft_tail_dev[d])) { tier_covers = false; }
+            sum_draft_res = sat_add(sum_draft_res, raw_res_d);
+        }
+        if (double(std::min(sum_draft_res, rem_total)) < min_tail_coverage * double(draft_tail_total)) {
+            tier_covers = false;
+        }
+        const bool host_covers = double(host_ram_budget) >= min_tail_coverage * double(draft_tail_total);
+        if (headroom_ok && (host_covers || tier_covers)) {
+            return build_plan(max_fit, /*mtp_rule=*/true);
+        }
+    }
+
+    if (cov_add > 0) {
+        if (full_trunk_only && !tail_is_draft_only(cov_add)) {
+            return none;
+        }
+        return build_plan(cov_add, /*mtp_rule=*/false);
+    }
+    return none;
 }
 
 }} // namespace ssd::place
