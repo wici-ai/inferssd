@@ -3666,6 +3666,7 @@ struct graph_layer {
     ssd_cpu_prefill * prefill = nullptr;
     const tensors * meta = nullptr;
     const ssd_cpu_sink_activation * activation = nullptr; // SiTU (4, 25) when absent
+    ssd_cpu_prefill_stats * prefill_stats = nullptr;
     bool fail = false;
     bool ok = false;
     int nth = 0; // the participants ggml gave the call
@@ -3691,9 +3692,9 @@ static void graph_layer_compute(ggml_tensor * dst, int ith, int nth, void * user
     if (layer.prefill) {
         layer.ok = layer.activation ?
             ssd_cpu_prefill_run_activation(layer.prefill, m.layer, in, id, w, nslots, ntokens,
-                layer.activation, out, nullptr, error, sizeof(error)) :
+                layer.activation, out, layer.prefill_stats, error, sizeof(error)) :
             ssd_cpu_prefill_run(layer.prefill, m.layer, in, id, w, nslots, ntokens,
-                4.0f, 25.0f, out, nullptr, error, sizeof(error));
+                4.0f, 25.0f, out, layer.prefill_stats, error, sizeof(error));
     } else {
         // an invalid slot count fails after the call opened: the joiners must still leave
         const int slots = layer.fail ? -1 : nslots;
@@ -3887,6 +3888,34 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
     return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(float));
 }
 
+// The large workspace check uses the production prefill graph and the same
+// routed inputs. Give its computation a small caller pool on CI.
+static void run_workspace_graph(graph_layer & layer, int threads, int latent, int nslots, int ntokens,
+        const std::vector<float> & input, const std::vector<int32_t> & ids, const std::vector<float> & weights) {
+    const size_t data = (2 * input.size() + weights.size()) * sizeof(float) + ids.size() * sizeof(int32_t);
+    const size_t bytes = data + 8 * ggml_tensor_overhead() + ggml_graph_overhead() + (size_t(1) << 20);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ bytes, nullptr, false }), ggml_free);
+    require(bool(ctx), "SwiGLU workspace graph context");
+    ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, latent, ntokens);
+    ggml_tensor * selection = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, nslots, ntokens);
+    ggml_tensor * routing = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nslots, ntokens);
+    std::memcpy(x->data, input.data(), ggml_nbytes(x));
+    std::memcpy(selection->data, ids.data(), ggml_nbytes(selection));
+    std::memcpy(routing->data, weights.data(), ggml_nbytes(routing));
+    ggml_tensor * args[] = { x, selection, routing };
+    ggml_tensor * out = ggml_custom_4d(ctx.get(), GGML_TYPE_F32, latent, ntokens, 1, 1, args, 3, graph_layer_compute,
+        GGML_N_TASKS_MAX, &layer);
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_threadpool_params params = ggml_threadpool_params_default(threads);
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool(ggml_threadpool_new(&params), ggml_threadpool_free);
+    require(bool(pool), "SwiGLU workspace graph threadpool");
+    ggml_cplan plan = ggml_graph_plan(graph, threads, pool.get());
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS && layer.nth == threads, "SwiGLU workspace graph compute");
+}
+
 // SiLU-gated experts as qwen4exp routes them (separate up/gate/down, softmax top-10, sum-normalized weights)
 // through sink nodes on a ggml threadpool of 1, 2, an odd count and all CPUs, against reference_swiglu_graph,
 // compared with memcmp: two chained decode layers with a dense op between, and grouped prefills. Shapes: the model's
@@ -4035,20 +4064,33 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph
             // prices the workspace as it grows, so the batch runs where the envelope holds it, and where it does
             // not the ledger refuses it before any read.
             const int ntokens = int((512ull << 20) / (uint64_t(nslots) * f.latent * sizeof(float))) + 1;
-            std::vector<float> big(size_t(ntokens) * f.latent, .01f), out(big.size());
+            std::vector<float> big(size_t(ntokens) * f.latent, .01f);
             std::vector<int32_t> ids(size_t(ntokens) * nslots);
             std::vector<float> weights(ids.size(), 1.0f / nslots);
             for (size_t i = 0; i < ids.size(); ++i) { ids[i] = s.stored[i % nslots]; }
             ssd_cpu_prefill_stats stats = {};
-            const bool ran = ssd_cpu_prefill_run_activation(prefill.get(), meta2.layer, big.data(), ids.data(), weights.data(), nslots, ntokens, &swiglu, out.data(), &stats,
-                error, sizeof(error));
+            bool ran;
+            std::string workspace_error;
+            if (workspace_shape.empty()) {
+                std::vector<float> out(big.size());
+                ran = ssd_cpu_prefill_run_activation(prefill.get(), meta2.layer, big.data(), ids.data(), weights.data(), nslots,
+                    ntokens, &swiglu, out.data(), &stats, error, sizeof(error));
+                workspace_error = error;
+            } else {
+                graph_layer layer;
+                layer.sink = sink.get(); layer.prefill = prefill.get(); layer.meta = &meta2;
+                layer.activation = &swiglu; layer.prefill_stats = &stats;
+                run_workspace_graph(layer, std::clamp(cpus, 1, 8), f.latent, nslots, ntokens, big, ids, weights);
+                ran = layer.ok;
+                workspace_error = std::move(layer.error);
+            }
             require(ran ? stats.workspace_bytes > (512ull << 20) && stats.stream.read_requests > 0 &&
                     !stats.stream.read_errors && !stats.stream.pending_reads
-                    : std::strstr(error, "refused") && stats.stream.read_requests == 0,
+                    : workspace_error.find("refused") != std::string::npos && stats.stream.read_requests == 0,
                 std::string(s.name) + ": a prefill batch past 512 MiB of route workspace neither ran nor was refused "
-                "by the ledger before its reads: " + error);
+                "by the ledger before its reads: " + workspace_error);
             std::printf("case=%s_prefill_workspace_past_512mib tokens=%d status=PASS %s\n", s.name, ntokens,
-                ran ? "ran" : error);
+                ran ? "ran" : workspace_error.c_str());
             if (!workspace_shape.empty()) { return; }
         }
 
