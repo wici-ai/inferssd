@@ -1449,22 +1449,23 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                     ple_mtp_ok = ple_mtp_ok && exact && clear_ok;
                 }
 
-                // Short follow-up prefill (n_seq_tokens = 16 <= 1 + n_rs_seq = 16) with keep_at armed:
+                // Short follow-up prefill (n_seq_tokens = 12 <= 1 + n_rs_seq = 15) with keep_at armed:
                 // keep_at must take precedence over keeps_planes() and match the 2-pass reference byte-for-byte.
-                // Use 8 reference tokens (>= 8, < 32) so llamafile_sgemm (which enables at n >= 4 for ARM NEON F32
-                // and n >= 8 for ARM NEON F16/quants) takes the exact same CPU matmul kernel for both batches.
+                // Keep n_rs_seq = 14 (< 15 so sched_reserve's 16-token chunked GDN check stays non-planes),
+                // use 8 reference tokens (>= 8, < 32 so ARM NEON llamafile_sgemm runs on both batches), and
+                // keep c_ref on the standard non-planes path (n_rs_seq = 0).
                 {
-                    auto c_short = make_ple_mtp_ctx(512, 15);
-                    auto c_ref   = make_ple_mtp_ctx(512, 15);
+                    auto c_short = make_ple_mtp_ctx(512, 14);
+                    auto c_ref   = make_ple_mtp_ctx(512, 0);
                     decode_at(c_short.get(), tokens, pos_index, 0, 100);
                     const bool asked = llama_state_seq_keep_at(c_short.get(), 0, 108);
-                    decode_at(c_short.get(), tokens, pos_index, 100, 116);
+                    decode_at(c_short.get(), tokens, pos_index, 100, 112);
                     const bool can_save = llama_state_seq_can_save_at(c_short.get(), 0, 108);
                     const auto short_partial = state_at(c_short.get(), 108, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                     const auto short_full    = state_at(c_short.get(), 108, 0);
                     // Because keep_in_ubatch suppressed rollback planes (cell.rs_max == 0), partial rollback must fail
                     // and leave the kept state intact.
-                    const bool no_planes = !llama_memory_seq_rm(llama_get_memory(c_short.get()), 0, 115, -1);
+                    const bool no_planes = !llama_memory_seq_rm(llama_get_memory(c_short.get()), 0, 111, -1);
                     const bool still_ok  = llama_state_seq_can_save_at(c_short.get(), 0, 108) &&
                                            state_at(c_short.get(), 108, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == short_partial;
 
@@ -1476,7 +1477,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                     const bool part_eq  = short_partial == ref_partial;
                     const bool full_eq  = short_full == ref_full;
                     const bool short_ok = asked && can_save && part_eq && full_eq && no_planes && still_ok;
-                    printf("qwen4exp PLE+MTP short-ubatch keep_at (n_rs_seq=15, 16 tokens): ok=%d part=%d full=%d no_planes=%d\n",
+                    printf("qwen4exp PLE+MTP short-ubatch keep_at (n_rs_seq=14, 12 tokens): ok=%d part=%d full=%d no_planes=%d\n",
                            short_ok, part_eq, full_eq, no_planes);
                     ple_mtp_ok = ple_mtp_ok && short_ok;
                 }
