@@ -205,3 +205,24 @@ rules. Interactive inference can interrupt it between batches. A busy or
 interrupted warmup returns HTTP 503. A missing compatible target returns HTTP
 400. Clients may also cancel the HTTP request. A successful warmup describes
 the sample; the actual first request determines how many tokens it can reuse.
+
+## Slow first turns from WiCi connected apps
+
+The desktop gateway can send `X-WiCi-Prefill-Prefix` with the selected published SHA-256 for a Claude
+or Codex credential. On a text chat, the server estimates the first turn's prefill time from the
+tokens left after normal cache reuse and the measured prompt tokens per second for the loaded model.
+A server with no measurement reads up to 32 uncached tokens of the actual request to get its first
+sample. The server log records the estimate in seconds.
+
+At an estimate of 120 seconds or more, the server can use the published system and tools in place of
+the client's setup. It renders the user's turn with the active template, appends it to the published
+tokens, and checks that their KV state can actually be restored and the result fits the slot. The
+client's personal skills and MCP tools may be unavailable, and a tool offered by the preset may
+be unavailable on the client. The ordinary request proceeds when the replacement would save no
+prefill work, the cache cannot be restored, or the template cannot supply a text turn.
+
+Follow-ups that replay a selected conversation keep its prefix, assistant replies and tool results.
+The running model retains up to 128 selected conversation identifiers as hashes. A session header
+and opening user message identify the conversation where available. Otherwise the original opening
+messages and tool declarations must match. Changing models or restarting the server clears these
+choices. Media requests and requests with active adapters use their original context.
