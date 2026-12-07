@@ -193,7 +193,9 @@ struct server_task_prompt {
     server_prompt_points points;
     int64_t n_conversation_prefix = 0;
     std::optional<task_params> params;
-    bool trimmed = false;
+    bool force_full_prefix = false;
+
+    int uncached_tokens() const { return int(tokens.size()) - int(points.n_shared); }
 };
 
 struct server_task {
@@ -230,6 +232,7 @@ struct server_task {
     server_adaptive_prefill adaptive;
     std::optional<task_params> adaptive_trimmed_params; // shown-only reply syntax when context tools are dropped
     std::optional<server_task_prompt> adaptive_prompt; // selected candidate awaiting ordinary admission
+    std::unique_ptr<server_task_prompt> slow_prefill; // feasible full-cache retry, armed only if it saves work
     bool sent_prompt_start = false;
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
