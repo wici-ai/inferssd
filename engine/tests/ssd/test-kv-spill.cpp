@@ -2418,6 +2418,10 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         c->flush_all_calls.fetch_add(1, std::memory_order_relaxed);
         return c->inner.flush_all_dirty(c->inner.ctx, force);
     };
+    hook.is_page_cache_allowed = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * c = static_cast<counting_ctx *>(ctx);
+        return c->inner.is_page_cache_allowed && c->inner.is_page_cache_allowed(c->inner.ctx, ptr, nbytes);
+    };
 
     // 14a: Pure read pass across 4 separate GPU splits (interleaved with CPU adds so each layer is its own group).
     {
@@ -3112,7 +3116,227 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
                      "14g: stage cache free unpinned all retained direct_stage buffers") && ok;
     }
 
+    // 14h: Adaptive Tier-3 OS page-cache mode round-trip (DIRECT -> CACHED -> SET_ROWS + copy_h2d -> DIRECT flush/evict).
+    {
+        const bool hw_dio = kv.ssd_backing_direct_io();
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_sched_t s = ggml_backend_sched_new(backends, nullptr, 2, 256, false, false);
+        ggml_backend_sched_set_kv_direct_reader(s, &hook);
+
+        ggml_context * gctx = ggml_init({
+            ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), nullptr, true,
+        });
+        ggml_tensor * k0_probe = kv.get_k(gctx, 0, max_c, sinfo);
+        if (hw_dio) {
+            ok = require(ggml_backend_sched_kv_has_direct_stream(s, k0_probe),
+                         "14h: DIRECT mode advertises direct stream") && ok;
+        }
+        ok = require(llama_kv_cache::ssd_active_bytes_for_budget(budget.get()) > 0,
+                     "14h: ssd_active_bytes_for_budget reports non-zero active SSD bytes") && ok;
+
+        // Transition DIRECT -> CACHED.
+        ok = require(llama_kv_cache::set_ssd_page_cache_allowed_for_budget(budget.get(), true, false),
+                     "14h: transitioned DIRECT -> CACHED") && ok;
+        ok = require(kv.ssd_backing_page_cache_allowed() && !kv.ssd_backing_direct_io() &&
+                     !ggml_backend_sched_kv_has_direct_stream(s, k0_probe),
+                     "14h: CACHED mode disables direct stream routing (unlocks CPU-native decode)") && ok;
+
+        const uint64_t begin_before = cctx.begin_calls.load();
+        const uint64_t read_before  = cctx.read_calls.load();
+        const int      h2d_before   = gpu.copy_h2d_calls.load();
+        const auto     st_before    = kv.ssd_backing_stats();
+
+        // Update cell 5 across all layers via CPU SET_ROWS and read it on GPU via cached copy_h2d.
+        const int32_t target_cell = 5;
+        ggml_tensor * write_id = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
+        ggml_set_input(write_id);
+        ggml_tensor * read_id  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
+        ggml_set_input(read_id);
+        ggml_tensor * acc = nullptr;
+        std::vector<ggml_tensor *> w_srcs, gpu_ops, cpu_ops;
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_tensor * k4 = kv.get_k(gctx, int32_t(il), max_c, sinfo);
+            ggml_tensor * k2 = ggml_reshape_2d(gctx, k4, rw, max_c);
+            ggml_tensor * ws = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, rw, 1);
+            ggml_set_input(ws);
+            w_srcs.push_back(ws);
+            ggml_tensor * wr = ggml_set_rows(gctx, k2, ws, write_id);
+            cpu_ops.push_back(wr);
+            ggml_tensor * r  = ggml_get_rows(gctx, wr, read_id);
+            gpu_ops.push_back(r);
+            acc = acc ? ggml_add(gctx, acc, r) : r;
+            gpu_ops.push_back(acc);
+        }
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 128, false);
+        ggml_build_forward_expand(gf, acc);
+        for (ggml_tensor * t : cpu_ops) { ggml_backend_sched_set_tensor_backend(s, t, cpu); }
+        for (ggml_tensor * t : gpu_ops) { ggml_backend_sched_set_tensor_backend(s, t, &gpu.backend); }
+        ok = require(ggml_backend_sched_alloc_graph(s, gf), "14h: alloc cached write+read graph") && ok;
+        ggml_backend_tensor_set(write_id, &target_cell, 0, sizeof(target_cell));
+        ggml_backend_tensor_set(read_id,  &target_cell, 0, sizeof(target_cell));
+        for (uint32_t il = 0; il < nl; ++il) {
+            std::vector<float> row_vals(rw);
+            for (uint32_t i = 0; i < rw; ++i) { row_vals[i] = float((il + 1) * 1000 + i) * 0.25f; }
+            ggml_backend_tensor_set(w_srcs[il], row_vals.data(), 0, row_vals.size() * sizeof(float));
+        }
+        ok = require(ggml_backend_sched_graph_compute(s, gf) == GGML_STATUS_SUCCESS, "14h: cached pass computed") && ok;
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(s), "14h: finish_ssd_pass succeeded in CACHED mode") && ok;
+        const auto st_cached = kv.ssd_backing_stats();
+        ok = require(cctx.begin_calls.load() == begin_before && cctx.read_calls.load() == read_before,
+                     "14h: CACHED mode issued zero direct SSD reads") && ok;
+        ok = require(gpu.copy_h2d_calls.load() > h2d_before,
+                     "14h: CACHED mode streamed directly via copy_h2d from mmap") && ok;
+        ok = require(st_cached.flush_batches == st_before.flush_batches &&
+                     st_cached.file_syncs == st_before.file_syncs,
+                     "14h: CACHED mode issued zero per-pass flushes/syncs") && ok;
+
+        std::vector<float> out_cached(rw);
+        ggml_backend_tensor_get(acc, out_cached.data(), 0, out_cached.size() * sizeof(float));
+        for (uint32_t i = 0; i < rw && ok; ++i) {
+            float want = 0.0f;
+            for (uint32_t il = 0; il < nl; ++il) { want += float((il + 1) * 1000 + i) * 0.25f; }
+            if (out_cached[i] != want) {
+                ok = require(false, "14h: CACHED pass output matched SET_ROWS write");
+                break;
+            }
+        }
+
+        // Thread-safe clean-page drop must preserve unflushed dirty mmap writes.
+        llama_kv_cache::evict_ssd_clean_pages_threadsafe_for_budget(budget.get());
+
+        // Transition CACHED -> DIRECT: flushes dirty writes and evicts OS page cache coherently.
+        ok = require(llama_kv_cache::set_ssd_page_cache_allowed_for_budget(budget.get(), false, true),
+                     "14h: transitioned CACHED -> DIRECT") && ok;
+        ok = require(!kv.ssd_backing_page_cache_allowed() && kv.ssd_backing_direct_io() == hw_dio,
+                     "14h: DIRECT mode restored hardware direct_io state") && ok;
+        if (hw_dio) {
+            ok = require(ggml_backend_sched_kv_has_direct_stream(s, k0_probe),
+                         "14h: DIRECT mode re-enabled direct stream routing") && ok;
+        }
+#if defined(__APPLE__)
+        ok = require(sum_k_resident() == 0, "14h: CACHED -> DIRECT cleared macOS UBC residency to 0") && ok;
+#elif defined(__linux__)
+        if (hw_dio) {
+            ok = require(sum_k_resident() == 0, "14h: CACHED -> DIRECT cleared Linux page-cache residency to 0") && ok;
+        }
+#endif
+        ggml_backend_sched_set_kv_direct_reader(s, nullptr);
+        ggml_backend_sched_free(s);
+        ggml_free(gctx);
+
+        // Fresh DIRECT read pass must observe exact bytes written while in CACHED mode!
+        ggml_backend_sched_t s2 = ggml_backend_sched_new(backends, nullptr, 2, 256, false, false);
+        ggml_backend_sched_set_kv_direct_reader(s2, &hook);
+        ggml_context * gctx2 = ggml_init({
+            ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), nullptr, true,
+        });
+        ggml_tensor * rid2 = ggml_new_tensor_1d(gctx2, GGML_TYPE_I32, 1);
+        ggml_set_input(rid2);
+        ggml_tensor * acc2 = nullptr;
+        std::vector<ggml_tensor *> gpu2;
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_tensor * k4 = kv.get_k(gctx2, int32_t(il), max_c, sinfo);
+            ggml_tensor * k2 = ggml_reshape_2d(gctx2, k4, rw, max_c);
+            ggml_tensor * r  = ggml_get_rows(gctx2, k2, rid2);
+            gpu2.push_back(r);
+            acc2 = acc2 ? ggml_add(gctx2, acc2, r) : r;
+            gpu2.push_back(acc2);
+        }
+        ggml_cgraph * gf2 = ggml_new_graph_custom(gctx2, 128, false);
+        ggml_build_forward_expand(gf2, acc2);
+        for (ggml_tensor * t : gpu2) { ggml_backend_sched_set_tensor_backend(s2, t, &gpu.backend); }
+        const uint64_t begin_dir = cctx.begin_calls.load();
+        ok = require(ggml_backend_sched_alloc_graph(s2, gf2), "14h: alloc post-switch DIRECT read") && ok;
+        ggml_backend_tensor_set(rid2, &target_cell, 0, sizeof(target_cell));
+        ok = require(ggml_backend_sched_graph_compute(s2, gf2) == GGML_STATUS_SUCCESS, "14h: DIRECT read computed") && ok;
+        ok = require(cctx.begin_calls.load() >= begin_dir + nl,
+                     "14h: post-switch DIRECT pass resumed async begin_prefetch") && ok;
+        std::vector<float> out_direct(rw);
+        ggml_backend_tensor_get(acc2, out_direct.data(), 0, out_direct.size() * sizeof(float));
+        ok = require(out_direct == out_cached,
+                     "14h: post-switch DIRECT read matched CACHED SET_ROWS bytes bit-for-bit") && ok;
+        ggml_backend_sched_set_kv_direct_reader(s2, nullptr);
+        ggml_backend_sched_free(s2);
+        ggml_free(gctx2);
+    }
+
     ggml_free(vctx);
+    return ok;
+}
+
+bool test_adaptive_kv_page_cache_policy() {
+    bool ok = true;
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t GiB = 1ull << 30;
+
+    llama_ssd_kv_page_cache_input base{};
+    base.is_discrete_host = true;
+    base.room_fits        = true;
+    base.ssd_active_bytes = 256 * MiB;
+    base.surplus_bytes    = 4 * GiB;
+    base.available_bytes  = 4 * GiB + 512 * MiB;
+    base.floor_bytes      = 512 * MiB;
+    base.reclaimable_file = UINT64_MAX; // Windows worst-case standby accounting
+
+    // Spare host RAM with no streaming contention enters CACHED.
+    auto d = llama_ssd_kv_eval_page_cache_policy(base);
+    ok = require(d.allow && std::string(d.reason) == "surplus", "policy: spare RAM allows CACHED") && ok;
+
+    // Empty SSD bytes stays DIRECT.
+    auto in = base; in.ssd_active_bytes = 0;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "empty", "policy: empty stays DIRECT") && ok;
+
+    // Active MoE/dense SSD weight streaming always forces DIRECT even with huge surplus.
+    in = base; in.surplus_bytes = 32 * GiB; in.available_bytes = 32 * GiB; in.weights_streaming = true;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "weight_streaming", "policy: weight streaming forces DIRECT") && ok;
+    in.currently_cached = true;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "weight_streaming", "policy: weight streaming evicts CACHED") && ok;
+
+    // Shortage (!room_fits) forces DIRECT.
+    in = base; in.currently_cached = true; in.room_fits = false;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "pressure", "policy: !room_fits forces DIRECT") && ok;
+
+    // Tight host.headroom_mib (surplus 200 MiB despite 12 GiB raw available) respects floor -> DIRECT.
+    in = base; in.available_bytes = 12 * GiB; in.floor_bytes = 12 * GiB - 200 * MiB; in.surplus_bytes = 200 * MiB;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "headroom", "policy: tight host.headroom_mib stays DIRECT") && ok;
+
+    // Cooldown suppresses re-entry while DIRECT.
+    in = base; in.in_cooldown = true;
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "cooldown", "policy: cooldown suppresses re-entry") && ok;
+
+    // Hysteresis: entering at exact threshold and then dropping surplus by 1x ssd_active_bytes
+    // (dirty / working-set fault-in on Windows) must STAY cached without ping-ponging.
+    in = base;
+    in.ssd_active_bytes = 600 * MiB;
+    in.surplus_bytes    = (1200 + 128 + 512) * MiB; // exact enter threshold for 600 MiB
+    in.available_bytes  = 2 * GiB;
+    ok = require(llama_ssd_kv_eval_page_cache_policy(in).allow, "policy: enters at exact 600 MiB threshold") && ok;
+    in.currently_cached = true;
+    in.surplus_bytes   -= 600 * MiB; // after faulting 600 MiB dirty/WS pages
+    in.available_bytes -= 600 * MiB;
+    ok = require(llama_ssd_kv_eval_page_cache_policy(in).allow, "policy: hysteresis holds after 1x WS drop") && ok;
+    in.surplus_bytes    = (600 + 511) * MiB; // dips below counted + exit_margin
+    d = llama_ssd_kv_eval_page_cache_policy(in);
+    ok = require(!d.allow && std::string(d.reason) == "pressure", "policy: exits cleanly below exit margin") && ok;
+
+    // Unified/UMA host clamps exit_margin to floor_bytes (preserves macOS/iGPU headroom).
+    in = base; in.is_discrete_host = false; in.floor_bytes = 2 * GiB;
+    in.surplus_bytes = 2 * GiB + 256 * MiB;
+    ok = require(!llama_ssd_kv_eval_page_cache_policy(in).allow, "policy: UMA respects floor-clamped margin") && ok;
+    in.surplus_bytes = 4 * GiB;
+    ok = require(llama_ssd_kv_eval_page_cache_policy(in).allow, "policy: UMA allows CACHED with ample surplus") && ok;
+
+    // Coexisting PLE page-cache consumer is deducted via min(other, reclaimable_file).
+    in = base; in.other_page_cache = 3 * GiB; in.reclaimable_file = 3 * GiB;
+    in.surplus_bytes = 3 * GiB + 512 * MiB;
+    ok = require(!llama_ssd_kv_eval_page_cache_policy(in).allow, "policy: deducts coexisting page-cache held") && ok;
+
     return ok;
 }
 
@@ -3147,6 +3371,7 @@ int main() {
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
+        ok = test_adaptive_kv_page_cache_policy() && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/false) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/true) && ok;
 #if defined(__linux__)

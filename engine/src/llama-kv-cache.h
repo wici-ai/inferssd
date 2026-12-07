@@ -203,10 +203,17 @@ public:
     bool     has_ssd_backing() const;
     bool     ssd_backing_direct_io() const;
     bool     ssd_backing_nocache() const;
+    bool     ssd_backing_page_cache_allowed() const;
+    void     set_ssd_page_cache_allowed(bool allow, bool evict_on_disable = true) noexcept;
     size_t   ssd_backing_alignment() const;
+    size_t   ssd_active_bytes() const noexcept;
     ssd::kv_backing::io_stats ssd_backing_stats() const noexcept;
     void     evict_ssd_pages(bool flush_dirty = false) const noexcept;
     static bool has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept;
+    static size_t ssd_active_bytes_for_budget(const llama_kv_spill_budget * budget) noexcept;
+    static bool set_ssd_page_cache_allowed_for_budget(
+            llama_kv_spill_budget * budget, bool allow, bool evict_on_disable = true) noexcept;
+    static void evict_ssd_clean_pages_threadsafe_for_budget(const llama_kv_spill_budget * budget) noexcept;
     static void evict_ssd_pages_for_budget(const llama_kv_spill_budget * budget, bool flush_dirty = false) noexcept;
     static ggml_backend_kv_direct_reader make_kv_direct_reader(const llama_kv_spill_budget * budget) noexcept;
     bool     is_layer_quantized(int32_t il) const;

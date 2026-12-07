@@ -238,6 +238,8 @@ struct kv_backing::impl {
     std::atomic<bool>         ring_ready{false};
     std::atomic<const char *> ring_backend_name{"uninitialized"};
     std::atomic<bool>         clean_for_direct_read{true};
+    std::atomic<bool>         page_cache_allowed{false};
+    std::mutex                mode_mtx;
     std::atomic<uint64_t>     stat_async_reads{0};
     std::atomic<uint64_t>     stat_ring_sync_reads{0};
     std::atomic<uint64_t>     stat_ring_bytes{0};
@@ -1180,8 +1182,34 @@ kv_backing::~kv_backing() = default;
 void * kv_backing::data() const noexcept { return pimpl->address; }
 size_t kv_backing::size() const noexcept { return pimpl->logical_bytes; }
 size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page_size, pimpl->direct_align); }
-bool   kv_backing::is_direct_io() const noexcept { return pimpl->direct_io; }
-bool   kv_backing::is_nocache() const noexcept { return pimpl->nocache; }
+bool   kv_backing::is_direct_io() const noexcept {
+    return pimpl->direct_io && !pimpl->page_cache_allowed.load(std::memory_order_acquire);
+}
+bool   kv_backing::is_hardware_direct_io() const noexcept { return pimpl->direct_io; }
+bool   kv_backing::is_nocache() const noexcept {
+    return pimpl->nocache && !pimpl->page_cache_allowed.load(std::memory_order_acquire);
+}
+bool   kv_backing::is_page_cache_allowed() const noexcept {
+    return pimpl->page_cache_allowed.load(std::memory_order_acquire);
+}
+bool   kv_backing::set_page_cache_allowed(bool allow) noexcept {
+    if (pimpl->page_cache_allowed.load(std::memory_order_acquire) == allow) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(pimpl->mode_mtx);
+    const bool prev = pimpl->page_cache_allowed.load(std::memory_order_relaxed);
+    if (prev == allow) {
+        return false;
+    }
+#if defined(__APPLE__)
+    if (pimpl->nocache && pimpl->file >= 0) {
+        (void) fcntl(pimpl->file, F_NOCACHE, allow ? 0 : 1);
+    }
+#endif
+    pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+    pimpl->page_cache_allowed.store(allow, std::memory_order_release);
+    return true;
+}
 
 bool kv_backing::contains(const void * ptr, size_t bytes, size_t * out_offset) const noexcept {
     if (!ptr || !pimpl->address) {

@@ -135,7 +135,11 @@ void ple_warmer::publish_held_to_host() {
         std::lock_guard<std::mutex> lock(mutex_);
         current = total_warmed_locked();
     }
-    (void) host_->set_page_cache_held(current);
+    if (options_.on_held_changed) {
+        options_.on_held_changed(current);
+    } else {
+        (void) host_->set_page_cache_held(current);
+    }
 }
 
 void ple_warmer::start() {

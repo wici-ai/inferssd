@@ -433,6 +433,7 @@ extern "C" {
         bool (*is_direct_io)(void * ctx, const void * ptr, size_t nbytes);
         bool (*flush_ranges)(void * ctx, const void * const * ptrs, const size_t * sizes, size_t count, bool evict);
         bool (*flush_all_dirty)(void * ctx, bool force);
+        bool (*is_page_cache_allowed)(void * ctx, const void * ptr, size_t nbytes);
     };
     GGML_API void ggml_backend_sched_set_kv_direct_reader(ggml_backend_sched_t sched,
         const struct ggml_backend_kv_direct_reader * reader);

@@ -4,6 +4,7 @@
 #include "llama-io.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -66,6 +67,11 @@ struct llama_kv_spill_budget {
     // evicting GPU-homed expert or dense weights until in-place F16 -> Q8_0 compression runs.
     bool defer_homes_evict = false;
 
+    // Adaptive Tier-3 SSD KV OS page-cache residency flag (default false = strict Direct I/O).
+    // Toggled only by the owning context's host-arbiter policy (while sched is synchronized)
+    // when genuine spare host memory exists and no SSD weight/expert streaming competes.
+    std::atomic<bool> ssd_page_cache_allowed{false};
+
     // Called before rebinding any layer's backing storage.
     // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,
     // 0 on HOST<->SSD, -k on HOST/SSD->RESIDENT).
@@ -85,6 +91,81 @@ inline size_t llama_kv_soft_q8_limit(size_t hard_limit, size_t elastic_demand, s
     const size_t demand_protect = std::min(elastic_demand, (hard_limit / 4) * 3);
     const size_t protect        = std::min(hard_limit, std::max(demand_protect, elastic_held));
     return hard_limit - protect;
+}
+
+// Pure policy gate deciding whether Tier-3 SSD-backed KV layers may stay resident in the OS page
+// cache (cached mmap) vs strict Direct I/O bypass with per-pass page eviction.
+// Self-accounts against ssd::host::room surplus() with hysteresis so clean/dirty KV pages neither
+// starve the host floor nor ping-pong between cached and direct modes.
+struct llama_ssd_kv_page_cache_input {
+    bool     currently_cached  = false;
+    bool     is_discrete_host  = false;
+    bool     weights_streaming = false; // MoE experts not all_held or dense streamed_bytes > 0
+    bool     in_cooldown       = false;
+    bool     room_fits         = false;
+    uint64_t ssd_active_bytes  = 0;
+    uint64_t surplus_bytes     = 0;
+    uint64_t available_bytes   = 0;
+    uint64_t floor_bytes       = 0;
+    uint64_t reclaimable_file  = 0;
+    uint64_t other_page_cache  = 0;     // e.g. ple_warmer warmed bytes sharing the arbiter slot
+};
+
+struct llama_ssd_kv_page_cache_decision {
+    bool         allow  = false;
+    const char * reason = "direct";
+};
+
+inline llama_ssd_kv_page_cache_decision llama_ssd_kv_eval_page_cache_policy(
+        const llama_ssd_kv_page_cache_input & in) noexcept {
+    auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+    };
+    constexpr uint64_t k_exit_margin_min = 512ull << 20;
+    constexpr uint64_t k_enter_hyst_min  = 256ull << 20;
+    constexpr uint64_t k_enter_hyst_pad  = 128ull << 20;
+    constexpr uint64_t k_min_avail_exit  = 768ull << 20;
+    constexpr uint64_t k_min_avail_enter = 1024ull << 20;
+
+    if (in.ssd_active_bytes == 0) {
+        return { false, "empty" };
+    }
+    if (in.weights_streaming) {
+        return { false, "weight_streaming" };
+    }
+    if (!in.room_fits) {
+        return { false, "pressure" };
+    }
+    const uint64_t exit_margin = in.is_discrete_host
+        ? k_exit_margin_min
+        : std::max<uint64_t>(k_exit_margin_min, in.floor_bytes);
+
+    if (in.currently_cached) {
+        const uint64_t total_held = sat_add(in.ssd_active_bytes, in.other_page_cache);
+        const uint64_t counted    = std::min(total_held, in.reclaimable_file);
+        const uint64_t need_surp  = sat_add(counted, exit_margin);
+        if (in.available_bytes < k_min_avail_exit || in.surplus_bytes < need_surp) {
+            return { false, "pressure" };
+        }
+        return { true, "surplus" };
+    }
+
+    if (in.in_cooldown) {
+        return { false, "cooldown" };
+    }
+    const uint64_t other_counted = std::min(in.other_page_cache, in.reclaimable_file);
+    // Account for both the immediate dirty/working-set drop in available memory (1x ssd_active_bytes)
+    // and the conservative post-enter reclaimable self-accounting check (up to 1x ssd_active_bytes),
+    // preventing enter-then-immediate-exit oscillation on Windows Working Set / dirty file pages.
+    const uint64_t enter_kv_band = std::max(
+        sat_add(in.ssd_active_bytes, k_enter_hyst_min),
+        sat_add(sat_add(in.ssd_active_bytes, in.ssd_active_bytes), k_enter_hyst_pad));
+    const uint64_t need_surp  = sat_add(other_counted, sat_add(enter_kv_band, exit_margin));
+    const uint64_t need_avail = sat_add(in.ssd_active_bytes, k_min_avail_enter);
+    if (in.surplus_bytes >= need_surp && in.available_bytes >= need_avail) {
+        return { true, "surplus" };
+    }
+    return { false, "headroom" };
 }
 
 struct llama_memory_params {

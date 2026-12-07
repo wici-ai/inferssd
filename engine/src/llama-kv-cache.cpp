@@ -1125,6 +1125,9 @@ bool llama_kv_cache::ensure_ssd_backing() {
         // pass with already_flushed=true (covers any pre-scheduler raw mmap writes) without
         // forcing full-backing flushes whenever sched_reserve rebuilds the scheduler.
         created->mark_mmap_dirty();
+        if (spill_budget && spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+            (void) created->set_page_cache_allowed(true);
+        }
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
         return false;
@@ -1180,6 +1183,26 @@ void llama_kv_cache::write_store_to_ssd(
     constexpr size_t k_chunk_target = size_t(4) << 20;
 
     if (copy_cells > 0) {
+        if (spill->is_page_cache_allowed()) {
+            if (quantize) {
+                const size_t f16_row = ggml_row_size(store.type, store.ne0);
+                const size_t q8_row  = ggml_row_size(GGML_TYPE_Q8_0, store.ne0);
+                const uint32_t max_rows = aligned_chunk_rows(copy_cells, q8_row, align, k_chunk_target);
+                std::vector<ggml_fp16_t> tmp_f16(size_t(max_rows) * size_t(store.ne0));
+                uint32_t done_rows = 0;
+                while (done_rows < copy_cells) {
+                    const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
+                    ggml_backend_tensor_get(store.t, tmp_f16.data(), size_t(done_rows) * f16_row, size_t(rows_now) * f16_row);
+                    convert_f16_to_hadamard_q8(tmp_f16.data(), base + ssd_offset + size_t(done_rows) * q8_row, rows_now, store.ne0, nrot);
+                    done_rows += rows_now;
+                }
+            } else {
+                const size_t row = ggml_row_size(store.type, store.ne0);
+                ggml_backend_tensor_get(store.t, base + ssd_offset, 0, row * copy_cells);
+            }
+            spill->mark_mmap_dirty();
+            return;
+        }
         if (quantize) {
             const size_t f16_row = ggml_row_size(store.type, store.ne0);
             const size_t q8_row  = ggml_row_size(GGML_TYPE_Q8_0, store.ne0);
@@ -1380,6 +1403,52 @@ ssd::kv_backing::io_stats llama_kv_cache::ssd_backing_stats() const noexcept {
     return spill ? spill->stats() : ssd::kv_backing::io_stats{};
 }
 
+bool llama_kv_cache::ssd_backing_page_cache_allowed() const {
+    return spill != nullptr && spill->is_page_cache_allowed();
+}
+
+void llama_kv_cache::set_ssd_page_cache_allowed(bool allow, bool evict_on_disable) noexcept {
+    if (spill_budget) {
+        spill_budget->ssd_page_cache_allowed.store(allow, std::memory_order_release);
+    }
+    if (!spill) {
+        return;
+    }
+    const bool changed = spill->set_page_cache_allowed(allow);
+    if (!allow && evict_on_disable && (changed || !spill->is_clean_for_direct_read())) {
+        evict_ssd_pages(/*flush_dirty=*/true);
+    }
+}
+
+size_t llama_kv_cache::ssd_active_bytes() const noexcept {
+    if (!spill) {
+        return 0;
+    }
+    const uint32_t active_cells = get_size();
+    const size_t align = spill->page_alignment();
+    const size_t backing_sz = spill->size();
+    auto store_active = [&](const kv_store & store, size_t offset, size_t slot_bytes) -> size_t {
+        if (!store.buf || slot_bytes == 0 || offset >= backing_sz) {
+            return 0;
+        }
+        const size_t clamped = std::min(slot_bytes, backing_sz - offset);
+        if (n_grow == 0) {
+            return clamped;
+        }
+        const size_t active = ggml_row_size(store.type, store.ne0) * size_t(active_cells) * size_t(std::max<uint32_t>(1, n_stream));
+        return std::min(clamped, GGML_PAD(active, align));
+    };
+    size_t total = 0;
+    for (const auto & layer : layers) {
+        if (layer.tier != kv_tier::SSD) {
+            continue;
+        }
+        total += store_active(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes);
+        total += store_active(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes);
+    }
+    return total;
+}
+
 void llama_kv_cache::evict_ssd_pages(bool flush_dirty) const noexcept {
     if (!spill) {
         return;
@@ -1458,6 +1527,81 @@ bool llama_kv_cache::has_ssd_backing_for_budget(const llama_kv_spill_budget * bu
     return false;
 }
 
+size_t llama_kv_cache::ssd_active_bytes_for_budget(const llama_kv_spill_budget * budget) noexcept {
+    if (!budget) {
+        return 0;
+    }
+    std::vector<llama_kv_cache *> caches;
+    {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        auto it = g_spill_registry.find(budget);
+        if (it == g_spill_registry.end()) {
+            return 0;
+        }
+        caches = it->second;
+    }
+    size_t total = 0;
+    for (const llama_kv_cache * kv : caches) {
+        if (kv && kv->has_ssd_backing()) {
+            total += kv->ssd_active_bytes();
+        }
+    }
+    return total;
+}
+
+bool llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
+        llama_kv_spill_budget * budget, bool allow, bool evict_on_disable) noexcept {
+    if (!budget) {
+        return false;
+    }
+    const bool prev_budget = budget->ssd_page_cache_allowed.exchange(allow, std::memory_order_acq_rel);
+    bool any_changed = (prev_budget != allow);
+    std::vector<llama_kv_cache *> caches;
+    {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        auto it = g_spill_registry.find(budget);
+        if (it != g_spill_registry.end()) {
+            caches = it->second;
+        }
+    }
+    for (const llama_kv_cache * kv : caches) {
+        if (!kv || !kv->spill) {
+            continue;
+        }
+        const bool ch = kv->spill->set_page_cache_allowed(allow);
+        any_changed = any_changed || ch;
+        if (!allow && evict_on_disable && (ch || !kv->spill->is_clean_for_direct_read())) {
+            kv->evict_ssd_pages(/*flush_dirty=*/true);
+        }
+    }
+    return any_changed;
+}
+
+void llama_kv_cache::evict_ssd_clean_pages_threadsafe_for_budget(const llama_kv_spill_budget * budget) noexcept {
+    if (!budget) {
+        return;
+    }
+    std::vector<std::shared_ptr<ssd::kv_backing>> backings;
+    try {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        auto it = g_spill_registry.find(budget);
+        if (it == g_spill_registry.end()) {
+            return;
+        }
+        backings.reserve(it->second.size());
+        for (const llama_kv_cache * kv : it->second) {
+            if (kv && kv->spill) {
+                backings.push_back(kv->spill);
+            }
+        }
+    } catch (...) {
+        return;
+    }
+    for (const auto & backing : backings) {
+        backing->evict_pages(0, backing->size(), /*dirty=*/false);
+    }
+}
+
 void llama_kv_cache::evict_ssd_pages_for_budget(const llama_kv_spill_budget * budget, bool flush_dirty) noexcept {
     if (!budget) {
         return;
@@ -1510,6 +1654,14 @@ ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_
         auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
         auto backing = find_ssd_backing_for_budget(b, ptr, nbytes, nullptr);
         return backing != nullptr && backing->is_direct_io();
+    };
+    reader.is_page_cache_allowed = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        if (!b || !b->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        auto backing = find_ssd_backing_for_budget(b, ptr, nbytes, nullptr);
+        return backing != nullptr && backing->is_page_cache_allowed();
     };
     reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed) -> bool {
         auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
@@ -1618,6 +1770,10 @@ ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_
             }
             bool all_ok = true;
             for (auto & batch : batches) {
+                if (batch.backing->is_page_cache_allowed()) {
+                    batch.backing->mark_mmap_dirty();
+                    continue;
+                }
                 // Keep mark_clean = false so partial range flushes never clear an external dirty flag;
                 // flush_all_dirty() / evict_ssd_pages(true) transition clean_for_direct_read false -> true.
                 if (!batch.backing->flush_ranges(batch.ranges.data(), batch.ranges.size(), evict, /*mark_clean=*/false)) {
@@ -1647,6 +1803,15 @@ ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_
             bool all_ok = true;
             for (const llama_kv_cache * kv : caches) {
                 if (!kv || !kv->spill) {
+                    continue;
+                }
+                if (kv->spill->is_page_cache_allowed()) {
+                    kv->spill->mark_mmap_dirty();
+                    // Return false when force == false so pass_pre_flushed stays false (ensuring
+                    // any subsequent direct read flushes first) without tripping pass_flush_failed.
+                    if (!force) {
+                        all_ok = false;
+                    }
                     continue;
                 }
                 if (!force && kv->spill->is_clean_for_direct_read()) {

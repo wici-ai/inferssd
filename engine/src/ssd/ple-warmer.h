@@ -30,6 +30,9 @@ struct ple_warmer_options {
     bool clamp_margin_to_floor = true;                  // clamp margin to >= measured floor (preserve UMA headroom)
     std::chrono::milliseconds reclaim_cooldown{5000};   // 5 s cooldown after any reclaim
     std::chrono::milliseconds busy_poll_interval{20};   // yield interval while SSD streaming sink is active
+    // Optional sink for publishing total warmed page-cache bytes when sharing context_client's
+    // page_cache_held slot with another lowest-priority consumer (e.g. adaptive Tier-3 KV cache).
+    std::function<void(uint64_t)> on_held_changed;
 };
 
 // Unified elastic background warmer for lazily mapped per-layer embedding (PLE) tables.

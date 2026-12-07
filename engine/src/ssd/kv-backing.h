@@ -29,12 +29,25 @@ public:
     // Effective page / direct-I/O alignment for this backing instance (>= alignment()).
     size_t page_alignment() const noexcept;
 
-    // True when bulk Direct I/O cache bypass is active on this backing
-    // (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING reads + flushed/trimmed writes on Windows).
+    // True when bulk Direct I/O cache bypass is currently active on this backing
+    // (hardware direct I/O available and adaptive OS page-cache caching is not enabled).
     bool is_direct_io() const noexcept;
 
-    // True when page-cache bypass is enabled on the backing descriptor/handle.
+    // True when the underlying descriptor/handle supports hardware Direct I/O cache bypass,
+    // regardless of the current adaptive page-cache mode.
+    bool is_hardware_direct_io() const noexcept;
+
+    // True when page-cache bypass is currently enabled on the backing descriptor/handle.
     bool is_nocache() const noexcept;
+
+    // Toggle adaptive OS page-cache residency for this backing (default false = strict Direct I/O).
+    // On macOS toggles F_NOCACHE on the backing descriptor when supported. Marks the mapped view
+    // dirty on every transition; callers switching true -> false must flush and evict active ranges
+    // before issuing direct reads with already_flushed = true. Returns true if the mode changed.
+    bool set_page_cache_allowed(bool allow) noexcept;
+
+    // True when adaptive OS page-cache residency is currently enabled on this backing.
+    bool is_page_cache_allowed() const noexcept;
 
     // Returns true when [ptr, ptr + bytes) falls within [data(), data() + size()).
     // When out_offset is non-null and true is returned, stores byte offset from data().

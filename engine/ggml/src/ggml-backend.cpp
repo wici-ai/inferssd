@@ -1837,6 +1837,14 @@ static size_t ggml_sched_kv_os_page_size() {
     return ps;
 }
 
+static inline bool ggml_sched_kv_uses_direct(
+        const ggml_backend_kv_direct_reader & reader, const void * ptr, size_t nbytes) {
+    if (!reader.owns_range || !ptr || nbytes == 0 || !reader.owns_range(reader.ctx, ptr, nbytes)) {
+        return false;
+    }
+    return !reader.is_page_cache_allowed || !reader.is_page_cache_allowed(reader.ctx, ptr, nbytes);
+}
+
 static void ggml_sched_kv_merge_intervals(std::vector<std::pair<uintptr_t, uintptr_t>> & intervals) {
     if (intervals.size() <= 1) {
         return;
@@ -2101,7 +2109,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
             size_t total = 0;
             for (const auto & ti : kv_b->groups[target_g].items) {
                 const size_t rb = ti.direct_read_bytes;
-                if (rb == 0 || !reader.owns_range(reader.ctx, ti.input->data, rb)) {
+                if (rb == 0 || !ggml_sched_kv_uses_direct(reader, ti.input->data, rb)) {
                     continue;
                 }
                 out_any_ssd = true;
@@ -2138,7 +2146,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
             size_t total = 0;
             for (const auto & ti : tg.items) {
                 if (!ti.input || !ti.input->data || ti.direct_read_bytes == 0 ||
-                    !reader.owns_range(reader.ctx, ti.input->data, ti.direct_read_bytes)) {
+                    !ggml_sched_kv_uses_direct(reader, ti.input->data, ti.direct_read_bytes)) {
                     continue;
                 }
                 const struct ggml_tensor * root = ggml_sched_kv_root(ti.input);
@@ -2257,7 +2265,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
             for (size_t i = 0; i < tg.items.size(); ++i) {
                 const auto & ti = tg.items[i];
                 const size_t rb = ti.direct_read_bytes;
-                if (rb == 0 || !reader.owns_range(reader.ctx, ti.input->data, rb)) {
+                if (rb == 0 || !ggml_sched_kv_uses_direct(reader, ti.input->data, rb)) {
                     continue;
                 }
                 plan[i].is_ssd = true;
@@ -2455,7 +2463,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                     for (size_t i = 0; i < n_items; ++i) {
                         const auto & item = grp.items[i];
                         const size_t rb = item.direct_read_bytes;
-                        if (rb > 0 && reader.owns_range(reader.ctx, item.input->data, rb)) {
+                        if (rb > 0 && ggml_sched_kv_uses_direct(reader, item.input->data, rb)) {
                             is_ssd[i] = 1;
                             any_ssd   = true;
                             if (rb > GGML_SCHED_KV_DIRECT_STAGE_MAX) {
@@ -2719,7 +2727,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                             // Never call madvise(MADV_WILLNEED) on SSD-backed ranges (it pollutes OS page cache / UBC).
                             for (const auto & ni : next_grp.items) {
                                 const bool owned = has_reader && ni.direct_read_bytes > 0 &&
-                                                   reader.owns_range(reader.ctx, ni.input->data, ni.direct_read_bytes);
+                                                   ggml_sched_kv_uses_direct(reader, ni.input->data, ni.direct_read_bytes);
                                 if (!owned) {
                                     ggml_sched_kv_madvise_willneed(ni.input->data, std::min<size_t>(ni.nbytes, 32ULL << 20));
                                 }
@@ -3810,7 +3818,7 @@ static void ggml_sched_kv_record_split_ssd_access(ggml_backend_sched_t sched, in
             return false;
         }
         const size_t nb = ggml_nbytes(t);
-        return nb > 0 && reader.owns_range(reader.ctx, t->data, nb);
+        return nb > 0 && ggml_sched_kv_uses_direct(reader, t->data, nb);
     };
 
     for (int n = 0; n < split.graph.n_nodes; ++n) {
@@ -3839,7 +3847,7 @@ static void ggml_sched_kv_record_split_ssd_access(ggml_backend_sched_t sched, in
                     const uintptr_t r_lo = reinterpret_cast<uintptr_t>(row_start);
                     const bool in_mut = (mut_hi >= mut_lo) && r_lo >= mut_lo && r_lo <= mut_hi &&
                                         row_bytes <= static_cast<size_t>(mut_hi - r_lo);
-                    if (!in_mut && !reader.owns_range(reader.ctx, row_start, row_bytes)) {
+                    if (!in_mut && !ggml_sched_kv_uses_direct(reader, row_start, row_bytes)) {
                         kvs->pending_writes_unknown = true;
                         kvs->pass_had_unknown_write = true;
                         return;
@@ -3940,7 +3948,7 @@ static bool ggml_sched_kv_apply_patches(
     auto record_patch_span = [&](size_t lo, size_t hi) {
         if (track_ssd && hi > lo) {
             const size_t len = hi - lo;
-            if (kvs->direct_reader.owns_range(kvs->direct_reader.ctx, in_start + lo, len)) {
+            if (ggml_sched_kv_uses_direct(kvs->direct_reader, in_start + lo, len)) {
                 if (had_deferred) {
                     const uintptr_t a = reinterpret_cast<uintptr_t>(in_start + lo);
                     kvs->deferred_evict_spans.emplace_back(a, a + len);
@@ -4073,7 +4081,7 @@ static bool ggml_sched_kv_begin_pass(ggml_backend_sched_t sched) {
                         }
                         for (auto & item : grp.items) {
                             if (!item.input || !item.input->data || item.nbytes == 0 ||
-                                !reader.owns_range(reader.ctx, item.input->data, item.nbytes)) {
+                                !ggml_sched_kv_uses_direct(reader, item.input->data, item.nbytes)) {
                                 continue;
                             }
                             const uintptr_t in_lo = reinterpret_cast<uintptr_t>(item.input->data);
@@ -5355,7 +5363,7 @@ bool ggml_backend_sched_kv_has_direct_stream(
         return false;
     }
     const size_t nbytes = ggml_nbytes(tensor);
-    if (nbytes == 0 || !reader.owns_range(reader.ctx, tensor->data, nbytes)) {
+    if (nbytes == 0 || !ggml_sched_kv_uses_direct(reader, tensor->data, nbytes)) {
         return false;
     }
     if (reader.is_direct_io && !reader.is_direct_io(reader.ctx, tensor->data, nbytes)) {
@@ -5563,7 +5571,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (has_ssd_reader && input->data) {
                     const size_t nb = ggml_nbytes(input);
-                    if (nb > 0 && sched->kv_stream->direct_reader.owns_range(sched->kv_stream->direct_reader.ctx, input->data, nb)) {
+                    if (nb > 0 && ggml_sched_kv_uses_direct(sched->kv_stream->direct_reader, input->data, nb)) {
                         sched->kv_stream->pass_cpu_read_ssd = true;
                     }
                 }
@@ -5646,8 +5654,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     const struct ggml_tensor * in_root = ggml_sched_kv_root(input);
                     if (in_root && in_root->buffer && in_root->buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_KV) {
                         const size_t nb = ggml_nbytes(input);
-                        if (nb > 0 && sched->kv_stream->direct_reader.owns_range(
-                                sched->kv_stream->direct_reader.ctx, input->data, nb)) {
+                        if (nb > 0 && ggml_sched_kv_uses_direct(
+                                sched->kv_stream->direct_reader, input->data, nb)) {
                             sched->kv_stream->pass_cpu_read_ssd = true;
                         }
                     }

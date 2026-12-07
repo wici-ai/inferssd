@@ -580,12 +580,8 @@ llama_context::llama_context(
             spill_budget->synchronize = [this](int32_t spilled_delta) {
                 if (sched) {
                     ggml_backend_sched_synchronize(sched.get());
-                    if (kv_spilled_layers > 0 && kv_spill_budget &&
-                            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
-                        if (!ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
-                            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
-                        }
-                    }
+                    kv_pass_in_flight.store(false, std::memory_order_release);
+                    finish_ssd_kv_pass(/*allow_defer=*/false);
                     ggml_backend_sched_reset(sched.get());
                 }
                 if (gf_res_prev) { gf_res_prev->reset(); }
@@ -847,14 +843,8 @@ llama_context::llama_context(
 
         // Register the lowest-priority PLE page-cache warmer after hold_expert_layers() so discrete
         // full-fit hosts know whether routed experts are homed (warmed_bytes is 0 during homing).
-        // Skip in --ssd-decode-probe so background NVMe preads never contend with early 1-row probes.
-        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host && !ssd_runtime->probe_mode) {
-            std::vector<ssd::ple_warmer_region> regions;
-            regions.reserve(model.ple_regions().size());
-            for (const auto & reg : model.ple_regions()) {
-                regions.push_back({ reg.path, reg.offs, reg.bytes });
-            }
-            ssd::ple_warmer_options warmer_opts;
+        // Classify host memory domain once for lowest-priority page-cache consumers (PLE warmer & Tier-3 KV).
+        if (ssd_runtime && ssd_runtime->host) {
             const auto host_state = ssd_runtime->host->state();
             bool has_shared_gpu   = false;
             bool has_discrete_gpu = false;
@@ -869,8 +859,19 @@ llama_context::llama_context(
                     has_discrete_gpu = true;
                 }
             }
-            const bool is_discrete_host = host_state && !has_shared_gpu &&
+            kv_page_cache_is_discrete = host_state && !has_shared_gpu &&
                 (host_state.value.configured ? !host_state.value.unified : has_discrete_gpu);
+        }
+
+        // Skip in --ssd-decode-probe so background NVMe preads never contend with early 1-row probes.
+        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host && !ssd_runtime->probe_mode) {
+            std::vector<ssd::ple_warmer_region> regions;
+            regions.reserve(model.ple_regions().size());
+            for (const auto & reg : model.ple_regions()) {
+                regions.push_back({ reg.path, reg.offs, reg.bytes });
+            }
+            ssd::ple_warmer_options warmer_opts;
+            const bool is_discrete_host = kv_page_cache_is_discrete;
             const llama_expert_homes * homes = model.expert_homes();
             const int n_target = int(model.hparams.n_layer);
             const size_t target_total = homes ? homes->total_layers_before(n_target) : 0;
@@ -884,6 +885,9 @@ llama_context::llama_context(
                 warmer_opts.min_safety_margin_bytes = 256ull << 20;
                 warmer_opts.clamp_margin_to_floor   = false;
             }
+            warmer_opts.on_held_changed = [this](uint64_t bytes) {
+                this->publish_page_cache_held(/*is_ple=*/true, bytes);
+            };
             ple_warmer = std::make_unique<ssd::ple_warmer>(
                 std::move(regions),
                 ssd_runtime->host.get(),
@@ -897,13 +901,32 @@ llama_context::llama_context(
                     return ssd_sink_pass_active.load(std::memory_order_acquire);
                 },
                 warmer_opts);
+        }
+
+        // Register a single composite lowest-priority page-cache reclaimer covering both PLE warming
+        // and adaptive Tier-3 SSD KV page-cache residency (context_client keeps one slot).
+        const bool need_kv_pc_reclaimer = kv_spill_budget && !kv_spill_budget->spill_directory.empty();
+        if (ssd_runtime && ssd_runtime->host && (ple_warmer || need_kv_pc_reclaimer)) {
             const auto reg = ssd_runtime->host->set_page_cache_reclaimer([this](uint64_t bytes) {
-                return ple_warmer && ple_warmer->reclaim(bytes);
+                bool any = false;
+                uint64_t ple_before = 0;
+                {
+                    std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
+                    ple_before = ple_page_cache_held;
+                }
+                if (ple_warmer && ple_before > 0) {
+                    any = ple_warmer->reclaim(bytes) || any;
+                }
+                if (bytes > ple_before || ple_before == 0) {
+                    const uint64_t rem = bytes > ple_before ? (bytes - ple_before) : bytes;
+                    any = reclaim_ssd_kv_page_cache(rem) || any;
+                }
+                return any;
             });
             if (!reg) {
-                LLAMA_LOG_WARN("%s: could not register PLE page-cache reclaimer: %s\n", __func__, reg.error.c_str());
+                LLAMA_LOG_WARN("%s: could not register page-cache reclaimer: %s\n", __func__, reg.error.c_str());
                 ple_warmer.reset();
-            } else if (ple_reader) {
+            } else if (ple_warmer && ple_reader) {
                 for (size_t i = 0; i < model.ple_regions().size(); ++i) {
                     ple_reader->set_region_warm_rel_start(i, ple_warmer->region_rel_start(i));
                 }
@@ -974,6 +997,9 @@ llama_context::~llama_context() {
     }
     if (ple_warmer) {
         ple_warmer->stop();
+    }
+    if (ssd_runtime && ssd_runtime->host) {
+        (void) ssd_runtime->host->set_page_cache_held(0);
     }
     if (ssd_runtime && ssd_runtime->host) {
         ssd_runtime->host->clear_homes_reclaimer();
@@ -2632,23 +2658,13 @@ void llama_context::synchronize() {
     const int  queued_tokens = n_queued_tokens;
     const int64_t t_sync_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
+    kv_pass_in_flight.store(false, std::memory_order_release);
     // Inside an explicit multi-batch prefill phase, defer multi-token flush/evict (~1 ubatch)
     // to the next pass's off-thread kv_stream worker instead of blocking periodic synchronize()
     // calls on main-thread FlushFileBuffers/fdatasync; drained on prefill phase exit/re-entry,
     // drop_scheduler(), tier-move synchronize(), set_embeddings(), and ~llama_context().
-    if (queued_tokens >= 1 && !(prefill_phase_active && queued_tokens > 1) &&
-            kv_spilled_layers > 0 && kv_spill_budget &&
-            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
-        // Coalesce tiny per-token SET_ROWS dirty tail pages during 1-token decode up to a strict
-        // 2 MiB host bound so Windows/Linux avoid a full FlushFileBuffers/fdatasync barrier on
-        // every single generated token; prefill, sync/tier-move, and teardown flush immediately.
-        constexpr size_t k_max_decode_defer_bytes = size_t(2) << 20;
-        const bool fin_ok = (queued_tokens == 1)
-            ? ggml_backend_sched_kv_finish_ssd_pass_deferred(sched.get(), k_max_decode_defer_bytes)
-            : ggml_backend_sched_kv_finish_ssd_pass(sched.get());
-        if (!fin_ok) {
-            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
-        }
+    if (queued_tokens >= 1 && !(prefill_phase_active && queued_tokens > 1)) {
+        finish_ssd_kv_pass(/*allow_defer=*/queued_tokens == 1);
     }
     if (graph_profile) {
         const auto published = ssd_runtime->diagnostics.graph(false,
@@ -2698,6 +2714,206 @@ void llama_context::host_note_memory_change() noexcept {
     }
 }
 
+void llama_context::publish_page_cache_held(bool is_ple, uint64_t bytes) noexcept {
+    if (!ssd_runtime || !ssd_runtime->host) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
+    if (is_ple) {
+        ple_page_cache_held = bytes;
+    } else {
+        kv_page_cache_held = bytes;
+    }
+    const uint64_t total = ssd::host::add(ple_page_cache_held, kv_page_cache_held);
+    (void) ssd_runtime->host->set_page_cache_held(total);
+}
+
+bool llama_context::reclaim_ssd_kv_page_cache(uint64_t bytes) noexcept {
+    (void) bytes;
+    if (!kv_spill_budget || !kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    constexpr int64_t k_cooldown_us = 10LL * 1000 * 1000;
+    kv_page_cache_cooldown_until_us.store(ggml_time_us() + k_cooldown_us, std::memory_order_release);
+    kv_page_cache_reclaim_requested.store(true, std::memory_order_release);
+    // Drop clean cached pages immediately without touching kv->layers or racing active SET_ROWS;
+    // any remaining dirty pages are flushed and evicted on the context thread in finish_ssd_kv_pass()
+    // or before the next decode pass transitions back to strict Direct I/O.
+    llama_kv_cache::evict_ssd_clean_pages_threadsafe_for_budget(kv_spill_budget.get());
+    if (!kv_pass_in_flight.load(std::memory_order_acquire)) {
+        publish_page_cache_held(/*is_ple=*/false, 0);
+    }
+    return true;
+}
+
+bool llama_context::ssd_weights_streaming_active() const noexcept {
+    const llama_dense_homes * dhomes = model.dense_homes();
+    if (dhomes && dhomes->streamed_bytes() > 0) {
+        return true;
+    }
+    const llama_expert_homes * ehomes = model.expert_homes();
+    const int n_target = int(model.hparams.n_layer);
+    const size_t target_total = ehomes ? ehomes->total_layers_before(n_target) : 0;
+    const size_t target_held  = ehomes ? ehomes->held_layers_before(n_target) : 0;
+    const bool target_experts_homed = ehomes &&
+        (ehomes->all_held() || (target_total > 0 && target_held >= target_total));
+    if (ehomes && !ehomes->empty() && !target_experts_homed) {
+        return true;
+    }
+    if (cpu_sink_runtime && (cpu_sink_runtime->has_active_sink() || cpu_sink_runtime->has_cache()) &&
+            !target_experts_homed) {
+        return true;
+    }
+    return false;
+}
+
+void llama_context::apply_ssd_kv_page_cache_mode(
+        bool allow, const char * reason,
+        uint64_t ssd_bytes, uint64_t surplus, uint64_t avail, uint64_t floor) {
+    if (!kv_spill_budget) {
+        return;
+    }
+    const bool prev = kv_page_cache_active ||
+                      kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+        kv_pass_in_flight.store(false, std::memory_order_release);
+    }
+    if (allow) {
+        (void) llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
+            kv_spill_budget.get(), /*allow=*/true, /*evict_on_disable=*/false);
+        if (sched) {
+            // Drain pending/deferred tracking vectors without disk flush (mmap holds latest writes).
+            (void) ggml_backend_sched_kv_finish_ssd_pass(sched.get());
+        }
+        kv_page_cache_active = true;
+        kv_page_cache_reclaim_requested.store(false, std::memory_order_release);
+        publish_page_cache_held(/*is_ple=*/false, ssd_bytes);
+    } else {
+        (void) llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
+            kv_spill_budget.get(), /*allow=*/false, /*evict_on_disable=*/true);
+        if (sched) {
+            (void) ggml_backend_sched_kv_finish_ssd_pass(sched.get());
+        }
+        kv_page_cache_active = false;
+        kv_page_cache_reclaim_requested.store(false, std::memory_order_release);
+        if (prev && ssd_bytes > 0) {
+            constexpr int64_t k_cooldown_us = 10LL * 1000 * 1000;
+            kv_page_cache_cooldown_until_us.store(ggml_time_us() + k_cooldown_us, std::memory_order_release);
+        }
+        publish_page_cache_held(/*is_ple=*/false, 0);
+    }
+    if (prev != allow) {
+        if (gf_res_prev) { gf_res_prev->reset(); }
+        clear_gf_cache();
+        decode_gpu_nodes.clear();
+        sched_need_reserve = true;
+        LLAMA_LOG_INFO("[ssd_kv_io] mode=%s reason=%s ssd_mib=%.1f surplus_mib=%.1f avail_mib=%.1f floor_mib=%.1f\n",
+                allow ? "cached" : "direct",
+                reason ? reason : "unknown",
+                double(ssd_bytes) / (1024.0 * 1024.0),
+                double(surplus)   / (1024.0 * 1024.0),
+                double(avail)     / (1024.0 * 1024.0),
+                double(floor)     / (1024.0 * 1024.0));
+    }
+}
+
+void llama_context::update_ssd_kv_page_cache_policy(bool force) {
+    if (!kv_spill_budget || kv_spill_budget->spill_directory.empty()) {
+        return;
+    }
+    const bool reclaim_req = kv_page_cache_reclaim_requested.exchange(false, std::memory_order_acq_rel);
+    const uint64_t ssd_bytes = (kv_spilled_layers > 0 && llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get()))
+        ? uint64_t(llama_kv_cache::ssd_active_bytes_for_budget(kv_spill_budget.get()))
+        : 0u;
+    if (ssd_bytes == 0) {
+        kv_page_cache_last_ssd_bytes = 0;
+        kv_page_cache_policy_init    = false;
+        if (kv_page_cache_active || kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+            apply_ssd_kv_page_cache_mode(false, "empty", 0, 0, 0, 0);
+        } else {
+            publish_page_cache_held(/*is_ple=*/false, 0);
+        }
+        return;
+    }
+    if (reclaim_req) {
+        kv_page_cache_last_ssd_bytes = ssd_bytes;
+        kv_page_cache_policy_init    = true;
+        kv_page_cache_last_probe_us  = ggml_time_us();
+        apply_ssd_kv_page_cache_mode(false, "reclaim", ssd_bytes, 0, 0, 0);
+        return;
+    }
+    if (!ssd_runtime || !ssd_runtime->host) {
+        return;
+    }
+    const int64_t now_us = ggml_time_us();
+    constexpr int64_t k_probe_interval_us = 250LL * 1000;
+    const bool size_changed = (ssd_bytes != kv_page_cache_last_ssd_bytes);
+    if (!force && kv_page_cache_policy_init && !size_changed &&
+            (now_us - kv_page_cache_last_probe_us) < k_probe_interval_us) {
+        return;
+    }
+    kv_page_cache_last_probe_us  = now_us;
+    kv_page_cache_last_ssd_bytes = ssd_bytes;
+    kv_page_cache_policy_init    = true;
+
+    const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
+    uint64_t other_pc = 0;
+    {
+        std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
+        other_pc = ple_page_cache_held;
+    }
+    llama_ssd_kv_page_cache_input in{};
+    in.currently_cached  = kv_page_cache_active;
+    in.is_discrete_host  = kv_page_cache_is_discrete;
+    in.weights_streaming = ssd_weights_streaming_active();
+    in.in_cooldown       = now_us < kv_page_cache_cooldown_until_us.load(std::memory_order_acquire);
+    in.ssd_active_bytes  = ssd_bytes;
+    in.other_page_cache  = other_pc;
+    if (measured) {
+        in.room_fits        = measured.value.fits();
+        in.surplus_bytes    = measured.value.surplus();
+        in.available_bytes  = measured.value.available;
+        in.floor_bytes      = measured.value.floor;
+        in.reclaimable_file = measured.value.reclaimable_file;
+    }
+    const auto dec = llama_ssd_kv_eval_page_cache_policy(in);
+    if (dec.allow != kv_page_cache_active) {
+        apply_ssd_kv_page_cache_mode(
+            dec.allow, dec.reason, ssd_bytes, in.surplus_bytes, in.available_bytes, in.floor_bytes);
+    } else if (kv_page_cache_active && size_changed) {
+        publish_page_cache_held(/*is_ple=*/false, ssd_bytes);
+    }
+}
+
+void llama_context::finish_ssd_kv_pass(bool allow_defer) {
+    if (kv_spilled_layers == 0 || !kv_spill_budget ||
+            !llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
+        return;
+    }
+    if (kv_page_cache_reclaim_requested.exchange(false, std::memory_order_acq_rel)) {
+        const uint64_t ssd_bytes = uint64_t(llama_kv_cache::ssd_active_bytes_for_budget(kv_spill_budget.get()));
+        apply_ssd_kv_page_cache_mode(false, "reclaim", ssd_bytes, 0, 0, 0);
+        return;
+    }
+    if (kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+        if (sched) {
+            (void) ggml_backend_sched_kv_finish_ssd_pass(sched.get());
+        }
+        return;
+    }
+    // Coalesce tiny per-token SET_ROWS dirty tail pages during 1-token decode up to a strict
+    // 2 MiB host bound so Windows/Linux avoid a full FlushFileBuffers/fdatasync barrier on
+    // every single generated token; prefill, sync/tier-move, and teardown flush immediately.
+    constexpr size_t k_max_decode_defer_bytes = size_t(2) << 20;
+    const bool fin_ok = sched && (allow_defer
+        ? ggml_backend_sched_kv_finish_ssd_pass_deferred(sched.get(), k_max_decode_defer_bytes)
+        : ggml_backend_sched_kv_finish_ssd_pass(sched.get()));
+    if (!fin_ok) {
+        llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+    }
+}
+
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
     const int64_t transition_start_us = ggml_time_us();
     if (drop_expert_mmap_pages_pending) {
@@ -2707,13 +2923,13 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     if (prefill_phase_active && sched && kv_spilled_layers > 0 && kv_spill_budget &&
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         ggml_backend_sched_synchronize(sched.get());
-        if (!ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
-            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
-        }
+        kv_pass_in_flight.store(false, std::memory_order_release);
+        finish_ssd_kv_pass(/*allow_defer=*/false);
     }
     if (!active) {
         prefill_phase_active = false;
     }
+    kv_page_cache_last_probe_us = 0; // re-evaluate Tier-3 KV page-cache gate cleanly at phase transitions
     auto complete_vram_phase = [&](bool decode) {
         return !cpu_sink_runtime || !cpu_sink_runtime->primary().vram_budget || cpu_sink_runtime->phase_complete(decode);
     };
@@ -4608,6 +4824,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
         drop_scheduler(/*keep_kv_stage=*/true);
         reserve_grown = true;
     }
+    // Evaluate adaptive Tier-3 SSD KV OS page-cache vs Direct I/O gating before reserve_with_tier
+    // so any DIRECT <-> CACHED transition updates sched_need_reserve prior to graph reservation.
+    update_ssd_kv_page_cache_policy(/*force=*/cells_grow || (!prefill_phase_active && batch_inp.n_tokens > 1));
     // A decode step that outgrows the reserve takes the larger buffers the way a prefill does:
     // the VRAM tier yields blocks on demand while they are allocated and grows back afterwards.
     const bool reserve_grow_phase = (reserve_grown || sched_need_reserve) && cpu_sink_cache_batch_decode && cpu_sink_runtime &&
@@ -4620,6 +4839,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (cells_refused) {
         LLAMA_LOG_WARN("%s: no memory for the KV cache of a batch of size %d\n", __func__, n_tokens_all);
         return 1;
+    }
+    if (cells_grow && !kv_page_cache_policy_init && kv_spilled_layers > 0 && kv_spill_budget &&
+            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
+        update_ssd_kv_page_cache_policy(/*force=*/true);
+        if (sched_need_reserve &&
+                !reserve_with_tier(cpu_sink_non_decode_phase, false, 0)) {
+            LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after KV I/O mode update\n", __func__);
+            return -1;
+        }
     }
 
     bool did_optimize = false;
@@ -5026,10 +5254,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
+            kv_pass_in_flight.store(false, std::memory_order_release);
         }
-        if (!sched || !ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
-            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
-        }
+        finish_ssd_kv_pass(/*allow_defer=*/false);
     }
 
     return 0;
@@ -6383,6 +6610,7 @@ ggml_status llama_context::graph_compute(
     const int64_t t_submit_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), batched ? 1 : 2);
     if (mctx) { mctx->submit_precompute(); }
+    kv_pass_in_flight.store(true, std::memory_order_release);
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), 0);
     if (graph_profile) {
@@ -6390,6 +6618,7 @@ ggml_status llama_context::graph_compute(
             uint64_t(ggml_time_us() - t_submit_start_us), 0, status);
         if (!published) {
             ggml_backend_sched_synchronize(sched.get());
+            kv_pass_in_flight.store(false, std::memory_order_release);
             LLAMA_LOG_ERROR("%s: context telemetry failed: %s\n", __func__, published.error.c_str());
             return GGML_STATUS_FAILED;
         }

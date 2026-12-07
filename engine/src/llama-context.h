@@ -14,6 +14,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -404,6 +405,16 @@ private:
     // in-place before cannibalizing hot expert caches or GPU-homed layer weights.
     void update_kv_q8_limits(bool log_quota = false);
 
+    // Adaptive Tier-3 SSD KV OS page-cache gating (shared lowest-priority arbiter slot with ple_warmer).
+    void publish_page_cache_held(bool is_ple, uint64_t bytes) noexcept;
+    bool reclaim_ssd_kv_page_cache(uint64_t bytes) noexcept;
+    bool ssd_weights_streaming_active() const noexcept;
+    void apply_ssd_kv_page_cache_mode(bool allow, const char * reason,
+                                      uint64_t ssd_bytes, uint64_t surplus,
+                                      uint64_t avail, uint64_t floor);
+    void update_ssd_kv_page_cache_policy(bool force);
+    void finish_ssd_kv_pass(bool allow_defer);
+
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
@@ -524,6 +535,18 @@ private:
     std::unique_ptr<ssd::ple_warmer> ple_warmer;
     std::unique_ptr<ssd::ple_reader> ple_reader; // destroyed before ple_warmer (borrows warmer via query callback)
     size_t ple_tok_region_idx = SIZE_MAX;
+
+    std::mutex page_cache_pub_mtx;
+    uint64_t ple_page_cache_held = 0;
+    uint64_t kv_page_cache_held  = 0;
+    bool kv_page_cache_active      = false;
+    bool kv_page_cache_is_discrete = false;
+    bool kv_page_cache_policy_init = false;
+    uint64_t kv_page_cache_last_ssd_bytes = 0;
+    int64_t  kv_page_cache_last_probe_us  = 0;
+    std::atomic<int64_t> kv_page_cache_cooldown_until_us { 0 };
+    std::atomic<bool>    kv_page_cache_reclaim_requested { false };
+    std::atomic<bool>    kv_pass_in_flight               { false };
 
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
     bool mtp_draft  = false;
