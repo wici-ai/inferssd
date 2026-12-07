@@ -451,6 +451,7 @@ void server_prefill_monitor::begin(int n_layer_in, int n_ubatch_in, int total_un
     ubatch_tokens      = std::min(std::max(1, n_ubatch), batch_tokens);
     max_layer_seen     = -1;
     pending_layer      = -1;
+    anchor_layer       = -1;
     has_anchor         = false;
     triggered          = false;
     estimated_seconds  = 0.0;
@@ -483,9 +484,13 @@ void server_prefill_monitor::begin(int n_layer_in, int n_ubatch_in, int total_un
 
     if (warmup_layers > 0) {
         has_anchor        = false;
-        next_target_layer = warmup_layers - 1;
+        anchor_layer      = warmup_layers - 1;
+        // Check layer 0 first so an ultra-slow single-pass ubatch can trigger the warm-up safety
+        // net immediately, while keeping `anchor_layer` as the steady-state rate anchor.
+        next_target_layer = 0;
     } else {
         has_anchor        = true;
+        anchor_layer      = -1;
         next_target_layer = 0;
     }
 }
@@ -543,9 +548,6 @@ bool server_prefill_monitor::on_layer_done(int il, int64_t now_us) {
     const double total_elapsed_s = prior_elapsed_s + call_elapsed_s;
 
     if (!has_anchor) {
-        has_anchor         = true;
-        anchor_us          = now_us;
-        anchor_work_tokens = done_work;
         const double warmup_work = done_work - double(batch_start_done);
         if (warmup_work > 0.0 && call_elapsed_s > 0.0 &&
                 (total_elapsed_s >= max_seconds || call_elapsed_s >= warmup_abort_seconds)) {
@@ -558,7 +560,14 @@ bool server_prefill_monitor::on_layer_done(int il, int64_t now_us) {
                 return false;
             }
         }
-        next_target_layer = il + stride;
+        if (il < anchor_layer) {
+            next_target_layer = anchor_layer;
+        } else {
+            has_anchor         = true;
+            anchor_us          = now_us;
+            anchor_work_tokens = done_work;
+            next_target_layer  = il + stride;
+        }
     } else {
         const double delta_work = done_work - anchor_work_tokens;
         const double dt         = double(now_us - anchor_us) / 1e6;

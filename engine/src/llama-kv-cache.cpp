@@ -5146,18 +5146,31 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                (saved_type == GGML_TYPE_Q8_0 && live_type == GGML_TYPE_F16);
     };
 
+    auto set_rows = [&](ggml_tensor * dst, const void * data, size_t dst_row) {
+        const auto * bytes = static_cast<const char *>(data);
+        if (sinfo.is_contiguous()) {
+            ggml_backend_tensor_set(dst, bytes, size_t(sinfo.head()) * dst_row, size_t(cell_count) * dst_row);
+            return;
+        }
+        // Coalesce contiguous runs (such as ring-buffer wraparound) to avoid per-cell backend syncs.
+        const auto & idxs = sinfo.idxs[0];
+        uint32_t i = 0;
+        while (i < cell_count) {
+            const uint32_t start = idxs[i];
+            uint32_t run = 1;
+            while (i + run < cell_count && idxs[i + run] == start + run) {
+                ++run;
+            }
+            ggml_backend_tensor_set(dst, bytes + size_t(i) * dst_row, size_t(start) * dst_row, size_t(run) * dst_row);
+            i += run;
+        }
+    };
+
     auto write_rows_converted = [&](ggml_tensor * dst, const void * src, ggml_type saved_type,
                                     uint32_t n_embd, int64_t nrot) {
         const size_t dst_row = ggml_row_size(dst->type, n_embd);
         if (saved_type == dst->type) {
-            if (sinfo.is_contiguous()) {
-                ggml_backend_tensor_set(dst, src, sinfo.head() * dst_row, size_t(cell_count) * dst_row);
-            } else {
-                for (uint32_t i = 0; i < cell_count; ++i) {
-                    const size_t dst_offset = sinfo.idxs[0][i] * dst_row;
-                    ggml_backend_tensor_set(dst, static_cast<const char *>(src) + size_t(i) * dst_row, dst_offset, dst_row);
-                }
-            }
+            set_rows(dst, src, dst_row);
             return;
         }
         std::vector<uint8_t> converted(size_t(cell_count) * dst_row);
@@ -5169,14 +5182,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             convert_hadamard_q8_to_f16(src, reinterpret_cast<ggml_fp16_t *>(converted.data()),
                     cell_count, n_embd, nrot);
         }
-        if (sinfo.is_contiguous()) {
-            ggml_backend_tensor_set(dst, converted.data(), sinfo.head() * dst_row, converted.size());
-        } else {
-            for (uint32_t i = 0; i < cell_count; ++i) {
-                const size_t dst_offset = sinfo.idxs[0][i] * dst_row;
-                ggml_backend_tensor_set(dst, converted.data() + size_t(i) * dst_row, dst_offset, dst_row);
-            }
-        }
+        set_rows(dst, converted.data(), dst_row);
     };
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -5339,12 +5345,21 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                         ggml_backend_tensor_set(v, io.read(cell_count * v_size_el), dst_offset, cell_count * v_size_el);
                     }
                 } else {
-                    // Slow path: scatter to non-contiguous positions
+                    // Coalesce contiguous runs (such as ring-buffer wraparound) to avoid per-cell backend syncs.
+                    const auto & idxs = sinfo.idxs[0];
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                        const void * src = io.read(cell_count * v_size_el);
-                        for (uint32_t i = 0; i < cell_count; ++i) {
-                            const size_t dst_offset = (sinfo.idxs[0][i] + j * cells.size()) * v_size_el;
-                            ggml_backend_tensor_set(v, (const char*)src + i * v_size_el, dst_offset, v_size_el);
+                        const uint8_t * src = io.read(size_t(cell_count) * v_size_el);
+                        const size_t row_base = size_t(j) * cells.size();
+                        uint32_t i = 0;
+                        while (i < cell_count) {
+                            const uint32_t start = idxs[i];
+                            uint32_t run = 1;
+                            while (i + run < cell_count && idxs[i + run] == start + run) {
+                                ++run;
+                            }
+                            const size_t dst_offset = (row_base + start) * v_size_el;
+                            ggml_backend_tensor_set(v, src + size_t(i) * v_size_el, dst_offset, size_t(run) * v_size_el);
+                            i += run;
                         }
                     }
                 }

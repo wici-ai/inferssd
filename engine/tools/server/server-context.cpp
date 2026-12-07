@@ -3248,7 +3248,8 @@ private:
                             send_error(task, "Prewarm requires causal attention", ERROR_TYPE_INVALID_REQUEST);
                             break;
                         }
-                        if (std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); })) {
+                        if (std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); }) ||
+                                queue_tasks.has_pending_foreground_task()) {
                             send_error(task, "Server busy", ERROR_TYPE_UNAVAILABLE);
                             break;
                         }

@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -214,6 +215,19 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             }
         }
     }
+}
+
+bool server_queue::has_pending_foreground_task() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const auto is_foreground = [](const server_task & task) {
+        return !task.prewarm && (
+            task.type == SERVER_TASK_TYPE_COMPLETION ||
+            task.type == SERVER_TASK_TYPE_INFILL ||
+            task.type == SERVER_TASK_TYPE_EMBEDDING ||
+            task.type == SERVER_TASK_TYPE_RERANK);
+    };
+    return std::any_of(queue_tasks.begin(), queue_tasks.end(), is_foreground) ||
+           std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), is_foreground);
 }
 
 void server_queue::cleanup_pending_task(int id_target) {

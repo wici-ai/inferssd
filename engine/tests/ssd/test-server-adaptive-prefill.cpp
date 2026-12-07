@@ -2,6 +2,7 @@
 #include "inferssd/adaptive-prefill.h"
 #include "server-chat.h"
 #include "server-http.h"
+#include "server-queue.h"
 #include "gguf.h"
 #include "../src/llama-ext.h"
 
@@ -416,7 +417,7 @@ int main(int argc, char ** argv) {
             m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 10 * sec);
             int syncs = 0, su = -1, sl = -1;
             const bool ok = run_layers(m, 4, 40, [&](int, int) { return 400000; }, syncs, su, sl);
-            require(!ok && m.triggered && su == 0 && sl == 6 && syncs == 2,
+            require(!ok && m.triggered && su == 0 && sl == 6 && syncs == 3,
                     "abort slow 40-layer prompt after first 5-layer steady window");
             require(m.estimated_seconds >= 63.0 && m.estimated_seconds <= 65.0,
                     "projected duration matches 64 s");
@@ -443,14 +444,26 @@ int main(int argc, char ** argv) {
             require(ok && !m.triggered, "skip cold warm-up spike without false trim");
         }
 
-        // 6d. Ultra-slow warm-up safety net: first 2 layers alone take 6 s (>= 5 s) projecting > 40 s.
+        // 6d. Ultra-slow warm-up safety net: first 2 layers take 6 s (>= 5 s) projecting > 40 s.
         {
             server_prefill_monitor m;
             m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 0);
             int syncs = 0, su = -1, sl = -1;
             const bool ok = run_layers(m, 4, 40, [&](int, int) { return 3000000; }, syncs, su, sl);
-            require(!ok && m.triggered && su == 0 && sl == 1 && syncs == 1,
+            require(!ok && m.triggered && su == 0 && sl == 1 && syncs == 2,
                     "abort at warm-up anchor on ultra-slow hardware");
+        }
+
+        // 6d2. Single giant ubatch whose layer 0 alone exceeds warmup_abort_seconds (e.g. 13.2 s >= 5 s):
+        //      aborts immediately after layer 0 without waiting for layer 1.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 1040384, 7739, 0, 6897, 844, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 1, 40, [&](int, int il) { return il == 0 ? 13200000 : 4900000; },
+                    syncs, su, sl);
+            require(!ok && m.triggered && su == 0 && sl == 0 && syncs == 1,
+                    "abort immediately after layer 0 when layer 0 alone hits warm-up safety net");
         }
 
         // 6e. Sub-second OS jitter (< 0.5 s window) must not falsely abort a huge prompt.
@@ -523,7 +536,7 @@ int main(int argc, char ** argv) {
             require(weights && gguf, "create tiny 4-layer GGUF context");
             gguf_set_val_str(gguf.get(), "general.architecture", "llama");
             gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
-            gguf_set_val_u32(gguf.get(), "llama.context_length", 128);
+            gguf_set_val_u32(gguf.get(), "llama.context_length", 256);
             gguf_set_val_u32(gguf.get(), "llama.embedding_length", width);
             gguf_set_val_u32(gguf.get(), "llama.block_count", n_layer);
             gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", width);
@@ -666,7 +679,105 @@ int main(int argc, char ** argv) {
             llama_set_eval_callback(ctx.get(), nullptr, nullptr);
             require(ok_ret == 0 && !fast_mon.triggered && fast_obs.seen == std::vector<int>({ 0, 1, 2, 3 }),
                     "fast decode completes all layers without abort");
+
+            // 8. Wrapped (non-contiguous) KV cache state restore matches contiguous baseline for both
+            //    non-transposed (flash-attn enabled) and transposed (flash-attn disabled) V layouts.
+            for (llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+                llama_context_params wparams = llama_context_default_params();
+                wparams.n_ctx           = 256;
+                wparams.n_batch         = 256;
+                wparams.n_ubatch        = 256;
+                wparams.flash_attn_type = fa;
+                std::unique_ptr<llama_context, decltype(&llama_free)> wctx(
+                        llama_init_from_model(tiny_model.get(), wparams), llama_free);
+                require(wctx != nullptr, "init wraparound KV test context");
+
+                const size_t n_ctx_w = llama_n_ctx(wctx.get());
+                const size_t len_a   = (n_ctx_w * 3) / 4; // 192 of 256
+                const size_t len_b   = n_ctx_w / 2;       // 128 of 256 (128 + 192 > 256 -> wrapped)
+                require(len_a + len_b > n_ctx_w, "test sizes force KV ring-buffer wraparound");
+
+                std::vector<llama_token> prompt_a(len_a);
+                for (size_t i = 0; i < prompt_a.size(); ++i) {
+                    prompt_a[i] = llama_token(3 + ((i * 7 + 5) % 50));
+                }
+                std::vector<llama_token> prompt_b(len_b, llama_token(17));
+                llama_token probe_tok = 55;
+
+                require(llama_decode(wctx.get(), llama_batch_get_one(prompt_a.data(), int32_t(prompt_a.size()))) == 0,
+                        "decode prompt_a for state snapshot");
+                const size_t state_sz = llama_state_seq_get_size_ext(wctx.get(), 0, 0);
+                require(state_sz > 0, "non-empty state snapshot size");
+                std::vector<uint8_t> state(state_sz);
+                require(llama_state_seq_get_data_ext(wctx.get(), state.data(), state.size(), 0, 0) == state_sz,
+                        "capture prompt_a KV state");
+                require(llama_decode(wctx.get(), llama_batch_get_one(&probe_tok, 1)) == 0,
+                        "decode probe token after contiguous prompt_a");
+                const float * ref_ptr = llama_get_logits_ith(wctx.get(), -1);
+                require(ref_ptr != nullptr, "contiguous probe logits available");
+                const std::vector<float> ref_logits(ref_ptr, ref_ptr + vocab_size);
+
+                // Advance KV ring head to len_b, then replace seq 0 in place with len_a cells (wrapped).
+                llama_memory_seq_rm(llama_get_memory(wctx.get()), 0, -1, -1);
+                require(llama_decode(wctx.get(), llama_batch_get_one(prompt_b.data(), int32_t(prompt_b.size()))) == 0,
+                        "decode prompt_b to advance KV head");
+                require(llama_state_seq_set_data_ext(wctx.get(), state.data(), state.size(), 0, 0) == state_sz,
+                        "restore prompt_a across wrapped KV ring boundary");
+                require(llama_memory_seq_pos_min(llama_get_memory(wctx.get()), 0) == 0 &&
+                        llama_memory_seq_pos_max(llama_get_memory(wctx.get()), 0) == llama_pos(len_a - 1),
+                        "wrapped KV restore preserves token positions");
+                llama_batch probe_batch = llama_batch_init(1, 0, 1);
+                probe_batch.n_tokens     = 1;
+                probe_batch.token[0]     = probe_tok;
+                probe_batch.pos[0]       = llama_pos(prompt_a.size());
+                probe_batch.n_seq_id[0]  = 1;
+                probe_batch.seq_id[0][0] = 0;
+                probe_batch.logits[0]    = true;
+                const int probe_ret = llama_decode(wctx.get(), probe_batch);
+                llama_batch_free(probe_batch);
+                require(probe_ret == 0, "decode probe token after wrapped restore");
+                const float * wrap_ptr = llama_get_logits_ith(wctx.get(), -1);
+                require(wrap_ptr != nullptr, "wrapped probe logits available");
+                for (int i = 0; i < vocab_size; ++i) {
+                    require(std::fabs(wrap_ptr[i] - ref_logits[i]) < 2e-3f,
+                            "wrapped KV restore logits match contiguous baseline");
+                }
+            }
         }
+    }
+
+    // 9. server_queue reports pending foreground inference tasks while ignoring prewarm and cancelled tasks.
+    {
+        server_queue q;
+        require(!q.has_pending_foreground_task(), "empty queue has no foreground task");
+
+        server_task prewarm(SERVER_TASK_TYPE_COMPLETION);
+        prewarm.id      = q.get_new_id();
+        prewarm.prewarm = true;
+        q.post(std::move(prewarm));
+        require(!q.has_pending_foreground_task(), "prewarm alone is not a foreground task");
+
+        server_task metrics(SERVER_TASK_TYPE_METRICS);
+        metrics.id = q.get_new_id();
+        q.post(std::move(metrics));
+        require(!q.has_pending_foreground_task(), "metrics task is not a foreground inference task");
+
+        server_task fg(SERVER_TASK_TYPE_COMPLETION);
+        fg.id = q.get_new_id();
+        const int fg_id = fg.id;
+        q.post(std::move(fg));
+        require(q.has_pending_foreground_task(), "queued completion counts as foreground task");
+
+        server_task cancel(SERVER_TASK_TYPE_CANCEL);
+        cancel.id        = q.get_new_id();
+        cancel.id_target = fg_id;
+        q.post(std::move(cancel));
+        require(!q.has_pending_foreground_task(), "cancelled completion no longer counts as foreground task");
+
+        server_task deferred(SERVER_TASK_TYPE_COMPLETION);
+        deferred.id = q.get_new_id();
+        q.defer(std::move(deferred));
+        require(q.has_pending_foreground_task(), "deferred completion counts as foreground task");
     }
 
     return 0;

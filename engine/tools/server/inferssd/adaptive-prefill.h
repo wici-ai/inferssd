@@ -120,6 +120,7 @@ struct server_prefill_monitor {
     int     ubatch_tokens      = 0;
     int     max_layer_seen     = -1;
     int     stride             = 1;
+    int     anchor_layer       = -1;
     int     next_target_layer  = 0;
     int     pending_layer      = -1;
     bool    has_anchor         = false;

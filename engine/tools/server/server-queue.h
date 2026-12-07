@@ -82,6 +82,9 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // Returns true if any non-prewarm inference task is waiting in either queue.
+    bool has_pending_foreground_task();
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
