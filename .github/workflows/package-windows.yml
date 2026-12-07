@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
-    runs-on: ${{ matrix.backend == 'cuda' && github.event_name == 'workflow_dispatch' && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
+    runs-on: ${{ matrix.backend == 'cuda' && !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
