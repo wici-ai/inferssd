@@ -49,6 +49,9 @@ int main(int argc, char ** argv) {
     sessions.remember(first.conversation);
     auto next = plan();
     require(next.continuing && next.conversation == first.conversation, "remember the selected opening");
+    require(first.opening > 0 && next.opening == first.opening &&
+            std::equal(first.suffix.begin(), first.suffix.begin() + first.opening, next.suffix.begin()),
+            "replayed turns share the rendered opening through the first user turn");
     const auto history = common_detokenize(vocab, next.suffix, true);
     require(history.find("previous answer") != std::string::npos && history.find("follow-up question") != std::string::npos,
             "keep both sides of the real history");
@@ -58,8 +61,10 @@ int main(int argc, char ** argv) {
     server_adaptive_prefill splice;
     splice.suffix = {10, 11, 11, 20};
     splice.framing = 2;
+    splice.opening = 3;
     server_tokens published({7, 10, 11}, false);
-    require(!splice.append_turn(published, 5) && published.size() == 3, "context limit leaves input intact");
-    require(splice.append_turn(published, 6) && published.get_tokens() == llama_tokens({7, 10, 11, 11, 20}),
-            "remove only the duplicated template delimiter");
+    int64_t opening = 0;
+    require(!splice.append_turn(published, 5, opening) && published.size() == 3 && opening == 0, "context limit leaves input intact");
+    require(splice.append_turn(published, 6, opening) && published.get_tokens() == llama_tokens({7, 10, 11, 11, 20}) &&
+            opening == 4, "offset the conversation opening by the published prefix minus overlapping delimiters");
 }

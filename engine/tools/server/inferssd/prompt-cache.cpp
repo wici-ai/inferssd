@@ -1380,7 +1380,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         llama_context                    * ctx,
         const server_prompt_checkpoint  ** checkpoint,
         int64_t                          * n_tokens,
-        const std::vector<const server_prompt *> & refused, bool prewarm) {
+        const std::vector<const server_prompt *> & refused, bool prewarm, bool prefer_longest) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
@@ -1429,8 +1429,8 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
                 n_tokens_best   = n_tokens_cur;
             }
         }
-    } else if (prewarm) {
-        // An idle prefill can spend disk I/O to move every possible token off the first chat.
+    } else if (prewarm || prefer_longest) {
+        // Warmups and selected slow prompts can spend disk I/O to avoid more prefill.
         n_tokens_best = n_reuse_slot;
         for (auto it = states.begin(); it != states.end(); ++it) {
             if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
@@ -1503,7 +1503,7 @@ bool server_prompt_cache::load(
         int64_t                      n_reuse_slot,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type, bool prewarm) {
+        common_context_seq_rm_type   seq_rm_type, bool prewarm, bool prefer_longest) {
     if (!prompt.adapter_key) {
         return true;
     }
@@ -1518,7 +1518,7 @@ bool server_prompt_cache::load(
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
         const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, ctx,
-                                          &checkpoint_best, &n_tokens_best, refused, prewarm);
+                                          &checkpoint_best, &n_tokens_best, refused, prewarm, prefer_longest);
         if (it_best == states.end()) {
             return true;
         }

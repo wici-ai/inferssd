@@ -260,6 +260,11 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
  */
 llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, bool add_special = true);
 
+llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars,
+        bool add_special = true);
+int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json & data, const llama_tokens & tokens,
+        const char * key, bool add_special = true);
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special);
 
 // return the last index of character that can form a valid string

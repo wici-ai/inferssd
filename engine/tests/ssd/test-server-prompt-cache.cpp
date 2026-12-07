@@ -146,6 +146,24 @@ static void test_memory_refusal_is_local_to_the_request() {
             "a later request can restore the same longer checkpoint");
 }
 
+static void test_adaptive_lookup_compares_reusable_lengths() {
+    server_prompt_cache cache(0, 0);
+    const auto live = make_prompt({ 1, 2 });
+    const auto request = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    const auto partial = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    auto * shorter = server_prompt_cache_testing::alloc_metadata(cache, make_prompt({ 1, 2, 3, 9 }), 8, partial);
+    auto * longer = server_prompt_cache_testing::alloc_metadata(cache, make_prompt({ 1, 2, 3, 4, 5 }), 8, partial);
+    require(shorter && longer, "two independently restorable cached branches");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, live) == 0,
+            "ordinary admission keeps the fully matching live state");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, live, true) == 5,
+            "a selected candidate uses the longest compatible prefix");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer}, partial, live, true) == 3,
+            "a refused entry leaves the next compatible branch available");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, request, true) == 0,
+            "a longer live state wins over both cached branches");
+}
+
 static void test_full_removal_reuses_longer_checkpoint_for_shorter_prompt() {
     server_prompt_cache cache(0, 0);
 
@@ -1257,6 +1275,7 @@ int main() {
     test_oaicompat_chat_final_contains_reasoning();
     test_full_removal_keeps_exact_shorter_without_checkpoint();
     test_memory_refusal_is_local_to_the_request();
+    test_adaptive_lookup_compares_reusable_lengths();
     test_full_removal_reuses_longer_checkpoint_for_shorter_prompt();
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
     test_settings_identity();

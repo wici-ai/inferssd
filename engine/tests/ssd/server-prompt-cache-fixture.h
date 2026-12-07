@@ -13,11 +13,14 @@
 // first-touch claim. Real save/load remains covered by the native fixture.
 struct server_prompt_cache_testing {
     static int64_t best_available(server_prompt_cache & cache, const server_tokens & request,
-                                  const std::vector<const server_prompt *> & refused) {
+                                  const std::vector<const server_prompt *> & refused,
+                                  common_context_seq_rm_type seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_FULL,
+                                  const server_prompt & live = {}, bool prefer_longest = false) {
         const server_prompt_checkpoint * checkpoint = nullptr;
         int64_t n = 0;
-        auto it = cache.best_to_load(server_prompt{}, request, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, nullptr,
-                                     &checkpoint, &n, refused);
+        const auto n_live = live.tokens.get_common_prefix(request);
+        auto it = cache.best_to_load(live, request, n_live, seq_rm_type, nullptr,
+                                     &checkpoint, &n, refused, false, prefer_longest);
         return it == cache.states.end() ? 0 : n;
     }
 

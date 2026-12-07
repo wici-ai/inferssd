@@ -222,6 +222,9 @@ be unavailable on the client. The ordinary request proceeds when the replacement
 prefill work, the cache cannot be restored, or the template cannot supply a text turn.
 
 Follow-ups that replay a selected conversation keep its prefix, assistant replies and tool results.
+The server uses the selected prompt to rank available slots, save displaced state and compare live
+reuse with cached checkpoints. It tracks the opening user messages in the selected prompt so later
+turns can reuse the same slot or a saved conversation state.
 The running model retains up to 128 selected conversation identifiers as hashes. A session header
 and opening user message identify the conversation where available. Otherwise the original opening
 messages and tool declarations must match. Changing models or restarting the server clears these

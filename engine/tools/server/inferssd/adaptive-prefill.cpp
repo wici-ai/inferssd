@@ -33,12 +33,13 @@ bool server_adaptive_prefill::worth_restoring(double estimated_seconds, int rema
     return estimated_seconds >= 120.0 && remaining_tokens > 0 && suffix.size() < size_t(remaining_tokens);
 }
 
-bool server_adaptive_prefill::append_turn(server_tokens & published, size_t context_limit) const {
+bool server_adaptive_prefill::append_turn(server_tokens & published, size_t context_limit, int64_t & conversation_prefix) const {
     const auto & tokens = published.get_tokens();
     if (tokens.empty() || suffix.empty()) return false;
     auto overlap = std::min({tokens.size(), suffix.size(), framing});
     while (overlap && !std::equal(tokens.end() - overlap, tokens.end(), suffix.begin())) --overlap;
     if (tokens.size() + suffix.size() - overlap >= context_limit) return false;
+    conversation_prefix = opening > int64_t(overlap) ? int64_t(tokens.size() - overlap) + opening : 0;
     for (size_t i = overlap; i < suffix.size(); ++i) published.push_back(suffix[i]);
     return true;
 }
@@ -139,9 +140,12 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req, const 
             tail["chat_input_spans"].push_back({offset - cut, (*it)[1]});
         }
         auto suffix = tokenize_chat_prompt(vocab, tail, false);
+        const size_t opening_end = rendered.value("conversation_prefix_chars", size_t(0));
+        if (opening_end > cut) tail["conversation_prefix_chars"] = opening_end - cut;
+        const auto opening = server_prompt_prefix_tokens(vocab, tail, suffix, "conversation_prefix_chars", false);
         const auto framing = common_tokenize(vocab, prompt.substr(cut, (*(boundary + 1))[0].get<size_t>() - cut), false, true);
         const size_t overlap = std::mismatch(framing.begin(), framing.end(), suffix.begin(), suffix.end()).first - framing.begin();
-        return {digest, std::move(suffix), overlap, 0, std::move(conversation), continuing};
+        return {digest, std::move(suffix), overlap, 0, std::move(conversation), continuing, opening};
     } catch (const std::exception &) {
         return {}; // A template that cannot represent this alternative keeps the full request.
     }

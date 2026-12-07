@@ -28,9 +28,10 @@ struct server_adaptive_prefill {
 
     std::string conversation;
     bool continuing = false;
+    int64_t opening = 0;          // rendered suffix tokens through the opening user messages
 
     bool worth_restoring(double estimated_seconds, int remaining_tokens) const;
-    bool append_turn(server_tokens & published, size_t context_limit) const;
+    bool append_turn(server_tokens & published, size_t context_limit, int64_t & conversation_prefix) const;
 };
 
 server_adaptive_prefill server_client_prefix(const server_http_req & req, const nlohmann::ordered_json & chat,

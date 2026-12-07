@@ -749,6 +749,45 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
     return tokens;
 }
 
+// The first n_chars of a chat prompt tokenized on their own, as the prompt is (its chat input spans cut there); empty
+// if they cannot be.
+llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars, bool add_special) {
+    const std::string prompt = json_value(data, "prompt", std::string());
+    if (n_chars == 0 || n_chars >= prompt.size()) {
+        return {};
+    }
+
+    json prefix = json::object();
+    prefix["prompt"]           = prompt.substr(0, n_chars);
+    prefix["chat_input_spans"] = json::array();
+    for (const auto & span : data.at("chat_input_spans")) {
+        const int64_t offset = span.at(0).get<int64_t>();
+        const int64_t length = span.at(1).get<int64_t>();
+        if (offset < (int64_t) n_chars) {
+            prefix["chat_input_spans"].push_back({offset, std::min<int64_t>(length, (int64_t) n_chars - offset)});
+        }
+    }
+
+    try {
+        return tokenize_chat_prompt(vocab, prefix, add_special);
+    } catch (const std::exception &) {
+        return {};
+    }
+}
+
+// The number of tokens of a prompt prefix the chat template reported in `key` ("shared_prefix_chars",
+// "context_prefix_chars" or "conversation_prefix_chars", see oaicompat_chat_params_parse), if that prefix tokenizes
+// to a prefix of the prompt's tokens; 0 otherwise.
+int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json & data, const llama_tokens & tokens,
+        const char * key, bool add_special) {
+    const llama_tokens prefix_tokens = server_prompt_head_tokens(vocab, data, json_value(data, key, (size_t) 0), add_special);
+    if (!prefix_tokens.empty() && prefix_tokens.size() < tokens.size() &&
+            std::equal(prefix_tokens.begin(), prefix_tokens.end(), tokens.begin())) {
+        return (int64_t) prefix_tokens.size();
+    }
+    return 0;
+}
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.

@@ -197,45 +197,6 @@ static std::string user_agent_of(const server_http_req & req) {
     return std::string();
 }
 
-// The first n_chars of a chat prompt tokenized on their own, as the prompt is (its chat input spans cut there); empty
-// if they cannot be.
-static llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars) {
-    const std::string prompt = json_value(data, "prompt", std::string());
-    if (n_chars == 0 || n_chars >= prompt.size()) {
-        return {};
-    }
-
-    json prefix = json::object();
-    prefix["prompt"]           = prompt.substr(0, n_chars);
-    prefix["chat_input_spans"] = json::array();
-    for (const auto & span : data.at("chat_input_spans")) {
-        const int64_t offset = span.at(0).get<int64_t>();
-        const int64_t length = span.at(1).get<int64_t>();
-        if (offset < (int64_t) n_chars) {
-            prefix["chat_input_spans"].push_back({offset, std::min<int64_t>(length, (int64_t) n_chars - offset)});
-        }
-    }
-
-    try {
-        return tokenize_chat_prompt(vocab, prefix);
-    } catch (const std::exception &) {
-        return {};
-    }
-}
-
-// The number of tokens of a prompt prefix the chat template reported in `key` ("shared_prefix_chars",
-// "context_prefix_chars" or "conversation_prefix_chars", see oaicompat_chat_params_parse), if that prefix tokenizes
-// to a prefix of the prompt's tokens; 0 otherwise.
-static int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json & data, const llama_tokens & tokens,
-        const char * key) {
-    const llama_tokens prefix_tokens = server_prompt_head_tokens(vocab, data, json_value(data, key, (size_t) 0));
-    if (!prefix_tokens.empty() && prefix_tokens.size() < tokens.size() &&
-            std::equal(prefix_tokens.begin(), prefix_tokens.end(), tokens.begin())) {
-        return (int64_t) prefix_tokens.size();
-    }
-    return 0;
-}
-
 // The prompt's points (server_prompt_points): its shared and context prefixes, and its branch points
 // ("branch_points_chars", see oaicompat_chat_params_parse, those in the user's context also in
 // "context_branch_points_chars"), each the tokens the prompt shares with its text up to that place tokenized on its
@@ -449,9 +410,9 @@ struct server_slot {
         return prompt.rows_in_place() ? n_reuse : std::min(n_reuse, prompt.n_in_place);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm, bool prefer_longest = false) {
         invalidate_prompt_stage();
-        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm);
+        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm, prefer_longest);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1830,10 +1791,16 @@ private:
         task.tokens = server_tokens(tokens, false);
     }
 
-    server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
-        server_slot * ret = nullptr;
-
+    server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
+        server_slot * ret = task.id_slot == -1 ? nullptr : get_slot_by_id(task.id_slot);
         bool update_cache = false;
+        if (task.id_slot != -1) {
+            if (!ret || ret->is_processing()) return ret;
+            if (!adaptive) {
+                if (task_lora.reuse_text && ret->prompt_lora_can_reuse(task_lora)) reuse_cached_text(*ret, task);
+                return ret;
+            }
+        }
 
         // find the slot that has at least n% prompt similarity
         if (ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
@@ -1853,9 +1820,13 @@ private:
                 }
 
                 // fraction of the reusable Longest Common Prefix length with respect to the input prompt length
-                int64_t lcp = tokens.get_common_prefix(task.tokens);
-                if (!slot.prompt.rows_in_place()) {
-                    lcp = std::min(lcp, slot.prompt.n_in_place);
+                int64_t lcp;
+                if (adaptive) {
+                    drop_lost_kept_checkpoints(slot);
+                    lcp = slot.prompt_reuse(task.tokens);
+                } else {
+                    lcp = tokens.get_common_prefix(task.tokens);
+                    if (!slot.prompt.rows_in_place()) lcp = std::min(lcp, slot.prompt.n_in_place);
                 }
                 const float sim_cur = float(lcp) / task.tokens.size();
 
@@ -1907,7 +1878,8 @@ private:
 
         if (ret) {
             const bool matching_adapter = ret->prompt_lora_can_reuse(task_lora);
-            if (matching_adapter && task_lora.reuse_text) {
+            if (matching_adapter && task_lora.reuse_text &&
+                    (!adaptive || int64_t(ret->prompt.tokens.get_common_prefix(task.tokens)) >= task.points.n_shared)) {
                 reuse_cached_text(*ret, task);
             }
 
@@ -1936,13 +1908,13 @@ private:
                 tokens.get_common_prefix(task.tokens) < tokens.size();
             const bool adapter_change = cache_task && task_lora.key && !matching_adapter;
 
-            if (update_cache || look || adapter_change || (cache_task && task.prewarm)) {
+            if (update_cache || look || adapter_change || (cache_task && (task.prewarm || adaptive))) {
                 SRV_WRN("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
 
                 // don't save the slot's state if its context is empty
-                const bool displacing = task.prewarm && tokens.get_common_prefix(task.tokens) < tokens.size();
+                const bool displacing = (task.prewarm || adaptive) && tokens.get_common_prefix(task.tokens) < tokens.size();
                 if ((update_cache || adapter_change || displacing) && !tokens.empty()) {
                     const bool already_saved_in_ram = !prompt_cache->on_disk() && ret->prompt_saved &&
                         prompt_cache->has_cached(ret->prompt, ret->cache_seq_rm_type);
@@ -1957,7 +1929,7 @@ private:
                     ret->prompt.checkpoints.clear();
                     ret->prompt.adapter_key = task_lora.key;
                 }
-                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm)) {
+                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm, adaptive)) {
                     ret->prompt_clear(false);
                 }
 
@@ -3084,8 +3056,48 @@ private:
         queue_results.send(std::move(result));
     }
 
-    // Called after ordinary cache admission/truncation, before enqueuing any rows of this slot.
-    // Returning true restarts prompt setup because a restore can replace the live KV rows.
+    bool prepare_adaptive_prompt(server_task & task) {
+        server_task_prompt candidate;
+        candidate.tokens = prompt_cache->published_tokens(task.adaptive.digest);
+        candidate.points.n_shared = candidate.tokens.size();
+        if (!task.adaptive.append_turn(candidate.tokens, slots.front().n_ctx, candidate.n_conversation_prefix)) return false;
+        task.adaptive_prompt.emplace(std::move(candidate));
+        return true;
+    }
+
+    // Both prompts use the normal slot selection, eviction and restore path. Keep the original
+    // until the effective prompt was admitted with at least the published state in place.
+    server_slot * admit_task(server_task & task, const server_task_lora & lora) {
+        if (!task.adaptive.digest.empty() && (!prompt_cache || !lora.key || !lora.key->empty() ||
+                !lora_get_enabled_ids(lora.adapters).empty())) {
+            task.adaptive = {};
+            task.adaptive_prompt.reset();
+        }
+        if (!task.adaptive_prompt && task.adaptive.continuing && !prepare_adaptive_prompt(task)) {
+            task.adaptive = {};
+        }
+        if (task.adaptive_prompt) {
+            task.swap_prompt(*task.adaptive_prompt);
+            server_slot * slot = get_available_slot(task, lora, true);
+            if (slot && !slot->is_processing() && slot->prompt_reuse(task.tokens) >= task.points.n_shared) {
+                SRV_INF("id %2d | task %d | adaptive %s: using %" PRId64 " published tokens, conversation opening %" PRId64 "\n",
+                        slot->id, task.id, task.adaptive.continuing ? "continuation" : "first turn",
+                        task.points.n_shared, task.n_conversation_prefix);
+                adaptive_sessions.remember(task.adaptive.conversation);
+                task.adaptive = {};
+                task.adaptive_prompt.reset();
+                return slot;
+            }
+            task.swap_prompt(*task.adaptive_prompt);
+            if (!slot || slot->is_processing()) return slot; // retry both prompts when a slot is free
+            task.adaptive = {};
+            task.adaptive_prompt.reset();
+        }
+        return get_available_slot(task, lora);
+    }
+
+    // The first-turn estimate sees the original prompt after ordinary reuse/truncation. If it
+    // selects another prompt, return the same request to admission before adding rows to this batch.
     bool adapt_slow_prefill(server_slot & slot) {
         auto & task = *slot.task;
         auto & policy = task.adaptive;
@@ -3103,38 +3115,23 @@ private:
             const double seconds = (ggml_time_us() - policy.probe_start_us) / 1e6;
             if (seconds > 0) metrics.prefill_tps = slot.n_prompt_tokens_processed / seconds;
         }
-        if (!policy.continuing && metrics.prefill_tps <= 0) {
+        if (metrics.prefill_tps <= 0) {
             if (!policy.probe_start_us) policy.probe_start_us = ggml_time_us();
             return false; // measure up to 32 real uncached tokens in the regular prompt batch
         }
-        const double seconds = metrics.prefill_tps > 0 ? uncached / metrics.prefill_tps : 0;
-        if (!policy.continuing) {
-            SLT_INF(slot, "first-turn prefill estimate: %d uncached tokens at %.2f tokens/s, %.2f s\n",
-                    uncached, metrics.prefill_tps, seconds);
+        const double seconds = uncached / metrics.prefill_tps;
+        SLT_INF(slot, "first-turn prefill estimate: %d uncached tokens at %.2f tokens/s, %.2f s\n",
+                uncached, metrics.prefill_tps, seconds);
+        if (!policy.worth_restoring(seconds, task.n_tokens() - slot.prompt.n_tokens()) || !prepare_adaptive_prompt(task)) {
+            policy = {};
+            return false;
         }
-        auto alternative = std::move(policy);
-        policy = {};
-        if (!alternative.continuing && !alternative.worth_restoring(seconds, task.n_tokens() - slot.prompt.n_tokens())) return false;
-
-        auto published = prompt_cache->published_tokens(alternative.digest);
-        if (published.empty()) return false;
-        const size_t prefix = published.size();
-        if (!alternative.append_turn(published, slot.n_ctx)) return false;
-
-        if (!slot.prompt_load(*prompt_cache, published, false) ||
-                slot.prompt_reuse(published, false) < int64_t(prefix)) {
-            // Incompatible KV layout / allocation refusal: process the intact original request.
-            slot.prompt_load(*prompt_cache, task.tokens, false);
-        } else {
-            SLT_INF(slot, "adaptive %s: %d uncached tokens at %.2f tokens/s, estimated %.2f s; using %zu published tokens\n",
-                    alternative.continuing ? "continuation" : "first turn", uncached, metrics.prefill_tps, seconds, prefix);
-            adaptive_sessions.remember(alternative.conversation);
-            task.tokens = std::move(published);
-            task.points = {};
-            task.points.n_shared = prefix;
-            task.n_conversation_prefix = 0;
-        }
-        slot.state = SLOT_STATE_STARTED;
+        // Transfer ownership of accounting before releasing the probe slot. Only the final
+        // admission completes the request, including when the candidate restore is refused.
+        server_task retry = std::move(task);
+        retry.usage = std::move(slot.usage);
+        slot.release();
+        queue_tasks.post(std::move(retry), true);
         return true;
     }
 
@@ -3193,7 +3190,6 @@ private:
                         }
                     }
 
-                    const int id_slot = task.id_slot;
                     const int id_task = task.id;
 
                     server_task_lora task_lora;
@@ -3201,11 +3197,7 @@ private:
                         break;
                     }
 
-                    server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task, task_lora);
-                    if (slot != nullptr && id_slot != -1 && !slot->is_processing() && task_lora.reuse_text &&
-                            slot->prompt_lora_can_reuse(task_lora)) {
-                        reuse_cached_text(*slot, task);
-                    }
+                    server_slot * slot = admit_task(task, task_lora);
 
                     //
                     // slot scheduling logic
@@ -4004,7 +3996,8 @@ private:
                         slot.prompt.n_conversation = slot.task->n_conversation_prefix;
 
                         // this is to signal the client that the request has started processing
-                        if (slot.task->params.stream) {
+                        if (slot.task->params.stream && !slot.task->sent_prompt_start) {
+                            slot.task->sent_prompt_start = true;
                             if (slot.task->params.return_progress) {
                                 send_partial_response(slot, {}, true);
                             } else if (!slot.task->cli) {

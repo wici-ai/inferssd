@@ -187,6 +187,13 @@ struct task_result_state {
         const common_chat_output_source * source = nullptr);
 };
 
+// The effective token sequence and the cache boundaries expressed in its coordinates.
+struct server_task_prompt {
+    server_tokens tokens;
+    server_prompt_points points;
+    int64_t n_conversation_prefix = 0;
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -219,6 +226,8 @@ struct server_task {
     bool prewarm = false; // idle-only, stops after evaluating the prefix
     std::string published_prefix; // SHA-256 digest in the published prefix index
     server_adaptive_prefill adaptive;
+    std::optional<server_task_prompt> adaptive_prompt; // selected candidate awaiting ordinary admission
+    bool sent_prompt_start = false;
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
     // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them
@@ -249,6 +258,12 @@ struct server_task {
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
+
+    void swap_prompt(server_task_prompt & other) {
+        std::swap(tokens, other.tokens);
+        std::swap(points, other.points);
+        std::swap(n_conversation_prefix, other.n_conversation_prefix);
+    }
 
     int32_t n_tokens() const {
         return tokens.size();
