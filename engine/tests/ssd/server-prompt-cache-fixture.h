@@ -169,4 +169,27 @@ struct server_prompt_cache_testing {
         }
         return n;
     }
+
+    static size_t pending_write_count(server_prompt_cache & cache) {
+        std::lock_guard<std::mutex> lock(cache.kept_mutex);
+        return cache.pending_writes.size();
+    }
+
+    static size_t pending_write_bytes(server_prompt_cache & cache) {
+        std::lock_guard<std::mutex> lock(cache.kept_mutex);
+        size_t n = 0;
+        for (const auto & job : cache.pending_writes) {
+            n += job.total_bytes;
+        }
+        return n;
+    }
+
+    static void set_prefill_pause_limits(server_prompt_cache & cache, size_t max_bytes, size_t max_jobs) {
+        {
+            std::lock_guard<std::mutex> lock(cache.kept_mutex);
+            cache.prefill_pause_max_pending_bytes = max_bytes;
+            cache.prefill_pause_max_pending_jobs  = max_jobs;
+        }
+        cache.kept_cv.notify_all();
+    }
 };

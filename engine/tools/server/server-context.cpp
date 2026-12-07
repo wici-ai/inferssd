@@ -1105,6 +1105,28 @@ private:
     // remains the hard ceiling; the server submits smaller physical work.
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    bool prompt_cache_prefill_paused = false;
+
+    void sync_prompt_cache_prefill_pause() {
+        if (!prompt_cache) {
+            prompt_cache_prefill_paused = false;
+            return;
+        }
+        const bool active = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_STARTED ||
+                   s.state == SLOT_STATE_PROCESSING_PROMPT ||
+                   s.state == SLOT_STATE_DONE_PROMPT;
+        });
+        if (active == prompt_cache_prefill_paused) {
+            return;
+        }
+        prompt_cache_prefill_paused = active;
+        if (active) {
+            prompt_cache->begin_prefill_pause();
+        } else {
+            prompt_cache->end_prefill_pause();
+        }
+    }
     std::vector<std::string> adapter_identities;
     std::string slot_state_fingerprint;
 
@@ -1595,6 +1617,7 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
+                sync_prompt_cache_prefill_pause();
             };
 
             slot.reset();
@@ -1638,6 +1661,7 @@ private:
         }
 
         prompt_cache.reset();
+        prompt_cache_prefill_paused = false;
         const std::string model_fp = !params_base.cache_disk.empty() || !params_base.prefix_cache.empty() ||
                 !params_base.slot_save_path.empty() ?
                 prefix_cache_fingerprint() : "";
@@ -3408,6 +3432,25 @@ private:
                         break;
                     }
 
+                    // Pause async prompt-cache disk flushes across slot selection (which may queue an
+                    // async save right before prompt_load) and launch so writes do not start during the
+                    // handoff into prefill; exiting transfers ownership to live slot state or resumes.
+                    struct scoped_prefill_pause {
+                        server_context_impl * self;
+                        server_prompt_cache * cache;
+                        scoped_prefill_pause(server_context_impl * s, server_prompt_cache * c) : self(s), cache(c) {
+                            if (cache) {
+                                cache->begin_prefill_pause();
+                            }
+                        }
+                        ~scoped_prefill_pause() {
+                            self->sync_prompt_cache_prefill_pause();
+                            if (cache) {
+                                cache->end_prefill_pause();
+                            }
+                        }
+                    } launch_pause(this, prompt_cache.get());
+
                     server_slot * slot = admit_task(task, task_lora);
 
                     //
@@ -3735,6 +3778,7 @@ private:
             if (all_idle) {
                 SRV_INF("%s", "all slots are idle\n");
                 if (prompt_cache) {
+                    sync_prompt_cache_prefill_pause();
                     prompt_cache->set_idle(true);
                 }
 
@@ -5139,6 +5183,7 @@ private:
                     slot->i_batch = -1;
                 }
             }
+            sync_prompt_cache_prefill_pause();
         }
 
         // the files of the requests done that wait for a state the memory kept (server_prompt_cache::fill_kept)
@@ -5150,6 +5195,7 @@ private:
             }
         }
         if (prompt_cache) {
+            sync_prompt_cache_prefill_pause();
             prompt_cache->set_idle(!processing);
         }
 

@@ -13,6 +13,7 @@
 #include <optional>
 #include <tuple>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1240,6 +1241,295 @@ static void test_moved_rows_are_not_saved() {
     require(moved.rows_in_place(), "n_in_place >= n_tokens means all rows are in place");
 }
 
+static void test_async_disk_write_prefill_pause() {
+    const auto count_ext = [](const std::filesystem::path & d, const char * ext) {
+        size_t n = 0;
+        for (const auto & e : std::filesystem::directory_iterator(d)) {
+            if (e.path().extension() == ext) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const auto wait_until = [](auto && pred, int timeout_ms = 5000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+    const auto make_buf = [](size_t n, uint8_t fill) {
+        server_state_bytes raw(n, fill);
+        return server_state_buffer(std::move(raw));
+    };
+    const std::string fp = "prefix-cache 1|pause-test-model|build 1|adapter-cache=1";
+
+    // 1) Pause holds async disk flush off disk while keeping live RAM entry intact; nested refcounts
+    //    stay paused until balanced, extra end_prefill_pause() does not underflow, and multi-chunk
+    //    (> 4 MiB) payloads flush byte-exact on resume.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-basic");
+        const size_t large_size = (size_t(5) << 20) + 123;
+        std::string expected_file;
+        {
+            server_prompt_cache cache(32, 0);
+            cache.use_dir(dir.string(), fp);
+
+            // Extra end_prefill_pause() at count 0 must not underflow.
+            cache.end_prefill_pause();
+
+            cache.begin_prefill_pause();
+            server_prompt p = make_prompt({ 10, 20, 30, 40 });
+            add_checkpoint_with_bounds(p, 1, 2, 0x33);
+            const server_state_buffer staged = make_buf(large_size, 0x5a);
+            require(cache.save(p, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                               /*with_kept=*/false, /*async_disk=*/true, &staged),
+                    "paused async disk save must succeed");
+            require(cache.has_cached(p, COMMON_CONTEXT_SEQ_RM_TYPE_PART),
+                    "paused async disk entry must remain immediately visible in RAM index");
+            require(cache.states.size() == 1 && cache.states.front().pending_write_id != 0 &&
+                    cache.states.front().data.size() == large_size &&
+                    cache.states.front().data.cdata()[0] == 0x5a &&
+                    cache.states.front().data.cdata()[large_size - 1] == 0x5a &&
+                    cache.states.front().checkpoints.size() == 1 &&
+                    cache.states.front().checkpoints.front().data == server_state_bytes{ 0x33 },
+                    "paused async entry must preserve immutable RAM state and checkpoint bytes");
+            expected_file = cache.states.front().file;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                    "paused async write must not create .prompt or .tmp files on disk");
+            require(server_prompt_cache_testing::pending_write_count(cache) == 1,
+                    "pending write must remain queued while paused");
+
+            // Nested pause: begin + end must keep writer paused.
+            cache.begin_prefill_pause();
+            cache.end_prefill_pause();
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                    "writer must remain paused while nested prefill refcount is non-zero");
+
+            // Balanced final end_prefill_pause() resumes writer and finalizes file promptly.
+            cache.end_prefill_pause();
+            require(wait_until([&]() { return server_prompt_cache_testing::pending_write_count(cache) == 0; }),
+                    "pending write must flush promptly after final end_prefill_pause");
+            require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0,
+                    "resumed async write must finalize .prompt with no leftover .tmp");
+            require(cache.states.size() == 1 && cache.states.front().pending_write_id == 0 &&
+                    cache.states.front().data.empty(),
+                    "completed async entry must clear in-RAM buffer after resume");
+        }
+        {
+            server_prompt_cache reloaded(32, 0);
+            reloaded.use_dir(dir.string(), fp);
+            require(reloaded.states.size() == 1 && reloaded.states.front().file == expected_file &&
+                    reloaded.states.front().file_data_size == large_size,
+                    "reloaded multi-chunk .prompt file must match saved state size");
+            const auto tail = read_bytes(expected_file,
+                    reloaded.states.front().file_data_offset + large_size - 16, 16);
+            require(tail == std::vector<uint8_t>(16, 0x5a),
+                    "reloaded multi-chunk .prompt payload bytes must match");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // 2) flush_pending_writes() overrides active pause without deadlocking, and pause remains
+    //    in effect for subsequent async saves afterwards.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-flush");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        server_prompt p1 = make_prompt({ 1, 2, 3, 4 });
+        const server_state_buffer s1 = make_buf(128, 0x11);
+        require(cache.save(p1, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s1),
+                "first paused save must succeed");
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 0,
+                "flush_pending_writes must override active prefill pause");
+
+        server_prompt p2 = make_prompt({ 5, 6, 7, 8 });
+        const server_state_buffer s2 = make_buf(128, 0x22);
+        require(cache.save(p2, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s2),
+                "second paused save must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "prefill pause must still apply after flush_pending_writes returns");
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 2, "second save must flush after end_prefill_pause");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3) Destroying server_prompt_cache while paused drains pending writes without deadlocking.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-dtor");
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), fp);
+            cache.begin_prefill_pause();
+
+            server_prompt p = make_prompt({ 9, 8, 7, 6 });
+            const server_state_buffer s = make_buf(256, 0x44);
+            require(cache.save(p, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                               /*with_kept=*/false, /*async_disk=*/true, &s),
+                    "save before paused destruction must succeed");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            require(count_ext(dir, ".prompt") == 0, "file must still be deferred before destruction");
+            // Intentionally leave prefill pause active across ~server_prompt_cache().
+        }
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0,
+                "destructor must override active prefill pause and complete pending write");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 4) Abandoning/evicting a queued job while paused frees it immediately without flushing
+    //    surviving paused jobs or leaving stray files.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-abandon");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        server_prompt p1 = make_prompt({ 1, 2, 3, 4 });
+        p1.n_conversation = 2;
+        const server_state_buffer s1 = make_buf(300, 0x61);
+        require(cache.save(p1, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s1),
+                "initial conversation save must succeed");
+
+        // Supersede p1 with longer p2 while paused: p1's pending write must be dropped immediately.
+        server_prompt p2 = make_prompt({ 1, 2, 3, 4, 5, 6 });
+        p2.n_conversation = 2;
+        const server_state_buffer s2 = make_buf(180, 0x62);
+        require(cache.save(p2, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s2),
+                "superseding conversation save must succeed");
+        require(wait_until([&]() {
+                    return server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 180;
+                }),
+                "superseded pending job must be reclaimed immediately even while paused");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                "surviving paused job must remain deferred after reclaiming superseded job");
+
+        // Save unrelated p3 and evict p2 via update() while paused: p2 must also be reclaimed immediately.
+        server_prompt p3 = make_prompt({ 90, 91, 92, 93 });
+        const server_state_buffer s3 = make_buf(96, 0x63);
+        require(cache.save(p3, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s3),
+                "unrelated save must succeed");
+        cache.limit_size = 1;
+        cache.update(); // evicts p2, keeping p3
+        require(wait_until([&]() {
+                    return server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 96;
+                }),
+                "evicted pending job must be reclaimed immediately even while paused");
+        require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                "no .prompt or .tmp files may be created for evicted or still-paused jobs");
+
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                cache.states.size() == 1 && cache.states.front().file_data_size == 96,
+                "only surviving entry must be written on resume");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 5) Safety-cap bypass: both pending RAM byte cap and pending job-count cap drain oldest
+    //    jobs while paused until back under limits, then resume pausing.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-caps");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        // Byte cap = 256 bytes, job cap = 4.
+        server_prompt_cache_testing::set_prefill_pause_limits(cache, 256, 4);
+        const server_state_buffer b1 = make_buf(128, 0x71);
+        const server_state_buffer b2 = make_buf(200, 0x72);
+        require(cache.save(make_prompt({ 11, 12 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b1),
+                "under-cap save must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "save within byte cap must remain paused");
+
+        // Total 128 + 200 = 328 > 256 -> drains oldest (128), then re-pauses with 200 <= 256.
+        require(cache.save(make_prompt({ 13, 14 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b2),
+                "over-byte-cap save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 1 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 200;
+                }),
+                "exceeding byte cap must flush oldest job while paused and keep remainder queued");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 1 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "remaining job back under byte cap must stay paused");
+
+        // Single oversized job (300 > 256) drains both queued jobs immediately.
+        const server_state_buffer b3 = make_buf(300, 0x73);
+        require(cache.save(make_prompt({ 15, 16 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b3),
+                "oversized save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 3 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 0;
+                }),
+                "single job larger than byte cap must bypass prefill pause immediately");
+
+        // Job-count cap = 2 with ample byte cap: 2 jobs stay paused, 3rd drains oldest back to 2.
+        server_prompt_cache_testing::set_prefill_pause_limits(cache, size_t(1) << 20, 2);
+        const server_state_buffer j1 = make_buf(32, 0x81);
+        const server_state_buffer j2 = make_buf(40, 0x82);
+        const server_state_buffer j3 = make_buf(48, 0x83);
+        require(cache.save(make_prompt({ 21, 22 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j1) &&
+                cache.save(make_prompt({ 23, 24 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j2),
+                "two small paused saves must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 3 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 2,
+                "up to max_jobs pending writes must remain paused");
+        require(cache.save(make_prompt({ 25, 26 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j3),
+                "third small paused save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 4 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 2 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 88;
+                }),
+                "exceeding max_jobs must flush oldest job while keeping newest two paused");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 4 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 2,
+                "newest two jobs back within max_jobs must stay paused");
+
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 6 && count_ext(dir, ".tmp") == 0,
+                "all remaining paused writes must finalize after resume");
+        std::filesystem::remove_all(dir);
+    }
+
+    server_state_bytes_release();
+}
+
 int main() {
     for (bool multimodal : { false, true }) {
         const llama_tokens text = { 1, 2, 3 };
@@ -1284,6 +1574,7 @@ int main() {
     test_prompt_batches_stop_at_end_toggle();
     test_state_bytes_relaxed_reuse_and_cow_buffer();
     test_moved_rows_are_not_saved();
+    test_async_disk_write_prefill_pause();
 
     return 0;
 }

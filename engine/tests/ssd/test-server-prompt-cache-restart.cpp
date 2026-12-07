@@ -393,25 +393,32 @@ static void test_async_disk_write_ram_hit_and_eviction(common_params params, con
         server_prompt_cache cache(4, 0);
         cache.use_dir(dir.string(), fp);
 
-        // 1) Async save makes entry immediately restorable from RAM even before disk flush, then persists to disk.
+        // 1) Async save while prefill-paused withholds disk flush while remaining immediately restorable from RAM.
         decode_tokens(toks_a);
         server_prompt pa;
         pa.tokens = server_tokens(toks_a, false);
         pa.adapter_key = std::string{};
         pa.n_conversation = prefix_tokens;
+        cache.begin_prefill_pause();
         require(cache.save(pa, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, /*with_kept=*/false, /*async_disk=*/true),
                 "async disk save must succeed");
         require(cache.has_cached(pa, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx),
                 "async disk entry must be immediately visible in has_cached");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(!has_prompt_file(dir),
+                "prefill pause must defer creating .prompt file on disk");
 
-        // Restore immediately while write may still be in flight.
+        // Restore directly from the live RAM buffer while the disk write is paused.
         llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
         server_prompt restored;
         restored.adapter_key = std::string{};
         require(cache.load(restored, server_tokens(toks_b, false), 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART),
-                "async disk entry must be restorable directly from RAM or disk without race");
+                "paused async disk entry must be restorable directly from RAM without disk file");
         require(restored.n_tokens() == prefix_tokens, "restored token count must match saved prefix");
+        require(!has_prompt_file(dir),
+                "RAM restore must not force deferred .prompt write while paused");
 
+        cache.end_prefill_pause();
         cache.flush_pending_writes();
         require(has_prompt_file(dir), "flush_pending_writes must persist the .prompt file");
         for (const auto & s : cache.states) {

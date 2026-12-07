@@ -500,6 +500,9 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->prefill_pause_max_pending_bytes = this->limit_size > 0
+            ? std::min<size_t>(default_prefill_pause_max_pending_bytes, this->limit_size)
+            : default_prefill_pause_max_pending_bytes;
     }
     // completes the file it is adding a kept checkpoint to (fill_kept)
     ~server_prompt_cache();
@@ -566,7 +569,15 @@ struct server_prompt_cache {
             const llama_context        * ctx = nullptr);
 
     // Block until all queued async full-file disk writes finish (must not be called while holding index_mutex).
+    // Overrides any active prefill pause so callers never deadlock.
     void flush_pending_writes();
+
+    // Refcounted pause for background async disk writes while any server slot is in active prompt prefill,
+    // keeping immutable RAM state buffers live for instant hits without contending with cold SSD reads.
+    // Destruction, flush_pending_writes(), abandoned-job reclamation, and the pending RAM safety cap bypass
+    // the pause so memory stays bounded on unified-memory systems.
+    void begin_prefill_pause();
+    void end_prefill_pause();
 
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
@@ -635,19 +646,32 @@ private:
         server_state_buffer                  state_data;
         std::vector<pending_disk_checkpoint> checkpoints;
         std::vector<std::string>             superseded_files; // accessed under kept_mutex
+        size_t                               total_bytes = 0;  // state + checkpoint bytes; guarded by kept_mutex
         bool                                 abandoned = false;
     };
+    // Conservative safety cap on deferred async disk writes while prefill-paused so back-to-back
+    // prompts cannot accumulate unbounded RAM or trigger swapout on unified-memory systems.
+    static constexpr size_t default_prefill_pause_max_pending_bytes = size_t(512) << 20;
+    static constexpr size_t default_prefill_pause_max_pending_jobs  = 2;
+
     std::list<kept_file>          kept_files;     // the writer erases one once it is done with it
-    std::list<pending_disk_write> pending_writes; // full-file disk saves serviced immediately on the writer thread
+    std::list<pending_disk_write> pending_writes; // full-file disk saves serviced on the writer thread (paused during prefill)
     std::mutex                    kept_mutex;     // after index_mutex, where both are taken
     std::condition_variable       kept_cv;
     std::thread                   kept_writer;
     bool                          kept_stop  = false;
     bool                          kept_idle  = true;
+    size_t                        prefill_pause_count = 0;
+    size_t                        flush_waiters       = 0;
+    size_t                        prefill_pause_max_pending_bytes = default_prefill_pause_max_pending_bytes;
+    size_t                        prefill_pause_max_pending_jobs  = default_prefill_pause_max_pending_jobs;
     uint64_t                      kept_count = 0;
     uint64_t                      pending_write_seq = 0;
     // the index (states) and its limits: the public calls and the writer's last step take it
     mutable std::recursive_mutex index_mutex;
+    bool should_pause_pending_write_locked() const;
+    bool drop_abandoned_pending_locked(std::unique_lock<std::mutex> & lock,
+                                       const pending_disk_write * exclude = nullptr);
     void write_kept();     // the writer thread
     bool add_kept(kept_file & kept, std::unique_lock<std::mutex> & lock); // the writer's work on one file
     void write_pending_disk(pending_disk_write & job, std::unique_lock<std::mutex> & lock);

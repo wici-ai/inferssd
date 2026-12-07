@@ -1129,6 +1129,10 @@ bool server_prompt_cache::save(
                 job.tokens           = tokens;
                 job.state_data       = std::move(state_buf);
                 job.checkpoints      = std::move(job_cps);
+                job.total_bytes      = job.state_data.size();
+                for (const auto & cp : job.checkpoints) {
+                    job.total_bytes += cp.data.size();
+                }
 
                 {
                     std::lock_guard<std::mutex> lock(kept_mutex);
@@ -1241,16 +1245,19 @@ bool server_prompt_cache::save(
     if (ok) {
         // Abandon any stale in-flight async write or kept upgrade targeting this exact path before renaming.
         std::vector<std::string> stale_superseded;
+        bool abandoned_any = false;
         {
             std::lock_guard<std::mutex> lock(kept_mutex);
             for (auto & k : kept_files) {
                 if (k.entry.file == path) {
                     k.abandoned = true;
+                    abandoned_any = true;
                 }
             }
             for (auto & job : pending_writes) {
                 if (job.path == path) {
                     job.abandoned = true;
+                    abandoned_any = true;
                     for (auto & old_path : job.superseded_files) {
                         if (old_path != path) {
                             stale_superseded.push_back(std::move(old_path));
@@ -1259,6 +1266,9 @@ bool server_prompt_cache::save(
                     job.superseded_files.clear();
                 }
             }
+        }
+        if (abandoned_any) {
+            kept_cv.notify_all();
         }
         std::filesystem::rename(tmp, path, ec);
         ok = !ec;
@@ -1779,9 +1789,87 @@ void server_prompt_cache::set_idle(bool idle) {
     }
 }
 
+void server_prompt_cache::begin_prefill_pause() {
+    std::lock_guard<std::mutex> lock(kept_mutex);
+    ++prefill_pause_count;
+}
+
+void server_prompt_cache::end_prefill_pause() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(kept_mutex);
+        if (prefill_pause_count > 0 && --prefill_pause_count == 0) {
+            notify = true;
+        }
+    }
+    if (notify) {
+        kept_cv.notify_all();
+    }
+}
+
 void server_prompt_cache::flush_pending_writes() {
     std::unique_lock<std::mutex> lock(kept_mutex);
+    if (pending_writes.empty()) {
+        return;
+    }
+    ++flush_waiters;
+    kept_cv.notify_all();
+    struct flush_guard {
+        size_t & waiters;
+        ~flush_guard() { --waiters; }
+    } guard{ flush_waiters };
     kept_cv.wait(lock, [this]() { return pending_writes.empty(); });
+}
+
+bool server_prompt_cache::should_pause_pending_write_locked() const {
+    if (prefill_pause_count == 0 || kept_stop || flush_waiters > 0) {
+        return false;
+    }
+    size_t pending_jobs  = 0;
+    size_t pending_bytes = 0;
+    for (const auto & job : pending_writes) {
+        if (job.abandoned) {
+            continue;
+        }
+        ++pending_jobs;
+        if (pending_jobs > prefill_pause_max_pending_jobs ||
+                job.total_bytes > prefill_pause_max_pending_bytes - pending_bytes) {
+            return false;
+        }
+        pending_bytes += job.total_bytes;
+    }
+    return true;
+}
+
+bool server_prompt_cache::drop_abandoned_pending_locked(
+        std::unique_lock<std::mutex> & lock, const pending_disk_write * exclude) {
+    std::vector<server_state_buffer> dropped;
+    bool removed_any = false;
+    for (auto it = pending_writes.begin(); it != pending_writes.end();) {
+        if (&*it != exclude && it->abandoned) {
+            if (!it->state_data.empty()) {
+                dropped.push_back(std::move(it->state_data));
+            }
+            for (auto & cp : it->checkpoints) {
+                if (!cp.data.empty()) {
+                    dropped.push_back(std::move(cp.data));
+                }
+            }
+            it = pending_writes.erase(it);
+            removed_any = true;
+        } else {
+            ++it;
+        }
+    }
+    if (!dropped.empty()) {
+        lock.unlock();
+        dropped.clear();
+        lock.lock();
+    }
+    if (removed_any) {
+        kept_cv.notify_all();
+    }
+    return removed_any;
 }
 
 void server_prompt_cache::write_kept() {
@@ -1789,9 +1877,14 @@ void server_prompt_cache::write_kept() {
     server_state_bytes_no_reuse_on_this_thread();
     std::unique_lock<std::mutex> lock(kept_mutex);
     while (true) {
-        // Always drain full-file pending disk writes first so their RAM buffers are released promptly
-        // even under continuous traffic (they are not idle-gated).
-        if (!pending_writes.empty()) {
+        // Reclaim abandoned pending disk writes promptly, even while prefill-paused.
+        if (drop_abandoned_pending_locked(lock)) {
+            continue;
+        }
+        // Drain full-file pending disk writes first so their RAM buffers are released promptly
+        // even under continuous decode traffic, deferring them only while active prompt prefill
+        // requests a pause (subject to stop, flush_pending_writes, and the pending RAM safety cap).
+        if (!pending_writes.empty() && !should_pause_pending_write_locked()) {
             auto pit = pending_writes.begin();
             write_pending_disk(*pit, lock);
             pending_writes.erase(pit);
@@ -1806,7 +1899,7 @@ void server_prompt_cache::write_kept() {
             kept_cv.wait(lock);
             continue;
         }
-        if (kept_stop || it->abandoned || (kept_idle && server_requests_in_flight.load() == 0)) {
+        if (kept_stop || it->abandoned || (kept_idle && prefill_pause_count == 0 && server_requests_in_flight.load() == 0)) {
             // only the writer erases a taken one, and nothing else touches its state
             add_kept(*it, lock);
             kept_files.erase(it); // the state goes with it
@@ -1819,15 +1912,29 @@ void server_prompt_cache::write_kept() {
 void server_prompt_cache::write_pending_disk(pending_disk_write & job, std::unique_lock<std::mutex> & lock) {
     constexpr size_t chunk = size_t(4) << 20;
     if (job.abandoned) {
-        job.state_data.clear();
-        job.checkpoints.clear();
+        server_state_buffer drop_state = std::move(job.state_data);
+        std::vector<pending_disk_checkpoint> drop_cps = std::move(job.checkpoints);
+        job.total_bytes = 0;
+        lock.unlock();
+        drop_cps.clear();
+        drop_state.clear();
+        lock.lock();
         return;
     }
-    const auto is_abandoned = [&]() {
+    const auto wait_ready = [&]() {
         lock.lock();
-        const bool ab = job.abandoned;
-        lock.unlock();
-        return ab;
+        while (true) {
+            drop_abandoned_pending_locked(lock, &job);
+            if (job.abandoned) {
+                lock.unlock();
+                return false;
+            }
+            if (!should_pause_pending_write_locked()) {
+                lock.unlock();
+                return true;
+            }
+            kept_cv.wait(lock);
+        }
     };
     lock.unlock();
 
@@ -1861,7 +1968,7 @@ void server_prompt_cache::write_pending_disk(pending_disk_write & job, std::uniq
 
         auto write_chunked = [&](const uint8_t * ptr, size_t n) {
             for (size_t pos = 0; ok && pos < n; pos += chunk) {
-                if (is_abandoned()) {
+                if (!wait_ready()) {
                     ok = false;
                     return;
                 }
@@ -1878,7 +1985,7 @@ void server_prompt_cache::write_pending_disk(pending_disk_write & job, std::uniq
         file_data_offset = offset;
         write_chunked(job.state_data.cdata(), file_data_size);
 
-        ok = ok && !is_abandoned() && std::fflush(f) == 0;
+        ok = ok && wait_ready() && std::fflush(f) == 0;
 #if defined(__linux__)
         ok = ok && fdatasync(fileno(f)) == 0;
 #endif
@@ -1963,8 +2070,11 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     // until the server is idle or stops; false once the file is not to get the checkpoint. set_idle wakes it; a
     // request ends without a call, so it looks again every 20 ms while one is in flight.
     const auto wait_idle = [&]() {
-        while (!(kept_stop || kept.abandoned || (kept_idle && server_requests_in_flight.load() == 0))) {
-            if (!pending_writes.empty()) {
+        while (!(kept_stop || kept.abandoned || (kept_idle && prefill_pause_count == 0 && server_requests_in_flight.load() == 0))) {
+            if (drop_abandoned_pending_locked(lock)) {
+                continue;
+            }
+            if (!pending_writes.empty() && !should_pause_pending_write_locked()) {
                 auto pit = pending_writes.begin();
                 write_pending_disk(*pit, lock);
                 pending_writes.erase(pit);
