@@ -3050,110 +3050,133 @@ private:
         queue_results.send(std::move(result));
     }
 
-    bool prepare_adaptive_prompt(server_task & task, const server_prompt_cache::published_entry & published,
-                                 bool force_full_prefix, server_task_prompt & candidate) {
+    bool prepare_adaptive_prompt(server_task & task, bool use_trimmed, bool * out_used_trimmed = nullptr) {
+        const auto published = prompt_cache->published_prefix(task.adaptive.digest);
+        server_task_prompt candidate;
         bool used_trimmed = false;
-        if (!task.adaptive.build_prompt(published, force_full_prefix, slots.front().n_ctx,
+        if (!task.adaptive.build_prompt(published, use_trimmed, slots.front().n_ctx,
                 candidate.tokens, candidate.points, candidate.n_conversation_prefix, &used_trimmed)) {
             return false;
         }
-        candidate.force_full_prefix = force_full_prefix;
+        candidate.trimmed = used_trimmed;
         if (used_trimmed && task.adaptive_trimmed_params) {
             candidate.params = std::move(task.adaptive_trimmed_params);
             task.adaptive_trimmed_params.reset();
         }
+        if (out_used_trimmed != nullptr) {
+            *out_used_trimmed = used_trimmed;
+        }
+        task.adaptive_prompt.emplace(std::move(candidate));
         return true;
     }
 
-    // Ordinary slot selection proves that the requested KV state was actually restored before
-    // replacing the request. Keep the candidate across busy-slot retries.
+    // All prompts use the normal slot selection, eviction and restore path. Keep the original
+    // until the effective prompt is admitted with at least the published checkpoint in place.
     server_slot * admit_task(server_task & task, const server_task_lora & lora) {
-        if (!task.adaptive.active()) {
-            return get_available_slot(task, lora);
-        }
-        if (!prompt_cache || !lora.key || !lora.key->empty() || !lora_get_enabled_ids(lora.adapters).empty()) {
+        if (task.adaptive.active() && (!prompt_cache || !lora.key || !lora.key->empty() ||
+                !lora_get_enabled_ids(lora.adapters).empty())) {
             task.adaptive = {};
             task.adaptive_trimmed_params.reset();
             task.adaptive_prompt.reset();
+        }
+        if (!task.adaptive.active() && !task.adaptive_prompt) {
             return get_available_slot(task, lora);
         }
-        const auto published = prompt_cache->published_prefix(task.adaptive.digest);
-        const bool force_full = task.adaptive_prompt ? task.adaptive_prompt->force_full_prefix : task.adaptive.continuing;
-        if (!task.adaptive_prompt) {
-            server_task_prompt candidate;
-            if (prepare_adaptive_prompt(task, published, force_full, candidate)) {
-                task.adaptive_prompt.emplace(std::move(candidate));
-            }
-        }
-
-        server_slot * slot = nullptr;
-        if (task.adaptive_prompt) {
-            auto & candidate = *task.adaptive_prompt;
-            const auto required = candidate.points.n_shared;
-            const bool identical = !candidate.params && candidate.tokens.get_tokens() == task.tokens.get_tokens();
+        const auto try_admit = [&](bool trimmed_final, const char * label) -> server_slot * {
+            const bool identical = !task.adaptive_prompt->params &&
+                task.adaptive_prompt->tokens.get_tokens() == task.tokens.get_tokens();
             if (!identical) {
-                task.swap_prompt(candidate);
+                task.swap_prompt(*task.adaptive_prompt);
             }
-            slot = get_available_slot(task, lora, true);
+            server_slot * slot = get_available_slot(task, lora, true);
+            const int64_t required = identical ? task.adaptive_prompt->points.n_shared : task.points.n_shared;
             if (slot && !slot->is_processing() && slot->prompt_reuse(task.tokens) >= required) {
-                const char * label = force_full
-                        ? (task.adaptive.continuing ? "pinned trimmed continuation" : "pinned trimmed first turn")
-                        : (task.adaptive.has_reply ? "pinned continuation" : "pinned first turn");
                 SRV_INF("id %2d | task %d | %s: using %" PRId64 " published tokens, conversation opening %" PRId64 "\n",
                         slot->id, task.id, label, required, task.n_conversation_prefix);
-                if (force_full && !task.adaptive.conversation.empty()) {
-                    adaptive_sessions.remember(task.adaptive.conversation);
+                task.adaptive_prompt.reset();
+                if (trimmed_final) {
+                    if (!task.adaptive.conversation.empty()) {
+                        adaptive_sessions.remember(task.adaptive.conversation);
+                    }
+                    task.adaptive = {};
+                    task.adaptive_trimmed_params.reset();
+                } else {
+                    task.adaptive.pinned = true;
+                    if (task.adaptive.has_reply || !task.adaptive.has_trimmed()) {
+                        task.adaptive = {};
+                        task.adaptive_trimmed_params.reset();
+                    }
                 }
-            } else {
-                if (!identical) {
-                    task.swap_prompt(candidate);
-                }
-                if (!slot || slot->is_processing()) {
+                return slot;
+            }
+            if (!identical) {
+                task.swap_prompt(*task.adaptive_prompt);
+            }
+            if (!slot || slot->is_processing()) {
+                return slot; // retry when a slot is free
+            }
+            if (task.adaptive_prompt->params && !task.adaptive_trimmed_params) {
+                task.adaptive_trimmed_params = std::move(task.adaptive_prompt->params);
+            }
+            task.adaptive = {};
+            task.adaptive_trimmed_params.reset();
+            task.adaptive_prompt.reset();
+            return nullptr;
+        };
+
+        // Case 1: re-entering admission with a prepared candidate (after exceeding the time cap or slot busy retry).
+        if (task.adaptive_prompt) {
+            const bool trimmed_final = task.adaptive_prompt->trimmed;
+            const char * label = trimmed_final
+                    ? (task.adaptive.continuing ? "pinned trimmed continuation" : "pinned trimmed first turn")
+                    : (task.adaptive.has_reply ? "pinned continuation" : "pinned first turn");
+            if (server_slot * slot = try_admit(trimmed_final, label)) {
+                return slot;
+            }
+            return get_available_slot(task, lora);
+        }
+        // Case 2: follow-up of a conversation that previously trimmed optional user context.
+        if (task.adaptive.continuing) {
+            if (prepare_adaptive_prompt(task, true)) {
+                if (server_slot * slot = try_admit(true, "pinned trimmed continuation")) {
                     return slot;
                 }
-                if (candidate.params) {
-                    task.adaptive_trimmed_params = std::move(candidate.params);
-                }
-                slot = nullptr;
-            }
-            task.adaptive_prompt.reset();
-        }
-        if (!slot) {
-            if (force_full) {
-                // A refused full-state restore falls back once, including across a busy-slot retry.
+            } else {
                 task.adaptive = {};
                 task.adaptive_trimmed_params.reset();
-                return get_available_slot(task, lora);
             }
-            slot = get_available_slot(task, lora);
+            return get_available_slot(task, lora);
         }
-        if (!slot || slot->is_processing()) {
-            return slot;
-        }
-
-        // A changed client can have no matching intermediate checkpoint at all. Its original
-        // request may still switch to the whole published file if its regular prefill exceeds the cap.
-        if (!force_full && !task.adaptive.has_reply && !task.is_parent() && !published.tokens.empty()) {
-            const int remaining = task.n_tokens() - slot->prompt_reuse(task.tokens);
-            const auto & tail = task.adaptive.slow_tail();
-            if (remaining > int(tail.suffix.size() - tail.framing)) {
-                auto candidate = std::make_unique<server_task_prompt>();
-                if (prepare_adaptive_prompt(task, published, true, *candidate) &&
-                        candidate->uncached_tokens() < remaining) {
-                    task.slow_prefill = std::move(candidate);
-                }
+        // Case 3: default pinned request (published base prefix + user extras + runtime env + dialogue).
+        bool used_trimmed = false;
+        if (!task.adaptive.pinned && prepare_adaptive_prompt(task, false, &used_trimmed)) {
+            const char * label = used_trimmed ? "pinned trimmed turn" :
+                                 task.adaptive.has_reply ? "pinned continuation" : "pinned first turn";
+            if (server_slot * slot = try_admit(used_trimmed, label)) {
+                return slot;
             }
-        }
-        if (!task.slow_prefill) {
+        } else {
             task.adaptive = {};
+            task.adaptive_trimmed_params.reset();
         }
-        task.adaptive_trimmed_params.reset();
-        return slot;
+        return get_available_slot(task, lora);
     }
 
     bool can_monitor_prefill(const server_slot & slot) const {
-        return slot.task && slot.task->slow_prefill &&
-               slot.task->slow_prefill->uncached_tokens() < slot.task->n_tokens() - slot.prompt.n_tokens();
+        if (!slot.task) {
+            return false;
+        }
+        const auto & policy = slot.task->adaptive;
+        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed() ||
+                slot.task->is_parent()) {
+            return false;
+        }
+        if (!prompt_cache || !slot.prompt.adapter_key || !slot.prompt.adapter_key->empty() ||
+                !lora_get_enabled_ids(slot.lora).empty()) {
+            return false;
+        }
+        const int remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
+        return remaining > 0 && policy.trimmed.suffix.size() < size_t(remaining);
     }
 
     // Transfer ownership of accounting before releasing the slot, so only the final admission
@@ -3161,8 +3184,10 @@ private:
     void requeue_trimmed_prefill(server_slot & slot, bool clear_kv) {
         server_task retry = std::move(*slot.task);
         retry.usage = std::move(slot.usage);
-        retry.adaptive_prompt.emplace(std::move(*retry.slow_prefill));
-        retry.slow_prefill.reset();
+        if (!prepare_adaptive_prompt(retry, true)) {
+            retry.adaptive = {};
+            retry.adaptive_trimmed_params.reset();
+        }
         slot.release();
         if (clear_kv) {
             slot.prompt_clear(false);
@@ -3175,12 +3200,12 @@ private:
     bool adapt_slow_prefill(server_slot & slot) {
         auto & task   = *slot.task;
         auto & policy = task.adaptive;
-        if (!task.slow_prefill) {
+        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed()) {
             return false;
         }
         if (!can_monitor_prefill(slot)) {
-            task.slow_prefill.reset();
             policy = {};
+            task.adaptive_trimmed_params.reset();
             return false;
         }
         if (slot.n_prompt_tokens_processed <= 0 || policy.prefill_elapsed_us <= 0) {
@@ -3190,7 +3215,7 @@ private:
         double seconds = 0.0;
         double tps     = 0.0;
         if (!server_prefill_monitor::check_between_batches(
-                uncached, slot.n_prompt_tokens_processed, task.slow_prefill->uncached_tokens(),
+                uncached, slot.n_prompt_tokens_processed, int(policy.trimmed.suffix.size()),
                 policy.prefill_elapsed_us / 1e6, server_adaptive_prefill::max_prefill_seconds,
                 seconds, tps)) {
             return false;
@@ -4507,7 +4532,7 @@ private:
                         monitor_slot->task->n_tokens() - monitor_slot->n_prompt_tokens_cache,
                         monitor_start_done + i,
                         n_tokens,
-                        monitor_slot->task->slow_prefill->uncached_tokens(),
+                        int(policy.trimmed.suffix.size()),
                         policy.prefill_elapsed_us / 1e6,
                         t_decode_start_us);
                 if (prefill_monitor.armed()) {
@@ -4603,13 +4628,15 @@ private:
             }
             if (monitor_slot) {
                 if (monitor_slot->is_processing() && monitor_slot->state == SLOT_STATE_PROCESSING_PROMPT &&
-                        monitor_slot->task && monitor_slot->task->slow_prefill) {
+                        monitor_slot->task && monitor_slot->task->adaptive.pinned &&
+                        !monitor_slot->task->adaptive.has_reply && monitor_slot->task->adaptive.has_trimmed()) {
                     monitor_slot->task->adaptive.prefill_elapsed_us += decode_elapsed_us;
                 }
             } else {
                 for (auto & slot : slots) {
                     if (slot.is_processing() && slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
-                            slot.n_prompt_tokens_processed > 0 && slot.task->slow_prefill) {
+                            slot.n_prompt_tokens_processed > 0 && slot.task->adaptive.pinned &&
+                            !slot.task->adaptive.has_reply && slot.task->adaptive.has_trimmed()) {
                         bool in_batch = false;
                         for (int32_t k = 0; k < n_tokens && !in_batch; ++k) {
                             for (int32_t s = 0; s < batch_view.n_seq_id[k]; ++s) {

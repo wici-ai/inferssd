@@ -8,7 +8,7 @@
 
 struct server_http_req;
 
-// Only hashes of conversations that switched to the full published cache are retained in memory,
+// Only hashes of conversations that trimmed optional user context are retained in memory,
 // scoped to one model load.
 struct server_adaptive_sessions {
     bool contains(const std::string & key) const;
@@ -57,20 +57,19 @@ struct server_adaptive_prefill {
 
     std::string conversation;
     bool        has_reply          = false; // true on turn 2+ (assistant or tool already present)
-    bool        continuing         = false; // true after this conversation used the slow path
+    bool        continuing         = false; // true when this conversation already trimmed user extras
+    bool        pinned             = false; // true once `full` replaced the raw prompt on this task
     int64_t     prefill_elapsed_us = 0;     // accumulated prompt eval wall time across completed batches
 
     bool active() const { return !digest.empty() && mode != splice_mode::none && !full.empty(); }
     bool has_trimmed() const { return !trimmed.empty() && trimmed.suffix.size() < full.suffix.size(); }
 
-    const server_prefix_tail & slow_tail() const { return has_trimmed() ? trimmed : full; }
-
     bool worth_trimming(double estimated_seconds, int remaining_tokens) const;
 
-    // Normal admission aligns the client tail to a checkpoint. A time-capped turn uses the
-    // entire published state and only formats the tokens that follow it.
+    // Build `tokens`, `points` and `conversation_prefix` by attaching `use_trimmed ? trimmed : full`
+    // onto a validated restorable checkpoint of `published`. Returns false if no valid cut fits.
     bool build_prompt(const server_prompt_cache::published_entry & published,
-                      bool force_full_prefix,
+                      bool use_trimmed,
                       size_t context_limit,
                       server_tokens & out_tokens,
                       server_prompt_points & out_points,
