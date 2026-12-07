@@ -32,6 +32,14 @@ static json parse_pinned(json body, const server_chat_params & chat, bool pin = 
 }
 
 int main(int argc, char ** argv) {
+    server_prewarm_samples warm;
+    require(warm.observe(0, 9000000) == 0 && warm.observe(32, 0) == 0, "cache hits and untimed work supply no rate");
+    require(warm.observe(12, 100000) == 0 && warm.observe(20, 300000) == 80,
+            "combine completed prewarm rows across batches, excluding time between them");
+    require(warm.observe(16, 100000) == 0 && warm.observe(16, 100000) == 160, "use fresh samples after publication");
+    require(warm.batch_limit(0, 256) == 32 && warm.batch_limit(0, 8) == 8, "bound the cold prewarm probe");
+    require(warm.batch_limit(0.5, 256) == 1 && warm.batch_limit(80, 256) == 40 && warm.batch_limit(4096, 256) == 256,
+            "limit background batches by measured throughput and the configured batch size");
     if (argc != 2) {
         return 1;
     }

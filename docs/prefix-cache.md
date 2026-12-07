@@ -198,6 +198,12 @@ generation prompt stay outside the saved state.
 {"user_agent":"codex-tui/0.173.0 (prewarm)","responses":{"input":[{"role":"developer","content":"The client's standing instructions."},{"role":"user","content":"Hello"}]}}
 ```
 
+Successful prewarm decode batches supply the loaded model's prefill speed, even when a foreground
+request interrupts the warmup. The measurement counts newly evaluated tokens and their compute time.
+If no usable sample is available, an eligible first turn measures its own uncached tokens. Idle
+batches start at up to 32 tokens and use the measured rate to target half a second between chances
+to yield to foreground work. A running backend kernel must finish before the worker can yield.
+
 The response reports `cached_tokens` and `evaluated_tokens`. Prewarming produces
 no output tokens or chat usage event. The slot retains the prefix, and the
 ordinary writable prompt cache saves it subject to its capacity and admission

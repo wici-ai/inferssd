@@ -12,6 +12,23 @@ extern "C" {
 
 using json = nlohmann::ordered_json;
 
+double server_prewarm_samples::observe(int32_t n_tokens, int64_t elapsed_us) {
+    if (n_tokens <= 0 || elapsed_us <= 0) return 0;
+    tokens += n_tokens;
+    decode_us += elapsed_us;
+    if (tokens < server_adaptive_prefill::sample_tokens) return 0;
+    const double tps = 1e6 * tokens / decode_us;
+    *this = {};
+    return tps;
+}
+
+int32_t server_prewarm_samples::batch_limit(double tokens_per_second, int32_t max_batch) {
+    // The worker services foreground requests between batches. Aim for half a second of
+    // idle compute per dispatch, starting with the same sample used by a cold foreground turn.
+    const double target = tokens_per_second > 0 ? tokens_per_second * 0.5 : server_adaptive_prefill::sample_tokens;
+    return int32_t(std::clamp(target, 1.0, double(max_batch)));
+}
+
 namespace {
 
 bool is_valid_sha256(const std::string & value) {

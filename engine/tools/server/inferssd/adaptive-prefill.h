@@ -84,6 +84,15 @@ struct server_adaptive_prefill {
                             int64_t & out_context_prefix);
 };
 
+// Measurements from successful idle decode batches on the current model and backend.
+struct server_prewarm_samples {
+    int64_t tokens = 0;
+    int64_t decode_us = 0;
+
+    double observe(int32_t n_tokens, int64_t elapsed_us);
+    static int32_t batch_limit(double tokens_per_second, int32_t max_batch);
+};
+
 // Returns the validated 64-char lowercase hex digest from X-WiCi-Prefill-Prefix, or empty.
 std::string server_pinned_prefix_header(const server_http_req & req);
 

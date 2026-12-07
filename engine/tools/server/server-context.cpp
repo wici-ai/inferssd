@@ -959,9 +959,11 @@ struct server_metrics {
     uint64_t n_busy_slots_total = 0;
 
     double prefill_tps = 0; // only measurements for this loaded model and backend
+    server_prewarm_samples prewarm_samples;
 
     void init() {
         prefill_tps = 0;
+        prewarm_samples = {};
         t_start = ggml_time_us();
     }
 
@@ -4243,8 +4245,11 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
-                    const int batch_limit = slot.task->adaptive.probe_start_us
+                    int batch_limit = slot.task->adaptive.probe_start_us
                         ? std::min(n_batch, n_tokens_prev + server_adaptive_prefill::sample_tokens - slot.n_prompt_tokens_processed) : n_batch;
+                    if (slot.task->prewarm) {
+                        batch_limit = server_prewarm_samples::batch_limit(metrics.prefill_tps, n_batch);
+                    }
                     while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < batch_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -4494,7 +4499,22 @@ private:
 
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
+            // Prewarm is admitted only while idle and is released before any foreground task.
+            // Its decode rows are all newly evaluated. Exclude KV restore, checkpoint I/O and idle pauses.
+            const bool prewarm = slot_batched && slot_batched->task->prewarm;
+            if (prewarm) llama_synchronize(ctx);
+            const int64_t prewarm_start = prewarm ? ggml_time_us() : 0;
             const int ret = llama_decode(ctx, batch_view);
+            if (prewarm && ret == 0) {
+                llama_synchronize(ctx);
+                const double rate = metrics.prewarm_samples.observe(n_tokens, ggml_time_us() - prewarm_start);
+                if (rate > 0) {
+                    if (metrics.prefill_tps <= 0) {
+                        SLT_INF(*slot_batched, "initial prefill measurement from prewarm: %.2f tokens/s\n", rate);
+                    }
+                    metrics.prefill_tps = rate;
+                }
+            }
             const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&
                     llama_perf_context(ctx).n_reused == n_reused_before;
 
