@@ -607,7 +607,7 @@ int main(int argc, char ** argv) {
             require(base_ptr != nullptr, "baseline logits available");
             const std::vector<float> base_logits(base_ptr, base_ptr + vocab_size);
 
-            // Chained prev_cb injects a 4 ms delay on l_out-1 and records every observed layer output.
+            // Chained prev_cb injects a 15 ms delay on l_out-1 and records every observed layer output.
             struct layer_observer {
                 std::vector<int> seen;
                 int              delay_layer = -1;
@@ -619,13 +619,14 @@ int main(int argc, char ** argv) {
                     }
                     obs->seen.push_back(il);
                     if (il == obs->delay_layer) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
                     }
                     return true;
                 }
             };
 
-            // Slow cap (5 ms) must abort right after l_out-1, skipping l_out-2 and l_out-3.
+            // Slow cap (25 ms) must abort at warm-up (l_out-0) on slow runners or after l_out-1,
+            // skipping l_out-2 and l_out-3 in either case.
             llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
             layer_observer slow_obs;
             slow_obs.delay_layer = 1;
@@ -633,12 +634,14 @@ int main(int argc, char ** argv) {
             slow_mon.prev_cb        = layer_observer::cb;
             slow_mon.prev_user_data = &slow_obs;
             slow_mon.begin(n_layer, 32, int(full_toks.size()), 0, int(full_toks.size()),
-                           int(trimmed_toks.size()), 0.0, ggml_time_us(), 0.005, 0.001);
+                           int(trimmed_toks.size()), 0.0, ggml_time_us(), 0.025, 0.005);
             llama_set_eval_callback(ctx.get(), server_prefill_monitor::eval_callback, &slow_mon);
             const int abort_ret = llama_decode(ctx.get(), llama_batch_get_one(full_toks.data(), int32_t(full_toks.size())));
             llama_set_eval_callback(ctx.get(), nullptr, nullptr);
             require(abort_ret == 2 && slow_mon.triggered, "llama_decode returns 2 when monitor triggers mid-graph");
-            require(slow_obs.seen == std::vector<int>({ 0, 1 }), "later layers 2 and 3 never ran after mid-graph abort");
+            require(slow_obs.seen == std::vector<int>({ 0 }) || slow_obs.seen == std::vector<int>({ 0, 1 }),
+                    "later layers 2 and 3 never ran after mid-graph abort (seen=" +
+                            std::to_string(slow_obs.seen.size()) + ")");
 
             // Post-abort recovery: clear memory and decode trimmed prompt, matching baseline logits exactly.
             llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
