@@ -4248,7 +4248,7 @@ private:
                     int batch_limit = slot.task->adaptive.probe_start_us
                         ? std::min(n_batch, n_tokens_prev + server_adaptive_prefill::sample_tokens - slot.n_prompt_tokens_processed) : n_batch;
                     if (slot.task->prewarm) {
-                        batch_limit = server_prewarm_samples::batch_limit(metrics.prefill_tps, n_batch);
+                        batch_limit = metrics.prewarm_samples.batch_limit(metrics.prefill_tps, n_batch);
                     }
                     while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < batch_limit) {
                         // get next token to process
@@ -4507,12 +4507,8 @@ private:
             const int ret = llama_decode(ctx, batch_view);
             if (prewarm && ret == 0) {
                 llama_synchronize(ctx);
-                const double rate = metrics.prewarm_samples.observe(n_tokens, ggml_time_us() - prewarm_start);
-                if (rate > 0) {
-                    if (metrics.prefill_tps <= 0) {
-                        SLT_INF(*slot_batched, "initial prefill measurement from prewarm: %.2f tokens/s\n", rate);
-                    }
-                    metrics.prefill_tps = rate;
+                if (metrics.prewarm_samples.observe(n_tokens, ggml_time_us() - prewarm_start, metrics.prefill_tps)) {
+                    SLT_INF(*slot_batched, "initial prefill measurement from prewarm: %.2f tokens/s\n", metrics.prefill_tps);
                 }
             }
             const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&

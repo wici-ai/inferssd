@@ -12,20 +12,25 @@ extern "C" {
 
 using json = nlohmann::ordered_json;
 
-double server_prewarm_samples::observe(int32_t n_tokens, int64_t elapsed_us) {
-    if (n_tokens <= 0 || elapsed_us <= 0) return 0;
+bool server_prewarm_samples::observe(int32_t n_tokens, int64_t elapsed_us, double & foreground_tps) {
+    if (n_tokens <= 0 || elapsed_us <= 0) return false;
     tokens += n_tokens;
     decode_us += elapsed_us;
-    if (tokens < server_adaptive_prefill::sample_tokens) return 0;
-    const double tps = 1e6 * tokens / decode_us;
-    *this = {};
-    return tps;
+    if (tokens < server_adaptive_prefill::sample_tokens) return false;
+    idle_tps = 1e6 * tokens / decode_us;
+    tokens = 0;
+    decode_us = 0;
+    // Smaller yield-friendly batches can be slower than ordinary foreground prefill.
+    if (foreground_tps > 0) return false;
+    foreground_tps = idle_tps;
+    return true;
 }
 
-int32_t server_prewarm_samples::batch_limit(double tokens_per_second, int32_t max_batch) {
+int32_t server_prewarm_samples::batch_limit(double foreground_tps, int32_t max_batch) const {
     // The worker services foreground requests between batches. Aim for half a second of
     // idle compute per dispatch, starting with the same sample used by a cold foreground turn.
-    const double target = tokens_per_second > 0 ? tokens_per_second * 0.5 : server_adaptive_prefill::sample_tokens;
+    const double tps = idle_tps > 0 ? idle_tps : foreground_tps;
+    const double target = tps > 0 ? tps * 0.5 : server_adaptive_prefill::sample_tokens;
     return int32_t(std::clamp(target, 1.0, double(max_batch)));
 }
 

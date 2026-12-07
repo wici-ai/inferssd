@@ -88,9 +88,11 @@ struct server_adaptive_prefill {
 struct server_prewarm_samples {
     int64_t tokens = 0;
     int64_t decode_us = 0;
+    double idle_tps = 0;
 
-    double observe(int32_t n_tokens, int64_t elapsed_us);
-    static int32_t batch_limit(double tokens_per_second, int32_t max_batch);
+    // Return true when idle work supplies the missing foreground estimate.
+    bool observe(int32_t n_tokens, int64_t elapsed_us, double & foreground_tps);
+    int32_t batch_limit(double foreground_tps, int32_t max_batch) const;
 };
 
 // Returns the validated 64-char lowercase hex digest from X-WiCi-Prefill-Prefix, or empty.

@@ -201,7 +201,8 @@ generation prompt stay outside the saved state.
 Successful prewarm decode batches supply the loaded model's prefill speed, even when a foreground
 request interrupts the warmup. The measurement counts newly evaluated tokens and their compute time.
 If no usable sample is available, an eligible first turn measures its own uncached tokens. Idle
-batches start at up to 32 tokens and use the measured rate to target half a second between chances
+batches start at up to 32 tokens on an unmeasured model. Later idle measurements pace background
+work and preserve the foreground speed estimate. Idle batches target half a second between chances
 to yield to foreground work. A running backend kernel must finish before the worker can yield.
 
 The response reports `cached_tokens` and `evaluated_tokens`. Prewarming produces
