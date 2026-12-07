@@ -9,6 +9,7 @@
 #include "ssd/cpu-runtime.h"
 #include "ssd/expert-homes.h"
 #include "ssd/model-adapter.h"
+#include "ssd/ple-reader.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -165,6 +166,11 @@ static ggml_tensor * ggml_mul_mat_aux(
 }
 
 void llm_graph_input_embd::prefetch(const llama_ubatch * ubatch) {
+    if (ple_reader && ple_region_idx != SIZE_MAX && ubatch->token) {
+        if (ple_reader->submit_async(ple_region_idx, ubatch->token, size_t(ubatch->n_tokens))) {
+            return;
+        }
+    }
     // the batch's rows of a mapped table come in as one read each, before the lookup faults them in
     if (table && ubatch->token) {
         (void) llama_prefetch_rows(table->data, ggml_row_size(table->type, table->ne[0]), table->ne[1],
@@ -1456,6 +1462,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mtp_h            (params.mtp_h),
     mtp_argmax       (params.mtp_argmax),
     kv_cpu_decode_costs (params.kv_cpu_decode_costs),
+    ple_reader       (params.ple_reader),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),

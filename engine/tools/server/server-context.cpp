@@ -4544,6 +4544,11 @@ private:
                 }
                 slot.i_batch = -1;
                 common_sampler_accept(slot.smpl.get(), id, true);
+                if (!llama_vocab_is_eog(vocab, id)) {
+                    if (const auto * prev = slot.prompt.tokens.get_tokens_if_text_only()) {
+                        llama_ssd_prefetch_next_tokens(slot.ctx, prev->data(), prev->size(), &id, 1);
+                    }
+                }
 
                 // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
                 const int64_t t_current = ggml_time_us();

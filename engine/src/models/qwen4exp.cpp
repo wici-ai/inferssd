@@ -4,11 +4,15 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "ssd/ple-reader.h"
 #include <algorithm>
 #include <cinttypes>
 
 static ggml_tensor * build_ple_embd(
         ggml_context *                 ctx0,
+        ggml_backend_sched_t           sched,
+        ggml_backend_t                 backend_cpu,
+        ssd::ple_reader *              ple_reader,
         llm_graph_result *             res,
         const llama_model &            model,
         const llama_kv_cache_context * mctx_attn,
@@ -175,7 +179,7 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
             }
         }
         if (has_ple) {
-            ggml_tensor * ple_emb = build_ple_embd(ctx0, res, model, mctx_hyb->get_attn(), n_tokens);
+            ggml_tensor * ple_emb = build_ple_embd(ctx0, sched, backend_cpu, ple_reader, res, model, mctx_hyb->get_attn(), n_tokens);
             ggml_build_forward_expand(gf, ple_emb);
             rs_rows[model.per_layer_tok_embd] = ple_emb;
         }
@@ -1144,7 +1148,10 @@ ggml_tensor * llm_build_qwen4exp::build_layer_ffn(ggml_tensor * cur, const int i
 class llm_graph_input_ple : public llm_graph_input_i {
 public:
     llm_graph_input_ple(const llama_model & pmodel,
-                        const llama_kv_cache_context * mctx) : pmodel(pmodel), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx,
+                        ssd::ple_reader * ple_reader = nullptr,
+                        size_t ple_region_idx = SIZE_MAX)
+        : pmodel(pmodel), mctx(mctx), ple_reader(ple_reader), ple_region_idx(ple_region_idx) {}
     virtual ~llm_graph_input_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -1164,6 +1171,9 @@ public:
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
+    ssd::ple_reader * ple_reader     = nullptr;
+    size_t            ple_region_idx = SIZE_MAX;
+
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
 
@@ -1172,18 +1182,27 @@ public:
     const llama_ubatch * idx_ubatch = nullptr;
 
     void compute_rows(const llama_ubatch * ubatch);
+    void dispatch_prefetch() const;
 };
+
+void llm_graph_input_ple::dispatch_prefetch() const {
+    if (ple_reader && ple_region_idx != SIZE_MAX &&
+        ple_reader->submit_async(ple_region_idx, idx.data(), idx.size())) {
+        return;
+    }
+    pmodel.prefetch_ple_rows(idx.data(), idx.size());
+}
 
 void llm_graph_input_ple::prefetch(const llama_ubatch * ubatch) {
     compute_rows(ubatch);
     idx_ubatch = ubatch;
-    pmodel.prefetch_ple_rows(idx.data(), idx.size());
+    dispatch_prefetch();
 }
 
 void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     if (idx_ubatch != ubatch) {
         compute_rows(ubatch);
-        pmodel.prefetch_ple_rows(idx.data(), idx.size());
+        dispatch_prefetch();
     }
     idx_ubatch = nullptr;
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1205,8 +1224,6 @@ void llm_graph_input_ple::compute_rows(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hp.ple_ngram_size;
     const int64_t n_heads  = hp.ple_n_heads;
-    const int64_t per_gram = hp.ple_heads_per_ngram;
-    const int64_t eos      = hp.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     idx.assign(size_t(n_heads * n_tokens), 0);
@@ -1222,31 +1239,7 @@ void llm_graph_input_ple::compute_rows(const llama_ubatch * ubatch) {
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
-            }
-        }
+        llama_hash_ple_ngram_rows(hp, tok_of(i), prev.data() + i * n_prev, size_t(n_prev), idx.data() + i * n_heads);
     }
 }
 
@@ -1498,6 +1491,9 @@ void llm_build_qwen4exp::build_mtp_draft(ggml_tensor * embd, int * sections) {
 
 static ggml_tensor * build_ple_embd(
         ggml_context *                 ctx0,
+        ggml_backend_sched_t           sched,
+        ggml_backend_t                 backend_cpu,
+        ssd::ple_reader *              ple_reader,
         llm_graph_result *             res,
         const llama_model &            model,
         const llama_kv_cache_context * mctx_attn,
@@ -1505,8 +1501,15 @@ static ggml_tensor * build_ple_embd(
     const auto & hparams  = model.hparams;
     const int64_t n_heads = hparams.ple_n_heads;
 
+    const size_t region_idx = (ple_reader && sched && backend_cpu &&
+                               ssd::ple_reader::should_use_direct(n_tokens, n_heads * n_tokens, hparams.ple_head_dim) &&
+                               ssd::ple_reader::supports_tensor(model.per_layer_tok_embd))
+        ? ple_reader->find_region(model.per_layer_tok_embd)
+        : SIZE_MAX;
+
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_ple>(model, mctx_attn);
+    auto ple_inp = std::make_unique<llm_graph_input_ple>(
+        model, mctx_attn, region_idx != SIZE_MAX ? ple_reader : nullptr, region_idx);
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
@@ -1514,7 +1517,18 @@ static ggml_tensor * build_ple_embd(
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = nullptr;
+    if (region_idx != SIZE_MAX) {
+        // Keep args = { table, rows } so llama_host_gather_bytes() and allocator lifetime tracking see both.
+        ggml_tensor * args[] = { model.per_layer_tok_embd, rows };
+        emb = ggml_custom_4d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens, 1, 1,
+                             args, 2, ssd::ple_reader::ggml_op, /*n_tasks=*/1,
+                             ple_reader->region_op_context(region_idx));
+        ggml_backend_sched_set_tensor_backend(sched, rows, backend_cpu);
+        ggml_backend_sched_set_tensor_backend(sched, emb, backend_cpu);
+    } else {
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     return ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
 }
 
@@ -1531,7 +1545,7 @@ ggml_tensor * llm_build_qwen4exp::build_ple(
     if (it != rs_rows.end()) {
         emb = it->second;
     } else {
-        emb = build_ple_embd(ctx0, res, model, mctx_hyb->get_attn(), n_tokens);
+        emb = build_ple_embd(ctx0, sched, backend_cpu, ple_reader, res, model, mctx_hyb->get_attn(), n_tokens);
         rs_rows[model.per_layer_tok_embd] = emb;
     }
     cb(emb, "ple_embd", il);

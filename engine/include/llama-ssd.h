@@ -108,6 +108,17 @@ LLAMA_API void llama_ssd_host_note_memory_change(struct llama_context * ctx);
 // backends (returns 0 on backends without device graph capture, such as CPU or Metal).
 LLAMA_API uint64_t llama_ssd_backend_graph_captures(const struct llama_context * ctx);
 
+// Hints the context to begin asynchronous cold PLE direct-I/O row reads for
+// `n_next` upcoming sequential decode tokens immediately following `prev_tokens`
+// (oldest-first trailing context; only the last n_gram - 1 entries are read).
+// Safe no-op when the model has no lazy per-layer embedding table.
+LLAMA_API void llama_ssd_prefetch_next_tokens(
+    struct llama_context * ctx,
+    const llama_token    * prev_tokens,
+    size_t                 n_prev,
+    const llama_token    * next_tokens,
+    size_t                 n_next);
+
 #ifdef __cplusplus
 }
 #endif

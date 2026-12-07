@@ -1583,7 +1583,8 @@ bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, c
     return false;
 #else
 #if defined(_WIN32)
-    if (!llama_windows_prefetch()) { return false; }
+    const auto win_prefetch = llama_windows_prefetch();
+    if (!win_prefetch) { return false; }
 #endif
     constexpr size_t k_stack_runs = 128;
     if (n_runs <= k_stack_runs) {
@@ -1595,6 +1596,17 @@ bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, c
             stack_runs[r++] = { pages_ptr[i], (j - i) * page };
             i = j;
         }
+#if defined(_WIN32)
+        constexpr size_t k_win_inline_runs = 64;
+        if (r <= k_win_inline_runs) {
+            WIN32_MEMORY_RANGE_ENTRY ranges[k_win_inline_runs];
+            for (size_t k = 0; k < r; ++k) {
+                ranges[k] = { reinterpret_cast<void *>(stack_runs[k].first), SIZE_T(stack_runs[k].second) };
+            }
+            (void) win_prefetch(GetCurrentProcess(), ULONG_PTR(r), ranges, 0);
+            return true;
+        }
+#endif
         llama_prefetch_jobs().push_copy(stack_runs, r);
     } else {
         llama_page_runs runs;

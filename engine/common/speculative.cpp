@@ -1105,6 +1105,13 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
         const float p_min = params.draft.p_min_explicit ? params.draft.p_min : 0.0f;
         const bool track_reuse = common_speculative_graph_reuse_enabled();
+        llama_token ple_hist[16];
+        size_t ple_hist_len = std::min<size_t>(prompt_tgt.size(), 15);
+        if (ple_hist_len > 0) {
+            std::memcpy(ple_hist, prompt_tgt.data() + (prompt_tgt.size() - ple_hist_len), ple_hist_len * sizeof(llama_token));
+        }
+        llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &id_last, 1);
+        ple_hist[ple_hist_len++] = id_last;
         llama_token tok = id_last;
         for (int32_t k = 0; k < params.draft.n_max; ++k) {
             // greedy; only compute softmax when an explicit p_min can gate drafting step k + 1.
@@ -1123,6 +1130,9 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
                 last_draft_graph_rebuilt = true;
             }
             result.push_back(best);
+            llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &best, 1);
+            if (ple_hist_len == 16) { std::memmove(ple_hist, ple_hist + 1, 15 * sizeof(llama_token)); ple_hist[15] = best; }
+            else { ple_hist[ple_hist_len++] = best; }
             tok = best;
             if (need_prob && p < p_min) {
                 break;

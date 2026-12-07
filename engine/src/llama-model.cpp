@@ -11385,6 +11385,112 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
     return model->devices[i].dev;
 }
 
+void llama_hash_ple_ngram_rows(
+        const llama_hparams & hp,
+        llama_token           tok,
+        const llama_token   * prev_oldest_first,
+        size_t                n_prev_avail,
+        int32_t             * out_rows) {
+    const int64_t n_gram   = hp.ple_ngram_size;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    const int64_t eos      = hp.ple_eos_token_id;
+
+    int64_t ctx_stack[16];
+    std::vector<int64_t> ctx_heap;
+    int64_t * ctx = ctx_stack;
+    if (n_gram > 16) {
+        ctx_heap.resize(size_t(n_gram));
+        ctx = ctx_heap.data();
+    }
+
+    ctx[0] = tok;
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        // predecessor s positions back; prev_oldest_first ends at s = 1, missing entries are LLAMA_TOKEN_NULL
+        const llama_token t = (cut || !prev_oldest_first || size_t(s) > n_prev_avail)
+            ? LLAMA_TOKEN_NULL
+            : prev_oldest_first[n_prev_avail - size_t(s)];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out_rows[h_i] =
+                (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+size_t llama_model::ple_rows_per_token() const noexcept {
+    if (!per_layer_tok_embd) {
+        return 0;
+    }
+    if (hparams.ple_n_heads > 0) {
+        return hparams.ple_ngram_size >= 2 ? size_t(hparams.ple_n_heads) : 0;
+    }
+    if (hparams.n_embd_per_layer > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+size_t llama_model::compute_ple_rows_for_tokens(
+        const llama_token * prev_tokens,
+        size_t              n_prev,
+        const llama_token * next_tokens,
+        size_t              n_next,
+        int32_t           * out_rows,
+        size_t              out_cap) const {
+    if (!next_tokens || !out_rows || n_next == 0) {
+        return 0;
+    }
+    const size_t rows_per_tok = ple_rows_per_token();
+    if (rows_per_tok == 0 || n_next > out_cap / rows_per_tok) {
+        return 0;
+    }
+    if (!prev_tokens) {
+        n_prev = 0;
+    }
+    if (hparams.ple_n_heads > 0) {
+        const size_t need = size_t(hparams.ple_ngram_size - 1);
+        llama_token win_stack[16];
+        std::vector<llama_token> win_heap;
+        llama_token * win = win_stack;
+        if (n_next > 1 && need > 16) {
+            win_heap.resize(need);
+            win = win_heap.data();
+        }
+        for (size_t i = 0; i < n_next; ++i) {
+            int32_t * dst = out_rows + i * rows_per_tok;
+            if (i == 0) {
+                llama_hash_ple_ngram_rows(hparams, next_tokens[0], prev_tokens, n_prev, dst);
+            } else {
+                const size_t from_next = std::min(i, need);
+                const size_t from_prev = std::min(n_prev, need - from_next);
+                for (size_t k = 0; k < from_prev; ++k) {
+                    win[k] = prev_tokens[n_prev - from_prev + k];
+                }
+                for (size_t k = 0; k < from_next; ++k) {
+                    win[from_prev + k] = next_tokens[i - from_next + k];
+                }
+                llama_hash_ple_ngram_rows(hparams, next_tokens[i], win, from_prev + from_next, dst);
+            }
+        }
+        return n_next * rows_per_tok;
+    }
+    for (size_t i = 0; i < n_next; ++i) {
+        out_rows[i] = int32_t(next_tokens[i]);
+    }
+    return n_next;
+}
+
 void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
     if (!per_layer_tok_embd || !per_layer_tok_embd->data || count == 0) return;
     const uintptr_t base = reinterpret_cast<uintptr_t>(per_layer_tok_embd->data);
@@ -11413,11 +11519,56 @@ void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
         if (warmed > 0) {
             const size_t page = ssd::platform::page_size();
             const size_t lead_pad = (page > 0 && (reg.offs % page) != 0) ? (page - (reg.offs % page)) : 0;
+            const uint64_t raw_end = uint64_t(reg.offs) + uint64_t(reg.bytes);
+            const uint64_t aligned_start = uint64_t(reg.offs) + lead_pad;
+            const uint64_t aligned_end = page > 0 ? (raw_end - (raw_end % page)) : raw_end;
+            const uint64_t warmable = aligned_end > aligned_start ? (aligned_end - aligned_start) : 0;
+            const bool fully_warm = warmable > 0 ? (warmed >= warmable) : (warmed >= uint64_t(bytes));
             const uint64_t warm_begin = lead_pad;
             const uint64_t warm_end   = warm_begin + warmed;
-            if (warm_begin == 0 && warm_end >= bytes) {
+            if (fully_warm && warm_begin == 0 && warm_end >= bytes) {
                 return;
             }
+#if !defined(__linux__) && !defined(__APPLE__)
+            // When only partially warmed, the OS may have passively evicted earlier prefix pages
+            // under memory pressure without invoking ple_warmer::reclaim(); advise all rows.
+            if (!fully_warm) {
+                break;
+            }
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+            constexpr size_t k_rcache = 64;
+            uintptr_t rcache_page[k_rcache] = {};
+            uint8_t   rcache_state[k_rcache] = {}; // 0 = unknown, 1 = cold, 2 = resident
+            auto row_resident = [&](uint64_t r_start) noexcept -> bool {
+                if (page == 0 || (page & (page - 1)) != 0) {
+                    return false;
+                }
+                const uintptr_t addr    = base + uintptr_t(r_start);
+                const uintptr_t p_first = addr & ~(uintptr_t(page) - 1);
+                const uintptr_t p_last  = (addr + row_bytes - 1) & ~(uintptr_t(page) - 1);
+                for (uintptr_t p = p_first; ; p += page) {
+                    const size_t slot = (p / page) & (k_rcache - 1);
+                    if (rcache_state[slot] == 0 || rcache_page[slot] != p) {
+#if defined(__APPLE__)
+                        char vec = 0;
+#else
+                        unsigned char vec = 0;
+#endif
+                        const bool in_core = (::mincore(reinterpret_cast<void *>(p), page, &vec) == 0) && ((vec & 1) != 0);
+                        rcache_page[slot]  = p;
+                        rcache_state[slot] = in_core ? 2 : 1;
+                    }
+                    if (rcache_state[slot] != 2) {
+                        return false;
+                    }
+                    if (p == p_last) {
+                        break;
+                    }
+                }
+                return true;
+            };
+#endif
             constexpr size_t k_stack_cold = 64;
             int32_t stack_cold[k_stack_cold];
             size_t n_cold = 0;
@@ -11427,7 +11578,13 @@ void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
                 if (r < 0 || r >= n_rows) { continue; }
                 const uint64_t r_start = uint64_t(r) * row_bytes;
                 const uint64_t r_end   = r_start + row_bytes;
-                if (r_start < warm_begin || r_end > warm_end) {
+                bool is_cold = (r_start < warm_begin || r_end > warm_end);
+#if defined(__linux__) || defined(__APPLE__)
+                if (!is_cold && !fully_warm) {
+                    is_cold = !row_resident(r_start);
+                }
+#endif
+                if (is_cold) {
                     if (heap_cold.empty()) {
                         if (n_cold < k_stack_cold) {
                             stack_cold[n_cold++] = r;

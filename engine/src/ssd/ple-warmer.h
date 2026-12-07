@@ -3,11 +3,13 @@
 
 #include "ggml-ssd/host/arbiter.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,6 +27,7 @@ struct ple_warmer_options {
     size_t chunk_bytes = 4ull << 20;                    // 4 MiB page-aligned sequential chunks
     uint64_t min_target_bytes = 256ull << 20;           // 256 MiB minimum surplus target to begin warming
     uint64_t min_safety_margin_bytes = 1ull << 30;      // 1 GiB minimum safety margin above host floor
+    bool clamp_margin_to_floor = true;                  // clamp margin to >= measured floor (preserve UMA headroom)
     std::chrono::milliseconds reclaim_cooldown{5000};   // 5 s cooldown after any reclaim
     std::chrono::milliseconds busy_poll_interval{20};   // yield interval while SSD streaming sink is active
 };
@@ -69,7 +72,13 @@ public:
     void stop();
 
     uint64_t warmed_bytes() const;
+    // Lock-free per-region warmed watermark (bytes warmed sequentially from region_rel_start(region_idx)).
+    // Release-stored after buffered reads finish when growing, and before drop_pages runs when shrinking.
+    uint64_t warmed_bytes(size_t region_idx) const noexcept;
+    uint64_t region_rel_start(size_t region_idx) const noexcept;
     uint64_t total_warmable_bytes() const noexcept { return total_warmable_bytes_; }
+    // Lock-free hint: true while the background warmer thread is actively running (not parked/stopped).
+    bool is_warming() const noexcept { return active_warming_.load(std::memory_order_acquire); }
 
     // Wait until the worker is parked or stopped (for deterministic tests).
     bool wait_idle(std::chrono::milliseconds timeout) const;
@@ -104,10 +113,13 @@ private:
     mutable std::condition_variable cv_;
     mutable std::condition_variable cv_idle_;
     std::vector<region_state> regions_;
+    std::unique_ptr<std::atomic<uint64_t>[]> region_warmed_;
+    size_t region_count_ = 0;
     std::thread worker_;
     bool started_ = false;
     bool stop_    = false;
     bool parked_  = false;
+    std::atomic<bool> active_warming_ { false };
     uint64_t resume_gen_    = 0;
     uint64_t reclaim_epoch_ = 0;
     std::chrono::steady_clock::time_point reclaim_cooldown_until_{};

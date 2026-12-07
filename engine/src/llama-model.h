@@ -608,6 +608,15 @@ struct llama_ple_region {
     const void * data = nullptr;
 };
 
+// Hash one token `tok` and its oldest-first predecessors into `hp.ple_n_heads` PLE table row indices.
+// An EOS or negative entry in the predecessor window resets all earlier positions to EOS; `tok` itself does not.
+void llama_hash_ple_ngram_rows(
+        const llama_hparams & hp,
+        llama_token           tok,
+        const llama_token   * prev_oldest_first,
+        size_t                n_prev_avail,
+        int32_t             * out_rows);
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -754,6 +763,14 @@ struct llama_model {
     bool drop_ple_pages(size_t region_idx, size_t rel_offs, size_t len) const;
     uint64_t ple_warmed_bytes(size_t region_idx) const;
     void set_ple_warmed_bytes(size_t region_idx, uint64_t bytes) const;
+    size_t ple_rows_per_token() const noexcept;
+    size_t compute_ple_rows_for_tokens(
+            const llama_token * prev_tokens,
+            size_t              n_prev,
+            const llama_token * next_tokens,
+            size_t              n_next,
+            int32_t           * out_rows,
+            size_t              out_cap) const;
 
     std::string arch_name() const;
     std::string type_name() const;

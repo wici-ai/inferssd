@@ -24,7 +24,10 @@ class llama_batch_allocr;
 class llama_io_read_i;
 class llama_io_write_i;
 
-namespace ssd { class ple_warmer; }
+namespace ssd {
+class ple_reader;
+class ple_warmer;
+}
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -156,6 +159,9 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    void prefetch_next_tokens(
+        const llama_token * prev_tokens, size_t n_prev,
+        const llama_token * next_tokens, size_t n_next);
 
 
     const llama_model   & get_model()   const;
@@ -510,6 +516,8 @@ private:
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;
     std::atomic<bool> ssd_sink_pass_active { false };
     std::unique_ptr<ssd::ple_warmer> ple_warmer;
+    std::unique_ptr<ssd::ple_reader> ple_reader; // destroyed before ple_warmer (borrows warmer via query callback)
+    size_t ple_tok_region_idx = SIZE_MAX;
 
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
     bool mtp_draft  = false;

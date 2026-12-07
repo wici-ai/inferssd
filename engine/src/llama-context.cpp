@@ -11,6 +11,7 @@
 #include "ssd/host-gather.h"
 #include "ssd/dense-homes.h"
 #include "ssd/expert-homes.h"
+#include "ssd/ple-reader.h"
 #include "ssd/ple-warmer.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/place/runtime-policy.h"
@@ -744,6 +745,31 @@ llama_context::llama_context(
         // 15.5 GB at load instead of 23 GB.
         if (cpu_prefill_actual_shape_enabled) { cparams.n_ubatch = 1; }
 
+        // Initialize lazy parallel direct-I/O reader before the initial sched_reserve() so graph
+        // topology already matches runtime (zero descriptors opened or threads spawned until first cold row).
+        // Skip in --ssd-decode-probe (where ple_warmer is also disabled) so repeated probe steps hit OS page cache.
+        if (!model.ple_regions().empty() && !(ssd_runtime && ssd_runtime->probe_mode)) {
+            const uint64_t page = llama_host_page_size();
+            std::vector<ssd::ple_reader_region> r_regions;
+            r_regions.reserve(model.ple_regions().size());
+            for (const auto & reg : model.ple_regions()) {
+                ssd::ple_reader_region desc;
+                desc.path           = reg.path;
+                desc.file_offset    = uint64_t(reg.offs);
+                desc.bytes          = uint64_t(reg.bytes);
+                desc.data           = reg.data;
+                desc.warm_rel_start = (page > 0 && (reg.offs % page) != 0) ? (page - (reg.offs % page)) : 0;
+                r_regions.push_back(std::move(desc));
+            }
+            ple_reader = std::make_unique<ssd::ple_reader>(std::move(r_regions));
+            if (ssd::ple_reader::supports_tensor(model.per_layer_tok_embd)) {
+                ple_tok_region_idx = ple_reader->find_region(model.per_layer_tok_embd);
+                if (ple_tok_region_idx != SIZE_MAX) {
+                    ple_reader->set_region_table_hint(ple_tok_region_idx, model.per_layer_tok_embd);
+                }
+            }
+        }
+
         sched_reserve();
 
         // Calibrate per-device and host KV spill budgets against the baseline compute buffers and dense-stream ring
@@ -790,37 +816,6 @@ llama_context::llama_context(
         // the layers the GPU holds, once the graph is reserved and before the expert caches take their storage
         hold_dense_layers();
 
-        // Register the lowest-priority PLE page-cache warmer alongside the elastic homes
-        // reclaimer so host-arbiter admissions reclaim warm file pages first on both unified
-        // and discrete hosts (for both MoE and dense PLE models). Skip in --ssd-decode-probe so
-        // background NVMe preads never contend with early 1-row step measurements.
-        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host && !ssd_runtime->probe_mode) {
-            std::vector<ssd::ple_warmer_region> regions;
-            regions.reserve(model.ple_regions().size());
-            for (const auto & reg : model.ple_regions()) {
-                regions.push_back({ reg.path, reg.offs, reg.bytes });
-            }
-            ple_warmer = std::make_unique<ssd::ple_warmer>(
-                std::move(regions),
-                ssd_runtime->host.get(),
-                [this](size_t region_idx, size_t rel_offs, size_t len) {
-                    return this->model.drop_ple_pages(region_idx, rel_offs, len);
-                },
-                [this](size_t region_idx, uint64_t bytes) {
-                    this->model.set_ple_warmed_bytes(region_idx, bytes);
-                },
-                [this]() noexcept {
-                    return ssd_sink_pass_active.load(std::memory_order_acquire);
-                });
-            const auto reg = ssd_runtime->host->set_page_cache_reclaimer([this](uint64_t bytes) {
-                return ple_warmer && ple_warmer->reclaim(bytes);
-            });
-            if (!reg) {
-                LLAMA_LOG_WARN("%s: could not register PLE page-cache reclaimer: %s\n", __func__, reg.error.c_str());
-                ple_warmer.reset();
-            }
-        }
-
         // Register the unified-memory reclaimer before holding expert layers so host-arbiter
         // admissions (KV growth, prompt compute graphs) can reclaim idle retained compute buffers
         // first, then tail homed expert layers on demand.
@@ -843,6 +838,81 @@ llama_context::llama_context(
         }
         hold_expert_layers(/*reserve_after=*/true);
         update_kv_q8_limits(/*log_quota=*/true);
+
+        // Register the lowest-priority PLE page-cache warmer after hold_expert_layers() so discrete
+        // full-fit hosts know whether routed experts are homed (warmed_bytes is 0 during homing).
+        // Skip in --ssd-decode-probe so background NVMe preads never contend with early 1-row probes.
+        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host && !ssd_runtime->probe_mode) {
+            std::vector<ssd::ple_warmer_region> regions;
+            regions.reserve(model.ple_regions().size());
+            for (const auto & reg : model.ple_regions()) {
+                regions.push_back({ reg.path, reg.offs, reg.bytes });
+            }
+            ssd::ple_warmer_options warmer_opts;
+            const auto host_state = ssd_runtime->host->state();
+            bool has_shared_gpu   = false;
+            bool has_discrete_gpu = false;
+            for (ggml_backend_t b : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                if (ssd::gpu::shares_host_memory(dev)) {
+                    has_shared_gpu = true;
+                } else {
+                    has_discrete_gpu = true;
+                }
+            }
+            const bool is_discrete_host = host_state && !has_shared_gpu &&
+                (host_state.value.configured ? !host_state.value.unified : has_discrete_gpu);
+            const llama_expert_homes * homes = model.expert_homes();
+            const int n_target = int(model.hparams.n_layer);
+            const size_t target_total = homes ? homes->total_layers_before(n_target) : 0;
+            const size_t target_held  = homes ? homes->held_layers_before(n_target) : 0;
+            const bool target_experts_homed = homes &&
+                (homes->all_held() || (target_total > 0 && target_held >= target_total));
+            // On discrete hosts where no host expert cache competes (all target routed layers homed
+            // or dense PLE model), surplus() already subtracts the 512 MiB floor: keep 256 MiB margin
+            // (768 MiB total reserve instead of 1.5 GiB). Preserve UMA/macOS defaults verbatim.
+            if (is_discrete_host && (target_experts_homed || !cpu_sink_runtime || !cpu_sink_runtime->has_cache())) {
+                warmer_opts.min_safety_margin_bytes = 256ull << 20;
+                warmer_opts.clamp_margin_to_floor   = false;
+            }
+            ple_warmer = std::make_unique<ssd::ple_warmer>(
+                std::move(regions),
+                ssd_runtime->host.get(),
+                [this](size_t region_idx, size_t rel_offs, size_t len) {
+                    return this->model.drop_ple_pages(region_idx, rel_offs, len);
+                },
+                [this](size_t region_idx, uint64_t bytes) {
+                    this->model.set_ple_warmed_bytes(region_idx, bytes);
+                },
+                [this]() noexcept {
+                    return ssd_sink_pass_active.load(std::memory_order_acquire);
+                },
+                warmer_opts);
+            const auto reg = ssd_runtime->host->set_page_cache_reclaimer([this](uint64_t bytes) {
+                return ple_warmer && ple_warmer->reclaim(bytes);
+            });
+            if (!reg) {
+                LLAMA_LOG_WARN("%s: could not register PLE page-cache reclaimer: %s\n", __func__, reg.error.c_str());
+                ple_warmer.reset();
+            } else if (ple_reader) {
+                for (size_t i = 0; i < model.ple_regions().size(); ++i) {
+                    ple_reader->set_region_warm_rel_start(i, ple_warmer->region_rel_start(i));
+                }
+                ple_reader->set_warmed_query(
+                    [](void * ud, size_t region_idx) noexcept -> uint64_t {
+                        return static_cast<const ssd::ple_warmer *>(ud)->warmed_bytes(region_idx);
+                    },
+                    ple_warmer.get());
+                ple_reader->set_warming_query(
+                    [](void * ud) noexcept -> bool {
+                        return static_cast<const ssd::ple_warmer *>(ud)->is_warming();
+                    },
+                    ple_warmer.get());
+            }
+        }
 
         // The expert caches' storage once the worst-case graph is reserved (the GPU tier's on unified memory, the RAM
         // cache's elsewhere when it can give room back; the sink decides): its page population then leaves every
@@ -907,6 +977,7 @@ llama_context::~llama_context() {
         ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
     }
     clear_gf_cache();
+    ple_reader.reset();
     if (expert_homes_bound && model.expert_homes()) {
         if (sched) { synchronize(); }
         (void) model.expert_homes()->give_back(nullptr, SIZE_MAX);
@@ -2623,7 +2694,15 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     // a pool given back to a one-row step is memory the VRAM tier grows into before the next longer step needs it.
     dense_pool_hold(active);
     const auto decode_reserved = [&](bool ok) {
-        if (!active) { dense_pool_hold(true); }
+        if (!active) {
+            dense_pool_hold(true);
+            if (ssd_runtime && ssd_runtime->host) {
+                (void) ssd_runtime->host->clear_prefill_pages();
+            }
+            if (ple_warmer) {
+                ple_warmer->resume();
+            }
+        }
         return ok;
     };
     // This is the explicit request prefill boundary, including single-token
@@ -5875,6 +5954,7 @@ llm_graph_params llama_context::graph_params(
     };
     params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
+    params.ple_reader = ple_reader.get();
     if (ssd_runtime) {
         if (const auto * costs = ssd_runtime->settings.costs()) {
             const auto lookup = [&](const char * key) -> double {
@@ -7758,8 +7838,48 @@ void llama_ssd_host_reservation_finish(llama_ssd_host_reservation * reservation,
     delete reservation;
 }
 
+void llama_context::prefetch_next_tokens(
+        const llama_token * prev_tokens, size_t n_prev,
+        const llama_token * next_tokens, size_t n_next) {
+    if (!ple_reader || ple_tok_region_idx == SIZE_MAX || !next_tokens || n_next == 0) {
+        return;
+    }
+    const size_t rows_per_tok = model.ple_rows_per_token();
+    if (rows_per_tok == 0 || n_next > SIZE_MAX / rows_per_tok) {
+        return;
+    }
+    const size_t total_rows = n_next * rows_per_tok;
+    constexpr size_t k_stack_rows = 64;
+    int32_t stack_rows[k_stack_rows];
+    std::vector<int32_t> heap_rows;
+    int32_t * rows_ptr = stack_rows;
+    if (total_rows > k_stack_rows) {
+        heap_rows.resize(total_rows);
+        rows_ptr = heap_rows.data();
+    }
+    const size_t written = model.compute_ple_rows_for_tokens(
+        prev_tokens, n_prev, next_tokens, n_next, rows_ptr, total_rows);
+    if (written == 0) {
+        return;
+    }
+    if (!ple_reader->submit_async(ple_tok_region_idx, rows_ptr, written)) {
+        model.prefetch_ple_rows(rows_ptr, written);
+    }
+}
+
 void llama_ssd_host_note_memory_change(llama_context * ctx) {
     if (ctx) { ctx->host_note_memory_change(); }
+}
+
+void llama_ssd_prefetch_next_tokens(
+        llama_context * ctx,
+        const llama_token * prev_tokens, size_t n_prev,
+        const llama_token * next_tokens, size_t n_next) {
+    if (!ctx) { return; }
+    try {
+        ctx->prefetch_next_tokens(prev_tokens, n_prev, next_tokens, n_next);
+    } catch (...) {
+    }
 }
 
 size_t llama_state_seq_get_size_at(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, int32_t n_tokens) {

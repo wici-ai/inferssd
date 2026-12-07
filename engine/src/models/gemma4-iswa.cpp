@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ssd/ple-reader.h"
 
 #include <algorithm>
 #include <optional>
@@ -305,7 +306,26 @@ ggml_tensor * llm_build_gemma4_iswa::build_inp_per_layer() {
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;
 
-        inp_per_layer = ggml_get_rows  (ctx0, model.per_layer_tok_embd, inp->tokens);
+        const size_t region_idx = (ple_reader && sched && backend_cpu &&
+                                   model.per_layer_tok_embd &&
+                                   ssd::ple_reader::should_use_direct(n_tokens, n_tokens, model.per_layer_tok_embd->ne[0]) &&
+                                   ssd::ple_reader::supports_tensor(model.per_layer_tok_embd))
+            ? ple_reader->find_region(model.per_layer_tok_embd)
+            : SIZE_MAX;
+        if (region_idx != SIZE_MAX) {
+            inp->table          = model.per_layer_tok_embd;
+            inp->ple_reader     = ple_reader;
+            inp->ple_region_idx = region_idx;
+            ggml_tensor * args[] = { model.per_layer_tok_embd, inp->tokens };
+            inp_per_layer = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, model.per_layer_tok_embd->ne[0], n_tokens, 1, 1,
+                args, 2, ssd::ple_reader::ggml_op, /*n_tasks=*/1,
+                ple_reader->region_op_context(region_idx));
+            ggml_backend_sched_set_tensor_backend(sched, inp->tokens, backend_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, inp_per_layer, backend_cpu);
+        } else {
+            inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->tokens);
+        }
         inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, n_tokens);
         inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
         cb(inp_per_layer, "inp_per_layer_selected", -1);
