@@ -363,11 +363,13 @@ def test_every_published_package_is_a_release_of_main():
     for job in ("build", "sign", "check"):
         assert windows["jobs"][job]["strategy"]["matrix"]["backend"] == every
     assert "inputs.backends" in windows["concurrency"]["group"]
+    assert windows["jobs"]["check"]["strategy"]["matrix"]["phase"] == ["Relocate", "Install"]
     # Manual package builds can reuse the dedicated builder. Both release builds take the larger
     # hosted runner, and signing and checking use the standard hosted runner.
     build_on = windows["jobs"]["build"]["runs-on"]
     assert build_on == (
-        "${{ !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}"
+        "${{ !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER"
+        " || 'release-packaging-runner-windows' }}"
     )
     assert (
         windows["jobs"]["sign"]["runs-on"] == windows["jobs"]["check"]["runs-on"] == "windows-2025"
