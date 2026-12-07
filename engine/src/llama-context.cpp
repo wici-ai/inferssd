@@ -2151,7 +2151,8 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = ssd_cpu_sink_reserve_tokens(cparams,
-        cpu_sink_enabled && cpu_sink_decode_active, cpu_sink_decode_rows);
+        cpu_sink_enabled && cpu_sink_decode_active,
+        std::max(cpu_sink_decode_rows, cpu_sink_warm_reserve_ubatch));
     if (n_tokens < std::min(cparams.n_ctx, cparams.n_ubatch)) {
         LLAMA_LOG_INFO("[ssd_cpu_sink_decode_reserve] tokens=%u configured_ubatch=%u\n",
             n_tokens, cparams.n_ubatch);
@@ -2718,26 +2719,34 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         }
         const uint32_t released = cpu_prefill_selected_ubatch;
         const uint64_t compute_bytes = sched_compute_bytes();
-        uint64_t headroom = UINT64_MAX;
-        if (ssd_runtime && ssd_runtime->host) {
-            const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
-            headroom = measured ? measured.value.surplus() : 0;
-        }
-        for (ggml_backend_t backend : backend_ptrs) {
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-                continue;
+        auto measure_headroom = [&]() -> uint64_t {
+            uint64_t h = UINT64_MAX;
+            if (ssd_runtime && ssd_runtime->host) {
+                const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
+                h = measured ? measured.value.surplus() : 0;
             }
-            size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
-            if (total > 0) {
-                if (free > total) { free = 0; }
-                headroom = std::min<uint64_t>(headroom, free);
+            for (ggml_backend_t backend : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                if (total > 0) {
+                    if (free > total) { free = 0; }
+                    h = std::min<uint64_t>(h, free);
+                }
             }
-        }
-        const bool has_unheld_experts = model.expert_homes() && model.expert_homes()->next_bytes() > 0;
+            return h;
+        };
+        const uint64_t headroom = measure_headroom();
+        const llama_expert_homes * homes = model.expert_homes();
+        const int n_trunk = int(model.hparams.n_layer);
+        // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
+        const bool has_unheld_experts = homes &&
+            homes->total_layers_before(n_trunk) > homes->held_layers_before(n_trunk);
         // Keep the warm prompt compute buffers across decode when nothing competed for that memory
-        // (no CPU-sink / expert-cache demand, no unheld GPU-eligible expert layers) and free host/device
+        // (no CPU-sink / expert-cache demand, no unheld GPU-eligible trunk expert layers) and free host/device
         // headroom is at least 3x the compute buffer size. If memory later tightens (e.g. KV growth),
         // shrink_idle_compute_buffers() reclaims these buffers before evicting any weights.
         const bool retain_compute = sched && compute_bytes > 0 && !cpu_prefill_used_sink &&
@@ -2760,6 +2769,54 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 released, compute_bytes / 1048576.0, headroom / 1048576.0,
                 (ggml_time_us() - transition_start_us) / 1000.0);
             return decode_reserved(vram_complete);
+        }
+        // When an oversized prompt compute buffer (e.g. after a 2048-token prefill ubatch) misses the 3x
+        // headroom rule on a fully-homed trunk, step down to a modest 512-token warm baseline if it satisfies
+        // the 3x rule both pre-free (estimated) and post-reserve (measured), preserving zero swapout and tight
+        // discrete VRAM budgets while avoiding full teardown/re-reserve on subsequent <=512-token prompts.
+        const uint32_t warm_ubatch = std::min<uint32_t>(512u,
+            std::min<uint32_t>(cpu_prefill_configured_ubatch, cparams.n_ctx));
+        const uint32_t min_decode_rows = std::max<uint32_t>(1u, cpu_sink_decode_rows);
+        if (sched && compute_bytes > 0 && !cpu_prefill_used_sink && !has_unheld_experts &&
+                warm_ubatch > min_decode_rows && released > warm_ubatch) {
+            const uint64_t est_warm_bytes = (compute_bytes / released) * warm_ubatch +
+                ((compute_bytes % released) * warm_ubatch) / released;
+            if (est_warm_bytes > 0 && est_warm_bytes <= UINT64_MAX / 3 && headroom >= est_warm_bytes * 3) {
+                const uint32_t decode_horizon = reserve_horizon_bucket(memory_n_pos() + 1);
+                const uint32_t min_warm_horizon = GGML_PAD(warm_ubatch, 256u);
+                const uint32_t warm_horizon = !reserve_horizon_enabled || decode_horizon == 0 ? 0 :
+                    (std::max(decode_horizon, min_warm_horizon) < cparams.n_ctx ?
+                        std::max(decode_horizon, min_warm_horizon) : 0);
+                const uint64_t homes_gen_before = expert_homes_generation();
+                struct warm_ubatch_guard {
+                    uint32_t & tokens;
+                    uint32_t saved;
+                    ~warm_ubatch_guard() { tokens = saved; }
+                } warm_guard{ cpu_sink_warm_reserve_ubatch, cpu_sink_warm_reserve_ubatch };
+                cpu_sink_warm_reserve_ubatch = warm_ubatch;
+                const bool warm_ok = reserve_graph_ubatch(warm_ubatch, warm_horizon);
+                cpu_sink_warm_reserve_ubatch = warm_guard.saved;
+                const uint64_t warm_bytes = warm_ok ? sched_compute_bytes() : 0;
+                const uint64_t warm_headroom = warm_ok ? measure_headroom() : 0;
+                if (warm_ok && expert_homes_generation() == homes_gen_before &&
+                        warm_bytes > 0 && warm_bytes <= UINT64_MAX / 3 && warm_headroom >= warm_bytes * 3) {
+                    cparams.n_ubatch = 1;
+                    sched_reserve_n_ctx = decode_horizon;
+                    cpu_prefill_buffer_ubatch = warm_ubatch;
+                    cpu_prefill_actual_shape_active = false;
+                    cpu_prefill_reserve_pending = false;
+                    cpu_prefill_selected_ubatch = 0;
+                    cpu_prefill_compute_retained = true;
+                    sched_need_reserve = false;
+                    const bool vram_complete = complete_vram_phase(true);
+                    LLAMA_LOG_INFO(
+                        "[ssd_cpu_prefill_graph] event=release selected_ubatch=%u decode_graph_restored=1 "
+                        "retained=1 warm_ubatch=%u compute_mib=%.1f headroom_mib=%.1f transition_ms=%.3f\n",
+                        released, warm_ubatch, warm_bytes / 1048576.0, warm_headroom / 1048576.0,
+                        (ggml_time_us() - transition_start_us) / 1000.0);
+                    return decode_reserved(vram_complete);
+                }
+            }
         }
         const bool graph_restored = reserve_ubatch(1);
         cpu_prefill_actual_shape_active = false;
@@ -3603,6 +3660,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
 
             bool allocated = false;
+            bool inputs_prefetched = false;
             for (;;) {
                 const uint64_t homes_gen = expert_homes_generation();
                 const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -3629,8 +3687,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 // under the same admission path used for worst-case load-time graphs.
                 // The input rows' reads go out once the graph has its room and before its buffers are allocated: the rows
                 // land in room the caches gave back, and the reads overlap the allocation.
-                const auto prefetch = [&]() { res->prefetch_inputs(&ubatch); };
+                // When the prompt trunk is fully homed (no CPU-sink nodes competing for cache room), fire the
+                // advisory input-row prefetch right before reserve_compute_graph() so I/O overlaps graph prep too.
+                const auto prefetch = [&]() {
+                    if (!inputs_prefetched) {
+                        res->prefetch_inputs(&ubatch);
+                        inputs_prefetched = true;
+                    }
+                };
                 if (cpu_sink_runtime) {
+                    if (prompt_pass && res->cpu_sink_nodes.empty()) {
+                        prefetch();
+                    }
                     allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
                             prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
                         ggml_backend_sched_alloc_prepared(sched.get(), gf);

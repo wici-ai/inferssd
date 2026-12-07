@@ -1111,6 +1111,7 @@ struct ssd_cpu_sink {
                 static_cast<const sink_vram *>(p)->held(layer, experts, count, out); };
             cache.tier_held_arg = &vram;
             vram.set_ram_holds(cache);
+            vram.set_ram_demote(cache);
         }
         refresh_floor("init");
         if (vram.deferred_upload) {

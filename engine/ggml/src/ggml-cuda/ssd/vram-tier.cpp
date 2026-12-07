@@ -113,8 +113,10 @@ struct tier {
     // The measured costs that price decode's replacements (update_admission); MIN_COUNT is the rule until then.
     double ram_us=0,drive_us=0,upload_us_per_expert=0;bool adaptive_admission=false;uint64_t admission_updates=0;
     uint64_t last_evictions=0;
-    // The sink's RAM cache (ssd_vram_policy_api's set_ram_holds): whether it keeps a copy of an expert.
+    // The sink's RAM cache (ssd_vram_policy_api's set_ram_holds / set_ram_demote).
     int (*ram_holds)(void *,int32_t,int32_t)=nullptr;void * ram_holds_arg=nullptr;
+    ssd_vram_ram_demote_fn ram_demote=nullptr;void * ram_demote_arg=nullptr;
+    uint64_t demotions_attempted=0,demotions_saved=0;
     // The model's expert formats, the declared layout's (declare): each its role bytes and its decode engine. A slot
     // holds an expert of its class's size (class_bytes); stride is the largest expert's. layer_format: a layer ID's
     // format; priority: the routed layers in the layout's order; cur: the format of the layer being prepared, which its
@@ -221,7 +223,8 @@ struct tier {
     std::vector<pending_seed> seeds;
     std::set<int> seed_planned;uint64_t seed_plan_generation=UINT64_MAX;
     cudaStream_t seed_stream=nullptr; // the lane's seed copies
-    uint64_t seeds_planned=0,seeds_published=0,seeds_cancelled=0,seeds_released=0,seed_copies=0,seed_bytes=0;
+    uint64_t seeds_planned=0,seeds_swapped=0,seeds_published=0,seeds_cancelled=0,seeds_released=0,seed_copies=0,seed_bytes=0;
+    uint64_t seed_swap_bytes_used=0;
     double seed_wait_us=0;
     // Prompts begun: a prefill phase after the decode phase began (phase_complete(true), a decode token), or the
     // first. The server can run one prompt in several prefill phases with no decode between them (llama_decode calls:
@@ -298,8 +301,8 @@ struct tier {
             if(unified)std::fprintf(stderr,"[ssd_vram_host_reserve] reason=destroy floor=%zu demand=%zu host_reclaims=%llu host_reclaim_refusals=%llu live_reclaim_refusals=%llu\n",
                 host_floor,host_demand,(unsigned long long)host_reclaims,(unsigned long long)host_reclaim_refusals,(unsigned long long)live_reclaim_refusals);
             if(adaptive_admission)admission_log("final ");
-            if(seeds_planned || seeds_released)std::fprintf(stderr,"[ssd_vram_seed] reason=destroy planned=%llu published=%llu cancelled=%llu released_unused=%llu copies=%llu bytes=%llu wait_us=%.0f\n",
-                (unsigned long long)seeds_planned,(unsigned long long)seeds_published,(unsigned long long)seeds_cancelled,
+            if(seeds_planned || seeds_released)std::fprintf(stderr,"[ssd_vram_seed] reason=destroy planned=%llu swapped=%llu published=%llu cancelled=%llu released_unused=%llu copies=%llu bytes=%llu wait_us=%.0f\n",
+                (unsigned long long)seeds_planned,(unsigned long long)seeds_swapped,(unsigned long long)seeds_published,(unsigned long long)seeds_cancelled,
                 (unsigned long long)seeds_released,(unsigned long long)seed_copies,(unsigned long long)seed_bytes,seed_wait_us);
             if(host_readable || host_jobs || host_refused || host_probe_taken){
                 ssd_vram_host_costs c={};costs2(c);
@@ -435,9 +438,9 @@ struct tier {
     }
     // From the last update, so that it can also report after the table is gone.
     void admission_log(const char * tag){
-        std::fprintf(stderr,"[ssd_vram_admission] %sram_us=%.1f drive_us=%.1f hit_us=%.1f upload_us=%.1f evictions=%llu updates=%llu\n",
+        std::fprintf(stderr,"[ssd_vram_admission] %sram_us=%.1f drive_us=%.1f hit_us=%.1f upload_us=%.1f evictions=%llu demotions=%llu updates=%llu\n",
             tag,ram_us,drive_us,resident_us_per_expert,upload_us_per_expert,(unsigned long long)last_evictions,
-            (unsigned long long)admission_updates);
+            (unsigned long long)demotions_saved,(unsigned long long)admission_updates);
     }
     void grow_after_first_token(){
         if(!unified || !elastic_active || decode_growth_done || ++phase_decode_tokens<2)return;
@@ -712,36 +715,77 @@ struct tier {
     void disarm_reclaimer(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=false;
     }
-    // A prefill's seeds for one layer (seed_routes before its prepare): the layer's share of the empty slots of its
-    // size, the free ones over the layers of its size not planned yet in this prefill (what an earlier layer left rolls
-    // forward), for the experts the pass routes most that no slot holds. Before the prepare leases its residents.
+    // Synchronously rescue an evicted VRAM-only victim into the sink's RAM cache before its device slot is overwritten.
+    // Runs on the sink thread outside lifecycle_mutex; any D2H failure falls back cleanly to discarding the victim.
+    void demote_victim(int slot,const ssd_vram_request & victim,const ssd_vram_request * promoted){
+        if(!ram_demote || unified || poisoned || slot<0 || !table || !upload_stream)return;
+        if(size_t(slot)>=table->slots.size())return;
+        if(ram_holds && ram_holds(ram_holds_arg,victim.layer,victim.expert))return;
+        const expert_format * vf=format_of(victim.layer);
+        if(!vf)return;
+        for(int role=0;role<3;++role){
+            if(victim.role[role].bytes!=vf->payload[role])return;
+        }
+        struct copy_ctx {
+            tier * self;
+            size_t slot;
+            const expert_format * fmt;
+        } ctx{this,size_t(slot),vf};
+        auto copy_d2h=[](void * arg,void * up,void * gate,void * down) -> int {
+            auto * c=static_cast<copy_ctx *>(arg);
+            if(!up || !gate || !down)return 0;
+            void * dst[3]={up,gate,down};
+            try{
+                if(!c->self->table || c->slot>=c->self->table->slots.size())return 0;
+                if(cudaSetDevice(c->self->device)!=cudaSuccess){(void)cudaGetLastError();return 0;}
+                const char * src=c->self->slot_base(c->slot);
+                for(int r=0;r<3;++r){
+                    const cudaError_t rc=cudaMemcpyAsync(dst[r],src,c->fmt->payload[r],cudaMemcpyDeviceToHost,c->self->upload_stream);
+                    if(rc!=cudaSuccess){(void)cudaGetLastError();return 0;}
+                    src+=c->fmt->role_bytes[r];
+                }
+                if(cudaStreamSynchronize(c->self->upload_stream)!=cudaSuccess){(void)cudaGetLastError();return 0;}
+                return 1;
+            }catch(...){return 0;}
+        };
+        ++demotions_attempted;
+        if(ram_demote(ram_demote_arg,&victim,promoted,copy_d2h,&ctx))++demotions_saved;
+    }
+    // A prefill's seeds for one layer (seed_routes before its prepare): delegates quota, bounded prompt heat, and
+    // warm-prompt topic-shift swap selection to vram_slot_table::plan_layer_seeds(), then rescues any evicted
+    // preloaded VRAM-only victims via D2H after releasing lifecycle_mutex.
     void plan_sink_seeds(const ssd_vram_request * r,int count,const std::vector<int32_t> & routes){
         sink_seed_slot.assign(size_t(count),-1);
         sink_seed_pending.assign(size_t(count),0);
         if(!count || routes.size()!=size_t(count) || !table)return;
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        const int layer=r[0].layer;
-        if(poisoned || !has_storage() || is_homed(layer) || std::find(table->pool_layers.begin(),table->pool_layers.end(),layer)==table->pool_layers.end())return;
-        if(seed_plan_generation!=prompt_count){seed_plan_generation=prompt_count;seed_planned.clear();}
-        if(!seed_planned.insert(layer).second)return; // a later pass of the prompt: its first one planned the layer
-        size_t left=0;
-        for(int id:table->pool_layers)left+=!is_homed(id) && table->class_of(id)==table->class_of(layer) && (id==layer || !seed_planned.count(id));
-        const size_t quota=table->free_slots(layer)/std::max<size_t>(left,1);
-        if(!quota)return;
-        std::vector<int> order;
-        for(int j=0;j<count;++j)if(routes[size_t(j)]>0)order.push_back(j);
-        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return routes[size_t(a)]>routes[size_t(b)];});
-        size_t taken=0;
-        for(int j:order){
-            if(taken==quota)break;
-            // An expert the tier holds needs no seed (found through the slot index); for one it does not, no
-            // reservation means no slot of the layer is free. Neither scans the slots again.
-            if(table->find(r[j],[](const vram_slot_table::entry & e){return e.valid || e.uploading;})>=0)continue;
-            const int slot=table->reserve_cold_prefill(r[j]);
-            if(slot<0)break;
-            seeds.push_back({slot,r[j],0});sink_seed_slot[size_t(j)]=slot;++taken;
+        struct seed_demotion { int slot; ssd_vram_request victim; };
+        std::vector<seed_demotion> demotions;
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            const int layer=r[0].layer;
+            if(poisoned || !has_storage() || is_homed(layer) || std::find(table->pool_layers.begin(),table->pool_layers.end(),layer)==table->pool_layers.end())return;
+            if(seed_plan_generation!=prompt_count){seed_plan_generation=prompt_count;seed_planned.clear();seed_swap_bytes_used=0;}
+            if(!seed_planned.insert(layer).second)return; // a later pass of the prompt: its first one planned the layer
+            size_t left=0,total_class=0;
+            const uint8_t cls=table->class_of(layer);
+            for(int id:table->pool_layers){
+                if(is_homed(id) || table->class_of(id)!=cls)continue;
+                ++total_class;
+                left+=(id==layer || !seed_planned.count(id));
+            }
+            const expert_format * lf=format_of(layer);
+            const uint64_t xfer_bytes=lf?uint64_t(moved_bytes(*lf)):uint64_t(class_bytes[cls]);
+            const auto planned=table->plan_layer_seeds(
+                r,routes.data(),size_t(count),left,total_class,prompt_count>1,xfer_bytes,seed_swap_bytes_used);
+            for(const auto & p:planned){
+                seeds.push_back({p.slot,r[size_t(p.request_index)],0});
+                sink_seed_slot[size_t(p.request_index)]=p.slot;
+                if(p.swapped)++seeds_swapped;
+                if(p.has_evicted)demotions.push_back({p.slot,p.evicted});
+            }
+            seeds_planned+=planned.size();
         }
-        seeds_planned+=taken;
+        for(const auto & d:demotions)demote_victim(d.slot,d.victim,nullptr);
     }
     // The seed still to copy for request `request` of the prepared union, or null: none planned, already copied, or
     // dropped with a block given back. Looked up by slot, so a dropped one is never written.
@@ -803,8 +847,8 @@ struct tier {
             else{table->cancel_cold_prefill(size_t(s.slot),s.key);++cancelled;}
         }
         seeds_published+=published;seeds_cancelled+=cancelled;
-        std::fprintf(stderr,"[ssd_vram_seed] event=publish layers=%zu seeded=%zu cancelled=%zu slots=%zu copies=%llu bytes=%llu wait_us=%.0f\n",
-            seed_planned.size(),published,cancelled,table->slots.size(),(unsigned long long)seed_copies,(unsigned long long)seed_bytes,
+        std::fprintf(stderr,"[ssd_vram_seed] event=publish layers=%zu seeded=%zu swapped=%llu cancelled=%zu slots=%zu copies=%llu bytes=%llu wait_us=%.0f\n",
+            seed_planned.size(),published,(unsigned long long)seeds_swapped,cancelled,table->slots.size(),(unsigned long long)seed_copies,(unsigned long long)seed_bytes,
             seed_wait_us);
         seeds.clear();
     }
@@ -2139,6 +2183,13 @@ struct tier {
             check_roles(cur,r[j].role,"VRAM role bytes are not the layout's");
         }
         table->prepare(r,size_t(count),UINT32_MAX,counted<0?SIZE_MAX:size_t(counted));std::copy(table->hits.begin(),table->hits.end(),slots);
+        if(ram_demote && !unified){
+            for(size_t j=0;j<table->admissions.size();++j){
+                if(table->admissions[j]>=0 && j<table->has_evicted.size() && table->has_evicted[j]){
+                    demote_victim(table->admissions[j],table->evicted[j],&r[j]);
+                }
+            }
+        }
         for(int slot:table->hits){gpu_hits+=slot>=0;cpu_requests+=slot<0;}
     }
     void launch_activation(const void * q,size_t bytes,const ssd_vram_activation * a){
@@ -2520,7 +2571,9 @@ struct tier {
             for(int i=0;i<c.count;++i){
                 const size_t row=c.host?size_t(c.tasks[size_t(i)].job.row):output_rows[size_t(c.first+i)];
                 const float weight=c.host?c.tasks[size_t(i)].job.weight:output_weights[size_t(c.first+i)];
-                for(int col=0;col<latent;++col){volatile float scaled=rows[size_t(i)*latent+col]*weight;output[row*row_stride+col]=scaled;}
+                const float * src=rows+size_t(i)*size_t(latent);
+                float * dst=output+row*row_stride;
+                for(int col=0;col<latent;++col){const float scaled=src[col]*weight;dst[col]=scaled;}
             }
         }
         layer_input_ready=false;
@@ -2940,6 +2993,9 @@ void policy_set_ram_holds(void * p,int (*holds)(void *,int32_t,int32_t),void * a
     auto * t=static_cast<tier *>(p);if(!t)return;
     t->ram_holds=holds;t->ram_holds_arg=arg;
     if(t->table){t->table->ram_holds=holds;t->table->ram_holds_arg=arg;}}
+void policy_set_ram_demote(void * p,ssd_vram_ram_demote_fn demote,void * arg){
+    auto * t=static_cast<tier *>(p);if(!t)return;
+    t->ram_demote=demote;t->ram_demote_arg=arg;}
 void policy_set_homed_layers(void * p,const int32_t * layers,int count){
     auto * t=static_cast<tier *>(p);if(!t)return;
     try{t->set_homed_layers(layers,count);}catch(const std::exception & x){
@@ -3004,7 +3060,7 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
         options.async_upload = options.keep_across_requests = options.elastic = options.demand_reclaim = true;
         options.deferred_upload = options.global = options.count_policy = options.adaptive_admission = true;
         options.min_count = 2.5;
-        options.half_life = 16;
+        options.half_life = 64;
         if (services && services->debug) {
             const auto debug = *services->debug;
             options.memory_trace = debug.ledger;
@@ -3018,9 +3074,9 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
 }
 } // namespace
 extern "C" const ssd_vram_policy_api * ssd_vram_policy_get_api(){
-    static const ssd_vram_policy_api api={7,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
+    static const ssd_vram_policy_api api={8,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
         policy_set_host_floor,policy_reclaim_host,policy_host_bytes,policy_set_thread_cpus,policy_set_ram_holds,
-        policy_set_homed_layers,policy_device_bytes,policy_release_storage};return &api;
+        policy_set_homed_layers,policy_device_bytes,policy_release_storage,policy_set_ram_demote};return &api;
 }
 extern "C" const ssd_vram_host_api * ssd_vram_host_get_api(){
     static const ssd_vram_host_api api={3,sizeof(ssd_vram_host_api),host_available,host_launch,host_costs,

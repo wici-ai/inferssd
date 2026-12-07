@@ -364,5 +364,208 @@ int main() { try {
         const size_t c1 = size_t(std::count(two_seq.begin(), two_seq.end(), uint8_t(1)));
         require(c0 == 8 && c1 == 8, "un-homing one trunk layer did not rebalance slot classes evenly");
     }
+    // Cost-weighted victim selection & ram_copy-aware compaction:
+    // A RAM-backed entry (ram_saving=127) with higher raw score (5.0 -> val=635) must be evicted
+    // before a unique VRAM-only entry (drive_saving=1346) with lower raw score (1.0 -> val=1346).
+    {
+        vram_slot_table t(2, {1}, true, 0, true, 64, 0, 92, 32);
+        t.candidate_saving = 127.0;
+        t.ram_saving = 127.0;
+        t.drive_saving = 1346.0;
+        t.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && expert == 2); };
+        const auto unique_e = request(1, 1), backup_e = request(1, 2), incoming = request(1, 3);
+        const ssd_vram_request init[2] = { unique_e, backup_e };
+        t.next_token(); t.prepare(init, 2); publish(t);
+        t.layers[1].counts[1] = 1.0;  // VRAM-only: effective_value = 1346
+        t.layers[1].counts[2] = 5.0;  // RAM-backed: effective_value = 635
+        t.layers[1].counts[3] = 7.0;  // candidate: ~8.0 * 127 = 1016 > 635 * 1.25 = 793.75 (and < 1346)
+        t.next_token(); t.prepare(&incoming, 1);
+        require(t.admissions[0] >= 0 && t.has_evicted[0] == 1 && t.evicted[0].expert == 2,
+                "cost-weighted victim search did not evict lower effective_value RAM-backed entry");
+        publish(t);
+        require(t.holds(1, 1) && !t.holds(1, 2) && t.holds(1, 3),
+                "cost-weighted eviction dropped unique VRAM-only entry instead of RAM backup");
+
+        // Zero-saving edge case: tie-break prefers evicting RAM-backed entry over VRAM-only entry.
+        vram_slot_table z(2, {1}, true, 0, true, 64, 0, 92, 32);
+        z.candidate_saving = 100.0; z.ram_saving = 0.0; z.drive_saving = 0.0;
+        z.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && expert == 2); };
+        z.next_token(); z.prepare(init, 2); publish(z);
+        z.layers[1].counts[1] = 0.5;
+        z.layers[1].counts[2] = 2.0;
+        z.layers[1].counts[3] = 1.0; // after decay + 1 ~= 1.99 >= 1.5
+        z.next_token(); z.prepare(&incoming, 1);
+        require(z.admissions[0] >= 0 && z.has_evicted[0] && z.evicted[0].expert == 2,
+                "zero-saving tie-break did not prefer evicting RAM-backed entry");
+        publish(z);
+
+        // Compaction uses the same cost-weighted effective_value & ram_copy tie-break.
+        vram_slot_table cm(4, {1}, true, 0, true, 64, 0, 92, 32);
+        cm.candidate_saving = 127.0; cm.ram_saving = 127.0; cm.drive_saving = 1346.0;
+        cm.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && (expert == 0 || expert == 3)); };
+        const ssd_vram_request four[4] = { request(1, 0), request(1, 1), request(1, 2), request(1, 3) };
+        cm.next_token(); cm.prepare(four, 4); publish(cm);
+        cm.layers[1].counts[0] = 4.0; // kept, RAM backup: val = 508
+        cm.layers[1].counts[1] = 2.0; // kept, VRAM-only:  val = 2692
+        cm.layers[1].counts[2] = 1.0; // tail, VRAM-only:  val = 1346 -> MUST move into slot 0!
+        cm.layers[1].counts[3] = 3.0; // tail, RAM backup: val = 381  -> stays behind (dropped)
+        const auto moves = cm.compaction(2);
+        require(moves.size() == 1 && moves[0].first == 2 && moves[0].second == 0,
+                "ram_copy-aware compaction did not rescue unique tail entry over hotter RAM-backed kept entry");
+
+        // Zero-score compaction tie-break: unique VRAM-only tail entry replaces RAM-backed kept entry.
+        for (int e = 0; e < 4; ++e) { cm.layers[1].counts[size_t(e)] = 0.0; }
+        const auto tie_moves = cm.compaction(2);
+        require(tie_moves.size() == 1 && tie_moves[0].first == 2 && tie_moves[0].second == 0,
+                "compaction zero-score tie-break did not replace RAM-backed kept entry with unique tail entry");
+    }
+    // Occupied-slot admission hysteresis under priced() == true:
+    // 1-hit misses still fill empty & preloaded slots immediately, but do NOT evict occupied slots
+    // (even when the occupied slot has score == 0). A 2nd recent hit passes the guard and obeys 1.25x margin.
+    {
+        vram_slot_table t(2, {1}, true, 2.5, true, 64, 0, 92, 32);
+        t.candidate_saving = 127.0; t.ram_saving = 127.0; t.drive_saving = 1346.0;
+        t.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && expert == 1); };
+        const auto e1 = request(1, 1), e2 = request(1, 2), e3 = request(1, 3), e4 = request(1, 4);
+        t.next_token();
+        const ssd_vram_request pair12[2] = { e1, e2 };
+        t.prepare(pair12, 2);
+        require(t.admissions[0] >= 0 && t.admissions[1] >= 0, "priced table rejected 1-hit fill into empty slots");
+        publish(t);
+        t.layers[1].counts[1] = 0.0; // occupied RAM-backed, score 0
+        t.layers[1].counts[2] = 0.0; // occupied VRAM-only, score 0
+        t.next_token(); t.prepare(&e3, 1);
+        require(t.admissions[0] < 0, "1-hit decode miss evicted occupied RAM-backed slot");
+        publish(t);
+        t.next_token(); t.prepare(&e3, 1); // 2nd consecutive hit: count ~= 1.989 >= 1.5
+        require(t.admissions[0] >= 0 && t.evicted[0].expert == 1,
+                "2-hit decode miss failed to replace zero-score occupied RAM-backed slot");
+        publish(t);
+        // Only unique VRAM-only slots remain (e2 with score 0, e3 with ~1.99).
+        t.layers[1].counts[4] = 0.6; // after decay + 1 ~= 1.59 (< 1.75 VRAM-only guard!)
+        t.next_token(); t.prepare(&e4, 1);
+        require(t.admissions[0] < 0, "below-1.75 count evicted occupied unique VRAM-only slot");
+        publish(t);
+        t.next_token(); t.prepare(&e4, 1); // count ~= 2.57 >= 1.75
+        require(t.admissions[0] >= 0 && t.evicted[0].expert == 2,
+                "hot candidate failed to evict zero-score unique VRAM-only slot");
+        publish(t);
+        // Profitability margin 1.10x: against RAM-backed victim at score 2.0, count 2.1 (1.05x) is rejected,
+        // while count ~3.08 (> 1.5x) is admitted.
+        vram_slot_table m(1, {1}, true, 2.5, true, 64, 0, 92, 32);
+        m.candidate_saving = 100.0; m.ram_saving = 100.0; m.drive_saving = 1000.0;
+        m.ram_holds = [](void *, int32_t, int32_t) { return 1; };
+        m.next_token(); m.prepare(&e1, 1); publish(m);
+        m.layers[1].counts[1] = 2.0 / std::exp2(-1.0 / 64.0); // decays to 2.0 on next token
+        m.layers[1].counts[2] = 1.1 / std::exp2(-1.0 / 64.0); // becomes 2.1 (ratio 1.05 < 1.10)
+        m.next_token(); m.prepare(&e2, 1);
+        require(m.admissions[0] < 0, "marginal 1.05x candidate bypassed 1.10x hysteresis margin");
+        publish(m);
+        m.next_token(); m.prepare(&e2, 1); // count ~= 3.08 vs victim ~= 1.98 (ratio 1.55 > 1.10)
+        require(m.admissions[0] >= 0, "strong 1.55x candidate was rejected by hysteresis margin");
+        publish(m);
+    }
+    // Intra-token layer decay fairness: L0 visited at step t must NOT steal from L39 visited at step t-1
+    // when both have identical routing frequency, while genuinely skipped layers (lag > 1) still decay.
+    {
+        vram_slot_table fair(1, {0, 39}, true, 0, true, 16, 0, 92, 32);
+        fair.candidate_saving = 100.0; fair.ram_saving = 100.0; fair.drive_saving = 1000.0;
+        fair.ram_holds = [](void *, int32_t, int32_t) { return 1; };
+        const auto l0_e = request(0, 1), l39_e = request(39, 1);
+        fair.next_token(); fair.prepare(&l39_e, 1); publish(fair); // L39.observed = 1, count = 1.0
+        fair.layers[39].counts[1] = 2.0;
+        fair.layers[0].observed = 1;
+        fair.layers[0].counts[1] = 1.0 / std::exp2(-1.0 / 16.0);   // decays to 1.0, +1 = 2.0 at step 2
+        fair.next_token(); // step = 2; L39 not visited yet in step 2 (lag = 1 -> age = 0)
+        require(std::fabs(fair.score(fair.slots[0]) - 2.0) < 1e-9,
+                "unvisited same-step layer L39 was prematurely decayed");
+        fair.prepare(&l0_e, 1); // L0.observed = 2, count = 2.0 vs score(L39) = 2.0
+        require(fair.admissions[0] < 0 && fair.slots[0].key.layer == 39,
+                "L0 unfairly evicted L39 with identical frequency within the same token");
+        publish(fair);
+        for (int s = 0; s < 17; ++s) fair.next_token(); // step = 19, L39.observed = 1 -> lag = 18, age = 17 > 16
+        require(fair.score(fair.slots[0]) < 1.0, "genuinely skipped layer did not decay across tokens");
+    }
+    // Fair plan_layer_seeds() early-layer allocation, bounded prefill heat, and warm topic-shift re-seeding.
+    {
+        std::vector<int> all_layers(40);
+        for (int i = 0; i < 40; ++i) all_layers[size_t(i)] = i;
+        vram_slot_table t(40 * 4, all_layers, true, 0, true, 64, 0, 92, 64);
+        // Preload 4 slots per layer (experts 0..3).
+        for (int l = 0; l < 40; ++l) {
+            for (int e = 0; e < 4; ++e) {
+                const auto rk = request(l, e);
+                const int s = t.reserve_preload(rk);
+                require(s >= 0, "preload failed in 40-layer fairness fixture");
+                t.publish_cold_prefill(size_t(s), rk);
+            }
+        }
+        // Prompt adopts 2 preloaded experts (0, 1) in L0, leaving 2 un-adopted L0 preloaded slots (2, 3).
+        // Old formula gave floor(2 / 40) = 0 seeds to L0! New formula must give L0 all 2 of its own slots.
+        std::vector<ssd_vram_request> l0_reqs;
+        std::vector<int32_t> l0_routes;
+        for (int e = 0; e < 10; ++e) {
+            const int id = e < 2 ? e : (10 + e); // 0, 1 adopted; 12..19 non-resident
+            l0_reqs.push_back(request(0, id));
+            l0_routes.push_back(e < 2 ? 40 : (60 - e * 4)); // sum > 32, max >= 2
+        }
+        t.adopt_preloaded(l0_reqs.data(), l0_reqs.size());
+        size_t own = 0, shared = 0;
+        t.free_slot_counts(0, own, shared);
+        require(own == 2 && shared == 0, "free_slot_counts did not isolate L0's own un-adopted preloaded slots");
+        uint64_t swap_used = 0;
+        const auto l0_plan = t.plan_layer_seeds(l0_reqs.data(), l0_routes.data(), l0_reqs.size(),
+                40, 40, /*warm_prompt=*/false, 4096, swap_used);
+        require(l0_plan.size() == 2 && !l0_plan[0].swapped && !l0_plan[1].swapped,
+                "L0 was starved of its own un-adopted preloaded slots in plan_layer_seeds");
+        require(l0_plan[0].has_evicted && l0_plan[1].has_evicted,
+                "plan_layer_seeds did not report evicted preloaded victims for D2H demotion");
+        // Verify bounded prefill heat was seeded (<= 4.0 for resident/seeded, <= 2.5 for un-seeded).
+        const int seeded_e0 = l0_reqs[size_t(l0_plan[0].request_index)].expert;
+        require(t.layers[0].counts[size_t(seeded_e0)] > 1.0 &&
+                t.layers[0].counts[size_t(seeded_e0)] <= vram_slot_table::max_prefill_seed_heat,
+                "seeded prompt expert did not receive bounded prefill heat");
+        require(t.layers[0].counts[0] > 1.0 && t.layers[0].counts[0] <= vram_slot_table::max_prefill_seed_heat,
+                "resident prompt expert did not receive bounded prefill heat");
+        require(t.layers[0].counts[50] == 0.0, "unrouted expert received nonzero prefill heat");
+        for (const auto & p : l0_plan) t.publish_cold_prefill(size_t(p.slot), l0_reqs[size_t(p.request_index)]);
+        // Verify L1..L39 preloads were untouched.
+        require(t.holds(1, 0) && t.holds(1, 3) && t.holds(39, 3), "L0 seeding stole a deeper layer's preload");
+
+        // Warm-prompt topic-shift re-seeding with 0 free slots:
+        // Only cold RAM-backed non-seed entries are swapped; VRAM-only entries and same-prompt seeds are untouched,
+        // and the per-prompt swap byte budget caps swaps strictly.
+        vram_slot_table w(4, {0, 1}, true, 0, true, 64, 0, 92, 32);
+        // Experts (0, 0) and (0, 1) are RAM-backed cold decode residents; (0, 2) is unique VRAM-only; (0, 3) is hot RAM-backed.
+        w.ram_holds = [](void *, int32_t layer, int32_t expert) {
+            return int(layer == 0 && (expert == 0 || expert == 1 || expert == 3));
+        };
+        const ssd_vram_request winit[4] = { request(0, 0), request(0, 1), request(0, 2), request(0, 3) };
+        w.next_token(); w.prepare(winit, 4); publish(w);
+        w.layers[0].counts[0] = 0.5; // cold RAM backup -> swappable
+        w.layers[0].counts[1] = 0.6; // cold RAM backup -> swappable (blocked if budget allows only 1)
+        w.layers[0].counts[2] = 0.1; // very cold, BUT unique VRAM-only -> NEVER swapped
+        w.layers[0].counts[3] = 8.0; // hot RAM backup (8 * 0.707 = 5.66 > 4.0 / 1.5) -> NEVER swapped
+        std::vector<ssd_vram_request> topic_reqs = { request(1, 10), request(1, 11), request(1, 12) };
+        std::vector<int32_t> topic_routes = { 60, 50, 40 }; // total = 150 >= 128, all rel > 1.25 -> cand_heat = 4.0
+        uint64_t w_used = 0;
+        const uint64_t slot_xfer = 1024;
+        // Budget allows only 1 swap total (1024 bytes).
+        const auto w_plan = w.plan_layer_seeds(topic_reqs.data(), topic_routes.data(), topic_reqs.size(),
+                1, 2, /*warm_prompt=*/true, slot_xfer, w_used, slot_xfer);
+        require(w_plan.size() == 1 && w_plan[0].swapped && w_plan[0].request_index == 0 && w_used == slot_xfer,
+                "warm topic-shift re-seeding did not respect swap budget or pick hottest candidate");
+        require(!w.holds(0, 0) && w.holds(0, 1) && w.holds(0, 2) && w.holds(0, 3),
+                "warm topic-shift swap evicted wrong slot (expected coldest RAM backup (0,0))");
+        w.publish_cold_prefill(size_t(w_plan[0].slot), topic_reqs[0]);
+        // Second swap with generous budget takes (0, 1), then stops because (0, 2) is VRAM-only,
+        // (0, 3) is too hot (fails 1.5x hysteresis), and (1, 10) is a seed of the current prompt.
+        const auto w_plan2 = w.plan_layer_seeds(topic_reqs.data(), topic_routes.data(), topic_reqs.size(),
+                1, 2, /*warm_prompt=*/false, slot_xfer, w_used, 100 * slot_xfer);
+        require(w_plan2.size() == 1 && w_plan2[0].swapped && w_plan2[0].request_index == 1,
+                "warm topic-shift swap violated unique VRAM-only, hysteresis, or same-prompt seed protection");
+        require(!w.holds(0, 1) && w.holds(0, 2) && w.holds(0, 3) && w.holds(1, 10),
+                "warm topic-shift swap touched unique VRAM-only, hot backup, or active seed");
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

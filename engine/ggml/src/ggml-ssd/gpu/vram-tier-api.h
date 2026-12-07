@@ -393,8 +393,16 @@ struct ssd_vram_host_api {
 // release_storage (version 7): releases the tier's quiescent slot storage/table while preserving per-layer heat
 // counters so elastic full-fit homing can reclaim discrete tier VRAM before holding remaining layers.
 // Returns 0 when released or already empty, 1 when not quiescent, poisoned, or release failed.
+// set_ram_demote (version 8): optional D2H victim demotion callback invoked on the sink's thread before a discrete
+// tier overwrites a valid VRAM slot whose evicted expert has no RAM copy. copy_d2h synchronously copies the victim's
+// three role payloads into caller-supplied host buffers and returns nonzero on success. demote returns nonzero when
+// the victim was rescued into RAM (directly into an empty/backup slot or staged for swap-on-promote).
+typedef int (*ssd_vram_copy_d2h_fn)(void * copy_arg, void * up, void * gate, void * down);
+typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request * victim,
+                                      const struct ssd_vram_request * promoted,
+                                      ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg);
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 7
+    uint32_t version, size;   // 8
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -405,6 +413,7 @@ struct ssd_vram_policy_api {
     void (*set_homed_layers)(void * context, const int32_t * layers, int count);
     uint64_t (*device_bytes)(void * context);
     int (*release_storage)(void * context);
+    void (*set_ram_demote)(void * context, ssd_vram_ram_demote_fn demote, void * arg);
 };
 #ifdef __cplusplus
 extern "C" {

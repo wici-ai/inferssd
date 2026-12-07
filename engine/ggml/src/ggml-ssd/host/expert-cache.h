@@ -157,6 +157,7 @@ struct expert_cache {
     uint64_t epoch = 0, token = 0;
     bool active = false, has_token = false, paused = false, elastic_prefill = false;
     enum policy_type { window, lru, lfu, decay, count_decay2 } policy = window;
+    static constexpr double count_decay_half_life = 16.0;
     // Room for the cache comes from the host-memory ledger, which every other host allocation asks too. Its cgroup
     // reserve is CACHE_RESERVE_BYTES; opt-in CACHE_RECLAIMABLE_FILE counts file-backed pages as cgroup headroom.
     cache_client_view ledger;
@@ -547,7 +548,7 @@ struct expert_cache {
             const auto & item = layers.at(layer_id);
             const auto found = item.count_frequency.find(expert);
             const double value = found == item.count_frequency.end() ? 0.0 : found->second;
-            return { 0, value * std::exp2(-double(age_steps - item.count_step) / 2.0) };
+            return { 0, value * std::exp2(-double(age_steps - item.count_step) / count_decay_half_life) };
         }
         const auto & counts = layers.at(layer_id).frequency;
         const auto found = counts.find(expert);
@@ -598,33 +599,88 @@ struct expert_cache {
             e.enabled = false;
             stats.enabled_bytes -= bytes;
         };
-        const auto wanted_per_layer = uniform_wanted(target, true);
-        for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
-            const auto & item = layers[layer_index];
-            const size_t wanted = wanted_per_layer[layer_index];
-            if (wanted > item.count) { throw std::runtime_error("cache shrink target exceeds a layer's maximum quota"); }
-            size_t have = 0;
-            std::vector<size_t> candidates;
-            candidates.reserve(item.count);
-            for (size_t index = item.begin; index < item.begin + item.count; ++index) {
-                if (!entries[index].enabled) { continue; }
-                ++have;
-                if (idle(entries[index])) { candidates.push_back(index); }
+        size_t left = before;
+        // For non-strict guard reclaims with a VRAM tier, shed idle redundant VRAM backup copies
+        // (and empty resident slots) cross-layer before uniform per-layer shrinking so layers with
+        // high VRAM residency yield duplicate backups instead of forcing low-VRAM layers to drop
+        // unique RAM-only experts.
+        if (tier_held && guard_reclaim && !strict && left > target) {
+            std::vector<std::pair<int, size_t>> redundant;
+            for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+                const auto & item = layers[layer_index];
+                find_backups(item, layer_index);
+                for (size_t index = item.begin; index < item.begin + item.count; ++index) {
+                    const entry & e = entries[index];
+                    if (!idle(e)) { continue; }
+                    if (!e.valid && e.resident) { redundant.emplace_back(0, index); }
+                    else if (e.valid && backup_slots[index - item.begin]) { redundant.emplace_back(1, index); }
+                }
             }
-            if (have <= wanted) { continue; }
-            std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) { return colder(a, b); });
-            const size_t count = std::min(have - wanted, candidates.size());
-            for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
+            std::sort(redundant.begin(), redundant.end(), [&](const auto & a, const auto & b) {
+                if (a.first != b.first) { return a.first < b.first; }
+                return colder(a.second, b.second);
+            });
+            for (size_t k = 0; k < redundant.size() && left > target; ++k, --left) {
+                give_back(redundant[k].second);
+            }
+        }
+        if (left > target) {
+            const auto wanted_per_layer = uniform_wanted(target, true);
+            for (size_t layer_index = 0; layer_index < layers.size() && left > target; ++layer_index) {
+                const auto & item = layers[layer_index];
+                const size_t wanted = wanted_per_layer[layer_index];
+                if (wanted > item.count) { throw std::runtime_error("cache shrink target exceeds a layer's maximum quota"); }
+                size_t have = 0;
+                std::vector<size_t> candidates;
+                candidates.reserve(item.count);
+                for (size_t index = item.begin; index < item.begin + item.count; ++index) {
+                    if (!entries[index].enabled) { continue; }
+                    ++have;
+                    if (idle(entries[index])) { candidates.push_back(index); }
+                }
+                if (have <= wanted) { continue; }
+                find_backups(item, layer_index);
+                const auto rank = [&](size_t idx) -> int {
+                    if (!entries[idx].valid) { return 0; }
+                    return backup_slots[idx - item.begin] ? 1 : 2;
+                };
+                std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+                    const int ra = rank(a), rb = rank(b);
+                    if (ra != rb) { return ra < rb; }
+                    return colder(a, b);
+                });
+                const size_t count = std::min(std::min(have - wanted, candidates.size()), left - target);
+                for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
+                left -= count;
+            }
         }
         // For room (a guard's reclaim): what a layer could not give, its slots past its share busy (a run's leases, a
         // read-ahead's reads into the slots other layers lent it), the coldest idle slots of the others give, so that
         // the shrink stops short only where every slot is busy. A request's prefill takes room as it goes, and a
         // shrink that stopped short would leave its guard to drop the whole cache. enable_to evens the layers again.
-        size_t left = enabled_slots();
+        left = enabled_slots();
         if (guard_reclaim && left > target) {
+            std::vector<uint8_t> is_backup(entries.size(), 0);
+            if (tier_held) {
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & item = layers[li];
+                    find_backups(item, li);
+                    for (size_t k = 0; k < item.count && item.begin + k < entries.size(); ++k) {
+                        if (backup_slots[k]) { is_backup[item.begin + k] = 1; }
+                    }
+                }
+            }
             std::vector<size_t> others;
             for (size_t index = 0; index < entries.size(); ++index) { if (idle(entries[index])) { others.push_back(index); } }
-            std::sort(others.begin(), others.end(), [&](size_t a, size_t b) { return colder(a, b); });
+            const auto rank = [&](size_t idx) -> int {
+                if (!entries[idx].valid) { return 0; }
+                return is_backup[idx] ? 1 : 2;
+            };
+            std::sort(others.begin(), others.end(), [&](size_t a, size_t b) {
+                const int ra = rank(a), rb = rank(b);
+                if (ra != rb) { return ra < rb; }
+                return colder(a, b);
+            });
             for (size_t k = 0; k < others.size() && left > target; ++k, --left) { give_back(others[k]); }
         }
         const size_t after = enabled_slots();
@@ -1196,7 +1252,7 @@ struct expert_cache {
             if (!frequency_ticket) {
                 reject_admission(requests, current, "cgroup_count_frequency_headroom"); return;
             }
-            const double factor = std::exp2(-double(age_steps - l.count_step) / 2.0);
+            const double factor = std::exp2(-double(age_steps - l.count_step) / count_decay_half_life);
             for (auto & item : l.count_frequency) { item.second *= factor; }
             l.count_step = age_steps;
             try {
@@ -1559,6 +1615,123 @@ struct expert_cache {
         const auto & bytes = layers[entries[size_t(index)].layer_index].role_bytes;
         for (int r = 0; r < role; ++r) { offset += bytes[r]; }
         return arena + offset;
+    }
+    static source_key key_from_vram(const ssd_vram_source & v) {
+        return { v.device, v.inode, v.size, v.offset, v.bytes, v.mtime_s, v.mtime_ns, v.ctime_s, v.ctime_ns, v.inode_hi };
+    }
+    static bool vram_role_offsets(const ssd_vram_request & req, const layer & l, bool payload_align_zero, size_t out_off[3]) {
+        for (int r = 0; r < 3; ++r) {
+            const uint64_t n = req.role[r].bytes;
+            if (n == 0 || n > l.role_bytes[r]) { return false; }
+            const ssd_expert_read rd = ssd_expert_read_of(req.role[r].offset, n);
+            const uint64_t off = payload_align_zero ? uint64_t(0) : rd.data_offset;
+            if (off > l.role_bytes[r] - n) { return false; }
+            out_off[r] = size_t(off);
+        }
+        return true;
+    }
+    // Like holds(), but also sees retained valid entries during a prefill phase (when active == false and
+    // keep_across_requests == true) so VRAM compaction, topic-shift re-seeding, and demotion see true RAM residency.
+    bool holds_retained(int32_t layer_id, int32_t expert) const {
+        if ((!active && !keep_across_requests) || paused || !arena) { return false; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end()) { return false; }
+        const size_t layer_index = size_t(found - layers.begin());
+        if (!active && prefill_read) {
+            for (const size_t i : lent) {
+                if (i >= entries.size()) { continue; }
+                const auto & e = entries[i];
+                if (e.valid && e.resident && e.layer_index == layer_index && e.id == expert) { return true; }
+            }
+        }
+        const size_t end = std::min(found->begin + found->count, entries.size());
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Rescues an evicted VRAM-only victim directly into an already-resident, idle empty or redundant VRAM-backup slot
+    // of victim.layer (never evicting a unique RAM-only expert). copy_d2h(up, gate, down) must synchronously complete
+    // the D2H transfer and return true before this method publishes the RAM entry; on failure the slot is left empty
+    // so partially overwritten payload bytes are never served.
+    template <class CopyFn>
+    bool demote_from_tier(const ssd_vram_request & victim, bool payload_align_zero, CopyFn && copy_d2h,
+            int32_t exclude_layer = -1, const int32_t * exclude_experts = nullptr, size_t exclude_count = 0) {
+        if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == victim.layer; });
+        if (found == layers.end() || !found->count || found->homed) { return false; }
+        if (victim.expert < 0 || holds_retained(victim.layer, victim.expert)) { return false; }
+        size_t data_off[3] = {};
+        if (!vram_role_offsets(victim, *found, payload_align_zero, data_off)) { return false; }
+        const size_t layer_index = size_t(found - layers.begin());
+        find_backups(*found, layer_index);
+        const auto excluded = [&](int32_t id) {
+            if (victim.layer != exclude_layer || !exclude_experts) { return false; }
+            for (size_t k = 0; k < exclude_count; ++k) { if (exclude_experts[k] == id) { return true; } }
+            return false;
+        };
+        int dst = -1, dst_rank = 2;
+        const size_t end = std::min(found->begin + found->count, entries.size());
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (!e.enabled || !e.resident || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) { continue; }
+            if (!e.valid) { dst = int(i); dst_rank = 0; break; }
+            if (e.layer_index != layer_index || !backup_slots[i - found->begin] || excluded(e.id)) { continue; }
+            if (dst < 0 || dst_rank > 1 || colder(i, size_t(dst))) { dst = int(i); dst_rank = 1; }
+        }
+        if (dst < 0) { return false; }
+        const uint64_t reserved_gen = generation;
+        prefetch_prior prior;
+        take_victim(size_t(dst), &prior);
+        auto & e = entries[size_t(dst)];
+        e.id = victim.expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
+        e.generation = reserved_gen; e.last_touch = ++clock;
+        for (int r = 0; r < 3; ++r) { e.source[r] = key_from_vram(victim.role[r]); }
+        void * dst_roles[3] = {
+            data(dst, 0) + data_off[0],
+            data(dst, 1) + data_off[1],
+            data(dst, 2) + data_off[2],
+        };
+        bool ok = false;
+        try {
+            ok = copy_d2h(dst_roles[0], dst_roles[1], dst_roles[2]);
+        } catch (...) {
+            prefetch_issued(prior);
+            prefetch_done(dst, reserved_gen, false, false);
+            return false;
+        }
+        prefetch_issued(prior);
+        prefetch_done(dst, reserved_gen, ok, false);
+        return ok;
+    }
+    // Completes a staged swap-on-promote by replacing the now-idle RAM backup slot of `expected_id` (already published
+    // in VRAM) with the demoted `victim` payload stored in `src[0..2]`.
+    bool replace_idle_slot(int slot, int32_t expected_id, const ssd_vram_request & victim,
+            bool payload_align_zero, const void * const src[3]) {
+        if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
+        if (slot < 0 || size_t(slot) >= entries.size() || !src || !src[0] || !src[1] || !src[2]) { return false; }
+        entry & e = entries[size_t(slot)];
+        if (!e.enabled || !e.resident || !e.valid || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) {
+            return false;
+        }
+        if (e.layer_index >= layers.size() || layers[e.layer_index].id != victim.layer || e.id != expected_id) {
+            return false;
+        }
+        if (victim.expert < 0 || holds_retained(victim.layer, victim.expert)) { return false; }
+        size_t data_off[3] = {};
+        if (!vram_role_offsets(victim, layers[e.layer_index], payload_align_zero, data_off)) { return false; }
+        for (int r = 0; r < 3; ++r) {
+            std::memcpy(data(slot, r) + data_off[r], src[r], size_t(victim.role[r].bytes));
+            e.source[r] = key_from_vram(victim.role[r]);
+        }
+        evicted(e.prefetched);
+        e.id = victim.expert;
+        e.prefetched = false;
+        e.last_touch = ++clock;
+        return true;
     }
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
     // prefetch's statistics ask it for every rank of a hint, read or not.

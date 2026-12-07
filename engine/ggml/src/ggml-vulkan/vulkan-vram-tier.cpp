@@ -197,6 +197,9 @@ struct vk_tier {
     uint64_t admission_updates = 0;
     int (*ram_holds)(void *, int32_t, int32_t) = nullptr;
     void * ram_holds_arg = nullptr;
+    ssd_vram_ram_demote_fn ram_demote = nullptr;
+    void * ram_demote_arg = nullptr;
+    uint64_t demotions_attempted = 0, demotions_saved = 0;
 
     // Decode workspace & async worker state.
     struct decode_group {
@@ -285,8 +288,8 @@ struct vk_tier {
     uint64_t seed_plan_generation = UINT64_MAX;
     uint64_t prompt_count = 0;
     bool     prompt_open = false;
-    uint64_t seeds_planned = 0, seeds_published = 0, seeds_cancelled = 0, seeds_released = 0;
-    uint64_t seed_copies = 0, seed_bytes = 0;
+    uint64_t seeds_planned = 0, seeds_swapped = 0, seeds_published = 0, seeds_cancelled = 0, seeds_released = 0;
+    uint64_t seed_copies = 0, seed_bytes = 0, seed_swap_bytes_used = 0;
     double   seed_wait_us = 0;
     std::vector<int32_t> sink_seed_routes;
     std::vector<int>     sink_seed_slot;
@@ -2876,46 +2879,77 @@ struct vk_tier {
 
     // ---- Prefill Seeding ----
 
+    void demote_victim(int slot, const ssd_vram_request & victim, const ssd_vram_request * promoted) {
+        if (!ram_demote || poisoned || slot < 0 || !table) { return; }
+        if (size_t(slot) >= slot_locations.size() || size_t(slot) >= table->slots.size()) { return; }
+        if (ram_holds && ram_holds(ram_holds_arg, victim.layer, victim.expert)) { return; }
+        const expert_format * vf = format_of(victim.layer);
+        if (!vf) { return; }
+        for (int role = 0; role < 3; ++role) {
+            if (victim.role[role].bytes != vf->payload[role]) { return; }
+        }
+        struct copy_ctx {
+            vk_tier * self;
+            size_t slot;
+            const expert_format * fmt;
+        } ctx{ this, size_t(slot), vf };
+        auto copy_d2h = [](void * arg, void * up, void * gate, void * down) -> int {
+            auto * c = static_cast<copy_ctx *>(arg);
+            if (!up || !gate || !down) { return 0; }
+            void * dst[3] = { up, gate, down };
+            try {
+                if (c->slot >= c->self->slot_locations.size()) { return 0; }
+                const slot_location & loc = c->self->slot_locations[c->slot];
+                if (!loc.buffer) { return 0; }
+                for (int r = 0; r < 3; ++r) {
+                    read_buffer(loc.buffer, loc.offset + c->fmt->role_offset[r], dst[r], c->fmt->payload[r]);
+                }
+                return 1;
+            } catch (...) { return 0; }
+        };
+        ++demotions_attempted;
+        if (ram_demote(ram_demote_arg, &victim, promoted, copy_d2h, &ctx)) { ++demotions_saved; }
+    }
+
     void plan_sink_seeds(const ssd_vram_request * r, int count, const std::vector<int32_t> & routes) {
         sink_seed_slot.assign(size_t(count), -1);
         sink_seed_pending.assign(size_t(count), 0);
         if (!count || routes.size() != size_t(count) || !table) { return; }
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        const int layer = r[0].layer;
-        if (poisoned || !has_storage() || is_homed(layer) ||
-                std::find(table->pool_layers.begin(), table->pool_layers.end(), layer) == table->pool_layers.end()) {
-            return;
-        }
-        if (seed_plan_generation != prompt_count) {
-            seed_plan_generation = prompt_count;
-            seed_planned.clear();
-        }
-        if (!seed_planned.insert(layer).second) { return; }
-        size_t left = 0;
-        for (int id : table->pool_layers) {
-            left += !is_homed(id) && table->class_of(id) == table->class_of(layer) &&
-                    (id == layer || !seed_planned.count(id));
-        }
-        const size_t quota = table->free_slots(layer) / std::max<size_t>(left, 1);
-        if (!quota) { return; }
-        std::vector<int> order;
-        order.reserve(size_t(count));
-        for (int j = 0; j < count; ++j) { if (routes[size_t(j)] > 0) { order.push_back(j); } }
-        std::stable_sort(order.begin(), order.end(),
-            [&](int a, int b) { return routes[size_t(a)] > routes[size_t(b)]; });
-        size_t taken = 0;
-        for (int j : order) {
-            if (taken == quota) { break; }
-            if (table->find(r[j], [](const vram_slot_table::entry & e) { return e.valid || e.uploading; }) >= 0) {
-                continue;
+        struct seed_demotion { int slot; ssd_vram_request victim; };
+        std::vector<seed_demotion> demotions;
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            const int layer = r[0].layer;
+            if (poisoned || !has_storage() || is_homed(layer) ||
+                    std::find(table->pool_layers.begin(), table->pool_layers.end(), layer) == table->pool_layers.end()) {
+                return;
             }
-            const int slot = table->reserve_cold_prefill(r[j]);
-            if (slot < 0) { break; }
-            seeds.push_back({ slot, r[j], 0 });
-            sink_seed_slot[size_t(j)] = slot;
-            ++taken;
+            if (seed_plan_generation != prompt_count) {
+                seed_plan_generation = prompt_count;
+                seed_planned.clear();
+                seed_swap_bytes_used = 0;
+            }
+            if (!seed_planned.insert(layer).second) { return; }
+            size_t left = 0, total_class = 0;
+            const uint8_t cls = table->class_of(layer);
+            for (int id : table->pool_layers) {
+                if (is_homed(id) || table->class_of(id) != cls) { continue; }
+                ++total_class;
+                left += (id == layer || !seed_planned.count(id));
+            }
+            const expert_format * lf = format_of(layer);
+            const uint64_t xfer_bytes = lf ? uint64_t(moved_bytes(*lf)) : uint64_t(class_bytes[cls]);
+            const auto planned = table->plan_layer_seeds(
+                r, routes.data(), size_t(count), left, total_class, prompt_count > 1, xfer_bytes, seed_swap_bytes_used);
+            for (const auto & p : planned) {
+                seeds.push_back({ p.slot, r[size_t(p.request_index)], 0 });
+                sink_seed_slot[size_t(p.request_index)] = p.slot;
+                if (p.swapped) { ++seeds_swapped; }
+                if (p.has_evicted) { demotions.push_back({ p.slot, p.evicted }); }
+            }
+            seeds_planned += planned.size();
         }
-        seeds_planned += taken;
+        for (const auto & d : demotions) { demote_victim(d.slot, d.victim, nullptr); }
     }
 
     pending_seed * sink_seed(int32_t request) {
@@ -3203,6 +3237,13 @@ struct vk_tier {
         }
         table->prepare(r, size_t(count), UINT32_MAX, counted < 0 ? SIZE_MAX : size_t(counted));
         std::copy(table->hits.begin(), table->hits.end(), slots);
+        if (ram_demote) {
+            for (size_t j = 0; j < table->admissions.size(); ++j) {
+                if (table->admissions[j] >= 0 && j < table->has_evicted.size() && table->has_evicted[j]) {
+                    demote_victim(table->admissions[j], table->evicted[j], &r[j]);
+                }
+            }
+        }
         for (int slot : table->hits) {
             gpu_hits += slot >= 0;
             cpu_requests += slot < 0;
@@ -4069,6 +4110,12 @@ void policy_set_ram_holds(void * p, int (*holds)(void *, int32_t, int32_t), void
     t->ram_holds_arg = arg;
     if (t->table) { t->table->ram_holds = holds; t->table->ram_holds_arg = arg; }
 }
+void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return; }
+    t->ram_demote = demote;
+    t->ram_demote_arg = arg;
+}
 void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
@@ -4126,7 +4173,7 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
         options.async_upload = options.keep_across_requests = options.elastic = options.demand_reclaim = true;
         options.deferred_upload = options.global = options.count_policy = options.adaptive_admission = true;
         options.min_count = 2.5;
-        options.half_life = 16.0;
+        options.half_life = 64.0;
         if (services->debug) {
             options.memory_trace = services->debug->ledger;
             options.timing = services->debug->profile;
@@ -4194,10 +4241,10 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    7, sizeof(ssd_vram_policy_api),
+    8, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
-    policy_set_homed_layers, policy_device_bytes, policy_release_storage,
+    policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,

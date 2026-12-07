@@ -455,6 +455,7 @@ private:
     uint64_t n_state_resource_refusals = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
+    uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;
     std::atomic<bool> ssd_sink_pass_active { false };
     std::unique_ptr<ssd::ple_warmer> ple_warmer;

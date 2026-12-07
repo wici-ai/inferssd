@@ -60,6 +60,20 @@ struct sink_vram {
     const ssd_vram_host_api * host_api = nullptr;
     uint64_t host_experts = 0;
     const ssd_vram_policy_api * policy_api = nullptr; // optional: miss cost, host demand and floor, host reclaim
+    sink_cache * demote_cache = nullptr;
+    int32_t demote_exclude_layer = -1;
+    std::vector<int32_t> demote_exclude_ids;
+    // Single reusable 1-slot host staging buffer for in-place swap-on-promote when victim.layer == promoted.layer
+    // has no other empty or backup RAM slot while promoted's RAM slot is still leased for compute/H2D.
+    struct swap_buffer {
+        bool active = false;
+        ssd_vram_request victim = {};
+        ssd_vram_request promoted = {};
+        uint64_t cache_generation = 0;
+        size_t role_off[3] = {};
+        std::vector<char> bytes;
+    } pending_swap;
+    uint64_t ram_demotions = 0, ram_swap_staged = 0, ram_swap_committed = 0;
     // The CPUs the tier's threads were given (policy set_thread_cpus): the process's other than those of the run's
     // coordinator, read at the first layer on the tier after each begin, once ggml has placed the graph's threads. The
     // process's are read when the sink starts, before ggml places any thread (Linux reads the calling thread's mask).
@@ -184,11 +198,11 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 7 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 8 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
                     !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
-                    !policy_api->device_bytes || !policy_api->release_storage) {
+                    !policy_api->device_bytes || !policy_api->release_storage || !policy_api->set_ram_demote) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -204,6 +218,12 @@ struct sink_vram {
     }
     ~sink_vram() {
         if (host_experts) { GGML_LOG_INFO("[ssd_vram_host_sink] gpu_host_experts=%llu\n", (unsigned long long) host_experts); }
+        if (ram_demotions || ram_swap_staged) {
+            GGML_LOG_INFO("[ssd_vram_demote] demotions=%llu swap_staged=%llu swap_committed=%llu\n",
+                (unsigned long long) ram_demotions, (unsigned long long) ram_swap_staged,
+                (unsigned long long) ram_swap_committed);
+        }
+        if (context && policy_api) { policy_api->set_ram_demote(context, nullptr, nullptr); }
         if (context) { api->destroy(context); }
         if (deferred_upload) { GGML_LOG_INFO("[ssd_vram_deferred_sink] queued=%llu collected=%llu aborted=%llu stale_leases=%llu\n",
             (unsigned long long) deferred_queued, (unsigned long long) deferred_collected, (unsigned long long) deferred_aborted,
@@ -251,6 +271,7 @@ struct sink_vram {
         // request's boundary opens a new phase even then: a prompt evaluated
         // outside any request leaves its phase open.
         if (prefill_open && !decode && !request) { return; }
+        if (!decode) { pending_swap.active = false; }
         if (deferred_upload) {
             // Anything but a later decode step of this epoch (a token, or a draft's rows, at any position) may release
             // the arena or the RAM cache.
@@ -348,6 +369,14 @@ struct sink_vram {
             }
         }
         char error[512] = {};
+        demote_exclude_ids.clear();
+        demote_exclude_ids.reserve(requests.size());
+        for (const auto & r : requests) { demote_exclude_ids.push_back(r.expert); }
+        demote_exclude_layer = layer;
+        struct exclude_guard {
+            int32_t & l;
+            ~exclude_guard() { l = -1; }
+        } guard{ demote_exclude_layer };
         const int result = rows ?
             format->prepare_rows(context, requests.data(), int(requests.size()), int(counted), slots.data(), error, sizeof(error)) :
             format->prepare(context, requests.data(), int(requests.size()), slots.data(), error, sizeof(error));
@@ -445,11 +474,75 @@ struct sink_vram {
         }
         return policy_api->release_storage(context) == 0;
     }
-    // The tier prices a replacement by whether the RAM cache keeps a copy of the expert it gives up.
+    // The tier prices a replacement by whether the RAM cache keeps a copy of the expert it gives up
+    // (including retained valid entries during prefill phases).
     void set_ram_holds(sink_cache & cache) {
         if (!context || !policy_api) { return; }
         policy_api->set_ram_holds(context, [](void * p, int32_t layer, int32_t expert) {
-            return int(static_cast<const sink_cache *>(p)->holds(layer, expert)); }, &cache);
+            return int(static_cast<const sink_cache *>(p)->holds_retained(layer, expert)); }, &cache);
+    }
+    int handle_ram_demote(const ssd_vram_request * victim, const ssd_vram_request * promoted,
+            ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg) {
+        if (!demote_cache || !victim || !copy_d2h) { return 0; }
+        const auto copy = [&](void * up, void * gate, void * down) {
+            return copy_d2h(copy_arg, up, gate, down) != 0;
+        };
+        if (demote_cache->demote_from_tier(*victim, payload_align_zero, copy,
+                demote_exclude_layer, demote_exclude_ids.data(), demote_exclude_ids.size())) {
+            ++ram_demotions;
+            return 1;
+        }
+        // In-place swap fallback: when victim and promoted share a layer and no distinct empty/backup RAM slot
+        // exists, stage victim in a single reusable 1-slot host buffer until promoted's H2D finishes and its
+        // RAM lease is released.
+        if (promoted && !pending_swap.active && victim->layer == promoted->layer &&
+                demote_cache->active && !demote_cache->paused && demote_cache->arena &&
+                demote_cache->holds_retained(promoted->layer, promoted->expert) &&
+                !demote_cache->holds_retained(victim->layer, victim->expert)) {
+            const uint64_t b0 = victim->role[0].bytes, b1 = victim->role[1].bytes, b2 = victim->role[2].bytes;
+            if (!b0 || !b1 || !b2 || b0 > SIZE_MAX - b1 || b0 + b1 > SIZE_MAX - b2) { return 0; }
+            const size_t total = size_t(b0 + b1 + b2);
+            try {
+                if (pending_swap.bytes.size() < total) { pending_swap.bytes.resize(total); }
+            } catch (const std::bad_alloc &) { return 0; }
+            char * buf = pending_swap.bytes.data();
+            if (copy_d2h(copy_arg, buf, buf + size_t(b0), buf + size_t(b0 + b1))) {
+                pending_swap.active = true;
+                pending_swap.victim = *victim;
+                pending_swap.promoted = *promoted;
+                pending_swap.cache_generation = demote_cache->generation;
+                pending_swap.role_off[0] = 0;
+                pending_swap.role_off[1] = size_t(b0);
+                pending_swap.role_off[2] = size_t(b0 + b1);
+                ++ram_swap_staged;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    void set_ram_demote(sink_cache & cache) {
+        demote_cache = &cache;
+        if (!context || !policy_api) { return; }
+        policy_api->set_ram_demote(context, [](void * p, const ssd_vram_request * victim,
+                const ssd_vram_request * promoted, ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg) {
+            return static_cast<sink_vram *>(p)->handle_ram_demote(victim, promoted, copy_d2h, copy_arg);
+        }, this);
+    }
+    void commit_pending_swap(sink_cache & cache, int ram_slot) {
+        if (!pending_swap.active) { return; }
+        if (pending_swap.cache_generation == cache.generation && ram_slot >= 0) {
+            const void * src[3] = {
+                pending_swap.bytes.data() + pending_swap.role_off[0],
+                pending_swap.bytes.data() + pending_swap.role_off[1],
+                pending_swap.bytes.data() + pending_swap.role_off[2],
+            };
+            if (cache.replace_idle_slot(ram_slot, pending_swap.promoted.expert, pending_swap.victim,
+                    payload_align_zero, src)) {
+                ++ram_demotions;
+                ++ram_swap_committed;
+            }
+        }
+        pending_swap.active = false;
     }
     void set_homed_layers(sink_cache & cache, const int32_t * layers, size_t count) {
         if (!context || !policy_api) { return; }
@@ -499,6 +592,24 @@ struct sink_vram {
         if (!decode || !has_residency) { return; }
         if (deferred_upload) { retain_deferred(cache, source); }
         release_ram_batch(cache);
+        if (pending_swap.active) {
+            const bool in_deferred = std::any_of(deferred.begin(), deferred.end(),
+                [&](const deferred_source & d) { return same_key(d.key, pending_swap.promoted); });
+            if (!in_deferred) {
+                uint8_t is_held = 0;
+                held(pending_swap.promoted.layer, &pending_swap.promoted.expert, 1, &is_held);
+                int ram_slot = -1;
+                if (is_held) {
+                    for (size_t i = 0; i < source.size() && i < requests.size(); ++i) {
+                        if (same_key(requests[i], pending_swap.promoted)) {
+                            ram_slot = source[i].cache_hit >= 0 ? source[i].cache_hit : source[i].cache_admit;
+                            break;
+                        }
+                    }
+                }
+                commit_pending_swap(cache, ram_slot);
+            }
+        }
         if (deferred_upload) { collect_deferred(cache, SSD_VRAM_COLLECT_NONE); }
     }
     // The layer's grouped prefill on the tier: every format the tier has a lane for (its decode arena may wait for the
@@ -851,11 +962,21 @@ struct sink_vram {
                         [&](const deferred_source & d) { return same_key(d.key, done[k]); });
                     if (it == deferred.end()) { throw std::runtime_error("GPU tier collected an upload without a CPU sink lease"); }
                     ++deferred_collected;
+                    const bool matches_swap = pending_swap.active && same_key(pending_swap.promoted, done[k]);
                     // A RAM cache released since the lease (pressure pause, geometry change) no longer holds it.
-                    if (it->cache_generation != cache.generation) { ++deferred_stale; deferred.erase(it); continue; }
-                    cache.release_lease(it->lease);
+                    if (it->cache_generation != cache.generation) {
+                        if (matches_swap) { pending_swap.active = false; }
+                        ++deferred_stale; deferred.erase(it); continue;
+                    }
+                    const int released_slot = it->lease;
+                    cache.release_lease(released_slot);
                     // An aborted upload's slot went with a reclaimed block: the RAM copy stays the only one.
-                    if (aborted[k]) { ++deferred_aborted; }
+                    if (aborted[k]) {
+                        if (matches_swap) { pending_swap.active = false; }
+                        ++deferred_aborted;
+                    } else if (matches_swap) {
+                        commit_pending_swap(cache, released_slot);
+                    }
                     deferred.erase(it);
                 }
             } while (count == 16);
@@ -874,6 +995,7 @@ struct sink_vram {
             if (e.leases && !e.reserved) { cache.release_lease(d.lease); }
         }
         deferred.clear();
+        pending_swap.active = false;
     }
     // Called by the RAM cache before it unmaps its arena.
     void wait_deferred() {
@@ -894,6 +1016,7 @@ struct sink_vram {
         }
         ram_leases.clear(); // caller releases RAM only after this drain
         deferred.clear(); upload_queued.clear();
+        pending_swap.active = false;
         prefill_open = false;
     }
 };
