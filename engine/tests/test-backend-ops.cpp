@@ -3517,6 +3517,40 @@ struct test_rms_norm_back : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD
+struct test_rms_norm_scale : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const float scale;
+    const float bias;
+    const bool  inplace;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(ne, eps, scale, bias, inplace);
+    }
+
+    test_rms_norm_scale(std::array<int64_t, 4> ne = {64, 4, 2, 1},
+            float eps = 1e-6f, float scale = 0.25f, float bias = 0.0f, bool inplace = false)
+        : ne(ne), eps(eps), scale(scale), bias(bias), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * r = ggml_rms_norm(ctx, a, eps);
+        if (bias != 0.0f) {
+            return inplace ? ggml_scale_bias_inplace(ctx, r, scale, bias)
+                           : ggml_scale_bias(ctx, r, scale, bias);
+        }
+        return inplace ? ggml_scale_inplace(ctx, r, scale) : ggml_scale(ctx, r, scale);
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -3747,6 +3781,56 @@ struct test_unary_mul : public test_case {
             return unary_rhs ? ggml_mul_inplace(ctx, b, u) : ggml_mul_inplace(ctx, u, b);
         }
         return unary_rhs ? ggml_mul(ctx, b, u) : ggml_mul(ctx, u, b);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -5.f, 5.f);
+        }
+    }
+};
+
+struct test_unary_mul_add : public test_case {
+    const ggml_unary_op op;
+    const std::array<int64_t, 4> ne_a;
+    const std::array<int64_t, 4> ne_b;
+    const bool unary_rhs;
+    const bool add_rhs;
+    const bool inplace_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "UNARY_MUL_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-7; }
+
+    std::string vars() override {
+        return std::string("op=") + ggml_unary_op_name(op) + "," +
+               VARS_TO_STR5(ne_a, ne_b, unary_rhs, add_rhs, inplace_add);
+    }
+
+    test_unary_mul_add(ggml_unary_op op = GGML_UNARY_OP_SIGMOID,
+            std::array<int64_t, 4> ne_a = {1, 4, 1, 1},
+            std::array<int64_t, 4> ne_b = {64, 4, 1, 1},
+            bool unary_rhs = true,
+            bool add_rhs = false,
+            bool inplace_add = false)
+        : op(op), ne_a(ne_a), ne_b(ne_b), unary_rhs(unary_rhs), add_rhs(add_rhs), inplace_add(inplace_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        const auto & ne_out = unary_rhs ? ne_b : ne_a;
+        ggml_tensor * c = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_out.data());
+        ggml_tensor * u = ggml_unary(ctx, a, op);
+        ggml_tensor * m = unary_rhs ? ggml_mul(ctx, b, u) : ggml_mul(ctx, u, b);
+        if (inplace_add) {
+            return add_rhs ? ggml_add_inplace(ctx, c, m) : ggml_add_inplace(ctx, m, c);
+        }
+        return add_rhs ? ggml_add(ctx, c, m) : ggml_add(ctx, m, c);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -6409,6 +6493,43 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         }
 
         ggml_tensor * out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+struct test_dsv4_hc_post_fused : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    identity;
+    const float   pre_scale;
+    const float   post_scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return std::string("fused=1,") + VARS_TO_STR5(n_embd, n_tokens, identity, pre_scale, post_scale);
+    }
+
+    test_dsv4_hc_post_fused(int64_t n_embd = 64, int64_t n_tokens = 4, bool identity = false,
+            float pre_scale = 0.5f, float post_scale = 2.0f)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), pre_scale(pre_scale), post_scale(post_scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x        = input(ctx, "x", n_embd, n_tokens, 1, false);
+        ggml_tensor * residual = input(ctx, "residual", n_embd, hc, n_tokens, false);
+        ggml_tensor * raw      = input(ctx, "gate", hc, n_tokens, 1, false);
+        ggml_tensor * comb     = identity ? nullptr : input(ctx, "comb", hc, hc, n_tokens, false);
+
+        ggml_tensor * s1   = ggml_scale(ctx, raw, pre_scale);
+        ggml_tensor * sig  = ggml_unary(ctx, s1, GGML_UNARY_OP_SIGMOID);
+        ggml_tensor * post = ggml_scale(ctx, sig, post_scale);
+        ggml_tensor * out  = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9139,6 +9260,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
 
+    for (uint32_t n : { 64, 1024, 1025 }) {
+        test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, 0.35f, 0.0f, false));
+        test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, -1.5f, 0.0f, true));
+    }
+    test_cases.emplace_back(new test_rms_norm_scale({64, 4, 2, 1}, 1e-6f, 0.5f, 0.25f, false));
+
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
@@ -9197,6 +9324,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_unary_mul(uop, type, {1,  8, 2, 1}, {64, 8, 2, 1}, true,  false));
             test_cases.emplace_back(new test_unary_mul(uop, type, {1,  8, 2, 1}, {64, 8, 2, 1}, true,  true));
             test_cases.emplace_back(new test_unary_mul(uop, type, {63, 8, 2, 1}, {63, 8, 2, 1}, false, false));
+        }
+        if (type == GGML_TYPE_F32) {
+            for (ggml_unary_op uop : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS}) {
+                test_cases.emplace_back(new test_unary_mul_add(uop, {64, 4, 2, 1}, {64, 4, 2, 1}, false, false, false));
+                test_cases.emplace_back(new test_unary_mul_add(uop, {64, 4, 2, 1}, {64, 4, 2, 1}, true,  true,  true));
+                test_cases.emplace_back(new test_unary_mul_add(uop, {1,  4, 1, 1}, {64, 4, 1, 1}, true,  false, false));
+                test_cases.emplace_back(new test_unary_mul_add(uop, {1,  4, 1, 1}, {64, 4, 1, 1}, true,  true,  true));
+                test_cases.emplace_back(new test_unary_mul_add(uop, {32, 4, 1, 1}, {32, 1, 1, 1}, false, false, false));
+                test_cases.emplace_back(new test_unary_mul_add(uop, {32, 4, 1, 1}, {32, 1, 1, 1}, false, true,  true));
+            }
         }
         for (ggml_unary_op uop : {GGML_UNARY_OP_GELU, GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK,
                                   GGML_UNARY_OP_TANH, GGML_UNARY_OP_EXP, GGML_UNARY_OP_NEG}) {
@@ -9902,6 +10039,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_fused(64, 1, false, 0.5f, 2.0f));
+    test_cases.emplace_back(new test_dsv4_hc_post_fused(64, 4, true, -0.75f, 1.5f));
+    test_cases.emplace_back(new test_dsv4_hc_post_fused(31, 4, false, 1.25f, 2.0f));
+    test_cases.emplace_back(new test_dsv4_hc_post_fused(31, 1, true, 0.25f, 0.5f));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

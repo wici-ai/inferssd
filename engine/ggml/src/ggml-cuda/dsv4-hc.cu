@@ -317,7 +317,7 @@ static __global__ void dsv4_hc_pre_gated_f32(
     }
 }
 
-template <bool has_comb, int c_hc>
+template <bool has_comb, int c_hc, bool fused_post_act = false>
 static __global__ void dsv4_hc_post_vec4_f32(
         const float4 * x,
         const float4 * residual,
@@ -336,7 +336,9 @@ static __global__ void dsv4_hc_post_vec4_f32(
         int64_t sc1,
         int64_t sc2,
         int64_t sd1_4,
-        int64_t sd2_4) {
+        int64_t sd2_4,
+        float   post_pre_scale  = 1.0f,
+        float   post_post_scale = 1.0f) {
     const int64_t iv0    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
 
@@ -346,7 +348,13 @@ static __global__ void dsv4_hc_post_vec4_f32(
         float4       * dt = dst      + it * sd2_4;
 
         for (int64_t idst = blockIdx.y; idst < hc; idst += gridDim.y) {
-            const float post_w = post[idst * sp0 + it * sp1];
+            float post_w = post[idst * sp0 + it * sp1];
+            if constexpr (fused_post_act) {
+                post_w = post_post_scale * (1.0f / (1.0f + expf(-(post_pre_scale * post_w))));
+            } else {
+                (void) post_pre_scale;
+                (void) post_post_scale;
+            }
             float4 * dtd = dt + idst * sd1_4;
 
             if constexpr (has_comb) {
@@ -411,7 +419,7 @@ static __global__ void dsv4_hc_post_vec4_f32(
     }
 }
 
-template <bool has_comb>
+template <bool has_comb, bool fused_post_act = false>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
         const float * residual,
@@ -433,7 +441,9 @@ static __global__ void dsv4_hc_post_f32(
         int64_t sc2,
         int64_t sd0,
         int64_t sd1,
-        int64_t sd2) {
+        int64_t sd2,
+        float   post_pre_scale  = 1.0f,
+        float   post_post_scale = 1.0f) {
     const int64_t i0_start = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride   = (int64_t) blockDim.x * gridDim.x;
 
@@ -443,7 +453,13 @@ static __global__ void dsv4_hc_post_f32(
         float       * dt = dst      + it * sd2;
 
         for (int64_t idst = blockIdx.y; idst < hc; idst += gridDim.y) {
-            const float post_w = post[idst * sp0 + it * sp1];
+            float post_w = post[idst * sp0 + it * sp1];
+            if constexpr (fused_post_act) {
+                post_w = post_post_scale * (1.0f / (1.0f + expf(-(post_pre_scale * post_w))));
+            } else {
+                (void) post_pre_scale;
+                (void) post_post_scale;
+            }
             float * dtd = dt + idst * sd1;
 
             for (int64_t i0 = i0_start; i0 < n_embd; i0 += stride) {
@@ -618,12 +634,16 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 }
 
-void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * x        = dst->src[0];
-    const ggml_tensor * residual = dst->src[1];
-    const ggml_tensor * post     = dst->src[2];
-    const ggml_tensor * comb     = dst->src[3];
-
+template <bool fused_post_act>
+static void dsv4_hc_post_launch(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x,
+        const ggml_tensor * residual,
+        const ggml_tensor * post,
+        const ggml_tensor * comb,
+        ggml_tensor * dst,
+        float post_pre_scale,
+        float post_post_scale) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
     GGML_ASSERT(post->type == GGML_TYPE_F32);
@@ -666,7 +686,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const auto launch_post_vec4 = [&](auto has_comb_tag, auto hc_tag) {
             constexpr bool has_comb = decltype(has_comb_tag)::value;
             constexpr int  c_hc     = decltype(hc_tag)::value;
-            dsv4_hc_post_vec4_f32<has_comb, c_hc><<<block_nums, block_dims, 0, ctx.stream()>>>(
+            dsv4_hc_post_vec4_f32<has_comb, c_hc, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
                     (const float4 *) x->data, (const float4 *) residual->data,
                     (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float4 *) dst->data,
                     n_vec, hc, n_tokens,
@@ -674,7 +694,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                     (int64_t) (residual->nb[1] / sizeof(float4)), (int64_t) (residual->nb[2] / sizeof(float4)),
                     post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
                     sc0, sc1, sc2,
-                    (int64_t) (dst->nb[1] / sizeof(float4)), (int64_t) (dst->nb[2] / sizeof(float4)));
+                    (int64_t) (dst->nb[1] / sizeof(float4)), (int64_t) (dst->nb[2] / sizeof(float4)),
+                    post_pre_scale, post_post_scale);
         };
         if (comb) {
             if (hc == DSV4_HC) {
@@ -693,7 +714,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const dim3 block_nums((unsigned int) ((n_embd + block_size - 1) / block_size), grid_y, grid_z);
 
     if (comb) {
-        dsv4_hc_post_f32<true><<<block_nums, block_dims, 0, ctx.stream()>>>(
+        dsv4_hc_post_f32<true, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
                 (const float *) x->data, (const float *) residual->data,
                 (const float *) post->data, (const float *) comb->data, (float *) dst->data,
                 n_embd, hc, n_tokens,
@@ -701,9 +722,10 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 residual->nb[0] / sizeof(float), residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
                 post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
                 sc0, sc1, sc2,
-                dst->nb[0] / sizeof(float), dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float));
+                dst->nb[0] / sizeof(float), dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
+                post_pre_scale, post_post_scale);
     } else {
-        dsv4_hc_post_f32<false><<<block_nums, block_dims, 0, ctx.stream()>>>(
+        dsv4_hc_post_f32<false, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
                 (const float *) x->data, (const float *) residual->data,
                 (const float *) post->data, nullptr, (float *) dst->data,
                 n_embd, hc, n_tokens,
@@ -711,6 +733,29 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 residual->nb[0] / sizeof(float), residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
                 post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
                 sc0, sc1, sc2,
-                dst->nb[0] / sizeof(float), dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float));
+                dst->nb[0] / sizeof(float), dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
+                post_pre_scale, post_post_scale);
     }
+}
+
+void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    dsv4_hc_post_launch<false>(
+        ctx, dst->src[0], dst->src[1], dst->src[2], dst->src[3], dst, 1.0f, 1.0f);
+}
+
+void ggml_cuda_op_dsv4_hc_post_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * scale1,
+        const ggml_tensor * scale2,
+        ggml_tensor * dst) {
+    GGML_ASSERT(scale1 != nullptr && scale2 != nullptr && dst != nullptr);
+    GGML_ASSERT(scale1->src[0] != nullptr);
+    GGML_ASSERT(dst->src[2] == scale2);
+    GGML_ASSERT(ggml_get_op_params_f32(scale1, 1) == 0.0f);
+    GGML_ASSERT(ggml_get_op_params_f32(scale2, 1) == 0.0f);
+
+    const float pre_scale  = ggml_get_op_params_f32(scale1, 0);
+    const float post_scale = ggml_get_op_params_f32(scale2, 0);
+    dsv4_hc_post_launch<true>(
+        ctx, dst->src[0], dst->src[1], scale1->src[0], dst->src[3], dst, pre_scale, post_scale);
 }

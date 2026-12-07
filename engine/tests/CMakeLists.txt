@@ -393,6 +393,13 @@ add_test(NAME cuda_graph_cache COMMAND test-cuda-graph-cache)
 set_property(TEST cuda_graph_cache PROPERTY LABELS main)
 inferssd_ci_test(test-cuda-graph-cache cuda_graph_cache)
 
+add_executable(test-cuda-moe-fusion ssd/test-cuda-moe-fusion.cpp)
+target_compile_features(test-cuda-moe-fusion PRIVATE cxx_std_17)
+target_include_directories(test-cuda-moe-fusion PRIVATE ../ggml/src ../ggml/include)
+add_test(NAME cuda_moe_fusion COMMAND test-cuda-moe-fusion)
+set_property(TEST cuda_moe_fusion PROPERTY LABELS main)
+inferssd_ci_test(test-cuda-moe-fusion cuda_moe_fusion)
+
 if (UNIX)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # The arbiter over the Linux ledger, with cgroup and /proc files injected.
