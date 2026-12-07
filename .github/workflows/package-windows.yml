@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
-    runs-on: ${{ matrix.backend == 'cuda' && !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
+    runs-on: ${{ !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
@@ -71,10 +71,22 @@ jobs:
         if: matrix.backend == 'vulkan'
         shell: pwsh
         run: |
+          $version = '1.4.363.0'
+          $sha256 = '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141'
           $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk'
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            $sdk = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-vulkan/$version-$($sha256.Substring(0, 12))"
+            if ((Test-Path "$sdk/.ready" -PathType Leaf) -and (Test-Path "$sdk/Bin/glslc.exe" -PathType Leaf) -and
+                (Get-Content -LiteralPath "$sdk/.ready" -Raw).Trim() -eq $sha256) {
+              "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+              Write-Host "Using the verified Vulkan SDK $version from this runner."
+              return
+            }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $sdk) | Out-Null
+          }
           $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
-          Invoke-WebRequest -UserAgent 'inferssd-build' -Uri 'https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/vulkansdk-windows-X64-1.4.363.0.exe' -OutFile $installer
-          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141') { throw 'Vulkan SDK checksum mismatch' }
+          Invoke-WebRequest -UserAgent 'inferssd-build' -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) { throw 'Vulkan SDK checksum mismatch' }
           $stdout = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stdout.txt'
           $stderr = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stderr.txt'
           # LunarG's supported unattended syntax puts global options before the command.
@@ -85,6 +97,7 @@ jobs:
           Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue
           if (Test-Path -LiteralPath $sdk) { Get-ChildItem -LiteralPath $sdk | Select-Object Name }
           if ($install.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) { throw 'Vulkan SDK installation failed; see captured installer output' }
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { Set-Content -LiteralPath "$sdk/.ready" -Value $sha256 }
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
       - name: Preserve SDK install diagnostics
         if: always() && matrix.backend == 'vulkan'
@@ -146,8 +159,8 @@ jobs:
         if: runner.environment == 'self-hosted'
         uses: ./.workflow-tools/.github/actions/native-build-directory
         with:
-          preset: windows-cuda
-          purpose: package
+          preset: ${{ matrix.backend == 'cuda' && 'windows-cuda' || 'windows-llvm' }}
+          purpose: ${{ matrix.backend == 'cuda' && 'package' || 'package-vulkan' }}
       - name: Build the relocatable engine package
         shell: cmd
         env:
@@ -171,6 +184,7 @@ jobs:
           name: package-windows-x64-${{ matrix.backend }}
           path: dist/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
 
   # A release signs what it publishes: every code file in the packages carries WiCi AI's signature
@@ -245,6 +259,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
+        phase: [Relocate, Install]
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -256,11 +271,11 @@ jobs:
         with:
           name: package-windows-x64-${{ matrix.backend }}
           path: dist
-      - name: Relocate, install and run without developer tools
+      - name: ${{ matrix.phase }} and run without developer tools
         # GitHub's runner has no GPU, so the CUDA package's check also shows it starts without NVIDIA's driver.
         shell: powershell
         run: |
           $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
-          & scripts/check-package-windows.ps1 -Archive $zip[0].FullName
+          & scripts/check-package-windows.ps1 -Archive $zip[0].FullName -Phase ${{ matrix.phase }}
 

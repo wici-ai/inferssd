@@ -37,6 +37,11 @@ runs:
                   printf '%s\n' "$nvcc"
                   "$nvcc" --version
                 fi
+                if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+                  glslc="$(cygpath -u "${VULKAN_SDK:?}")/Bin/glslc.exe"
+                  printf '%s\n' "$glslc"
+                  "$glslc" --version
+                fi
                 ;;
               macOS) xcodebuild -version; xcrun --show-sdk-path; xcrun --show-sdk-version; clang --version ;;
               Linux) cc --version; c++ --version ;;
