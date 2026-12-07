@@ -57,6 +57,11 @@ runs:
           if [[ "$BUILD_PURPOSE" != ci ]]; then
             build_dir="$cache_root/inferssd-build/$BUILD_PURPOSE/$PRESET-$fingerprint"
           fi
+          if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+            # The shader generator creates a nested CMake try_compile tree.
+            # Keep it within Windows path limits on the dedicated runner.
+            build_dir="$cache_root/iv-${fingerprint:0:16}"
+          fi
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")
