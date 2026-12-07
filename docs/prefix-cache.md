@@ -214,7 +214,7 @@ tokens left after normal cache reuse and the measured prompt tokens per second f
 A server with no measurement reads up to 32 uncached tokens of the actual request to get its first
 sample. The server log records the estimate in seconds.
 
-At an estimate of 120 seconds or more, the server can use the published system and tools in place of
+At an estimate of 40 seconds or more, the server can use the published system and tools in place of
 the client's setup. It renders the user's turn with the active template, appends it to the published
 tokens, and checks that their KV state can actually be restored and the result fits the slot. The
 client's personal skills and MCP tools may be unavailable, and a tool offered by the preset may

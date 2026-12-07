@@ -40,8 +40,8 @@ int main(int argc, char ** argv) {
     require(std::search(first.suffix.begin(), first.suffix.end(), literal.begin(), literal.end()) != first.suffix.end() ||
             std::count(first.suffix.begin(), first.suffix.end(), common_tokenize(vocab,"<|im_end|>",false,true).front()) == 2,
             "input spelling is ordinary user text");
-    require(!first.worth_restoring(119.999, 9000) && first.worth_restoring(120.0, 9000), "120-second boundary");
-    require(!first.worth_restoring(121.0, 1), "no saving after ordinary cache hits");
+    require(!first.worth_restoring(39.999, 9000) && first.worth_restoring(40.0, 9000), "40-second boundary");
+    require(!first.worth_restoring(40.0, 1), "no saving after ordinary cache hits");
 
     request["messages"].push_back({{"role","assistant"},{"content","previous answer"}});
     request["messages"].push_back({{"role","user"},{"content","follow-up question"}});

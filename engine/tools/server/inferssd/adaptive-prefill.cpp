@@ -30,7 +30,7 @@ void server_adaptive_sessions::clear() {
 }
 
 bool server_adaptive_prefill::worth_restoring(double estimated_seconds, int remaining_tokens) const {
-    return estimated_seconds >= 120.0 && remaining_tokens > 0 && suffix.size() < size_t(remaining_tokens);
+    return estimated_seconds >= 40.0 && remaining_tokens > 0 && suffix.size() < size_t(remaining_tokens);
 }
 
 bool server_adaptive_prefill::append_turn(server_tokens & published, size_t context_limit, int64_t & conversation_prefix) const {
