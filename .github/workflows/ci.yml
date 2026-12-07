@@ -159,12 +159,12 @@ jobs:
 
   cpu-unit-shard:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_LINUX_BUILD_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(github.event_name != 'pull_request' && vars.INFERSSD_LINUX_BUILD_RUNNER && '[1,2,3,4,5,6,7,8]' || '[1,2,3,4]') }}
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -193,7 +193,7 @@ jobs:
             bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "$(nproc)" "$SHARD" "$SHARDS" | tee cpu-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' cpu-tests.log; then exit 1; fi
       - name: CPU probe smoke run
-        if: matrix.shard == 1
+        if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
@@ -218,7 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -242,13 +242,14 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
           # Even portable cases can use Metal. Use a separate runner per shard.
-          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" 1 "$SHARD" 4 | tee mac-tests.log
+          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" 1 "$SHARD" "$SHARDS" | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
-        if: matrix.shard == 1
+        if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
@@ -256,7 +257,7 @@ jobs:
           "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
       - name: Quantized CPU operator checks on Apple Silicon
-        if: matrix.shard == 1
+        if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
@@ -265,12 +266,12 @@ jobs:
 
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_WINDOWS_BUILD_RUNNER || github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -301,13 +302,14 @@ jobs:
         env:
           PYTHON: python
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
           # The tests labelled ci (docs/testing.md).
-          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "${NUMBER_OF_PROCESSORS:-4}" "$SHARD" 4 | tee windows-tests.log
+          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "${NUMBER_OF_PROCESSORS:-4}" "$SHARD" "$SHARDS" | tee windows-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' windows-tests.log; then exit 1; fi
       - name: CPU probe smoke run
-        if: matrix.shard == 1
+        if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail

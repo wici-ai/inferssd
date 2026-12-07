@@ -8,11 +8,13 @@ import sys
 
 def estimate(name: str) -> int:
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
-        return 95
+        return 115
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
-        return 75
+        return 55
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 30
+        return 22
+    if name.startswith("ssd_cpu_sink_swiglu_q2"):
+        return 72
     if name.startswith("ssd_cpu_sink_swiglu"):
         return 55
     if name.startswith("ssd_cpu_sink_activation_"):
@@ -23,6 +25,10 @@ def estimate(name: str) -> int:
         "qwen4_dspark": 30,
         "qwen4_tokenizer": 30,
         "gallocr_moe_fusion": 25,
+        "sched_uma_zero_copy": 38,
+        "ssd_spilled_kv_cpu_attn": 32,
+        "test-cpu-softplus": 25,
+        "test-llama-archs-nextn": 22,
     }.get(name, 2)
 
 
@@ -36,8 +42,14 @@ def main() -> None:
         raise SystemExit("CTest CI inventory contains duplicate names")
     groups = [[] for _ in range(count)]
     duration = [0] * count
-    for test in sorted(tests, key=lambda test: (-estimate(test["name"]), test["name"])):
-        index = min(range(count), key=duration.__getitem__)
+    ordered = sorted(tests, key=lambda test: (-estimate(test["name"]), test["name"]))
+    # Give the longest fixtures a runner to themselves on wider matrices.
+    # Adding even a small test to them extends the workflow's critical path.
+    isolated = [test for test in ordered if estimate(test["name"]) >= 100][:count // 4]
+    for index, test in enumerate(isolated):
+        groups[index].append(test)
+    for test in ordered[len(isolated):]:
+        index = min(range(len(isolated), count), key=duration.__getitem__)
         groups[index].append(test)
         duration[index] += estimate(test["name"])
     selected = groups[shard - 1]

@@ -56,8 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
-    # The CUDA package, the longest build by far, builds on the organization's larger runner.
-    runs-on: ${{ matrix.backend == 'cuda' && 'release-packaging-runner-windows' || 'windows-2025' }}
+    runs-on: ${{ matrix.backend == 'cuda' && github.event_name == 'workflow_dispatch' && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
@@ -96,7 +95,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Cache NVIDIA redistributable archives
-        if: matrix.backend == 'cuda'
+        if: matrix.backend == 'cuda' && runner.environment != 'self-hosted'
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
@@ -104,15 +103,28 @@ jobs:
       - name: Install the build-time CUDA toolkit
         if: matrix.backend == 'cuda'
         shell: pwsh
-        run: scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root (Join-Path $env:RUNNER_TEMP 'cuda') -ArchiveCache .cache/cuda-archives
-      # As many CUDA compiles at once as the machine's cores and memory allow: one takes up to about
-      # 3 GiB. The Vulkan build keeps its two.
+        env:
+          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          $archives = '.cache/cuda-archives'
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            $root = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
+            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-cuda/archives'
+            if ((Test-Path "$root/.ready") -and (Test-Path "$root/bin/nvcc.exe")) {
+              "CUDA_PATH=$root" >> $env:GITHUB_ENV
+              return
+            }
+          }
+          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
+      # Match compiler concurrency to the cores and memory available on the runner.
       - name: Size the build to the machine
         shell: pwsh
         run: |
           $cores = [Environment]::ProcessorCount
           $gib = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-          $jobs = if ('${{ matrix.backend }}' -eq 'cuda') { [math]::Max(1, [math]::Min($cores, [math]::Floor($gib / 3))) } else { 2 }
+          $jobs = [math]::Max(1, [math]::Min($cores, [math]::Floor($gib / 3)))
           "BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
           Write-Host "$cores logical processors, $gib GiB of memory: $jobs build jobs"
       # Release calls this workflow from the same commit and can package an older commit.
@@ -121,19 +133,26 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .workflow-tools
-          sparse-checkout: .github/actions/windows-compiler-cache
+          sparse-checkout: |
+            .github/actions/windows-compiler-cache
+            .github/actions/native-build-directory
           persist-credentials: false
       - name: Set up Windows compiler cache
         uses: ./.workflow-tools/.github/actions/windows-compiler-cache
         with:
           backend: package-${{ matrix.backend }}
           source-revision: ${{ inputs.source_ref || github.sha }}
+      - name: Select the Windows package build directory
+        if: runner.environment == 'self-hosted'
+        uses: ./.workflow-tools/.github/actions/native-build-directory
+        with:
+          preset: windows-cuda
+          purpose: package
       - name: Build the relocatable engine package
         shell: cmd
         env:
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
-          INFERSSD_CUDA_COMPILER_LAUNCHER: sccache
           INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
@@ -141,7 +160,11 @@ jobs:
           if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
           if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
+          if defined INFERSSD_BUILD_DIR (
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
+          ) else (
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
+          )
           if errorlevel 1 exit /b 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

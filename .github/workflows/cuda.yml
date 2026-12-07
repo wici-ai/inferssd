@@ -124,7 +124,9 @@ jobs:
 
   windows-cuda-compile:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.event_name != 'pull_request' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER) || github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    # Keep main's cache visible to ordinary PRs, including forks. Manual
+    # validation can still use the dedicated incremental build directory.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || inputs.large-windows && 'release-packaging-runner-windows') || vars.INFERSSD_WINDOWS_CUDA_CI_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 90
     env:
       CUDA_REDIST: 12.9.1
