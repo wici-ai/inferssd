@@ -266,7 +266,7 @@ jobs:
 
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || matrix.shard <= 4 && vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
