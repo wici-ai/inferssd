@@ -1479,6 +1479,10 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_USER_CONTEXT_MODE_DATA_CHARS);
     size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
     body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
+    const json raw_first_user_trim = json_value(body, SERVER_FIRST_USER_TRIM_RANGES, json::array());
+    body.erase(SERVER_FIRST_USER_TRIM_RANGES);
+    const bool want_prefix_splice = json_value(body, SERVER_PINNED_PREFIX, false);
+    body.erase(SERVER_PINNED_PREFIX);
     const bool working_directories_as_is = json_value(body, SERVER_WORKING_DIRECTORIES_AS_IS, false);
     body.erase(SERVER_WORKING_DIRECTORIES_AS_IS);
     const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
@@ -1504,6 +1508,8 @@ json oaicompat_chat_params_parse(
     }
     // the same for the context that opens the first user message: its text parts in order, as sent
     std::string first_user_context;
+    std::string first_user_trim_window;
+    std::vector<std::string> first_user_trim_pieces;
     if (first_user_context_chars > 0 && body.contains("messages") && body.at("messages").is_array()) {
         const json & messages = body.at("messages");
         size_t first = 0;
@@ -1525,6 +1531,23 @@ json oaicompat_chat_params_parse(
         }
         if (first_user_context_chars <= text.size()) {
             first_user_context = text.substr(0, first_user_context_chars);
+            if (want_prefix_splice && raw_first_user_trim.is_array()) {
+                size_t prev_end = first_user_context_chars;
+                for (const auto & item : raw_first_user_trim) {
+                    if (!item.is_array() || item.size() != 2) {
+                        continue;
+                    }
+                    const size_t off = item[0].get<size_t>();
+                    const size_t len = item[1].get<size_t>();
+                    if (len > 0 && off >= prev_end && off + len <= text.size()) {
+                        first_user_trim_pieces.push_back(text.substr(off, len));
+                        prev_end = off + len;
+                    }
+                }
+                if (prev_end > first_user_context_chars) {
+                    first_user_trim_window = text.substr(first_user_context_chars, prev_end - first_user_context_chars);
+                }
+            }
         } else {
             first_user_context_chars = 0;
         }
@@ -1538,6 +1561,12 @@ json oaicompat_chat_params_parse(
         }
         if (!first_user_context.empty()) {
             first_user_context_chars = identifiers.to_stand_ins(first_user_context).size();
+        }
+        if (!first_user_trim_window.empty()) {
+            first_user_trim_window = identifiers.to_stand_ins(first_user_trim_window);
+            for (std::string & piece : first_user_trim_pieces) {
+                piece = identifiers.to_stand_ins(piece);
+            }
         }
     }
 
@@ -1784,12 +1813,18 @@ json oaicompat_chat_params_parse(
     inputs.prompt_only = true;
     // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
     // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
+    std::optional<common_chat_params> shown_chat_params;
     if (inputs.tools.size() > n_shown_tools) {
         inputs.tools.resize(n_shown_tools);
+        inputs.prompt_only = !want_prefix_splice;
         common_chat_params shown = common_chat_templates_apply(opt.tmpls.get(), inputs);
+        inputs.prompt_only = true;
         chat_params.prompt             = std::move(shown.prompt);
         chat_params.prompt_input_spans = std::move(shown.prompt_input_spans);
         chat_params.untracked_content  = std::move(shown.untracked_content);
+        if (want_prefix_splice) {
+            shown_chat_params = std::move(shown);
+        }
     }
 
     // The leading system messages with the tools: what every conversation with this setup starts with. Rendered on
@@ -2052,6 +2087,85 @@ json oaicompat_chat_params_parse(
                     llama_params["conversation_prefix_chars"] = n_opening_chars;
                 }
             }
+            // Generic splice boundaries derived from the same template and converter classification above,
+            // only emitted when a published prefix digest was supplied on the request.
+            if (want_prefix_splice && chat_params.untracked_content.empty() && !prefill_assistant_message) {
+                const auto & prompt = chat_params.prompt;
+                const bool has_reply = std::any_of(inputs.messages.begin() + n_system, inputs.messages.end(),
+                        [](const common_chat_msg & msg) { return msg.role == "assistant" || msg.role == "tool"; });
+                const size_t user_start = inputs.messages[n_system].role == "user" ? words_start_chars(n_system, 0) : 0;
+                const size_t sys_end    = n_system_end > 0 ? n_system_end : user_start;
+                const auto & last_sys   = inputs.messages[n_system - 1];
+                size_t sys_text_len = last_sys.content.size();
+                if (!last_sys.content_parts.empty()) {
+                    sys_text_len = 0;
+                    for (const auto & p : last_sys.content_parts) {
+                        if (p.type == "text") {
+                            sys_text_len += p.text.size();
+                        }
+                    }
+                }
+                const size_t sys_text_end = words_start_chars(n_system - 1, sys_text_len);
+                const std::string sys_close = sys_text_end > 0 && sys_text_end <= sys_end
+                        ? prompt.substr(sys_text_end, sys_end - sys_text_end)
+                        : std::string();
+                std::string user_open;
+                if (n_system_end > 0 && user_start > n_system_end) {
+                    user_open = prompt.substr(n_system_end, user_start - n_system_end);
+                    if (!sys_close.empty()) {
+                        const size_t last_close = user_open.rfind(sys_close);
+                        if (last_close != std::string::npos) {
+                            user_open = user_open.substr(last_close + sys_close.size());
+                        }
+                    }
+                }
+                json splice = {
+                    { "system_end_chars", sys_end },
+                    { "system_close",     sys_close },
+                    { "user_open",        user_open },
+                    { "has_reply",        has_reply },
+                    { "has_user_extras",  false },
+                    { "trim_ranges",      json::array() },
+                };
+                if (user_context_system && n_system == 2 && inputs.messages[1].content_parts.empty() &&
+                        user_context_data_chars <= inputs.messages[1].content.size()) {
+                    const std::string & context = inputs.messages[1].content;
+                    const std::string before    = context.substr(0, context.size() - user_context_data_chars);
+                    const size_t mode_end       = before.size() + (before.empty() ? 0 : 2) + user_context_mode_chars;
+                    const bool has_mode         = user_context_data_chars > 0 && user_context_mode_chars > 0 &&
+                                                  mode_end <= context.size() &&
+                                                  (mode_end == context.size() || context.compare(mode_end, 2, "\n\n") == 0);
+                    const size_t keep_len       = has_mode ? mode_end : before.size();
+                    const size_t p_chars        = words_start_chars(1, keep_len);
+                    if (p_chars > 0 && p_chars <= sys_end) {
+                        splice["mode"]            = "system_context";
+                        splice["prefix_chars"]    = p_chars;
+                        splice["has_user_extras"] = keep_len < context.size();
+                        llama_params["prefix_splice"] = std::move(splice);
+                    }
+                } else if (!user_context_system && n_context_chars > n_chars && n_context_chars <= prompt.size()) {
+                    splice["mode"]         = "user_context";
+                    splice["prefix_chars"] = n_context_chars;
+                    if (!first_user_trim_window.empty() &&
+                            prompt.compare(n_context_chars, first_user_trim_window.size(), first_user_trim_window) == 0) {
+                        const size_t win_end = n_context_chars + first_user_trim_window.size();
+                        size_t cursor = n_context_chars;
+                        for (const std::string & piece : first_user_trim_pieces) {
+                            const size_t pos = prompt.find(piece, cursor);
+                            if (pos != std::string::npos && pos + piece.size() <= win_end) {
+                                splice["trim_ranges"].push_back(json::array({ pos, piece.size() }));
+                                cursor = pos + piece.size();
+                            }
+                        }
+                        splice["has_user_extras"] = !splice["trim_ranges"].empty();
+                    }
+                    llama_params["prefix_splice"] = std::move(splice);
+                } else if (sys_end > 0 && sys_end < prompt.size()) {
+                    splice["mode"]         = "system_only";
+                    splice["prefix_chars"] = sys_end;
+                    llama_params["prefix_splice"] = std::move(splice);
+                }
+            }
         }
     }
 
@@ -2093,11 +2207,38 @@ json oaicompat_chat_params_parse(
     llama_params["grammar_triggers"]  = grammar_triggers;
     llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
     llama_params["generation_prompt"] = chat_params.generation_prompt;
+    const json base_stops = llama_params["stop"];
     for (const auto & stop : chat_params.additional_stops) {
         llama_params["stop"].push_back(stop);
     }
     if (!chat_params.parser.empty()) {
         llama_params["chat_parser"] = chat_params.parser;
+    }
+    if (shown_chat_params) {
+        json trimmed_syntax = {
+            { "chat_format",       static_cast<int>(shown_chat_params->format) },
+            { "grammar_lazy",      shown_chat_params->grammar_lazy },
+            { "preserved_tokens",  shown_chat_params->preserved_tokens },
+            { "generation_prompt", shown_chat_params->generation_prompt },
+            { "stop",              base_stops },
+        };
+        if (!shown_chat_params->grammar.empty()) {
+            trimmed_syntax["grammar"]      = shown_chat_params->grammar;
+            trimmed_syntax["grammar_type"] = std::string("tool_calls");
+        }
+        auto shown_triggers = json::array();
+        for (const auto & trigger : shown_chat_params->grammar_triggers) {
+            server_grammar_trigger ct(trigger);
+            shown_triggers.push_back(ct.to_json());
+        }
+        trimmed_syntax["grammar_triggers"] = std::move(shown_triggers);
+        for (const auto & stop : shown_chat_params->additional_stops) {
+            trimmed_syntax["stop"].push_back(stop);
+        }
+        if (!shown_chat_params->parser.empty()) {
+            trimmed_syntax["chat_parser"] = shown_chat_params->parser;
+        }
+        llama_params["trimmed_chat_syntax"] = std::move(trimmed_syntax);
     }
 
     // Reasoning budget: pass parameters through to sampling layer

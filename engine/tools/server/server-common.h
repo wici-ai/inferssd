@@ -395,6 +395,17 @@ inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_
 // oaicompat_chat_params_parse reads and removes it.
 inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_working_directories_as_is";
 
+// A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS: sorted non-overlapping [offset, length] byte ranges
+// inside the first user message's concatenated text (at or after SERVER_FIRST_USER_CONTEXT_CHARS) holding optional
+// user-owned context (custom skills, deferred MCP names, CLAUDE.md / gitStatus reminders, user MCP tool text) that
+// may be dropped when first-turn prefill exceeds the time budget. oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_FIRST_USER_TRIM_RANGES = "inferssd_first_user_trim_ranges";
+
+// A chat request flag set when the caller supplied a published prefix digest (X-WiCi-Prefill-Prefix): instructs
+// oaicompat_chat_params_parse to record generic splice boundaries (and shown-only tool syntax when context tools are
+// separated out). oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_PINNED_PREFIX = "inferssd_pinned_prefix";
+
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,

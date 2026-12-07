@@ -3056,59 +3056,140 @@ private:
         queue_results.send(std::move(result));
     }
 
-    bool prepare_adaptive_prompt(server_task & task) {
+    bool prepare_adaptive_prompt(server_task & task, bool use_trimmed, bool * out_used_trimmed = nullptr) {
+        const auto published = prompt_cache->published_prefix(task.adaptive.digest);
         server_task_prompt candidate;
-        candidate.tokens = prompt_cache->published_tokens(task.adaptive.digest);
-        candidate.points.n_shared = candidate.tokens.size();
-        if (!task.adaptive.append_turn(candidate.tokens, slots.front().n_ctx, candidate.n_conversation_prefix)) return false;
+        bool used_trimmed = false;
+        if (!task.adaptive.build_prompt(published, use_trimmed, slots.front().n_ctx,
+                candidate.tokens, candidate.points, candidate.n_conversation_prefix, &used_trimmed)) {
+            return false;
+        }
+        candidate.trimmed = used_trimmed;
+        if (used_trimmed && task.adaptive_trimmed_params) {
+            candidate.params = std::move(task.adaptive_trimmed_params);
+            task.adaptive_trimmed_params.reset();
+        }
+        if (out_used_trimmed != nullptr) {
+            *out_used_trimmed = used_trimmed;
+        }
         task.adaptive_prompt.emplace(std::move(candidate));
         return true;
     }
 
-    // Both prompts use the normal slot selection, eviction and restore path. Keep the original
-    // until the effective prompt was admitted with at least the published state in place.
+    // All prompts use the normal slot selection, eviction and restore path. Keep the original
+    // until the effective prompt is admitted with at least the published checkpoint in place.
     server_slot * admit_task(server_task & task, const server_task_lora & lora) {
-        if (!task.adaptive.digest.empty() && (!prompt_cache || !lora.key || !lora.key->empty() ||
+        if (task.adaptive.active() && (!prompt_cache || !lora.key || !lora.key->empty() ||
                 !lora_get_enabled_ids(lora.adapters).empty())) {
             task.adaptive = {};
+            task.adaptive_trimmed_params.reset();
             task.adaptive_prompt.reset();
         }
-        if (!task.adaptive_prompt && task.adaptive.continuing && !prepare_adaptive_prompt(task)) {
-            task.adaptive = {};
+        if (!task.adaptive.active() && !task.adaptive_prompt) {
+            return get_available_slot(task, lora);
         }
-        if (task.adaptive_prompt) {
-            task.swap_prompt(*task.adaptive_prompt);
+        const auto try_admit = [&](bool trimmed_final, const char * label) -> server_slot * {
+            const bool identical = !task.adaptive_prompt->params &&
+                task.adaptive_prompt->tokens.get_tokens() == task.tokens.get_tokens();
+            if (!identical) {
+                task.swap_prompt(*task.adaptive_prompt);
+            }
             server_slot * slot = get_available_slot(task, lora, true);
-            if (slot && !slot->is_processing() && slot->prompt_reuse(task.tokens) >= task.points.n_shared) {
-                SRV_INF("id %2d | task %d | adaptive %s: using %" PRId64 " published tokens, conversation opening %" PRId64 "\n",
-                        slot->id, task.id, task.adaptive.continuing ? "continuation" : "first turn",
-                        task.points.n_shared, task.n_conversation_prefix);
-                adaptive_sessions.remember(task.adaptive.conversation);
-                task.adaptive = {};
+            const int64_t required = identical ? task.adaptive_prompt->points.n_shared : task.points.n_shared;
+            if (slot && !slot->is_processing() && slot->prompt_reuse(task.tokens) >= required) {
+                SRV_INF("id %2d | task %d | %s: using %" PRId64 " published tokens, conversation opening %" PRId64 "\n",
+                        slot->id, task.id, label, required, task.n_conversation_prefix);
                 task.adaptive_prompt.reset();
+                if (trimmed_final) {
+                    if (!task.adaptive.conversation.empty()) {
+                        adaptive_sessions.remember(task.adaptive.conversation);
+                    }
+                    task.adaptive = {};
+                    task.adaptive_trimmed_params.reset();
+                } else {
+                    task.adaptive.pinned = true;
+                    if (task.adaptive.has_reply || !task.adaptive.has_trimmed()) {
+                        task.adaptive = {};
+                        task.adaptive_trimmed_params.reset();
+                    }
+                }
                 return slot;
             }
-            task.swap_prompt(*task.adaptive_prompt);
-            if (!slot || slot->is_processing()) return slot; // retry both prompts when a slot is free
+            if (!identical) {
+                task.swap_prompt(*task.adaptive_prompt);
+            }
+            if (!slot || slot->is_processing()) {
+                return slot; // retry when a slot is free
+            }
+            if (task.adaptive_prompt->params && !task.adaptive_trimmed_params) {
+                task.adaptive_trimmed_params = std::move(task.adaptive_prompt->params);
+            }
             task.adaptive = {};
+            task.adaptive_trimmed_params.reset();
             task.adaptive_prompt.reset();
+            return nullptr;
+        };
+
+        // Case 1: re-entering admission with a prepared candidate (after exceeding the time cap or slot busy retry).
+        if (task.adaptive_prompt) {
+            const bool trimmed_final = task.adaptive_prompt->trimmed;
+            const char * label = trimmed_final
+                    ? (task.adaptive.continuing ? "pinned trimmed continuation" : "pinned trimmed first turn")
+                    : (task.adaptive.has_reply ? "pinned continuation" : "pinned first turn");
+            if (server_slot * slot = try_admit(trimmed_final, label)) {
+                return slot;
+            }
+            return get_available_slot(task, lora);
+        }
+        // Case 2: follow-up of a conversation that previously trimmed optional user context.
+        if (task.adaptive.continuing) {
+            if (prepare_adaptive_prompt(task, true)) {
+                if (server_slot * slot = try_admit(true, "pinned trimmed continuation")) {
+                    return slot;
+                }
+            } else {
+                task.adaptive = {};
+                task.adaptive_trimmed_params.reset();
+            }
+            return get_available_slot(task, lora);
+        }
+        // Case 3: default pinned request (published base prefix + user extras + runtime env + dialogue).
+        bool used_trimmed = false;
+        if (!task.adaptive.pinned && prepare_adaptive_prompt(task, false, &used_trimmed)) {
+            const char * label = used_trimmed ? "pinned trimmed turn" :
+                                 task.adaptive.has_reply ? "pinned continuation" : "pinned first turn";
+            if (server_slot * slot = try_admit(used_trimmed, label)) {
+                return slot;
+            }
+        } else {
+            task.adaptive = {};
+            task.adaptive_trimmed_params.reset();
         }
         return get_available_slot(task, lora);
     }
 
-    // The first-turn estimate sees the original prompt after ordinary reuse/truncation. If it
-    // selects another prompt, return the same request to admission before adding rows to this batch.
+    // Check remaining first-turn prefill time on a pinned prompt with optional user context.
+    // If estimated time reaches the cap, switch to the trimmed candidate and re-enter admission.
     bool adapt_slow_prefill(server_slot & slot) {
         auto & task = *slot.task;
         auto & policy = task.adaptive;
-        if (policy.digest.empty()) return false;
+        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed()) {
+            return false;
+        }
         if (!prompt_cache || !slot.prompt.adapter_key || !slot.prompt.adapter_key->empty() ||
                 !lora_get_enabled_ids(slot.lora).empty()) {
             policy = {};
+            task.adaptive_trimmed_params.reset();
             return false;
         }
 
         const int uncached = task.n_tokens() - slot.n_prompt_tokens_cache;
+        const int savings  = int(policy.full.suffix.size()) - int(policy.trimmed.suffix.size());
+        if (metrics.prefill_tps <= 0 && savings < server_adaptive_prefill::sample_tokens) {
+            policy = {};
+            task.adaptive_trimmed_params.reset();
+            return false;
+        }
         if (metrics.prefill_tps <= 0 && policy.probe_start_us &&
                 slot.n_prompt_tokens_processed >= server_adaptive_prefill::sample_tokens) {
             llama_synchronize(ctx);
@@ -3122,8 +3203,10 @@ private:
         const double seconds = uncached / metrics.prefill_tps;
         SLT_INF(slot, "first-turn prefill estimate: %d uncached tokens at %.2f tokens/s, %.2f s\n",
                 uncached, metrics.prefill_tps, seconds);
-        if (!policy.worth_restoring(seconds, task.n_tokens() - slot.prompt.n_tokens()) || !prepare_adaptive_prompt(task)) {
+        if (!policy.worth_trimming(seconds, task.n_tokens() - slot.prompt.n_tokens()) ||
+                !prepare_adaptive_prompt(task, true)) {
             policy = {};
+            task.adaptive_trimmed_params.reset();
             return false;
         }
         // Transfer ownership of accounting before releasing the probe slot. Only the final
@@ -4981,7 +5064,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage, const json * chat_body) {
+            server_usage_request_ptr usage) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5047,10 +5130,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->slot_n_ctx,
                     meta->logit_bias_eog,
                     data);
-            if (chat_body && files.empty() && inputs.size() == 1 && !task.tokens.has_mtmd &&
-                    task.params.cache_prompt && task.params.n_cmpl == 1 && !params.prefix_cache.empty()) {
-                task.adaptive = server_client_prefix(req, *chat_body, meta->chat_params, ctx_server.vocab, ctx_server.adaptive_sessions);
-            }
             task.id_slot = json_value(data, "id_slot", -1);
             task.usage   = usage;
 
@@ -5058,6 +5137,38 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+
+            if (files.empty() && inputs.size() == 1 && !task.tokens.has_mtmd &&
+                    task.params.cache_prompt && task.params.n_cmpl == 1 && !params.prefix_cache.empty() &&
+                    data.contains("prefix_splice")) {
+                task.adaptive = server_client_prefix(req, data, ctx_server.vocab, ctx_server.adaptive_sessions);
+                if (task.adaptive.has_trimmed() && data.contains("trimmed_chat_syntax") &&
+                        data.at("trimmed_chat_syntax").is_object()) {
+                    json trimmed_data = json::object();
+                    for (auto it = data.begin(); it != data.end(); ++it) {
+                        if (it.key() == "prompt" || it.key() == "chat_input_spans" ||
+                                it.key() == "prefix_splice" || it.key() == "trimmed_chat_syntax" ||
+                                it.key() == "grammar" || it.key() == "grammar_type" || it.key() == "chat_parser") {
+                            continue;
+                        }
+                        trimmed_data[it.key()] = it.value();
+                    }
+                    const json & syn = data.at("trimmed_chat_syntax");
+                    for (auto it = syn.begin(); it != syn.end(); ++it) {
+                        trimmed_data[it.key()] = it.value();
+                    }
+                    task_params tp = server_task::params_from_json_cmpl(
+                            ctx_server.vocab,
+                            params,
+                            meta->slot_n_ctx,
+                            meta->logit_bias_eog,
+                            trimmed_data);
+                    tp.res_type          = res_type;
+                    tp.oaicompat_cmpl_id = completion_id;
+                    tp.oaicompat_model   = meta->model_name;
+                    task.adaptive_trimmed_params = std::move(tp);
+                }
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
@@ -5668,6 +5779,9 @@ void server_routes::init_routes() {
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
+            body[SERVER_PINNED_PREFIX] = true;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -5678,7 +5792,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            usage, &body);
+            usage);
         });
     };
 
@@ -5714,6 +5828,10 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(raw_body, user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        const bool has_prev = raw_body.contains("previous_response_id") && !raw_body.at("previous_response_id").is_null();
+        if (!has_prev && !params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
+            body[SERVER_PINNED_PREFIX] = true;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -5724,7 +5842,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            usage, raw_body.contains("previous_response_id") && !raw_body.at("previous_response_id").is_null() ? nullptr : &body);
+            usage);
         });
     };
 
@@ -5764,6 +5882,9 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
+            body[SERVER_PINNED_PREFIX] = true;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -5774,7 +5895,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            usage, &body);
+            usage);
         });
     };
 

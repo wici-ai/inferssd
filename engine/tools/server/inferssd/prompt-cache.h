@@ -578,8 +578,17 @@ struct server_prompt_cache {
             int32_t                      id_slot,
             common_context_seq_rm_type   seq_rm_type, bool prewarm = false, bool prefer_longest = false);
 
+    // Validated published entry tokens and sorted restorable checkpoint token counts (< tokens.size()).
+    struct published_entry {
+        server_tokens        tokens;
+        std::vector<int64_t> checkpoints;
+    };
+
     // Tokens of a validated published entry, or empty if absent for this model.
     server_tokens published_tokens(const std::string & digest);
+
+    // Tokens and restorable checkpoints of a validated published entry, or empty tokens if absent.
+    published_entry published_prefix(const std::string & digest);
 
     void update();
 

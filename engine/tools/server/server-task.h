@@ -187,11 +187,13 @@ struct task_result_state {
         const common_chat_output_source * source = nullptr);
 };
 
-// The effective token sequence and the cache boundaries expressed in its coordinates.
+// The effective token sequence, cache boundaries and optional reply syntax expressed in its coordinates.
 struct server_task_prompt {
     server_tokens tokens;
     server_prompt_points points;
     int64_t n_conversation_prefix = 0;
+    std::optional<task_params> params;
+    bool trimmed = false;
 };
 
 struct server_task {
@@ -226,6 +228,7 @@ struct server_task {
     bool prewarm = false; // idle-only, stops after evaluating the prefix
     std::string published_prefix; // SHA-256 digest in the published prefix index
     server_adaptive_prefill adaptive;
+    std::optional<task_params> adaptive_trimmed_params; // shown-only reply syntax when context tools are dropped
     std::optional<server_task_prompt> adaptive_prompt; // selected candidate awaiting ordinary admission
     bool sent_prompt_start = false;
 
@@ -263,6 +266,9 @@ struct server_task {
         std::swap(tokens, other.tokens);
         std::swap(points, other.points);
         std::swap(n_conversation_prefix, other.n_conversation_prefix);
+        if (other.params) {
+            std::swap(params, *other.params);
+        }
     }
 
     int32_t n_tokens() const {

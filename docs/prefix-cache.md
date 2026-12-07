@@ -206,26 +206,25 @@ interrupted warmup returns HTTP 503. A missing compatible target returns HTTP
 400. Clients may also cancel the HTTP request. A successful warmup describes
 the sample; the actual first request determines how many tokens it can reuse.
 
-## Slow first turns from WiCi connected apps
+## Pinned published prefixes and prefill time cap
 
-The desktop gateway can send `X-WiCi-Prefill-Prefix` with the selected published SHA-256 for a Claude
-or Codex credential. On a text chat, the server estimates the first turn's prefill time from the
-tokens left after normal cache reuse and the measured prompt tokens per second for the loaded model.
-A server with no measurement reads up to 32 uncached tokens of the actual request to get its first
-sample. The server log records the estimate in seconds.
+A caller can send `X-WiCi-Prefill-Prefix` with the 64-character lowercase SHA-256 of a read-only
+`.prompt` file in `--prefix-cache`. On an ordinary text chat (no media, no active LoRA, `n = 1`),
+`oaicompat_chat_params_parse` records the structural splice boundaries already derived by the request
+converters (`system_context`, `user_context` or `system_only`) and, when user MCP tools were separated
+into text (`inferssd_context_tools`), the matching shown-only reply parser and grammar.
 
-At an estimate of 40 seconds or more, the server can use the published system and tools in place of
-the client's setup. It renders the user's turn with the active template, appends it to the published
-tokens, and checks that their KV state can actually be restored and the result fits the slot. The
-client's personal skills and MCP tools may be unavailable, and a tool offered by the preset may
-be unavailable on the client. The ordinary request proceeds when the replacement would save no
-prefill work, the cache cannot be restored, or the template cannot supply a text turn.
+When the named `.prompt` file is available and restorable within the slot's context, the server pins
+the leading app-owned prefix to a validated checkpoint of that published state while keeping the
+request's own user context (custom skills, personal MCP tools, project reminders), runtime environment
+(working directory, date, time zone), identifier stand-in mappings, and full dialogue history. Client
+prompt updates therefore keep reusing the pinned published cache until a newer `.prompt` is published.
 
-Follow-ups that replay a selected conversation keep its prefix, assistant replies and tool results.
-The server uses the selected prompt to rank available slots, save displaced state and compare live
-reuse with cached checkpoints. It tracks the opening user messages in the selected prompt so later
-turns can reuse the same slot or a saved conversation state.
-The running model retains up to 128 selected conversation identifiers as hashes. A session header
-and opening user message identify the conversation where available. Otherwise the original opening
-messages and tool declarations must match. Changing models or restarting the server clears these
-choices. Media requests and requests with active adapters use their original context.
+If a pinned first turn still has optional user-owned context whose uncached prefill is estimated at
+40 seconds or more (using measured prompt tokens per second for the loaded model, or up to 32 real
+uncached tokens on a cold model load), the server trims those optional user-owned additions—along with
+their separated reply-parser tool entries—while retaining the published prefix, runtime environment,
+and dialogue. Follow-ups in a trimmed conversation stay trimmed (up to 128 hashed conversation
+identifiers per model load) so they continue hitting the matching live slot and cached opening. If the
+published file is missing, incompatible, refused, or does not fit the context, the original request
+runs unchanged.

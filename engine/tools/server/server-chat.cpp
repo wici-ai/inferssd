@@ -1398,12 +1398,13 @@ static std::string anthropic_environment_text(const json & message) {
 // anthropic_join_environment puts the parts after the rest of the block. The app's own skills that stay get the
 // descriptions the app's version gives them (server_app_texts_skill).
 static std::string anthropic_claude_code_user_part(std::string & environment, bool * working_directories,
-                                                   const server_app_match & texts) {
+                                                   const server_app_match & texts,
+                                                   std::string * droppable_extras = nullptr) {
     // a list ends at a blank line or, in the desktop app's Code mode, where its reminder closes
     const auto list_end = [&](size_t from) {
         return std::min({ environment.find("\n\n", from), environment.find("\n</system-reminder>", from), environment.size() });
     };
-    std::vector<std::string> parts;
+    std::vector<std::string> essential, extras;
     static const std::string invoked = "You have been invoked in the following environment: \n";
     size_t at = environment.find(invoked);
     if (at != std::string::npos) {
@@ -1423,7 +1424,7 @@ static std::string anthropic_claude_code_user_part(std::string & environment, bo
             (own ? moved : kept).push_back(line);
         }
         if (!moved.empty()) {
-            parts.push_back(invoked + join_lines(moved));
+            essential.push_back(invoked + join_lines(moved));
             environment.replace(list, stop - list, join_lines(kept));
             if (moved_cwd) {
                 *working_directories = true;
@@ -1440,7 +1441,7 @@ static std::string anthropic_claude_code_user_part(std::string & environment, bo
             (name.rfind("mcp__", 0) == 0 ? moved : kept).push_back(name);
         }
         if (!moved.empty() && !kept.empty()) {
-            parts.push_back(environment.substr(at, deferred_list - at) + "\n" + join_lines(moved));
+            extras.push_back(environment.substr(at, deferred_list - at) + "\n" + join_lines(moved));
             environment.replace(deferred_list + 1, stop - deferred_list - 1, join_lines(kept));
         }
     }
@@ -1475,16 +1476,28 @@ static std::string anthropic_claude_code_user_part(std::string & environment, bo
         }
         if (!kept.empty() && (!moved.empty() || any_unified)) {
             if (!moved.empty()) {
-                parts.push_back(skills + join_lines(moved));
+                extras.push_back(skills + join_lines(moved));
             }
             environment.replace(list, stop - list, join_lines(kept));
         }
     }
-    std::string out;
-    for (const std::string & part : parts) {
-        out += (out.empty() ? "" : "\n\n") + part;
+    const auto join_parts = [](const std::vector<std::string> & parts) {
+        std::string out;
+        for (const std::string & part : parts) {
+            out += (out.empty() ? "" : "\n\n") + part;
+        }
+        return out;
+    };
+    const std::string essential_text = join_parts(essential);
+    const std::string extras_text    = join_parts(extras);
+    if (droppable_extras != nullptr) {
+        *droppable_extras = extras_text;
+        return essential_text;
     }
-    return out;
+    if (essential_text.empty()) {
+        return extras_text;
+    }
+    return extras_text.empty() ? essential_text : essential_text + "\n\n" + extras_text;
 }
 
 // Whether a system reminder that opens Claude Code's first message is the user's own: the git status of the working
@@ -1496,7 +1509,8 @@ static bool anthropic_user_reminder(const std::string & text) {
 }
 
 static size_t anthropic_join_environment(json & messages, bool * working_directories, const std::string & after = "",
-                                         bool claude_code = false, const server_app_match & texts = {}) {
+                                         bool claude_code = false, const server_app_match & texts = {},
+                                         std::vector<std::pair<size_t, size_t>> * trim_ranges = nullptr) {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1515,8 +1529,13 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
     json & content = messages[first].at("content");
     // Claude Code: the parts of the block that are the user's own, and the reminders of the git status and the
     // project's instructions that open the message, go after the rest of the block, before its date
+    std::string env_extras;
+    const std::string env_essential =
+        claude_code ? anthropic_claude_code_user_part(environment, working_directories, texts, &env_extras)
+                    : std::string();
     const std::string environment_part =
-        claude_code ? anthropic_claude_code_user_part(environment, working_directories, texts) : std::string();
+        env_essential.empty() ? env_extras :
+        env_extras.empty()    ? env_essential : env_essential + "\n\n" + env_extras;
     std::vector<std::string> reminders;
     if (claude_code && content.is_array()) {
         for (size_t i = 0; i < content.size();) {
@@ -1560,23 +1579,58 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
         }
     }
     std::string user_part;
+    std::vector<std::pair<size_t, size_t>> rel_trim;
     if (!environment_part.empty()) {
-        user_part = reminders_of_its_own ? "<system-reminder>\n" + environment_part + "\n</system-reminder>" : environment_part;
-    }
-    for (const std::string & reminder : reminders) {
-        user_part += (user_part.empty() ? "" : "\n\n") + reminder;
-    }
-    // the server keeps its state before the user's part
-    if (!user_part.empty()) {
-        if (date_begin != std::string::npos) {
-            environment.insert(date_begin, user_part + "\n\n");
-            chars = date_begin;
+        if (reminders_of_its_own) {
+            user_part = "<system-reminder>\n" + environment_part + "\n</system-reminder>";
+            if (!env_essential.empty() && !env_extras.empty()) {
+                rel_trim.emplace_back(18 + env_essential.size(), 2 + env_extras.size());
+            }
         } else {
-            chars = environment.size() + 2;
-            environment += "\n\n" + user_part;
+            user_part = environment_part;
+            if (!env_essential.empty() && !env_extras.empty()) {
+                rel_trim.emplace_back(env_essential.size(), 2 + env_extras.size());
+            }
         }
     }
+    for (const std::string & reminder : reminders) {
+        if (user_part.empty()) {
+            user_part = reminder;
+        } else {
+            const size_t begin = user_part.size();
+            user_part += "\n\n" + reminder;
+            if (!env_essential.empty()) {
+                rel_trim.emplace_back(begin, 2 + reminder.size());
+            }
+        }
+    }
+    std::vector<std::pair<size_t, size_t>> ranges;
+    // the server keeps its state before the user's part
+    if (!user_part.empty()) {
+        size_t insert_at = 0;
+        if (date_begin != std::string::npos) {
+            environment.insert(date_begin, user_part + "\n\n");
+            chars     = date_begin;
+            insert_at = date_begin;
+        } else {
+            chars     = environment.size() + 2;
+            insert_at = chars;
+            environment += "\n\n" + user_part;
+        }
+        if (env_essential.empty()) {
+            ranges.emplace_back(insert_at, user_part.size() + 2);
+        } else {
+            for (const auto & [off, len] : rel_trim) {
+                ranges.emplace_back(insert_at + off, len);
+            }
+        }
+    }
+    const size_t after_off = environment.size() + 2;
     const std::string text = environment + "\n\n" + (after.empty() ? "" : after + "\n\n");
+    if (!after.empty()) {
+        ranges.emplace_back(after_off, after.size() + 2);
+    }
+    size_t lead_chars = 0;
     if (content.is_string()) {
         content = text + content.get<std::string>();
     } else {
@@ -1587,13 +1641,19 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
         size_t words = 0;
         while (words < content.size() && is_text(content[words]) &&
                content[words].at("text").get<std::string>().rfind("<system-reminder>", 0) == 0) {
-            chars += content[words].at("text").get<std::string>().size();
+            lead_chars += content[words].at("text").get<std::string>().size();
             words++;
         }
+        chars += lead_chars;
         if (words < content.size() && is_text(content[words])) {
             content[words]["text"] = text + content[words].at("text").get<std::string>();
         } else {
             content.insert(content.begin() + words, json{ { "type", "text" }, { "text", text } });
+        }
+    }
+    if (trim_ranges != nullptr) {
+        for (const auto & [off, len] : ranges) {
+            trim_ranges->emplace_back(lead_chars + off, len);
         }
     }
     messages.erase(messages.begin() + first + 1);
@@ -1810,14 +1870,22 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
     }
 
     bool working_directories_as_is = false;
+    std::vector<std::pair<size_t, size_t>> first_user_trim_ranges;
     const size_t first_user_context_chars =
         anthropic_join_environment(oai_messages, &working_directories_as_is, context_tools_text, claude_code_agent,
-                                   app_version_texts);
+                                   app_version_texts, &first_user_trim_ranges);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {
         // read and removed by oaicompat_chat_params_parse
         oai_body[SERVER_FIRST_USER_CONTEXT_CHARS] = first_user_context_chars;
+        if (!first_user_trim_ranges.empty()) {
+            json ranges = json::array();
+            for (const auto & [off, len] : first_user_trim_ranges) {
+                ranges.push_back(json::array({ off, len }));
+            }
+            oai_body[SERVER_FIRST_USER_TRIM_RANGES] = std::move(ranges);
+        }
         if (working_directories_as_is) {
             oai_body[SERVER_WORKING_DIRECTORIES_AS_IS] = true;
         }

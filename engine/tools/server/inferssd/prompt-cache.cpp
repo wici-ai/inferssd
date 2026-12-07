@@ -1481,6 +1481,10 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 }
 
 server_tokens server_prompt_cache::published_tokens(const std::string & digest) {
+    return published_prefix(digest).tokens;
+}
+
+server_prompt_cache::published_entry server_prompt_cache::published_prefix(const std::string & digest) {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     scan_prefix_dir();
     const std::string bare = digest + ".prompt";
@@ -1491,7 +1495,18 @@ server_tokens server_prompt_cache::published_tokens(const std::string & digest) 
         }
         const auto name = std::filesystem::u8path(state.file).filename().u8string();
         if (name == published || name == bare) {
-            return state.tokens.clone();
+            published_entry entry;
+            entry.tokens = state.tokens.clone();
+            const int64_t n_total = (int64_t) state.tokens.size();
+            for (const auto & cp : state.checkpoints) {
+                if (cp.n_tokens > 0 && cp.n_tokens < n_total) {
+                    entry.checkpoints.push_back(cp.n_tokens);
+                }
+            }
+            std::sort(entry.checkpoints.begin(), entry.checkpoints.end());
+            entry.checkpoints.erase(std::unique(entry.checkpoints.begin(), entry.checkpoints.end()),
+                                    entry.checkpoints.end());
+            return entry;
         }
     }
     return {};
