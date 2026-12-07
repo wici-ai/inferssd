@@ -225,16 +225,13 @@ bool server_adaptive_prefill::append_tail(server_tokens & prefix,
 }
 
 bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_entry & published,
-                                           bool use_trimmed,
+                                           bool force_full_prefix,
                                            size_t context_limit,
                                            server_tokens & out_tokens,
                                            server_prompt_points & out_points,
                                            int64_t & out_conversation_prefix,
                                            bool * out_used_trimmed) const {
     if (!active() || published.tokens.empty() || published.tokens.has_mtmd) {
-        return false;
-    }
-    if (use_trimmed && !has_trimmed()) {
         return false;
     }
     const llama_tokens & src = published.tokens.get_tokens();
@@ -248,10 +245,13 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     };
 
     size_t cut = 0;
-    bool used_trimmed = use_trimmed;
-    const server_prefix_tail * tail = use_trimmed ? &trimmed : &full;
+    bool used_trimmed = force_full_prefix && has_trimmed();
+    const server_prefix_tail * tail = &full;
 
-    if (mode == splice_mode::system_context) {
+    if (force_full_prefix) {
+        cut = src.size();
+        tail = &slow_tail();
+    } else if (mode == splice_mode::system_context) {
         bool matched_anchor = false;
         if (anchor.size() >= 2) {
             if (ends_with_tokens(src, src.size(), anchor)) {
@@ -275,7 +275,7 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
             }
             // If the fallback checkpoint already closed the system turn, inline user extras cannot
             // follow without reopening a turn; attach the clean post-system tail instead.
-            if (!use_trimmed && ends_with_tokens(src, cut, system_close) && !trimmed.empty()) {
+            if (ends_with_tokens(src, cut, system_close) && !trimmed.empty()) {
                 tail = &trimmed;
                 used_trimmed = true;
             }
@@ -283,7 +283,7 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     } else if (mode == splice_mode::user_context) {
         const size_t user_pos = find_tokens(src, user_open);
         if (!user_open.empty() && user_pos == std::string::npos) {
-            if (use_trimmed || system_fallback.empty()) {
+            if (system_fallback.empty()) {
                 return false;
             }
             cut  = src.size();
@@ -303,6 +303,19 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
         return false;
     }
     server_tokens prefix(llama_tokens(src.begin(), src.begin() + cut), false);
+    // Claude's reduced tail starts inside a user turn. If the file ends in the
+    // system role or a closed turn, supply the missing framing after its KV.
+    if (force_full_prefix && mode == splice_mode::user_context && !user_open.empty() &&
+            (ends_with_tokens(src, cut, system_close) || find_tokens(src, user_open) == std::string::npos)) {
+        if (!ends_with_tokens(src, cut, system_close)) {
+            for (llama_token token : system_close) {
+                prefix.push_back(token);
+            }
+        }
+        for (llama_token token : user_open) {
+            prefix.push_back(token);
+        }
+    }
     int64_t conv_prefix = 0;
     int64_t ctx_prefix  = 0;
     if (!append_tail(prefix, *tail, context_limit, conv_prefix, ctx_prefix)) {
@@ -396,10 +409,9 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
     if (!plan.active()) {
         return {};
     }
-    if (plan.has_trimmed()) {
-        plan.conversation = hash_conversation(digest, session, plan.trimmed.suffix, plan.trimmed.opening);
-        plan.continuing   = has_reply && sessions.contains(plan.conversation);
-    }
+    const auto & tail = plan.slow_tail();
+    plan.conversation = hash_conversation(digest, session, tail.suffix, tail.opening);
+    plan.continuing   = has_reply && sessions.contains(plan.conversation);
     return plan;
 }
 

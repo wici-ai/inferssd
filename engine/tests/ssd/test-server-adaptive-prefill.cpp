@@ -166,7 +166,9 @@ int main(int argc, char ** argv) {
 
         require(first.build_prompt(pub, true, 8192, trim_toks, trim_pts, trim_conv, &used_trimmed) && used_trimmed,
                 "build pinned trimmed codex prompt");
-        require(trim_pts.n_shared == int64_t(pub_cp_toks.size()), "trimmed shares exact checkpoint");
+        require(trim_pts.n_shared == int64_t(pub_full_toks.size()) &&
+                std::equal(pub_full_toks.begin(), pub_full_toks.end(), trim_toks.get_tokens().begin()),
+                "slow Codex turn restores the complete published prefix, including tokens after the matched checkpoint");
         const std::string trim_str = common_detokenize(vocab, trim_toks.get_tokens(), true);
         require(trim_str.find("pinned codex v0.172") != std::string::npos &&
                 trim_str.find("private heavy skill") == std::string::npos &&
@@ -186,6 +188,10 @@ int main(int argc, char ** argv) {
         const auto cont = server_client_prefix(req, data2, vocab, sessions);
         require(cont.has_reply && cont.continuing && cont.conversation == first.conversation,
                 "trimmed conversation stays trimmed on follow-up");
+        pub.checkpoints.clear();
+        require(cont.build_prompt(pub, true, 8192, trim_toks, trim_pts, trim_conv) &&
+                trim_pts.n_shared == int64_t(pub_full_toks.size()),
+                "a degraded continuation uses the whole prefix even without a branch checkpoint");
         require(first.trimmed.opening > 0 && cont.trimmed.opening == first.trimmed.opening &&
                 std::equal(first.trimmed.suffix.begin(), first.trimmed.suffix.begin() + first.trimmed.opening,
                            cont.trimmed.suffix.begin()),
@@ -280,6 +286,25 @@ int main(int argc, char ** argv) {
                 "claude trimmed drops skill, CLAUDE.md & user MCP while keeping cwd, date & query: " + trim_str);
     }
 
+    // The downloaded Claude prefix can end in the system role after a client version change.
+    // A slow turn still restores every token and opens a user turn for the retained runtime and dialogue.
+    {
+        server_adaptive_prefill plan;
+        plan.digest = digest_a;
+        plan.mode = server_adaptive_prefill::splice_mode::user_context;
+        plan.system_close = { 20 };
+        plan.user_open = { 21 };
+        plan.full.suffix = { 1, 2, 3, 4 };
+        plan.trimmed.suffix = { 42, 43 };
+        server_prompt_cache::published_entry pub{server_tokens({ 10, 11, 20 }, false), {}};
+        server_tokens out;
+        server_prompt_points pts;
+        int64_t conv = 0;
+        require(plan.build_prompt(pub, true, 4096, out, pts, conv) && pts.n_shared == 3 &&
+                out.get_tokens() == llama_tokens({ 10, 11, 20, 21, 42, 43 }),
+                "restore the complete system-only file and open the current user message exactly once");
+    }
+
     // 3b. Claude Desktop Code (reminders_of_its_own == true) keeps balanced <system-reminder> tags after trim.
     {
         const std::string cdc_env =
@@ -355,6 +380,12 @@ int main(int argc, char ** argv) {
         require(s.find("old tail<|im_end|>\n<|im_start|>user\nreal question") != std::string::npos &&
                 s.find("extra mcp block") == std::string::npos,
                 "no duplicated <|im_end|> on closed fallback checkpoint: " + s);
+        pub.checkpoints.clear();
+        require(!plan.build_prompt(pub, false, 4096, out, pts, conv) &&
+                plan.build_prompt(pub, true, 4096, out, pts, conv) && pts.n_shared == int64_t(full_toks.size()),
+                "the slow path can restore the complete file even when normal admission has no checkpoint");
+        require(!plan.build_prompt(pub, true, full_toks.size(), out, pts, conv),
+                "the whole file and live dialogue must fit together");
     }
 
     // 4. Context limit and framing overlap deduction.
