@@ -2,10 +2,18 @@
 #include "inferssd/adaptive-prefill.h"
 #include "server-chat.h"
 #include "server-http.h"
+#include "gguf.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -362,6 +370,300 @@ int main(int argc, char ** argv) {
         require(server_adaptive_prefill::append_tail(published, tail, 6, opening, ctx_end) &&
                 published.get_tokens() == llama_tokens({ 7, 10, 11, 11, 20 }) && opening == 4,
                 "deduplicate framing overlap and offset conversation opening");
+    }
+
+    // 5. Layer-index parser accepts l_out-<il> and l_last-<il> within [0, n_layer).
+    {
+        require(server_prefill_layer_index("l_out-0", 40) == 0, "parse l_out-0");
+        require(server_prefill_layer_index("l_out-39", 40) == 39, "parse l_out-39");
+        require(server_prefill_layer_index("l_last-12", 40) == 12, "parse l_last-12 (Qwen4/DeepSeek4.1)");
+        require(server_prefill_layer_index("l_out-40", 40) == -1, "reject out-of-range layer");
+        require(server_prefill_layer_index("l_out-", 40) == -1, "reject empty suffix");
+        require(server_prefill_layer_index("l_out-5x", 40) == -1, "reject trailing garbage");
+        require(server_prefill_layer_index("ffn_out-5", 40) == -1, "ignore mid-layer markers");
+        require(server_prefill_layer_index(nullptr, 40) == -1, "reject null name");
+    }
+
+    // 6. Runtime layer-progress monitor (deterministic synthetic clock).
+    {
+        constexpr int64_t sec = 1000000;
+        const auto run_layers = [](server_prefill_monitor & m, int ubatches, int n_layer,
+                                   auto layer_dt_us, int & syncs, int & stopped_ubatch, int & stopped_layer) {
+            int64_t now = m.call_start_us;
+            syncs = 0;
+            stopped_ubatch = -1;
+            stopped_layer = -1;
+            for (int u = 0; u < ubatches; ++u) {
+                for (int il = 0; il < n_layer; ++il) {
+                    const bool want = m.want_layer(il);
+                    now += layer_dt_us(u, il);
+                    if (want) {
+                        ++syncs;
+                        if (!m.on_layer_done(il, now)) {
+                            stopped_ubatch = u;
+                            stopped_layer = il;
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
+        // 6a. Slow 40-layer, 4-ubatch prompt (0.4 s/layer => 64 s total): aborts at layer 6 (~2.8 s).
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 10 * sec);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40, [&](int, int) { return 400000; }, syncs, su, sl);
+            require(!ok && m.triggered && su == 0 && sl == 6 && syncs == 2,
+                    "abort slow 40-layer prompt after first 5-layer steady window");
+            require(m.estimated_seconds >= 63.0 && m.estimated_seconds <= 65.0,
+                    "projected duration matches 64 s");
+        }
+
+        // 6b. Fast 40-layer, 4-ubatch prompt (0.05 s/layer => 8 s total): completes with sparse syncs.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40, [&](int, int) { return 50000; }, syncs, su, sl);
+            require(ok && !m.triggered && syncs <= 18,
+                    "fast prompt finishes without abort or excessive syncs");
+        }
+
+        // 6c. Cold warm-up spike on layers 0-1 (1.5 s each), then fast steady layers (0.02 s/layer): no false abort.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40,
+                    [&](int u, int il) { return (u == 0 && il < 2) ? 1500000 : 20000; },
+                    syncs, su, sl);
+            require(ok && !m.triggered, "skip cold warm-up spike without false trim");
+        }
+
+        // 6d. Ultra-slow warm-up safety net: first 2 layers alone take 6 s (>= 5 s) projecting > 40 s.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40, [&](int, int) { return 3000000; }, syncs, su, sl);
+            require(!ok && m.triggered && su == 0 && sl == 1 && syncs == 1,
+                    "abort at warm-up anchor on ultra-slow hardware");
+        }
+
+        // 6e. Sub-second OS jitter (< 0.5 s window) must not falsely abort a huge prompt.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 16384, 0, 2048, 256, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40,
+                    [&](int u, int il) { return (u == 0 && il >= 2 && il <= 6) ? 60000 : 2000; },
+                    syncs, su, sl);
+            require(ok && !m.triggered, "ignore brief sub-second jitter below min_sample_seconds");
+        }
+
+        // 6f. Heterogeneous layers (VRAM layers 0-6 fast, SSD layers 7+ slow): caught on later checkpoint.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 2048, 0, 2048, 256, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 4, 40,
+                    [&](int, int il) { return il <= 6 ? 10000 : 600000; },
+                    syncs, su, sl);
+            require(!ok && m.triggered && su == 0 && sl == 16,
+                    "catch slowdown when later SSD layers replace fast VRAM layers");
+        }
+
+        // 6g. Late slowdown when remaining work <= trimmed_tokens: disarms and finishes full prompt.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 512, 1024, 512, 512, 480, 1.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool ok = run_layers(m, 1, 40, [&](int, int) { return 2000000; }, syncs, su, sl);
+            require(ok && !m.triggered && m.disarmed,
+                    "do not abort when remaining tokens are shorter than trimmed tail");
+        }
+
+        // 6h. Between-batch fallback check.
+        {
+            double est = 0.0, tps = 0.0;
+            require(!server_prefill_monitor::check_between_batches(2048, 512, 256, 5.0, 40.0, est, tps),
+                    "between-batch under cap");
+            require(server_prefill_monitor::check_between_batches(2048, 512, 256, 12.0, 40.0, est, tps) &&
+                    est >= 47.9 && est <= 48.1,
+                    "between-batch over cap");
+            require(!server_prefill_monitor::check_between_batches(1024, 800, 300, 50.0, 40.0, est, tps),
+                    "between-batch skips when trimmed tail exceeds remaining tokens");
+        }
+    }
+
+    // 7. End-to-end llama_decode mid-graph abort (ret == 2) and clean post-abort recovery.
+    {
+        namespace fs = std::filesystem;
+        constexpr int n_layer = 4;
+        constexpr int width = 32;
+        constexpr int vocab_size = 64;
+        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const fs::path work = fs::temp_directory_path() / ("inferssd-adaptive-abort-" + stamp);
+        fs::create_directories(work);
+        struct cleanup_dir {
+            fs::path dir;
+            ~cleanup_dir() {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        } cleanup{ work };
+        const fs::path model_path = work / "tiny-4l.gguf";
+
+        {
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({ 4u << 20, nullptr, false }), ggml_free);
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+            require(weights && gguf, "create tiny 4-layer GGUF context");
+            gguf_set_val_str(gguf.get(), "general.architecture", "llama");
+            gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
+            gguf_set_val_u32(gguf.get(), "llama.context_length", 128);
+            gguf_set_val_u32(gguf.get(), "llama.embedding_length", width);
+            gguf_set_val_u32(gguf.get(), "llama.block_count", n_layer);
+            gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", width);
+            gguf_set_val_u32(gguf.get(), "llama.attention.head_count", 1);
+            gguf_set_val_f32(gguf.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
+            gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
+            gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
+
+            std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+            for (int i = 3; i < vocab_size; ++i) {
+                words.push_back("t" + std::to_string(i));
+            }
+            std::vector<const char *> tok_ptrs;
+            for (const auto & w : words) {
+                tok_ptrs.push_back(w.c_str());
+            }
+            std::vector<int32_t> types(vocab_size, 1);
+            types[0] = 2;
+            types[1] = types[2] = 3;
+            std::vector<float> scores(vocab_size, 0.0f);
+            gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+            gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+            gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+
+            const auto add_tensor = [&](const std::string & name, int rows = 0, float val = 0.0f) {
+                auto * t = rows ? ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, width, rows)
+                                : ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, width);
+                ggml_set_name(t, name.c_str());
+                auto * p = static_cast<float *>(t->data);
+                std::fill(p, p + ggml_nelements(t), val);
+                gguf_add_tensor(gguf.get(), t);
+                return p;
+            };
+            auto * embd = add_tensor("token_embd.weight", vocab_size);
+            for (int i = 0; i < vocab_size; ++i) {
+                embd[i * width + (i % width)] = 1.0f;
+            }
+            add_tensor("output_norm.weight", 0, 1.0f);
+            auto * out_w = add_tensor("output.weight", vocab_size);
+            for (int i = 0; i < vocab_size; ++i) {
+                out_w[i * width + (i % width)] = 0.5f + 0.01f * float(i);
+            }
+            for (int il = 0; il < n_layer; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add_tensor(p + "attn_norm.weight", 0, 1.0f);
+                add_tensor(p + "attn_q.weight", width, 0.01f);
+                add_tensor(p + "attn_k.weight", width, 0.01f);
+                add_tensor(p + "attn_v.weight", width, 0.02f);
+                add_tensor(p + "attn_output.weight", width, 0.02f);
+                add_tensor(p + "ffn_norm.weight", 0, 1.0f);
+                add_tensor(p + "ffn_gate.weight", width, 0.01f);
+                add_tensor(p + "ffn_up.weight", width, 0.01f);
+                add_tensor(p + "ffn_down.weight", width, 0.01f);
+            }
+            require(gguf_write_to_file(gguf.get(), model_path.string().c_str(), false), "write tiny 4-layer GGUF");
+        }
+
+        llama_model_params mparams = llama_model_default_params();
+        for (int ngl : { 0, 99 }) {
+            mparams.n_gpu_layers = ngl;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> tiny_model(
+                    llama_model_load_from_file(model_path.string().c_str(), mparams), llama_model_free);
+            require(tiny_model != nullptr, "load tiny 4-layer GGUF");
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx = 128;
+            cparams.n_batch = 32;
+            cparams.n_ubatch = 32;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(tiny_model.get(), cparams), llama_free);
+            require(ctx != nullptr, "init tiny 4-layer context");
+
+            std::vector<llama_token> trimmed_toks = { 1, 10, 11, 12 };
+            std::vector<llama_token> full_toks    = { 1, 10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+
+            // Baseline trimmed logits.
+            require(llama_decode(ctx.get(), llama_batch_get_one(trimmed_toks.data(), int32_t(trimmed_toks.size()))) == 0,
+                    "baseline trimmed decode");
+            const float * base_ptr = llama_get_logits_ith(ctx.get(), -1);
+            require(base_ptr != nullptr, "baseline logits available");
+            const std::vector<float> base_logits(base_ptr, base_ptr + vocab_size);
+
+            // Chained prev_cb injects a 4 ms delay on l_out-1 and records every observed layer output.
+            struct layer_observer {
+                std::vector<int> seen;
+                int              delay_layer = -1;
+                static bool cb(ggml_tensor * t, bool ask, void * data) {
+                    auto * obs = static_cast<layer_observer *>(data);
+                    const int il = server_prefill_layer_index(ggml_get_name(t), n_layer);
+                    if (ask) {
+                        return il >= 0;
+                    }
+                    obs->seen.push_back(il);
+                    if (il == obs->delay_layer) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    }
+                    return true;
+                }
+            };
+
+            // Slow cap (5 ms) must abort right after l_out-1, skipping l_out-2 and l_out-3.
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            layer_observer slow_obs;
+            slow_obs.delay_layer = 1;
+            server_prefill_monitor slow_mon;
+            slow_mon.prev_cb        = layer_observer::cb;
+            slow_mon.prev_user_data = &slow_obs;
+            slow_mon.begin(n_layer, 32, int(full_toks.size()), 0, int(full_toks.size()),
+                           int(trimmed_toks.size()), 0.0, ggml_time_us(), 0.005, 0.001);
+            llama_set_eval_callback(ctx.get(), server_prefill_monitor::eval_callback, &slow_mon);
+            const int abort_ret = llama_decode(ctx.get(), llama_batch_get_one(full_toks.data(), int32_t(full_toks.size())));
+            llama_set_eval_callback(ctx.get(), nullptr, nullptr);
+            require(abort_ret == 2 && slow_mon.triggered, "llama_decode returns 2 when monitor triggers mid-graph");
+            require(slow_obs.seen == std::vector<int>({ 0, 1 }), "later layers 2 and 3 never ran after mid-graph abort");
+
+            // Post-abort recovery: clear memory and decode trimmed prompt, matching baseline logits exactly.
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            require(llama_decode(ctx.get(), llama_batch_get_one(trimmed_toks.data(), int32_t(trimmed_toks.size()))) == 0,
+                    "trimmed decode succeeds cleanly after abort");
+            const float * recovered = llama_get_logits_ith(ctx.get(), -1);
+            require(recovered != nullptr, "recovered logits available");
+            for (int i = 0; i < vocab_size; ++i) {
+                require(std::fabs(recovered[i] - base_logits[i]) < 1e-4f, "post-abort logits match baseline");
+            }
+
+            // Fast cap (60 s): runs all 4 layers with zero abort and no re-prefill.
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            layer_observer fast_obs;
+            server_prefill_monitor fast_mon;
+            fast_mon.prev_cb        = layer_observer::cb;
+            fast_mon.prev_user_data = &fast_obs;
+            fast_mon.begin(n_layer, 32, int(full_toks.size()), 0, int(full_toks.size()),
+                           int(trimmed_toks.size()), 0.0, ggml_time_us(), 60.0, 0.5);
+            llama_set_eval_callback(ctx.get(), server_prefill_monitor::eval_callback, &fast_mon);
+            const int ok_ret = llama_decode(ctx.get(), llama_batch_get_one(full_toks.data(), int32_t(full_toks.size())));
+            llama_set_eval_callback(ctx.get(), nullptr, nullptr);
+            require(ok_ret == 0 && !fast_mon.triggered && fast_obs.seen == std::vector<int>({ 0, 1, 2, 3 }),
+                    "fast decode completes all layers without abort");
+        }
     }
 
     return 0;

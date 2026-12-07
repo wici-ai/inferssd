@@ -7,6 +7,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -400,4 +401,226 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
         plan.continuing   = has_reply && sessions.contains(plan.conversation);
     }
     return plan;
+}
+
+int server_prefill_layer_index(const char * name, int n_layer) {
+    if (!name || n_layer <= 0) {
+        return -1;
+    }
+    const char * digits = nullptr;
+    if (std::strncmp(name, "l_out-", 6) == 0) {
+        digits = name + 6;
+    } else if (std::strncmp(name, "l_last-", 7) == 0) {
+        digits = name + 7;
+    } else {
+        return -1;
+    }
+    if (*digits < '0' || *digits > '9') {
+        return -1;
+    }
+    int value = 0;
+    for (const char * p = digits; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        value = value * 10 + (*p - '0');
+        if (value >= n_layer) {
+            return -1;
+        }
+    }
+    return value;
+}
+
+void server_prefill_monitor::begin(int n_layer_in, int n_ubatch_in, int total_uncached_in,
+                                   int batch_start_done_in, int batch_tokens_in, int trimmed_tokens_in,
+                                   double prior_elapsed_s_in, int64_t now_us,
+                                   double max_seconds_in, double min_sample_s_in) {
+    n_layer            = n_layer_in;
+    n_ubatch           = n_ubatch_in;
+    total_uncached     = total_uncached_in;
+    batch_start_done   = std::max(0, batch_start_done_in);
+    batch_tokens       = std::max(0, batch_tokens_in);
+    trimmed_tokens     = std::max(0, trimmed_tokens_in);
+    max_seconds        = max_seconds_in;
+    prior_elapsed_s    = std::max(0.0, prior_elapsed_s_in);
+    min_sample_s       = std::max(0.0, min_sample_s_in);
+    call_start_us      = now_us;
+    anchor_us          = now_us;
+    anchor_work_tokens = double(batch_start_done);
+    ubatch_done_tokens = 0;
+    ubatch_tokens      = std::min(std::max(1, n_ubatch), batch_tokens);
+    max_layer_seen     = -1;
+    pending_layer      = -1;
+    has_anchor         = false;
+    triggered          = false;
+    estimated_seconds  = 0.0;
+    measured_tps       = 0.0;
+    prev_target        = nullptr;
+    self_target        = nullptr;
+
+    if (n_layer < 2 || n_ubatch <= 0 || batch_tokens <= 0 || max_seconds <= 0.0 ||
+            total_uncached - batch_start_done <= trimmed_tokens) {
+        disarmed          = true;
+        next_target_layer = n_layer;
+        return;
+    }
+
+    disarmed = false;
+    int warmup_layers = 0;
+    if (n_layer >= 16) {
+        warmup_layers = batch_start_done == 0 ? 2 : 1;
+        stride        = std::max(4, n_layer / 8);
+    } else if (n_layer >= 8) {
+        warmup_layers = 1;
+        stride        = std::max(2, n_layer / 4);
+    } else if (n_layer >= 4) {
+        warmup_layers = 1;
+        stride        = 1;
+    } else {
+        warmup_layers = 0;
+        stride        = 1;
+    }
+
+    if (warmup_layers > 0) {
+        has_anchor        = false;
+        next_target_layer = warmup_layers - 1;
+    } else {
+        has_anchor        = true;
+        next_target_layer = 0;
+    }
+}
+
+bool server_prefill_monitor::want_layer(int il) {
+    if (disarmed || triggered || il < 0 || il >= n_layer) {
+        return false;
+    }
+    if (max_layer_seen >= 0 && il < max_layer_seen) {
+        // Entered the next physical ubatch inside the same llama_decode() call.
+        ubatch_done_tokens = std::min(batch_tokens, ubatch_done_tokens + ubatch_tokens);
+        ubatch_tokens      = std::min(n_ubatch, std::max(0, batch_tokens - ubatch_done_tokens));
+        max_layer_seen     = il;
+        if (ubatch_tokens <= 0 || total_uncached - (batch_start_done + ubatch_done_tokens) <= trimmed_tokens) {
+            disarmed          = true;
+            next_target_layer = n_layer;
+            return false;
+        }
+        const int step = (measured_tps > 0.0 && estimated_seconds < max_seconds * 0.5)
+                ? std::max(stride, n_layer / 4)
+                : stride;
+        next_target_layer = step - 1;
+        const bool final_ubatch = ubatch_done_tokens + ubatch_tokens >= batch_tokens;
+        if (final_ubatch && next_target_layer >= n_layer - 1) {
+            next_target_layer = n_layer;
+            return false;
+        }
+    } else {
+        max_layer_seen = il;
+    }
+    if (il < next_target_layer) {
+        return false;
+    }
+    pending_layer = il;
+    return true;
+}
+
+bool server_prefill_monitor::on_layer_done(int il, int64_t now_us) {
+    if (disarmed || triggered || il < 0 || il >= n_layer) {
+        return !triggered;
+    }
+    const int done_layers = il + 1;
+    const double done_work = std::min(
+            double(total_uncached),
+            double(batch_start_done + ubatch_done_tokens) +
+                    double(ubatch_tokens) * (double(done_layers) / double(n_layer)));
+    const double remaining_work = double(total_uncached) - done_work;
+    if (remaining_work <= double(trimmed_tokens)) {
+        disarmed          = true;
+        next_target_layer = n_layer;
+        return true;
+    }
+
+    const double call_elapsed_s  = std::max(0.0, double(now_us - call_start_us) / 1e6);
+    const double total_elapsed_s = prior_elapsed_s + call_elapsed_s;
+
+    if (!has_anchor) {
+        has_anchor         = true;
+        anchor_us          = now_us;
+        anchor_work_tokens = done_work;
+        const double warmup_work = done_work - double(batch_start_done);
+        if (warmup_work > 0.0 && call_elapsed_s > 0.0 &&
+                (total_elapsed_s >= max_seconds || call_elapsed_s >= warmup_abort_seconds)) {
+            const double tps       = warmup_work / call_elapsed_s;
+            const double projected = total_elapsed_s + remaining_work / tps;
+            measured_tps           = tps;
+            estimated_seconds      = projected;
+            if (total_elapsed_s >= max_seconds || projected >= max_seconds) {
+                triggered = true;
+                return false;
+            }
+        }
+        next_target_layer = il + stride;
+    } else {
+        const double delta_work = done_work - anchor_work_tokens;
+        const double dt         = double(now_us - anchor_us) / 1e6;
+        if (delta_work > 0.0 && dt > 0.0) {
+            const double tps       = delta_work / dt;
+            const double projected = total_elapsed_s + remaining_work / tps;
+            measured_tps           = tps;
+            estimated_seconds      = projected;
+            if (total_elapsed_s >= max_seconds || (dt >= min_sample_s && projected >= max_seconds)) {
+                triggered = true;
+                return false;
+            }
+        } else if (total_elapsed_s >= max_seconds) {
+            estimated_seconds = total_elapsed_s;
+            triggered         = true;
+            return false;
+        }
+        const int step = (measured_tps > 0.0 && estimated_seconds < max_seconds * 0.5)
+                ? std::max(stride, n_layer / 4)
+                : stride;
+        next_target_layer = il + step;
+    }
+
+    const bool final_ubatch = ubatch_done_tokens + ubatch_tokens >= batch_tokens;
+    if (final_ubatch && next_target_layer >= n_layer - 1) {
+        next_target_layer = n_layer;
+    }
+    return true;
+}
+
+bool server_prefill_monitor::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * self = static_cast<server_prefill_monitor *>(user_data);
+    if (ask) {
+        const bool prev_need = self->prev_cb ? self->prev_cb(t, true, self->prev_user_data) : false;
+        const int  il        = server_prefill_layer_index(ggml_get_name(t), self->n_layer);
+        const bool self_need = il >= 0 && self->want_layer(il);
+        self->prev_target    = prev_need ? t : nullptr;
+        self->self_target    = self_need ? t : nullptr;
+        return prev_need || self_need;
+    }
+    if (self->prev_cb && self->prev_target == t) {
+        self->prev_target = nullptr;
+        if (!self->prev_cb(t, false, self->prev_user_data)) {
+            self->self_target = nullptr;
+            return false;
+        }
+    }
+    if (self->self_target == t) {
+        self->self_target = nullptr;
+        return self->on_layer_done(self->pending_layer, ggml_time_us());
+    }
+    return true;
+}
+
+bool server_prefill_monitor::check_between_batches(int total_uncached, int done_tokens, int trimmed_tokens,
+                                                   double elapsed_s, double max_seconds,
+                                                   double & out_estimated_seconds, double & out_tps) {
+    const int remaining = total_uncached - done_tokens;
+    if (done_tokens <= 0 || remaining <= trimmed_tokens || elapsed_s <= 0.0 || max_seconds <= 0.0) {
+        return false;
+    }
+    out_tps               = double(done_tokens) / elapsed_s;
+    out_estimated_seconds = elapsed_s + double(remaining) / out_tps;
+    return elapsed_s >= max_seconds || (elapsed_s >= min_sample_seconds && out_estimated_seconds >= max_seconds);
 }

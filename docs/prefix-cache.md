@@ -220,11 +220,13 @@ request's own user context (custom skills, personal MCP tools, project reminders
 (working directory, date, time zone), identifier stand-in mappings, and full dialogue history. Client
 prompt updates therefore keep reusing the pinned published cache until a newer `.prompt` is published.
 
-If a pinned first turn still has optional user-owned context whose uncached prefill is estimated at
-40 seconds or more (using measured prompt tokens per second for the loaded model, or up to 32 real
-uncached tokens on a cold model load), the server trims those optional user-owned additions—along with
-their separated reply-parser tool entries—while retaining the published prefix, runtime environment,
-and dialogue. Follow-ups in a trimmed conversation stay trimmed (up to 128 hashed conversation
-identifiers per model load) so they continue hitting the matching live slot and cached opening. If the
-published file is missing, incompatible, refused, or does not fit the context, the original request
-runs unchanged.
+If a pinned first turn still has optional user-owned context whose uncached prefill is projected at
+40 seconds or more—measured live inside the regular full-width `n_ubatch` graph at sparse layer
+checkpoints (skipping warm-up layers, with zero extra batch splitting or re-prefill when under the
+cap)—the server aborts the slow batch early and retries with those optional user-owned additions
+trimmed, along with their separated reply-parser tool entries, while retaining the published prefix,
+runtime environment, and dialogue. It only aborts when the trimmed tail is strictly shorter than the
+remaining uncached work, and falls back to between-batch timing on concurrent multi-slot batches.
+Follow-ups in a trimmed conversation stay trimmed (up to 128 hashed conversation identifiers per model
+load) so they continue hitting the matching live slot and cached opening. If the published file is
+missing, incompatible, refused, or does not fit the context, the original request runs unchanged.

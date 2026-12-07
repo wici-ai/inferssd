@@ -128,6 +128,12 @@ LLAMA_API uint32_t llama_model_dflash_block_size(const struct llama_model * mode
 LLAMA_API uint32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
 LLAMA_API bool     llama_model_dflash_is_dspark(const struct llama_model * model);
 LLAMA_API bool     llama_model_dspark_has_confidence(const struct llama_model * model);
+
+// Override the scheduler evaluation callback for subsequent decode/encode calls on ctx.
+LLAMA_API void llama_set_eval_callback(
+        struct llama_context * ctx,
+        ggml_backend_sched_eval_callback cb_eval,
+        void * cb_eval_user_data);
 LLAMA_API bool     llama_model_dspark_samples_anchor(const struct llama_model * model);
 LLAMA_API bool     llama_model_dspark_has_markov_context(const struct llama_model * model);
 

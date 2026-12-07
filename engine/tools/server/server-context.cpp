@@ -958,17 +958,11 @@ struct server_metrics {
     uint64_t n_decode_total     = 0;
     uint64_t n_busy_slots_total = 0;
 
-    double prefill_tps = 0; // only measurements for this loaded model and backend
-
     void init() {
-        prefill_tps = 0;
         t_start = ggml_time_us();
     }
 
     void on_prompt_eval(const server_slot & slot) {
-        if (slot.n_prompt_tokens_processed >= server_adaptive_prefill::sample_tokens && slot.t_prompt_processing > 0) {
-            prefill_tps = 1000.0 * slot.n_prompt_tokens_processed / slot.t_prompt_processing;
-        }
         n_prompt_tokens_processed_total += slot.n_prompt_tokens_processed;
         n_prompt_tokens_processed       += slot.n_prompt_tokens_processed;
         t_prompt_processing             += slot.t_prompt_processing;
@@ -3168,53 +3162,67 @@ private:
         return get_available_slot(task, lora);
     }
 
-    // Check remaining first-turn prefill time on a pinned prompt with optional user context.
-    // If estimated time reaches the cap, switch to the trimmed candidate and re-enter admission.
-    bool adapt_slow_prefill(server_slot & slot) {
-        auto & task = *slot.task;
-        auto & policy = task.adaptive;
-        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed()) {
+    bool can_monitor_prefill(const server_slot & slot) const {
+        if (!slot.task) {
+            return false;
+        }
+        const auto & policy = slot.task->adaptive;
+        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed() ||
+                slot.task->is_parent()) {
             return false;
         }
         if (!prompt_cache || !slot.prompt.adapter_key || !slot.prompt.adapter_key->empty() ||
                 !lora_get_enabled_ids(slot.lora).empty()) {
-            policy = {};
-            task.adaptive_trimmed_params.reset();
             return false;
         }
+        const int remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
+        return remaining > 0 && policy.trimmed.suffix.size() < size_t(remaining);
+    }
 
-        const int uncached = task.n_tokens() - slot.n_prompt_tokens_cache;
-        const int savings  = int(policy.full.suffix.size()) - int(policy.trimmed.suffix.size());
-        if (metrics.prefill_tps <= 0 && savings < server_adaptive_prefill::sample_tokens) {
-            policy = {};
-            task.adaptive_trimmed_params.reset();
-            return false;
-        }
-        if (metrics.prefill_tps <= 0 && policy.probe_start_us &&
-                slot.n_prompt_tokens_processed >= server_adaptive_prefill::sample_tokens) {
-            llama_synchronize(ctx);
-            const double seconds = (ggml_time_us() - policy.probe_start_us) / 1e6;
-            if (seconds > 0) metrics.prefill_tps = slot.n_prompt_tokens_processed / seconds;
-        }
-        if (metrics.prefill_tps <= 0) {
-            if (!policy.probe_start_us) policy.probe_start_us = ggml_time_us();
-            return false; // measure up to 32 real uncached tokens in the regular prompt batch
-        }
-        const double seconds = uncached / metrics.prefill_tps;
-        SLT_INF(slot, "first-turn prefill estimate: %d uncached tokens at %.2f tokens/s, %.2f s\n",
-                uncached, metrics.prefill_tps, seconds);
-        if (!policy.worth_trimming(seconds, task.n_tokens() - slot.prompt.n_tokens()) ||
-                !prepare_adaptive_prompt(task, true)) {
-            policy = {};
-            task.adaptive_trimmed_params.reset();
-            return false;
-        }
-        // Transfer ownership of accounting before releasing the probe slot. Only the final
-        // admission completes the request, including when the candidate restore is refused.
-        server_task retry = std::move(task);
+    // Transfer ownership of accounting before releasing the slot, so only the final admission
+    // completes the request (including when the candidate restore is refused).
+    void requeue_trimmed_prefill(server_slot & slot, bool clear_kv) {
+        server_task retry = std::move(*slot.task);
         retry.usage = std::move(slot.usage);
+        if (!prepare_adaptive_prompt(retry, true)) {
+            retry.adaptive = {};
+            retry.adaptive_trimmed_params.reset();
+        }
         slot.release();
+        if (clear_kv) {
+            slot.prompt_clear(false);
+        }
         queue_tasks.post(std::move(retry), true);
+    }
+
+    // Check remaining first-turn prefill time between completed prompt batches (handles
+    // multi-batch prompts, concurrent multi-slot batches, and graphs without layer markers).
+    bool adapt_slow_prefill(server_slot & slot) {
+        auto & task   = *slot.task;
+        auto & policy = task.adaptive;
+        if (!policy.active() || !policy.pinned || policy.has_reply || !policy.has_trimmed()) {
+            return false;
+        }
+        if (!can_monitor_prefill(slot)) {
+            policy = {};
+            task.adaptive_trimmed_params.reset();
+            return false;
+        }
+        if (slot.n_prompt_tokens_processed <= 0 || policy.prefill_elapsed_us <= 0) {
+            return false;
+        }
+        const int uncached = task.n_tokens() - slot.n_prompt_tokens_cache;
+        double seconds = 0.0;
+        double tps     = 0.0;
+        if (!server_prefill_monitor::check_between_batches(
+                uncached, slot.n_prompt_tokens_processed, int(policy.trimmed.suffix.size()),
+                policy.prefill_elapsed_us / 1e6, server_adaptive_prefill::max_prefill_seconds,
+                seconds, tps)) {
+            return false;
+        }
+        SLT_INF(slot, "first-turn prefill cap reached between batches: %d uncached tokens at %.2f tokens/s, est %.2f s >= %.2f s; trimming user context\n",
+                uncached, tps, seconds, server_adaptive_prefill::max_prefill_seconds);
+        requeue_trimmed_prefill(slot, false);
         return true;
     }
 
@@ -3733,6 +3741,9 @@ private:
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
 
+        server_slot * monitor_slot       = nullptr;
+        int           monitor_start_done = 0;
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
             bool force_single_slot_batch = false;
@@ -4243,9 +4254,13 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
-                    const int batch_limit = slot.task->adaptive.probe_start_us
-                        ? std::min(n_batch, n_tokens_prev + server_adaptive_prefill::sample_tokens - slot.n_prompt_tokens_processed) : n_batch;
-                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < batch_limit) {
+                    if (n_tokens_prev == 0 && !monitor_slot && slot.prompt.n_tokens() < n_prompt &&
+                            can_monitor_prefill(slot)) {
+                        monitor_slot            = &slot;
+                        monitor_start_done      = slot.n_prompt_tokens_processed;
+                        force_single_slot_batch = true;
+                    }
+                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4492,13 +4507,60 @@ private:
                 batch.logits   + i,
             };
 
+            server_prefill_monitor prefill_monitor;
+            const int64_t t_decode_start_us = ggml_time_us();
+            struct scoped_eval_callback {
+                llama_context *                  ctx       = nullptr;
+                ggml_backend_sched_eval_callback prev_cb   = nullptr;
+                void *                           prev_data = nullptr;
+                bool                             active    = false;
+                ~scoped_eval_callback() {
+                    if (active) {
+                        llama_set_eval_callback(ctx, prev_cb, prev_data);
+                    }
+                }
+            } eval_guard{ ctx, params_base.cb_eval, params_base.cb_eval_user_data, false };
+
+            if (monitor_slot && monitor_slot->task) {
+                const auto & policy = monitor_slot->task->adaptive;
+                prefill_monitor.prev_cb        = params_base.cb_eval;
+                prefill_monitor.prev_user_data = params_base.cb_eval_user_data;
+                prefill_monitor.begin(
+                        llama_model_n_layer(llama_get_model(ctx)),
+                        llama_n_ubatch(ctx),
+                        monitor_slot->task->n_tokens() - monitor_slot->n_prompt_tokens_cache,
+                        monitor_start_done + i,
+                        n_tokens,
+                        int(policy.trimmed.suffix.size()),
+                        policy.prefill_elapsed_us / 1e6,
+                        t_decode_start_us);
+                if (prefill_monitor.armed()) {
+                    llama_set_eval_callback(ctx, server_prefill_monitor::eval_callback, &prefill_monitor);
+                    eval_guard.active = true;
+                }
+            }
+
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const int ret = llama_decode(ctx, batch_view);
+            if (eval_guard.active) {
+                llama_set_eval_callback(ctx, eval_guard.prev_cb, eval_guard.prev_data);
+                eval_guard.active = false;
+            }
+            const int64_t decode_elapsed_us = std::max<int64_t>(0, ggml_time_us() - t_decode_start_us);
             const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&
                     llama_perf_context(ctx).n_reused == n_reused_before;
 
             metrics.on_decoded(slots);
+
+            if (ret == 2 && monitor_slot && prefill_monitor.triggered) {
+                SLT_INF(*monitor_slot,
+                        "first-turn prefill cap reached mid-batch: %d uncached tokens at %.2f tokens/s, est %.2f s >= %.2f s; trimming user context\n",
+                        prefill_monitor.total_uncached, prefill_monitor.measured_tps,
+                        prefill_monitor.estimated_seconds, server_adaptive_prefill::max_prefill_seconds);
+                requeue_trimmed_prefill(*monitor_slot, true);
+                break;
+            }
 
             if (ret != 0) {
 
@@ -4520,7 +4582,9 @@ private:
                         err = "Compute error.";
                     }
 
-                    // TODO: handle ret == 2 (abort) when we start aborting
+                    if (ret == 2) {
+                        err = "Compute aborted.";
+                    }
 
                     if (!err.empty()) {
                         SRV_ERR("%s i = %d, n_batch = %d, ret = %d\n", err.c_str(), i, n_batch, ret);
@@ -4559,6 +4623,32 @@ private:
                 if (slot.can_speculate() &&
                     !common_speculative_process(slot.spec.get(), batch_view, slot.id)) {
                     throw std::runtime_error("failed to process target-conditioned speculative batch");
+                }
+            }
+            if (monitor_slot) {
+                if (monitor_slot->is_processing() && monitor_slot->state == SLOT_STATE_PROCESSING_PROMPT &&
+                        monitor_slot->task && monitor_slot->task->adaptive.pinned &&
+                        !monitor_slot->task->adaptive.has_reply && monitor_slot->task->adaptive.has_trimmed()) {
+                    monitor_slot->task->adaptive.prefill_elapsed_us += decode_elapsed_us;
+                }
+            } else {
+                for (auto & slot : slots) {
+                    if (slot.is_processing() && slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
+                            slot.n_prompt_tokens_processed > 0 && slot.task->adaptive.pinned &&
+                            !slot.task->adaptive.has_reply && slot.task->adaptive.has_trimmed()) {
+                        bool in_batch = false;
+                        for (int32_t k = 0; k < n_tokens && !in_batch; ++k) {
+                            for (int32_t s = 0; s < batch_view.n_seq_id[k]; ++s) {
+                                if (batch_view.seq_id[k][s] == slot.id) {
+                                    in_batch = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (in_batch) {
+                            slot.task->adaptive.prefill_elapsed_us += decode_elapsed_us;
+                        }
+                    }
                 }
             }
 

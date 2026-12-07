@@ -35,7 +35,6 @@ struct server_prefix_tail {
 // (custom skills, MCP tools, project reminders) pushes estimated first-turn prefill to or past
 // max_prefill_seconds, trims down to `trimmed` while preserving runtime environment and full dialogue.
 struct server_adaptive_prefill {
-    static constexpr int    sample_tokens       = 32;
     static constexpr double max_prefill_seconds = 40.0;
 
     enum class splice_mode {
@@ -57,10 +56,10 @@ struct server_adaptive_prefill {
     llama_tokens user_open;    // template delimiter opening the first user message
 
     std::string conversation;
-    bool        has_reply      = false; // true on turn 2+ (assistant or tool already present)
-    bool        continuing     = false; // true when this conversation already trimmed user extras
-    bool        pinned         = false; // true once `full` replaced the raw prompt on this task
-    int64_t     probe_start_us = 0;     // worker thread, only while measuring the first prompt batch
+    bool        has_reply          = false; // true on turn 2+ (assistant or tool already present)
+    bool        continuing         = false; // true when this conversation already trimmed user extras
+    bool        pinned             = false; // true once `full` replaced the raw prompt on this task
+    int64_t     prefill_elapsed_us = 0;     // accumulated prompt eval wall time across completed batches
 
     bool active() const { return !digest.empty() && mode != splice_mode::none && !full.empty(); }
     bool has_trimmed() const { return !trimmed.empty() && trimmed.suffix.size() < full.suffix.size(); }
@@ -92,3 +91,67 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
                                              const nlohmann::ordered_json & data,
                                              const llama_vocab * vocab,
                                              const server_adaptive_sessions & sessions);
+
+// Extracts the 0-based layer index from standard end-of-layer graph tensor names
+// ("l_out-<il>", "l_last-<il>"), or returns -1 if `name` is not a layer output in [0, n_layer).
+int server_prefill_layer_index(const char * name, int n_layer);
+
+// Estimates full first-turn prefill wall time from sparse synchronized layer checkpoints on the
+// real n_ubatch graph, aborting early (GGML_STATUS_ABORTED) only when projected total time reaches
+// `max_seconds` and restarting with the trimmed tail requires fewer tokens than finishing `full`.
+struct server_prefill_monitor {
+    static constexpr double min_sample_seconds   = 0.5;
+    static constexpr double warmup_abort_seconds = 5.0;
+
+    int    n_layer            = 0;
+    int    n_ubatch           = 0;
+    int    total_uncached     = 0;
+    int    batch_start_done   = 0;
+    int    batch_tokens       = 0;
+    int    trimmed_tokens     = 0;
+    double max_seconds        = server_adaptive_prefill::max_prefill_seconds;
+    double prior_elapsed_s    = 0.0;
+    double min_sample_s       = min_sample_seconds;
+
+    int64_t call_start_us      = 0;
+    int64_t anchor_us          = 0;
+    double  anchor_work_tokens = 0.0;
+    int     ubatch_done_tokens = 0;
+    int     ubatch_tokens      = 0;
+    int     max_layer_seen     = -1;
+    int     stride             = 1;
+    int     next_target_layer  = 0;
+    int     pending_layer      = -1;
+    bool    has_anchor         = false;
+    bool    disarmed           = true;
+    bool    triggered          = false;
+    double  estimated_seconds  = 0.0;
+    double  measured_tps       = 0.0;
+
+    ggml_backend_sched_eval_callback prev_cb        = nullptr;
+    void *                           prev_user_data = nullptr;
+    const struct ggml_tensor *       prev_target    = nullptr;
+    const struct ggml_tensor *       self_target    = nullptr;
+
+    void begin(int n_layer, int n_ubatch, int total_uncached, int batch_start_done,
+               int batch_tokens, int trimmed_tokens, double prior_elapsed_s,
+               int64_t now_us, double max_seconds = server_adaptive_prefill::max_prefill_seconds,
+               double min_sample_s = min_sample_seconds);
+
+    bool armed() const { return !disarmed; }
+
+    // Called during graph split node scan (`ask == true`).
+    bool want_layer(int il);
+
+    // Called after layer `il` has completed and synchronized (`ask == false`).
+    // Returns true to continue computing, false to abort (`triggered == true`).
+    bool on_layer_done(int il, int64_t now_us);
+
+    // ggml_backend_sched_eval_callback entrypoint (chains to `prev_cb` if non-null).
+    static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+
+    // Fallback check between completed prompt batches (e.g. concurrent multi-slot batches).
+    static bool check_between_batches(int total_uncached, int done_tokens, int trimmed_tokens,
+                                      double elapsed_s, double max_seconds,
+                                      double & out_estimated_seconds, double & out_tps);
+};

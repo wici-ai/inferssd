@@ -3851,18 +3851,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     need = sched->callback_eval(t, true, sched->callback_eval_user_data);
                 }
 
-                struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                struct ggml_cgraph gv;
+                struct ggml_cgraph * run_graph = &split->graph;
+                if (j0 > 0 || j1 < split->graph.n_nodes - 1) {
+                    gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                    run_graph = &gv;
+                }
 
-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, run_graph);
                 if (ec != GGML_STATUS_SUCCESS) {
                     return ec;
                 }
 
-                // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
+                if (need) {
+                    // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+                    ggml_backend_synchronize(split_backend);
 
-                if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
-                    break;
+                    if (!sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                        if (sched->stream_placed) {
+                            for (int k = 0; k < sched->n_stream; k++) {
+                                if (sched->stream_last_split[k] == split_id) {
+                                    sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
+                                }
+                            }
+                        }
+                        return GGML_STATUS_ABORTED;
+                    }
                 }
 
                 j0 = j1;
