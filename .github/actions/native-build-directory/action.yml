@@ -8,6 +8,9 @@ inputs:
   toolchain-image:
     description: Immutable container reference for GPU toolchains.
     default: ''
+  purpose:
+    description: Separate build outputs for jobs with different CMake options.
+    default: ci
 runs:
   using: composite
   steps:
@@ -16,6 +19,7 @@ runs:
       env:
         PRESET: ${{ inputs.preset }}
         TOOLCHAIN_IMAGE: ${{ inputs.toolchain-image }}
+        BUILD_PURPOSE: ${{ inputs.purpose }}
         PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'engine/cmake/**') }}
       run: |
         set -euo pipefail
@@ -45,6 +49,9 @@ runs:
           cache_root=${RUNNER_TOOL_CACHE:?}
           fingerprint=$(toolchain_identity | git hash-object --stdin)
           build_dir="$cache_root/inferssd-build/$PRESET-$fingerprint"
+          if [[ "$BUILD_PURPOSE" != ci ]]; then
+            build_dir="$cache_root/inferssd-build/$BUILD_PURPOSE/$PRESET-$fingerprint"
+          fi
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")

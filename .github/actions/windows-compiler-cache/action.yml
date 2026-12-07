@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Windows compiler cache
-description: Archive the Windows sccache directory in a single Actions cache entry.
+description: Keep Windows compiler results locally or restore them from Actions cache.
 inputs:
   backend:
     description: Cache namespace for the compiler and backend.
@@ -14,15 +14,24 @@ runs:
     - name: Configure local compiler caching
       shell: pwsh
       run: |
+        $directory = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+          Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-sccache'
+        } else {
+          Join-Path $env:GITHUB_WORKSPACE '.cache/compiler'
+        }
         "SCCACHE_GHA_ENABLED=false" >> $env:GITHUB_ENV
-        "SCCACHE_DIR=$env:RUNNER_TEMP/inferssd-sccache" >> $env:GITHUB_ENV
-        "SCCACHE_CACHE_SIZE=768M" >> $env:GITHUB_ENV
+        "SCCACHE_DIR=$directory" >> $env:GITHUB_ENV
+        "SCCACHE_BASEDIRS=$env:GITHUB_WORKSPACE;$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+        "SCCACHE_CACHE_SIZE=1536M" >> $env:GITHUB_ENV
     - name: Restore the Windows compiler cache
+      if: runner.environment != 'self-hosted'
       uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
       with:
-        path: ${{ runner.temp }}/inferssd-sccache
-        key: windows-sccache-v1-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.source-revision || github.sha }}
-        restore-keys: windows-sccache-v1-${{ runner.arch }}-${{ inputs.backend }}-
+        # Hosted larger runners can use C: or D:. An absolute path changes the
+        # Actions cache version and prevents a PR from restoring the main cache.
+        path: .cache/compiler
+        key: windows-sccache-v2-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.source-revision || github.sha }}
+        restore-keys: windows-sccache-v2-${{ runner.arch }}-${{ inputs.backend }}-
     - name: Set up sccache
       uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
