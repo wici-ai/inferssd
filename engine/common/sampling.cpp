@@ -267,6 +267,23 @@ bool common_sampler_params_is_pure_greedy(const struct common_params_sampling & 
     return has_temp;
 }
 
+bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->pure_greedy;
+}
+
+bool common_sampler_should_use_backend_greedy(
+        const struct common_params_sampling & params,
+        bool is_speculative,
+        bool output_dev_supports_exact_argmax) {
+    if (!output_dev_supports_exact_argmax || is_speculative) {
+        return false;
+    }
+    if (params.backend_sampling_disabled && !params.backend_sampling) {
+        return false;
+    }
+    return common_sampler_params_is_pure_greedy(params);
+}
+
 llama_token common_sampler_argmax(const float * logits, int n_vocab) {
     GGML_ASSERT(logits != nullptr && n_vocab > 0);
 

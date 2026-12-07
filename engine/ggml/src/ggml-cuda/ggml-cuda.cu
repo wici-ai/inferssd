@@ -6528,6 +6528,8 @@ static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tenso
             return ggml_cuda_op_argsort_pool_size(node);
         case GGML_OP_TOP_K:
             return ggml_cuda_op_top_k_pool_size(node);
+        case GGML_OP_ARGMAX:
+            return ggml_cuda_argmax_pool_size(node);
         default:
             return 0;
     }

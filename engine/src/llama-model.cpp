@@ -11385,6 +11385,10 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
     return model->devices[i].dev;
 }
 
+ggml_backend_dev_t llama_model_get_device_output(const struct llama_model * model) {
+    return model ? model->dev_output() : nullptr;
+}
+
 void llama_hash_ple_ngram_rows(
         const llama_hparams & hp,
         llama_token           tok,

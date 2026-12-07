@@ -505,6 +505,20 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    struct backend_sampler_deleter {
+        void operator()(llama_sampler * s) const { llama_sampler_free(s); }
+    };
+    std::unique_ptr<llama_sampler, backend_sampler_deleter> backend_greedy_smpl;
+    bool backend_greedy_attached = false;
+
+    void detach_backend_sampler() {
+        if (ctx) {
+            llama_set_sampler(ctx, id, nullptr);
+        }
+        backend_greedy_attached = false;
+        backend_greedy_smpl.reset();
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // stats
@@ -566,7 +580,9 @@ struct server_slot {
         task_prev = std::move(task);
         task.reset();
 
-        llama_set_sampler(ctx, id, nullptr);
+        if (!backend_greedy_attached) {
+            llama_set_sampler(ctx, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1147,14 +1163,55 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool output_dev_exact_gpu_argmax = false;
+
+    static bool device_supports_exact_gpu_argmax(ggml_backend_dev_t dev, int32_t n_vocab) {
+        if (!dev || n_vocab <= 0) {
+            return false;
+        }
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return false;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (!reg_name) {
+            return false;
+        }
+        const bool verified_tie_break =
+            std::strcmp(reg_name, "CUDA")   == 0 ||
+            std::strcmp(reg_name, "ROCm")   == 0 ||
+            std::strcmp(reg_name, "MUSA")   == 0 ||
+            std::strcmp(reg_name, "MTL")    == 0 ||
+            std::strcmp(reg_name, "Vulkan") == 0;
+        if (!verified_tie_break) {
+            return false;
+        }
+        ggml_init_params gparams = {
+            /*.mem_size   =*/ 16 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * gctx = ggml_init(gparams);
+        if (!gctx) {
+            return false;
+        }
+        ggml_tensor * logits = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, n_vocab);
+        ggml_tensor * op     = ggml_argmax(gctx, logits);
+        const bool supported = ggml_backend_dev_supports_op(dev, op);
+        ggml_free(gctx);
+        return supported;
+    }
 
     void destroy() {
         for (server_slot & slot : slots) {
+            slot.detach_backend_sampler();
+            slot.smpl.reset();
             slot.invalidate_prompt_stage();
             if (slot.can_speculate()) {
                 slot.spec.reset();
             }
         }
+        output_dev_exact_gpu_argmax = false;
         if (ctx) {
             release_state_spares();
         }
@@ -1505,6 +1562,10 @@ private:
             SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n", n_ctx_slot, n_ctx_train);
             n_ctx_slot = n_ctx_train;
         }
+
+        output_dev_exact_gpu_argmax = device_supports_exact_gpu_argmax(
+            llama_model_get_device_output(model),
+            vocab ? llama_vocab_n_tokens(vocab) : 0);
 
         slots.clear();
 
@@ -2109,27 +2170,60 @@ private:
                 return false;
             }
 
-            const bool need_logits = task.params.sampling.n_probs > 0;
+            const bool need_logits    = task.params.sampling.n_probs > 0;
+            const bool is_speculative = slot.can_speculate() &&
+                common_speculative_n_max(slot.spec.get(), task.params.speculative) > 0;
+            const bool use_backend_greedy =
+                !task.need_embd() &&
+                !need_logits &&
+                common_sampler_is_pure_greedy(slot.smpl.get()) &&
+                common_sampler_should_use_backend_greedy(
+                    task.params.sampling, is_speculative, output_dev_exact_gpu_argmax);
 
-            bool backend_sampling = true;
-
-            backend_sampling &= task.params.sampling.backend_sampling;
-
-            // TODO: speculative decoding requires multiple samples per batch - not supported yet
-            backend_sampling &= !(slot.can_speculate() && common_speculative_n_max(slot.spec.get(), task.params.speculative) > 0);
-
-            // TODO: getting post/pre sampling logits is not yet supported with backend sampling
-            backend_sampling &= !need_logits;
-
-            // TODO: tmp until backend sampling is fully implemented
-            if (backend_sampling) {
-                llama_set_sampler(ctx, slot.id, common_sampler_get(slot.smpl.get()));
+            if (use_backend_greedy) {
+                // Keep a persistent stateless 1-node [greedy] chain across consecutive pure-greedy
+                // requests so llama_set_sampler avoids spurious sched_reserve and graph churn.
+                if (!slot.backend_greedy_smpl) {
+                    llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
+                    lparams.no_perf = true;
+                    slot.backend_greedy_smpl.reset(llama_sampler_chain_init(lparams));
+                    llama_sampler_chain_add(slot.backend_greedy_smpl.get(), llama_sampler_init_greedy());
+                }
+                const bool attached = llama_set_sampler(ctx, slot.id, slot.backend_greedy_smpl.get());
+                const llama_sampler * elem = llama_sampler_chain_get(slot.backend_greedy_smpl.get(), 0);
+                const char * elem_name = elem ? llama_sampler_name(elem) : nullptr;
+                if (attached && elem_name && std::strcmp(elem_name, "+greedy") == 0) {
+                    if (!slot.backend_greedy_attached) {
+                        SLT_INF(slot, "%s", "backend greedy argmax sampling enabled\n");
+                    }
+                    slot.backend_greedy_attached = true;
+                } else {
+                    slot.detach_backend_sampler();
+                }
             } else {
-                llama_set_sampler(ctx, slot.id, nullptr);
+                bool backend_sampling = true;
+
+                backend_sampling &= task.params.sampling.backend_sampling;
+
+                // TODO: speculative decoding requires multiple samples per batch - not supported yet
+                backend_sampling &= !is_speculative;
+
+                // TODO: getting post/pre sampling logits is not yet supported with backend sampling
+                backend_sampling &= !need_logits;
+
+                slot.backend_greedy_attached = false;
+                // TODO: tmp until backend sampling is fully implemented
+                if (backend_sampling) {
+                    llama_set_sampler(ctx, slot.id, common_sampler_get(slot.smpl.get()));
+                } else {
+                    llama_set_sampler(ctx, slot.id, nullptr);
+                }
+                slot.backend_greedy_smpl.reset();
             }
 
             SLT_INF(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
         } else {
+            slot.detach_backend_sampler();
             slot.smpl.reset();
         }
 

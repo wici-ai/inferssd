@@ -3719,7 +3719,7 @@ kernel void kernel_argmax_f32(
             const int32_t arg_val_reduced = simd_min(select(k_argmax_invalid, arg_val, max_val == max_val_reduced));
 
             if (tiisg == 0) {
-                dst_i32[tgpig] = (arg_val_reduced == k_argmax_invalid) ? 0 : arg_val_reduced;
+                dst_i32[tgpig] = (arg_val_reduced == k_argmax_invalid || (args.ne00 > 0 && isnan(x_row[0]))) ? 0 : arg_val_reduced;
             }
         }
 
@@ -3727,7 +3727,7 @@ kernel void kernel_argmax_f32(
     }
 
     if (tpitg == 0) {
-        dst_i32[tgpig] = (arg_val == k_argmax_invalid) ? 0 : arg_val;
+        dst_i32[tgpig] = (arg_val == k_argmax_invalid || (args.ne00 > 0 && isnan(x_row[0]))) ? 0 : arg_val;
     }
 }
 

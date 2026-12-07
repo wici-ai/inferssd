@@ -3706,7 +3706,11 @@ void llama_context::set_warmup(bool value) {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
-    if (!sampler && sampling.samplers.count(seq_id) == 0) {
+    const auto existing = sampling.samplers.find(seq_id);
+    if (!sampler && existing == sampling.samplers.end()) {
+        return true;
+    }
+    if (sampler && existing != sampling.samplers.end() && existing->second == sampler) {
         return true;
     }
 
@@ -4411,6 +4415,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             for (int32_t s = 0; s < ns; ++s) {
                 const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
+                if (sampling.samplers.find(seq_id) == sampling.samplers.end()) {
+                    continue;
+                }
 
                 seq_output_count[seq_id]++;
                 if (seq_output_count[seq_id] > 1) {
@@ -4949,6 +4956,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
 // output
 //
 
+static bool samplers_are_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    if (samplers.empty()) {
+        return false;
+    }
+    for (const auto & entry : samplers) {
+        llama_sampler * smpl = entry.second;
+        if (!smpl || llama_sampler_chain_n(smpl) != 1) {
+            return false;
+        }
+        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
+        const char * name = elem ? llama_sampler_name(elem) : nullptr;
+        if (!name || std::strcmp(name, "+greedy") != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
@@ -4987,10 +5012,17 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
-    const bool has_sampling = !sampling.samplers.empty();
+    // Token-only backend samplers (e.g. a single +greedy argmax chain) never transfer per-vocab
+    // logits, probs, or candidates, so reserve only the 4-byte sampled token per output row.
+    const bool has_sampling            = !sampling.samplers.empty();
+    const bool has_sampling_candidates = has_sampling && !samplers_are_token_only(sampling.samplers);
     if (has_sampling) {
-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+        if (has_sampling_candidates) {
+            backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
+            backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+        } else {
+            backend_token_count = n_outputs_max;                    // sampled token only
+        }
     }
 
     if (output_ids.empty()) {
@@ -5071,28 +5103,33 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     if (has_sampling) {
-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.logits.size * sizeof(float);
+        if (has_sampling_candidates) {
+            sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.logits.size * sizeof(float);
 
-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.probs.size * sizeof(float);
+            sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.probs.size * sizeof(float);
+
+            sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+            offset += sampling.candidates.size * sizeof(llama_token);
+
+            // The count vectors keep track of the actual number of logits/probs/candidates
+            // copied from the backend for each output row.
+            sampling.logits_count.assign(n_outputs_max, 0);
+            sampling.probs_count.assign(n_outputs_max, 0);
+            sampling.candidates_count.assign(n_outputs_max, 0);
+        } else {
+            sampling.logits     = {nullptr, 0};
+            sampling.probs      = {nullptr, 0};
+            sampling.candidates = {nullptr, 0};
+
+            sampling.logits_count.clear();
+            sampling.probs_count.clear();
+            sampling.candidates_count.clear();
+        }
 
         sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
         offset += sampling.sampled.size * sizeof(llama_token);
-
-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.candidates.size * sizeof(llama_token);
-
-        // The count vectors keep track of the actual number of logits/probs/candidates
-        // copied from the backend for each output row.
-
-        sampling.logits_count.resize(n_outputs_max);
-        sampling.probs_count.resize(n_outputs_max);
-        sampling.candidates_count.resize(n_outputs_max);
-
-        std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
-        std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
-        std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
 
         std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
     } else {
@@ -5192,30 +5229,33 @@ void llama_context::output_reorder() {
         }
 
         if (!sampling.samplers.empty()) {
-            assert(sampling.logits.size > 0);
-            assert(sampling.probs.size > 0);
-            assert(sampling.candidates.size > 0);
             assert(sampling.sampled.size > 0);
-            assert(sampling.logits_count.size() > 0);
-            assert(sampling.probs_count.size() > 0);
-            assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
+            if (sampling.logits.size > 0) {
+                assert(sampling.logits_count.size() > 0);
+                for (uint64_t k = 0; k < n_vocab; ++k) {
+                    std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
+                }
+                std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
+            if (sampling.probs.size > 0) {
+                assert(sampling.probs_count.size() > 0);
+                for (uint64_t k = 0; k < n_vocab; ++k) {
+                    std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
+                }
+                std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+            if (sampling.candidates.size > 0) {
+                assert(sampling.candidates_count.size() > 0);
+                for (uint64_t k = 0; k < n_vocab; ++k) {
+                    std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+                }
+                std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
             }
 
-            std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
-            std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
-            std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
-            std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+            std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
         }
     }
 

@@ -3898,7 +3898,7 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;
     }
 
@@ -3922,10 +3922,9 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // add a dummy row of logits
-    // this trick makes the graph static, regardless of which samplers are activated
-    // this is important in order to minimize graph reallocations
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // res->t_logits already has ne[1] >= 1 here, so inactive samplers can safely view row 0
+    // without allocating and copying an extra padded logits row on every step.
+    ggml_tensor * logits_t = res->t_logits;
 
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = seq_to_logit_row.find(seq_id);

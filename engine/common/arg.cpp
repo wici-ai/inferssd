@@ -2015,9 +2015,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable or disable backend sampling (default: auto for pure-greedy GPU server slots)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling          = value;
+            params.sampling.backend_sampling_disabled = !value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(

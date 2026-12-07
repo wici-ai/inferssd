@@ -511,6 +511,52 @@ static void test_pure_greedy_fast_path() {
         GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
     }
 
+    // Auto GPU greedy backend-sampling eligibility
+    {
+        const common_params_sampling p = make_greedy();
+        GGML_ASSERT(common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/true,  /*output_dev_supports_exact_argmax=*/true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/false));
+    }
+    {
+        // Explicit opt-out (--no-backend-sampling / {"backend_sampling": false}) disables auto-enable
+        auto p = make_greedy();
+        p.backend_sampling          = false;
+        p.backend_sampling_disabled = true;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, false, true));
+    }
+    {
+        // Explicit --backend-sampling on pure-greedy still prefers the 1-node greedy chain
+        auto p = make_greedy();
+        p.backend_sampling          = true;
+        p.backend_sampling_disabled = false;
+        GGML_ASSERT(common_sampler_should_use_backend_greedy(p, false, true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, true, true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, false, false));
+    }
+    {
+        // Non-greedy, n_probs, grammar, logit bias, and active penalties stay ineligible
+        common_params_sampling p_stoch;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_stoch, false, true));
+
+        auto p_probs = make_greedy();
+        p_probs.n_probs = 5;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_probs, false, true));
+
+        auto p_bias = make_greedy();
+        p_bias.logit_bias.push_back({ 2, -INFINITY });
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_bias, false, true));
+
+        auto p_grmr = make_greedy();
+        p_grmr.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"x\"");
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_grmr, false, true));
+
+        auto p_pen = make_greedy();
+        p_pen.penalty_present = 0.2f;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_pen, false, true));
+    }
+    GGML_ASSERT(!common_sampler_is_pure_greedy(nullptr));
+
     // Argmax edge cases: tie-breaking, negative logits, +/-0.0, +/-inf, NaN, all modulo-4 tails
     auto run_greedy_ref = [](const std::vector<float> & logits) -> llama_token {
         std::vector<llama_token_data> cur(logits.size());

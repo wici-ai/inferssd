@@ -2666,14 +2666,16 @@ struct test_rms_norm_mul_rope : public test_case {
 struct test_argmax : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int pattern; // 0=unique, 1=ties, 2=all_equal, 3=all_neg_inf, 4=inf_mix, 5=nan_edges
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, pattern);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 100, 1, 1})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 100, 1, 1},
+            int pattern = 0)
+        : type(type), ne(ne), pattern(pattern) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -2688,21 +2690,97 @@ struct test_argmax : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::random_device rd;
         std::default_random_engine rng(rd());
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        const float neg_inf = -pos_inf;
+        const float flt_max = std::numeric_limits<float>::max();
+        const float qnan    = std::numeric_limits<float>::quiet_NaN();
+
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_F32) {
-                // initialize with unique values to avoid ties
+            if (t->type == GGML_TYPE_F32 && std::strcmp(t->name, "a") == 0) {
+                const int64_t n = t->ne[0];
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
-                    std::vector<float> data(t->ne[0]);
-                    for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
+                    std::vector<float> data(n);
+                    switch (pattern) {
+                        case 1: // lowest-index ties (cross-lane, cross-block, -0/+0, negative)
+                            if (r % 4 == 0) {
+                                std::fill(data.begin(), data.end(), -1.0f);
+                                data[std::min<int64_t>(1, n - 1)]  = 7.5f;
+                                data[std::min<int64_t>(32, n - 1)] = 7.5f;
+                                data[n - 1]                        = 7.5f;
+                            } else if (r % 4 == 1) {
+                                std::fill(data.begin(), data.end(), -5.0f);
+                                data[n / 3]                        = 3.25f;
+                                data[n / 2]                        = 3.25f;
+                                data[std::max<int64_t>(0, n - 2)]  = 3.25f;
+                            } else if (r % 4 == 2) {
+                                std::fill(data.begin(), data.end(), -1.0f);
+                                data[std::min<int64_t>(2, n - 1)]  = -0.0f;
+                                data[n - 1]                        = +0.0f;
+                            } else {
+                                std::fill(data.begin(), data.end(), -2.0f);
+                                data[0]                            = -0.5f;
+                                data[n - 1]                        = -0.5f;
+                            }
+                            break;
+                        case 2: // all equal finite -> index 0
+                            std::fill(data.begin(), data.end(), (r % 2 == 0) ? 4.0f : -12.5f);
+                            break;
+                        case 3: // all -INFINITY -> index 0 (never -1)
+                            std::fill(data.begin(), data.end(), neg_inf);
+                            break;
+                        case 4: // -INFINITY / -FLT_MAX / +INFINITY mix & ties
+                            if (r % 3 == 0) {
+                                std::fill(data.begin(), data.end(), neg_inf);
+                                data[n - 1] = -flt_max;
+                            } else if (r % 3 == 1) {
+                                std::fill(data.begin(), data.end(), neg_inf);
+                                data[std::min<int64_t>(3, n - 1)] = -flt_max;
+                                data[n - 1]                       = -flt_max;
+                            } else {
+                                std::fill(data.begin(), data.end(), 1.0f);
+                                data[n / 2] = pos_inf;
+                                data[n - 1] = pos_inf;
+                            }
+                            break;
+                        case 5: // NaN head (-> 0), NaN mid-row (ignored), all NaN (-> 0)
+                            if (r % 3 == 0) {
+                                std::fill(data.begin(), data.end(), 1.0f);
+                                data[0]     = qnan;
+                                data[n - 1] = (n > 1) ? 99.0f : qnan;
+                            } else if (r % 3 == 1) {
+                                std::fill(data.begin(), data.end(), -10.0f);
+                                if (n > 1) {
+                                    data[1] = qnan;
+                                }
+                                data[std::min<int64_t>(33, n - 1)] = 5.0f;
+                                data[n - 1]                        = 5.0f;
+                            } else {
+                                std::fill(data.begin(), data.end(), qnan);
+                            }
+                            break;
+                        default: // 0: unique values
+                            for (int64_t i = 0; i < n; i++) {
+                                data[i] = static_cast<float>(i);
+                            }
+                            std::shuffle(data.begin(), data.end(), rng);
+                            break;
                     }
-                    std::shuffle(data.begin(), data.end(), rng);
-                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], n * sizeof(float));
                 }
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double mismatches = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (a[i] != b[i]) {
+                mismatches += 1.0;
+            }
+        }
+        return mismatches;
     }
 
     double max_nmse_err() override {
@@ -9065,6 +9143,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    // Tie-break, all-equal, -INFINITY/-FLT_MAX/+INFINITY, NaN, unaligned row offsets, and large 2-stage vocab
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,      3, 1, 1}, 3));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,      3, 1, 1}, 5));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {33,     4, 1, 1}, 1));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {33,     4, 1, 1}, 2));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {33,     4, 1, 1}, 3));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {33,     4, 1, 1}, 4));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {33,     4, 1, 1}, 5));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1027,   4, 1, 1}, 1));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1027,   4, 1, 1}, 4));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1027,   4, 1, 1}, 5));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32771,  2, 1, 1}, 1));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32771,  2, 1, 1}, 4));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32771,  2, 1, 1}, 5));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}, 0));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}, 1));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}, 3));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 2, 1, 1}, 1));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 2, 1, 1}, 4));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 2, 1, 1}, 5));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));

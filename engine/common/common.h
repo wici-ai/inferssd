@@ -285,7 +285,8 @@ struct common_params_sampling {
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
     std::string              reasoning_budget_suffix;          // suffix injected after end tag when budget exhausted
 
-    bool backend_sampling = false;
+    bool backend_sampling          = false;
+    bool backend_sampling_disabled = false;
 
     bool has_logit_bias() const {
         return !logit_bias.empty();
