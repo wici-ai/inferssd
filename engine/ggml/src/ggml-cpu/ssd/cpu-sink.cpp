@@ -3172,7 +3172,9 @@ struct ssd_cpu_sink {
     }
     // What a use of an expert the GPU tier does not hold costs this layer, by where it comes from: one from the RAM
     // cache its compute by the faster processor that can take it, one from the drive no less than its share of the
-    // layer's reads. Prices the tier's replacements; a kind the layer did not have is not reported. A use is a route:
+    // layer's reads. Prices the tier's replacements; a kind the layer did not have is not reported, except that once
+    // decode has seen a RAM hit, later miss layers keep refreshing `ram_us` from the latest compute cost so a single
+    // cold-start RAM-hit spike cannot stay frozen across subsequent drive-only layers. A use is a route:
     // an expert a run of several rows reads once serves each row that routes to it.
     void report_miss_cost() {
         size_t ram = 0, ssd = 0;
@@ -3189,7 +3191,8 @@ struct ssd_cpu_sink {
         double resident = 0, host = 0;
         if (costs.in_place) { vram.host_costs(resident, host); }
         const auto cost = ssd::place::miss_costs(ssd, learning.cpu_expert_us, current.io_us, costs.in_place != 0, host);
-        vram.set_miss_cost(ram ? cost.ram_us : 0.0, ssd ? cost.drive_us : 0.0);
+        if (ram && vram.decode && cost.ram_us > 0) { vram.seen_ram_miss = true; }
+        vram.set_miss_cost((ram || vram.seen_ram_miss) ? cost.ram_us : 0.0, ssd ? cost.drive_us : 0.0);
     }
     // `last`: the run dispatches no phase after this one, so its participants next wait for the close.
     void compute_phase(bool is_down, bool last = false) {

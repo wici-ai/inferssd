@@ -60,6 +60,7 @@ struct sink_vram {
     const ssd_vram_host_api * host_api = nullptr;
     uint64_t host_experts = 0;
     const ssd_vram_policy_api * policy_api = nullptr; // optional: miss cost, host demand and floor, host reclaim
+    bool seen_ram_miss = false; // latched once decode has reported a RAM-cache hit cost
     sink_cache * demote_cache = nullptr;
     int32_t demote_exclude_layer = -1;
     std::vector<int32_t> demote_exclude_ids;

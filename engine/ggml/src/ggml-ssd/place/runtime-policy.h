@@ -15,21 +15,108 @@
 
 namespace ssd { namespace place {
 
+// Scale-free, outlier-robust EMA for positive latency measurements (microseconds).
+// - Ignores non-finite and non-positive samples without advancing cold-start state.
+// - Seeds immediately on the first valid sample so single-sample callers observe a price at once.
+// - Preserves exact 0.9 / 0.1 EMA for in-band samples within [value / 4, value * 4].
+// - Holds `value` against isolated out-of-band spikes (cold-start paging, OS memory compression, or
+//   preemption stalls), and re-anchors directly to the median of consecutive same-side out-of-band
+//   samples once `shift_down` (below) or `shift_up` (above) arrive in a row — or after 2 consecutive
+//   low samples right after a single high first sample (median-of-3 cold-start recovery).
+struct cost_filter {
+    static constexpr double clamp_ratio = 4.0;
+    static constexpr uint8_t max_window = 16;
+
+    double value = 0.0;
+    std::array<double, max_window> pending = {};
+    uint8_t seen = 0;
+    uint8_t shift_up = 4;
+    uint8_t shift_down = 3;
+    uint8_t pending_count = 0;
+    int8_t  pending_sign = 0;
+
+    constexpr cost_filter() = default;
+    constexpr cost_filter(uint8_t up, uint8_t down)
+        : shift_up(up < 1 ? uint8_t(1) : (up > max_window ? max_window : up)),
+          shift_down(down < 1 ? uint8_t(1) : (down > max_window ? max_window : down)) {}
+
+    void reset(double initial = 0.0) {
+        value = (std::isfinite(initial) && initial > 0.0) ? initial : 0.0;
+        seen = value > 0.0 ? uint8_t(1) : uint8_t(0);
+        pending_count = 0;
+        pending_sign = 0;
+    }
+
+    double observe(double us) {
+        if (!std::isfinite(us) || !(us > 0.0)) { return value; }
+        if (seen < 4) { ++seen; }
+        if (!(value > 0.0)) {
+            value = us;
+            pending_count = 0;
+            pending_sign = 0;
+            return value;
+        }
+        const double hi = value * clamp_ratio;
+        const double lo = value / clamp_ratio;
+        int8_t sign = 0;
+        if (us > hi) { sign = 1; }
+        else if (us < lo) { sign = -1; }
+        else {
+            pending_count = 0;
+            pending_sign = 0;
+            value = 0.9 * value + 0.1 * us;
+            return value;
+        }
+        if (sign != pending_sign) {
+            pending_sign = sign;
+            pending_count = 0;
+        }
+        if (pending_count < max_window) {
+            pending[size_t(pending_count++)] = us;
+        }
+        // Cold-start median-of-3 recovery: 1 spiked first sample + 2 consecutive normal low samples.
+        if (sign < 0 && seen == 3 && pending_count == 2) {
+            value = std::max(pending[0], pending[1]);
+            pending_count = 0;
+            pending_sign = 0;
+            return value;
+        }
+        const uint8_t needed = sign > 0 ? shift_up : shift_down;
+        if (pending_count >= needed) {
+            std::sort(pending.data(), pending.data() + pending_count);
+            const size_t mid = size_t(pending_count) / 2;
+            value = (pending_count & 1u) != 0u
+                ? pending[mid]
+                : pending[mid - 1] + 0.5 * (pending[mid] - pending[mid - 1]);
+            pending_count = 0;
+            pending_sign = 0;
+        }
+        return value;
+    }
+};
+
 struct decode_learning {
     double cpu_expert_us = 0, read_bytes_per_us = 0;
     std::deque<std::pair<double, double>> reads;
     double early = 0, fixed_us = 0, cpu_alone_us = 0, cpu_shared_us = 0;
     uint64_t shared_stale_layers = 0;
+    // Per-expert observations can repeat across every expert of a single stalled batch (e.g. top-8),
+    // so require > 8 consecutive upward outliers before re-anchoring while recovering downward in 3.
+    cost_filter cpu_expert_filter{9, 3};
+    cost_filter cpu_alone_filter{9, 3};
     double cpu_moved() const {
         return cpu_alone_us > 0 && cpu_shared_us > 0 ? std::clamp(cpu_shared_us / cpu_alone_us, 1.0, 3.0) : 1.0;
     }
 };
 struct expert_feedback { double expert_us, early_us; bool no_reads, moved; };
 inline void observe_expert(decode_learning & s, const expert_feedback & f) {
-    s.cpu_expert_us = s.cpu_expert_us > 0 ? 0.9 * s.cpu_expert_us + 0.1 * f.expert_us : f.expert_us;
-    if (f.expert_us > 0) {
-        const double early = f.early_us / f.expert_us;
-        s.early = s.early > 0 ? 0.9 * s.early + 0.1 * early : early;
+    if (s.cpu_expert_us != s.cpu_expert_filter.value) { s.cpu_expert_filter.reset(s.cpu_expert_us); }
+    s.cpu_expert_us = s.cpu_expert_filter.observe(f.expert_us);
+    if (std::isfinite(f.expert_us) && f.expert_us > 0) {
+        if (std::isfinite(f.early_us)) {
+            const double early = f.early_us / f.expert_us;
+            s.early = s.early > 0 ? 0.9 * s.early + 0.1 * early : early;
+        }
         if (f.no_reads) {
             if (f.moved) {
                 // Winsorize single-sample OS preemption spikes so one outlier cannot blow up cpu_shared_us.
@@ -38,7 +125,8 @@ inline void observe_expert(decode_learning & s, const expert_feedback & f) {
                 s.cpu_shared_us = s.cpu_shared_us > 0 ? 0.9 * s.cpu_shared_us + 0.1 * sample : sample;
                 s.shared_stale_layers = 0;
             } else {
-                s.cpu_alone_us = s.cpu_alone_us > 0 ? 0.9 * s.cpu_alone_us + 0.1 * f.expert_us : f.expert_us;
+                if (s.cpu_alone_us != s.cpu_alone_filter.value) { s.cpu_alone_filter.reset(s.cpu_alone_us); }
+                s.cpu_alone_us = s.cpu_alone_filter.observe(f.expert_us);
             }
         }
     }

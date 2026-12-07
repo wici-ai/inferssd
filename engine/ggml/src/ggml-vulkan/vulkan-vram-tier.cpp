@@ -18,6 +18,7 @@
 #include "gpu/vram-slot-table.h"
 #include "io/ring-types.h"
 #include "place/layer-plan.h"
+#include "place/runtime-policy.h"
 #include "platform/threads.h"
 #include "settings/settings.h"
 #include "store/expert-layout.h"
@@ -193,6 +194,7 @@ struct vk_tier {
     // Cost calibration & adaptive admission.
     rolling_samples resident_calls, pageable_copies;
     double resident_us_per_expert = 0, ram_us = 0, drive_us = 0, upload_us_per_expert = 0;
+    ssd::place::cost_filter ram_cost, drive_cost;
     bool   adaptive_admission = false;
     uint64_t admission_updates = 0;
     int (*ram_holds)(void *, int32_t, int32_t) = nullptr;
@@ -2869,6 +2871,7 @@ struct vk_tier {
             r_us = ram_us; d_us = drive_us; res_us = resident_us_per_expert;
         }
         if (!(res_us > 0.0) || (!(r_us > 0.0) && !(d_us > 0.0))) { return; }
+        if (r_us > 0.0 && d_us > 0.0 && r_us > d_us) { r_us = d_us; }
         const double ram_save = r_us > 0.0 ? std::max(0.0, r_us - res_us) : 0.0;
         const double drv_save = d_us > 0.0 ? std::max(0.0, d_us - res_us) : ram_save;
         table->ram_saving = ram_save;
@@ -4083,12 +4086,9 @@ void host_costs2(void * p, ssd_vram_host_costs * c) {
 void policy_set_miss_cost(void * p, double ram_us, double drive_us) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
-    const auto smooth = [](double & value, double us) {
-        if (std::isfinite(us) && us > 0.0) { value = value > 0.0 ? 0.9 * value + 0.1 * us : us; }
-    };
     std::lock_guard<std::mutex> lock(t->mutex);
-    smooth(t->ram_us, ram_us);
-    smooth(t->drive_us, drive_us);
+    if (std::isfinite(ram_us) && ram_us > 0.0) { t->ram_us = t->ram_cost.observe(ram_us); }
+    if (std::isfinite(drive_us) && drive_us > 0.0) { t->drive_us = t->drive_cost.observe(drive_us); }
 }
 void policy_set_host_demand(void *, uint64_t) {}
 void policy_set_host_floor(void *, uint64_t) {}

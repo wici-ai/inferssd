@@ -2,6 +2,7 @@
 #include "vram-slot-table.h"
 #include "vram-compute-api.h"
 #include "../../ggml-ssd/place/layer-plan.h"
+#include "../../ggml-ssd/place/runtime-policy.h"
 #include "ggml.h"
 #include "backend-functions.h"
 #include "../../ggml-ssd/gpu-tier-settings.h"
@@ -112,6 +113,7 @@ struct tier {
     static constexpr int vector_tokens=1;
     // The measured costs that price decode's replacements (update_admission); MIN_COUNT is the rule until then.
     double ram_us=0,drive_us=0,upload_us_per_expert=0;bool adaptive_admission=false;uint64_t admission_updates=0;
+    ssd::place::cost_filter ram_cost,drive_cost;
     uint64_t last_evictions=0;
     // The sink's RAM cache (ssd_vram_policy_api's set_ram_holds / set_ram_demote).
     int (*ram_holds)(void *,int32_t,int32_t)=nullptr;void * ram_holds_arg=nullptr;
@@ -431,6 +433,7 @@ struct tier {
         const bool ram_cache=ram>0;
         if(!(ram>0))ram=drive;
         if(!(drive>0))drive=ram;
+        if(ram>drive)ram=drive;
         table->ram_saving=std::max(0.0,ram-hit);table->drive_saving=std::max(0.0,drive-hit);
         table->candidate_saving=ram_cache?table->ram_saving:table->drive_saving;
         adaptive_admission=true;++admission_updates;last_evictions=table->evictions;
@@ -2987,8 +2990,9 @@ int policy_reclaim_host(void * p,uint64_t bytes){
         std::fprintf(stderr,"[ssd_vram_elastic] event=host_reclaim status=fail error=%s\n",x.what());return 1;}}
 void policy_set_miss_cost(void * p,double ram_us,double drive_us){
     auto * t=static_cast<tier *>(p);if(!t)return;
-    const auto smooth=[](double & value,double us){if(std::isfinite(us) && us>0)value=value>0?0.9*value+0.1*us:us;};
-    std::lock_guard<std::mutex> lock(t->mutex);smooth(t->ram_us,ram_us);smooth(t->drive_us,drive_us);}
+    std::lock_guard<std::mutex> lock(t->mutex);
+    if(std::isfinite(ram_us) && ram_us>0)t->ram_us=t->ram_cost.observe(ram_us);
+    if(std::isfinite(drive_us) && drive_us>0)t->drive_us=t->drive_cost.observe(drive_us);}
 void policy_set_ram_holds(void * p,int (*holds)(void *,int32_t,int32_t),void * arg){
     auto * t=static_cast<tier *>(p);if(!t)return;
     t->ram_holds=holds;t->ram_holds_arg=arg;

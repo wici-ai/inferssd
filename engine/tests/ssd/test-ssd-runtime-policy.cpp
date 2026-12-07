@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <limits>
 
 using namespace ssd::place;
 static void check(bool ok, const char * message) {
@@ -145,13 +146,13 @@ static void placement_contract() {
     }
 
     // Outlier clamping and stale-layer relaxation for cpu_shared_us / cpu_moved:
-    // a single OS preemption spike cannot blow up cpu_moved beyond 3.0 or permanently freeze placement.
+    // a single OS preemption spike cannot blow up cpu_expert_us or cpu_moved beyond 3.0.
     {
         decode_learning d;
         observe_expert(d, {100.0, 40.0, true, false});
         observe_expert(d, {50000.0, 20000.0, true, true}); // extreme OS jitter outlier
-        check(d.cpu_shared_us <= 400.0 && d.cpu_moved() <= 3.0,
-            "extreme OS jitter outlier must be winsorized and cpu_moved clamped <= 3.0");
+        check(near(d.cpu_expert_us, 100.0) && d.cpu_shared_us <= 400.0 && d.cpu_moved() <= 3.0,
+            "extreme OS jitter outlier must not corrupt cpu_expert_us and cpu_moved must stay <= 3.0");
         const double before_relax = d.cpu_shared_us;
         for (int i = 0; i < 120; ++i) { observe_layer(d, 0, 0, 100.0, 110.0); }
         check(d.cpu_shared_us < before_relax && d.cpu_shared_us > d.cpu_alone_us,
@@ -312,8 +313,169 @@ static void homing_margin_contract() {
     check(free_vram - partial_safety < unheld, "partial-fit 512 MiB safety remains stricter than 385 MiB");
 }
 
+static void cost_filter_contract() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // Physical edge cases: non-positive / non-finite ignored before and after seeding without consuming cold-start state.
+    {
+        cost_filter f;
+        for (const double bad : {0.0, -1.0, -1e9, nan, inf, -inf}) {
+            check(f.observe(bad) == 0.0 && f.seen == 0, "invalid sample before seeding must be ignored");
+        }
+        // Single-sample immediate-read contract preserved.
+        check(f.observe(250.0) == 250.0, "first valid sample must be visible immediately");
+        for (const double bad : {0.0, -5.0, nan, inf, -inf}) {
+            check(f.observe(bad) == 250.0, "invalid sample after seeding must leave estimate unchanged");
+        }
+        // Even-window median must not overflow on extreme finite doubles.
+        cost_filter big;
+        const double huge = 1e308;
+        big.observe(1.0);
+        for (int i = 0; i < 4; ++i) { big.observe(huge); }
+        check(std::isfinite(big.value) && near(big.value, huge), "even-window median must not overflow finite doubles");
+    }
+
+    // Cold-start single spike (9631.0 / 18739.4, ratio 1.95x) followed by normal samples (110.9 / 1664.2):
+    // median-of-3 cold-start recovery drops immediately to steady-state (~15x ratio) on the 3rd valid sample.
+    {
+        cost_filter ram, drive;
+        ram.observe(0.0); drive.observe(nan); // must not disturb cold-start seen count
+        check(near(ram.observe(9631.0), 9631.0) && near(drive.observe(18739.4), 18739.4),
+            "single cold-start sample remains immediately readable");
+        ram.observe(110.9); drive.observe(1664.2);
+        ram.observe(112.0); drive.observe(1660.0);
+        check(near(ram.value, 112.0) && near(drive.value, 1664.2) && drive.value / ram.value > 14.5,
+            "cold-start spike must recover via median-of-3 on 3rd sample");
+
+        // Median-of-3 also rejects a low glitch paired with a high cold-start spike.
+        cost_filter both;
+        both.observe(9631.0);
+        both.observe(1.0);
+        both.observe(110.9);
+        check(near(both.value, 110.9), "cold-start median-of-3 must reject both high spike and low glitch");
+
+        // Cold-start multi-layer burst (5 stalled layers) recovers on the 3rd normal layer.
+        cost_filter ram_burst, drive_burst;
+        for (int i = 0; i < 5; ++i) { ram_burst.observe(9631.0); drive_burst.observe(18739.4); }
+        for (int i = 0; i < 3; ++i) { ram_burst.observe(110.9); drive_burst.observe(1664.2); }
+        check(near(ram_burst.value, 110.9) && near(drive_burst.value, 1664.2) &&
+              std::fabs(drive_burst.value / ram_burst.value - 1664.2 / 110.9) < 1e-9,
+            "multi-layer cold-start burst must snap cleanly to steady state after 3 normal layers");
+
+        // Mirrors test-ssd-vram-elastic: 5x drive spike on layer 1 + 39 normal layers, constant RAM.
+        cost_filter elastic_ram, elastic_drv;
+        for (int l = 1; l <= 40; ++l) {
+            elastic_ram.observe(400.0);
+            elastic_drv.observe(l == 1 ? 10000.0 : 2000.0);
+        }
+        check(std::fabs(elastic_ram.value - 400.0) < 1e-12 && std::fabs(elastic_drv.value - 2000.0) < 1e-12,
+            "5x layer-1 drive spike and constant RAM stream must stay exact");
+    }
+
+    // Mid-run transient outlier spikes (100x upward for 1..3 layers, 100x downward for 1..2 layers) are rejected,
+    // and cold-start shortcut never adopts early upward spikes.
+    {
+        cost_filter early_up;
+        early_up.observe(110.9);
+        early_up.observe(9631.0);
+        early_up.observe(9500.0);
+        check(near(early_up.value, 110.9), "early 2-sample upward spike must not trigger cold-start shortcut");
+        early_up.observe(110.9);
+        check(near(early_up.value, 110.9), "normal sample after early upward spike resets outlier run");
+
+        cost_filter f;
+        for (int i = 0; i < 10; ++i) { f.observe(110.9); }
+        for (int k = 0; k < 3; ++k) {
+            check(near(f.observe(11090.0), 110.9), "1..3 transient 100x upward spikes must be rejected");
+        }
+        check(near(f.observe(110.9), 110.9), "in-band sample resets pending upward outlier run");
+        check(near(f.observe(11090.0), 110.9), "later isolated 100x spike after reset must still be rejected");
+        check(near(f.observe(1.0), 110.9) && near(f.observe(1.0), 110.9),
+            "1..2 transient downward glitches must be rejected");
+        check(near(f.observe(110.9), 110.9), "in-band sample restores normal tracking after downward glitch");
+    }
+
+    // Genuine sustained regime shifts converge cleanly in both directions without spike contamination.
+    {
+        cost_filter up;
+        for (int i = 0; i < 10; ++i) { up.observe(110.0); }
+        for (int i = 0; i < 3; ++i) { check(near(up.observe(500.0), 110.0), "upward shift waits for 4 samples"); }
+        check(near(up.observe(50000.0), 500.0), "4-sample upward re-anchor uses median and ignores embedded spike");
+        for (int i = 0; i < 5; ++i) { up.observe(500.0); }
+        check(near(up.value, 500.0), "sustained upward regime shift settles at 500");
+
+        // Invalid samples mid-shift do not reset the pending shift run.
+        cost_filter down;
+        down.observe(500.0);
+        down.observe(110.0);
+        down.observe(nan);
+        down.observe(0.0);
+        down.observe(110.0);
+        check(near(down.value, 110.0), "invalid samples must not break cold-start recovery");
+
+        cost_filter down_mid;
+        for (int i = 0; i < 10; ++i) { down_mid.observe(500.0); }
+        down_mid.observe(110.0);
+        down_mid.observe(-3.0);
+        down_mid.observe(110.0);
+        check(near(down_mid.value, 500.0), "mid-run downward shift waits for 3 samples");
+        check(near(down_mid.observe(110.0), 110.0), "mid-run sustained downward shift snaps to 110 on 3rd sample");
+    }
+
+    // End-to-end decode_learning + miss_costs + admission filters (cold-start stall, SSD-only tail after single RAM hit,
+    // full top-8 mid-run stalled batch, genuine upward shift, and manual cpu_expert_us override).
+    {
+        decode_learning d;
+        cost_filter ram, drive;
+        bool seen_ram = false;
+        auto run_layer = [&](double cpu_us, int experts, bool has_ram, size_t ssd, double ssd_us_per_expert) {
+            for (int e = 0; e < experts; ++e) {
+                observe_expert(d, {cpu_us, 0.4 * cpu_us, ssd == 0, false});
+            }
+            const auto c = miss_costs(ssd, d.cpu_expert_us, double(ssd) * ssd_us_per_expert, false, 0.0);
+            if (has_ram && c.ram_us > 0.0) { seen_ram = true; }
+            if (has_ram || seen_ram) { ram.observe(c.ram_us); }
+            if (ssd > 0) { drive.observe(c.drive_us); }
+        };
+        // L0 stalls all 8 experts with a single RAM hit; L1..L39 are normal SSD-only layers.
+        run_layer(9631.0, 8, true, 7, 18739.4);
+        check(near(ram.value, 9631.0) && near(drive.value, 18739.4), "L0 seeds initial cold-start values");
+        for (int l = 1; l < 40; ++l) {
+            run_layer(110.9, 8, false, 8, 1664.2);
+        }
+        check(near(d.cpu_expert_us, 110.9) && near(ram.value, 110.9) && near(drive.value, 1664.2) &&
+              drive.value / ram.value > 14.9,
+            "cold-start L0 stall followed by SSD-only normal layers must converge to ~110.9 / ~1664.2 (~15x)");
+
+        // Single mid-run stalled top-8 layer (8 identical outliers) must not contaminate cpu_expert_us or tier filters.
+        run_layer(9631.0, 8, true, 4, 18739.4);
+        check(near(d.cpu_expert_us, 110.9) && near(d.cpu_alone_us, 0.0) &&
+              near(ram.value, 110.9) && near(drive.value, 1664.2),
+            "full top-8 mid-run stalled layer must not corrupt cpu_expert_us or admission costs");
+
+        // Sustained genuine CPU slowdown (110.9 -> 500.0) across multiple layers still converges cleanly.
+        for (int l = 0; l < 8; ++l) {
+            run_layer(500.0, 4, true, 4, 8000.0);
+        }
+        check(near(d.cpu_expert_us, 500.0) && near(ram.value, 500.0) && near(drive.value, 8000.0),
+            "sustained CPU and drive shift across layers must converge to new steady state");
+
+        // Manual override of cpu_expert_us resyncs cpu_expert_filter cleanly.
+        decode_learning manual;
+        manual.cpu_expert_us = 450.0;
+        observe_expert(manual, {500.0, 200.0, true, false});
+        check(near(manual.cpu_expert_us, 455.0), "manual cpu_expert_us assignment must resync filter");
+        // Non-finite/non-positive expert_us leaves decode_learning untouched.
+        observe_expert(manual, {nan, nan, true, false});
+        observe_expert(manual, {0.0, 0.0, true, false});
+        check(near(manual.cpu_expert_us, 455.0) && near(manual.cpu_alone_us, 500.0),
+            "invalid expert_us must not corrupt decode_learning");
+    }
+}
+
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();
-    homing_margin_contract();
-    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin");
+    homing_margin_contract(); cost_filter_contract();
+    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin cost_filter");
 }
