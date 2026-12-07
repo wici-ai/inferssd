@@ -1552,12 +1552,45 @@ struct ggml_backend_cuda_context {
             [](ggml_cuda_graph & g) { ggml_backend_cuda_context::destroy_cuda_graph_instance(g); });
     }
 
+    bool is_stream_capturing_safe() const {
+        if (stream_capturing) {
+            return true;
+        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        cudaStream_t active_stream = streams[device][curr_stream_no];
+        if (active_stream != nullptr) {
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(active_stream, &status) == cudaSuccess) {
+                return status != cudaStreamCaptureStatusNone;
+            }
+            (void) cudaGetLastError();
+        }
+#endif
+        return false;
+    }
+
+    void trim_device_graph_mem() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11040
+        if (is_stream_capturing_safe()) {
+            return;
+        }
+        ggml_cuda_set_device(device);
+        if (cudaDeviceGraphMemTrim(device) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+#endif
+    }
+
     size_t evict_idle_graph_instances_for_oom(const ggml_cuda_graph_key & active_key, bool evict_all) {
-        return ggml_cuda_graph_evict_idle_instances_oom(
+        const size_t evicted = ggml_cuda_graph_evict_idle_instances_oom(
             cuda_graphs, cuda_graph_keys_by_uid,
             active_key, graph_cache_phase, graph_cache_generation, evict_all,
             [this]() { sync_active_stream_for_graph_destroy(); },
             [](ggml_cuda_graph & g) { ggml_backend_cuda_context::destroy_cuda_graph_instance(g); });
+        if (evicted > 0) {
+            trim_device_graph_mem();
+        }
+        return evicted;
     }
 
     ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key) {

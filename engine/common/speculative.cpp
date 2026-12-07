@@ -8,6 +8,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-suffix.h"
 #include "../src/llama-ext.h"
 
 #include <algorithm>
@@ -42,6 +43,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
+    COMMON_SPECULATIVE_TYPE_SUFFIX,
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
@@ -53,6 +55,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX},
     {"draft_mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
@@ -186,6 +189,14 @@ struct common_speculative_state {
             llama_tokens & result) = 0;
 
     virtual void accept(uint16_t n_accepted) = 0;
+
+    virtual bool wants_zero_accept() const {
+        return false;
+    }
+
+    virtual bool is_hybrid_replace() const {
+        return false;
+    }
 
     virtual int32_t n_max(const common_params_speculative & params) const = 0;
     virtual int32_t n_min(const common_params_speculative & params) const = 0;
@@ -812,10 +823,12 @@ struct common_speculative_state_dflash : public common_speculative_state {
             }
             const bool track_reuse = common_speculative_graph_reuse_enabled();
             const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             if (llama_decode(ctx, inject) != 0) {
                 return false;
             }
-            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
                 last_process_graph_rebuilt = true;
             }
             n_ingest_tokens += (size_t) inject.n_tokens;
@@ -856,9 +869,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         const bool track_reuse = common_speculative_graph_reuse_enabled();
         const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+        const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
         const int rc = llama_decode(ctx, noise);
         if (rc == 0) {
-            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
                 last_draft_graph_rebuilt = true;
             }
             llama_synchronize(ctx);
@@ -1097,12 +1112,14 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
             const bool need_h_next = k + 1 < params.draft.n_max;
             const bool need_prob   = p_min > 0.0f && need_h_next;
             const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             llama_token best;
             double p = 1.0;
             if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p, need_prob, need_h_next)) {
                 break;
             }
-            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
                 last_draft_graph_rebuilt = true;
             }
             result.push_back(best);
@@ -1126,6 +1143,71 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
     int32_t n_min(const common_params_speculative & params) const override {
         return params.draft.n_min;
+    }
+};
+
+// Lightweight O(1)-amortized incremental 4-gram suffix drafter.
+// Used either standalone (--spec-type suffix, guarded to fully GPU-homed trunk layers)
+// or auto-chained ahead of draft-mtp as an exact-width hybrid suffix-replace drafter
+// (zero extra verify rows, zero extra rollback planes, zero extra verify CUDA graphs).
+struct common_speculative_state_suffix : public common_speculative_state {
+    llama_context       * ctx_tgt        = nullptr;
+    bool                  hybrid_replace = false;
+    common_suffix_drafter matcher;
+
+    common_speculative_state_suffix(
+            enum common_speculative_type type,
+            llama_context * ctx,
+            bool hybrid)
+        : common_speculative_state(type)
+        , ctx_tgt(ctx)
+        , hybrid_replace(hybrid) {}
+
+    bool wants_zero_accept() const override {
+        return true;
+    }
+
+    bool is_hybrid_replace() const override {
+        return hybrid_replace;
+    }
+
+    void begin(const llama_tokens & prompt) override {
+        static_assert(sizeof(llama_token) == sizeof(int32_t), "llama_token must be 32-bit");
+        matcher.begin(prompt.data(), prompt.size());
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens & prompt_tgt,
+            llama_token id_last,
+            llama_tokens & result) override {
+        last_draft_graph_rebuilt = false;
+        const int32_t target_len = params.draft.n_max;
+        if (target_len <= 0 || target_len < n_min(params)) {
+            return;
+        }
+        // Standalone suffix pauses automatically whenever any trunk routed expert layer is evicted to SSD.
+        // Hybrid suffix-replace ahead of active draft-mtp submits the exact same verify width that
+        // draft-mtp would submit anyway, saving the MTP draft steps with zero extra verify rows.
+        if (!hybrid_replace && ctx_tgt != nullptr) {
+            llama_ssd_homes_status st {};
+            if (llama_ssd_homes_status_get(ctx_tgt, &st) && st.target > 0 && st.held < st.target) {
+                return;
+            }
+        }
+        (void) matcher.draft(prompt_tgt.data(), prompt_tgt.size(), id_last, target_len, result);
+    }
+
+    void accept(uint16_t n_accepted) override {
+        matcher.on_accept(n_accepted);
+    }
+
+    int32_t n_max(const common_params_speculative & params) const override {
+        return params.draft.n_max;
+    }
+
+    int32_t n_min(const common_params_speculative & params) const override {
+        return hybrid_replace ? params.draft.n_min : std::max<int32_t>(1, params.draft.n_min);
     }
 };
 
@@ -1489,6 +1571,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram_map_k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram_mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram_cache";
+        case COMMON_SPECULATIVE_TYPE_SUFFIX:        return "suffix";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft_mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
@@ -1654,6 +1737,7 @@ common_speculative * common_speculative_init(
         bool has_ngram_map_k   = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         bool has_ngram_map_k4v = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         bool has_ngram_mod     = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
+        bool has_suffix        = (params.type == COMMON_SPECULATIVE_TYPE_SUFFIX);
         bool has_draft_mtp     = (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
 
         // In a more complex implementation we could use the same implementation but with different parameters.
@@ -1688,6 +1772,9 @@ common_speculative * common_speculative_init(
         }
         if (has_ngram_cache) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE, params));
+        }
+        if (has_suffix) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_SUFFIX, params));
         }
         if (has_draft_mtp) {
             if (llama_model_has_mtp(llama_get_model(ctx_tgt))) {
@@ -1744,7 +1831,16 @@ common_speculative * common_speculative_init(
                 impls.push_back(std::make_unique<common_speculative_state_eagle3>(config.type));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_state_suffix>(
+                    config.type, ctx_tgt, /*hybrid=*/false));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
+                // Chain lightweight exact-width suffix-replace ahead of draft-mtp so high-confidence
+                // suffix matches skip MTP draft steps while keeping the identical verify batch width.
+                impls.push_back(std::make_unique<common_speculative_state_suffix>(
+                    COMMON_SPECULATIVE_TYPE_SUFFIX, ctx_tgt, /*hybrid=*/true));
                 impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.type, ctx_tgt));
                 break;
             }
@@ -1894,6 +1990,33 @@ llama_tokens common_speculative_draft(
                 continue;
             }
             impl_params.draft.n_max = chosen_len;
+        } else if (impl->is_hybrid_replace()) {
+            int32_t impl_max = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                impl_max = std::min(impl_max, n_draft_cap);
+            }
+            const int32_t impl_min = std::min(impl->n_min(params), impl_max);
+            int target_len = impl_max;
+            if (adapt != nullptr) {
+                // Never interrupt or starve spec_adapt warm-up or periodic re-probe bursts.
+                if (adapt->is_probing(impl_min, impl_max)) {
+                    continue;
+                }
+                target_len = adapt->best(impl_min, impl_max);
+            }
+            if (target_len <= 0) {
+                continue;
+            }
+            impl_params.draft.n_max = target_len;
+        } else if (impl->type == COMMON_SPECULATIVE_TYPE_SUFFIX) {
+            int32_t target_len = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                target_len = std::min(target_len, n_draft_cap);
+            }
+            if (target_len <= 0 || target_len < impl->n_min(params)) {
+                continue;
+            }
+            impl_params.draft.n_max = target_len;
         } else if (n_draft_cap >= 0 && impl->n_min(impl_params) > n_draft_cap) {
             continue;
         }
@@ -1939,20 +2062,26 @@ llama_tokens common_speculative_draft(
 }
 
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
-    if (n_accepted == 0) {
+    if (spec == nullptr) {
         return;
     }
 
     common_speculative_state * impl = spec->curr_impl;
+    if (n_accepted == 0) {
+        if (impl && impl->wants_zero_accept()) {
+            common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+            impl->accept(0);
+            impl->n_call_accept++;
+        }
+        return;
+    }
 
     GGML_ASSERT(impl);
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
-        if (n_accepted > 0) {
-            impl->n_acc_drafts++;
-            impl->n_acc_tokens += n_accepted;
-        }
+        impl->n_acc_drafts++;
+        impl->n_acc_tokens += n_accepted;
 
         impl->accept(n_accepted);
         impl->n_call_accept++;
@@ -2016,7 +2145,7 @@ static void common_speculative_adapt_add(
     if (graph_rebuilt) {
         if (a.rebuild_skips < common_speculative_adapt::max_rebuild_skips) {
             ++a.rebuild_skips;
-            if (a.in_burst && a.held == n && a.c_len[n] < common_speculative_adapt::burst - 1) {
+            if (a.in_burst && a.held == n && a.burst_samples < common_speculative_adapt::burst - 1) {
                 ++a.hold;
             }
             return;
@@ -2030,6 +2159,9 @@ static void common_speculative_adapt_add(
     // the mean of the first measurements, then the recent ones weigh more
     const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
     a.t_len[n] += wt * (ms - a.t_len[n]);
+    if (a.in_burst && a.held == n) {
+        ++a.burst_samples;
+    }
 }
 
 void common_speculative_adapt::on_plain(double ms, bool graph_rebuilt) {
@@ -2069,6 +2201,18 @@ int common_speculative_adapt::best(int n_min, int n_max) const {
         }
     }
     return b;
+}
+
+bool common_speculative_adapt::is_probing(int n_min, int n_max) const {
+    if (n_max <= 0) {
+        return false;
+    }
+    n_min = std::clamp(n_min, 0, n_max);
+    if (n_min == n_max) {
+        return false;
+    }
+    const int n_lens = n_max - n_min + 1;
+    return in_burst || hold > 0 || n_warm < n_lens || n_best >= probe_every;
 }
 
 int common_speculative_adapt::choose(int n_min, int n_max) {
@@ -2118,19 +2262,48 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
         }
         burst_is_reprobe = false;
         burst_len        = -1;
+        burst_samples    = 0;
     }
 
     if (n_warm < n_lens) {
-        held             = n_min + n_warm++;
-        in_burst         = true;
-        burst_len        = held;
-        burst_is_reprobe = false;
-        if (size_t(held) < c_len.size()) {
-            c_len[held]  = 0;
-            cn_len[held] = 0;
+        // When at least 3 lengths exist (e.g. 0..3), warm {n_max, n_max - 1} first and exit
+        // warm-up early if acceptance and marginal row cost are healthy, avoiding extra verify
+        // CUDA graph captures on cold decode. Unprobed lower lengths stay eligible for re-probe.
+        if (warm_high_first && n_lens >= 3 && n_warm == 2) {
+            const int hi    = n_max;
+            const int lo_hi = n_max - 1;
+            const bool pair_measured =
+                size_t(hi) < t_len.size() && t_len[hi] > 0.0 && cn_len[hi] > 0 &&
+                size_t(lo_hi) < t_len.size() && t_len[lo_hi] > 0.0 && cn_len[lo_hi] > 0;
+            if (pair_measured) {
+                const double r_hi = rate_of(hi);
+                const double r_lo = rate_of(lo_hi);
+                const bool poor_acc =
+                    n_len[lo_hi] < 1.0 + 0.35 * lo_hi &&
+                    n_len[hi]    < 1.0 + 0.35 * hi;
+                const bool shorter_wins_low_acc =
+                    r_lo > r_hi && n_len[lo_hi] < 1.0 + 0.55 * lo_hi;
+                const bool rows_cost_dominated =
+                    r_lo > r_hi && t_len[hi] > t_len[lo_hi] &&
+                    n_len[lo_hi] * (t_len[hi] - t_len[lo_hi]) > t_len[lo_hi];
+                if (!poor_acc && !shorter_wins_low_acc && !rows_cost_dominated) {
+                    n_warm = n_lens;
+                }
+            }
         }
-        hold = burst - 1;
-        return std::clamp(held, n_min, n_max);
+        if (n_warm < n_lens) {
+            held             = (warm_high_first && n_lens >= 3) ? (n_max - n_warm++) : (n_min + n_warm++);
+            in_burst         = true;
+            burst_len        = held;
+            burst_is_reprobe = false;
+            burst_samples    = 0;
+            if (size_t(held) < c_len.size()) {
+                c_len[held]  = 0;
+                cn_len[held] = 0;
+            }
+            hold = burst - 1;
+            return std::clamp(held, n_min, n_max);
+        }
     }
 
     const int    b   = best(n_min, n_max);
@@ -2196,11 +2369,12 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             in_burst         = true;
             burst_len        = held;
             burst_is_reprobe = true;
+            burst_samples    = 0;
             probe_gen[held]  = ++probe_clock;
             ++n_probe;
             if (size_t(held) < c_len.size()) {
-                c_len[held]  = 0;
-                cn_len[held] = 0;
+                c_len[held]  = std::min(c_len[held],  reprobe_prior_cap);
+                cn_len[held] = std::min(cn_len[held], reprobe_prior_cap);
             }
             hold = burst - 1;
             return std::clamp(held, n_min, n_max);

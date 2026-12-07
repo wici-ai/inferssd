@@ -717,6 +717,40 @@ inline size_t ggml_cuda_graph_evict_idle_instances_oom(
     return evicted;
 }
 
+// Destroy all idle retained executable instances while preserving entry metadata
+// (including warmup_complete) so the next matching execution recaptures cleanly
+// without waiting for an extra eager step.
+template <typename GraphMap, typename BeforeDestroyFn, typename DestroyInstanceFn>
+inline size_t ggml_cuda_graph_trim_all_instances(
+        GraphMap & graphs,
+        ggml_cuda_graph_uid_map & keys_by_uid,
+        BeforeDestroyFn && before_destroy_instance,
+        DestroyInstanceFn && destroy_instance) {
+    bool any = false;
+    for (const auto & item : graphs) {
+        if (item.second && item.second->has_instance()) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        return 0;
+    }
+
+    before_destroy_instance();
+
+    size_t evicted = 0;
+    for (auto & item : graphs) {
+        if (!item.second || !item.second->has_instance()) {
+            continue;
+        }
+        ggml_cuda_graph_uid_erase_for_key(keys_by_uid, item.second->last_cgraph_uid, item.first);
+        destroy_instance(*item.second);
+        ++evicted;
+    }
+    return evicted;
+}
+
 template <typename GraphMap, typename Entry, typename BeforeDestroyFn>
 inline bool ggml_cuda_graph_begin_phase_entry(
         GraphMap & graphs,

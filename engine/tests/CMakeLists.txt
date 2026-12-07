@@ -1248,6 +1248,13 @@ llama_build_and_test(test-regex-partial.cpp)
 llama_build_and_test(test-spec-adapt.cpp LABEL unit)
 inferssd_ci_test(test-spec-adapt test-spec-adapt)
 
+add_executable(test-speculative-suffix test-speculative-suffix.cpp)
+target_compile_features(test-speculative-suffix PRIVATE cxx_std_17)
+target_include_directories(test-speculative-suffix PRIVATE ../common)
+add_test(NAME speculative_suffix COMMAND test-speculative-suffix)
+set_tests_properties(speculative_suffix PROPERTIES LABELS "unit")
+inferssd_ci_test(test-speculative-suffix speculative_suffix)
+
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
     set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")

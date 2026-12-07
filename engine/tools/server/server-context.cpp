@@ -1542,7 +1542,13 @@ private:
             // try speculative decoding
             const bool require_paired = common_speculative_is_paired(params_base.speculative.type) ||
                     common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
-            if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            const bool standalone_suffix_full_ckpt =
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_SUFFIX &&
+                    !params_base.speculative.has_dft() &&
+                    ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            if (standalone_suffix_full_ckpt) {
+                SRV_WRN("%s", "standalone suffix speculative decoding disabled: target requires full checkpoint rollback\n");
+            } else if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
                 slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 
                 if (slot.spec) {
@@ -1558,6 +1564,9 @@ private:
                 return false;
             }
             slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
+            // Paired external drafters keep ascending 0..n_max warm-up; embedded MTP (pre-gated by
+            // decode-probe breakeven) warms {n_max, n_max - 1} first to cut cold CUDA graph captures.
+            slot.spec_adapt.warm_high_first = !require_paired;
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -4357,9 +4366,11 @@ private:
 
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             const int ret = llama_decode(ctx, batch_view);
-            const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&
-                    llama_perf_context(ctx).n_reused == n_reused_before;
+            const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 && (
+                    llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before);
 
             metrics.on_decoded(slots);
 

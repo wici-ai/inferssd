@@ -1004,6 +1004,47 @@ void llama_context::dense_graph_cache_end_phase() {
     dense_gpu_scheduler_graph_phase = 0;
 }
 
+uint64_t llama_context::backend_graph_captures() const {
+    if (!backend_graph_capture_procs_init) {
+        backend_graph_capture_procs.clear();
+        for (const auto & backend : backends) {
+            ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend.get()) : nullptr;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg == nullptr) {
+                continue;
+            }
+            auto fn = reinterpret_cast<ggml_backend_graph_captures_t>(
+                ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME));
+            if (fn != nullptr) {
+                backend_graph_capture_procs.emplace_back(backend.get(), fn);
+            }
+        }
+        backend_graph_capture_procs_init = true;
+    }
+    uint64_t total = 0;
+    for (const auto & entry : backend_graph_capture_procs) {
+        total += entry.second(entry.first);
+    }
+    return total;
+}
+
+size_t llama_context::trim_backend_graph_caches() {
+    size_t evicted = 0;
+    for (const auto & backend : backends) {
+        ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend.get()) : nullptr;
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            continue;
+        }
+        auto trim_fn = reinterpret_cast<ggml_backend_graph_cache_trim_t>(
+            ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GRAPH_CACHE_TRIM_PROC_NAME));
+        if (trim_fn != nullptr) {
+            evicted += trim_fn(backend.get());
+        }
+    }
+    return evicted;
+}
+
 static uint32_t ssd_cpu_sink_reserve_tokens(const llama_cparams & params, bool decode, uint32_t decode_rows) {
     // A decode graph holds the rows of one decode step: a token, or the most rows a draft verification has had
     // (decode_rows). Reserving the ubatch-sized graph during decode needlessly allocates GPU expert workspace.
@@ -2409,26 +2450,37 @@ void llama_context::sched_reserve() {
         n_nodes_pp  = ggml_graph_n_nodes(gf);
     }
 
-    // reserve with tg (token generation) graph to get the number of splits and nodes
-    {
-        auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc, nullptr);
-        if (!gf) {
-            throw std::runtime_error("failed to allocate compute tg buffers");
+    // During prefill_refit candidate probing we only size a prompt-phase ubatch graph
+    // (decode's tg graph is restored on prefill release, and decode_gpu_nodes is already known).
+    // Skipping the redundant tg + second pp graph build/reserve cuts probe cost by 3x.
+    const bool skip_tg_and_re_pp =
+        in_prefill_refit_probe && n_tokens > n_seqs && !model.hparams.no_alloc &&
+        (!cpu_sink_runtime || !decode_gpu_nodes.empty());
+    if (skip_tg_and_re_pp) {
+        n_splits_tg = n_splits_pp;
+        n_nodes_tg  = n_nodes_pp;
+    } else {
+        // reserve with tg (token generation) graph to get the number of splits and nodes
+        {
+            auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc, nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute tg buffers");
+            }
+
+            n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
+            n_nodes_tg  = ggml_graph_n_nodes(gf);
         }
 
-        n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
-        n_nodes_tg  = ggml_graph_n_nodes(gf);
-    }
-
-    // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-    {
-        // TODO: not sure if the following graph would be worst case for multi-stream KV caches:
-        //
-        // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
-        //
-        auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp, model.hparams.no_alloc, nullptr);
-        if (!gf) {
-            throw std::runtime_error("failed to allocate compute pp buffers");
+        // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+        {
+            // TODO: not sure if the following graph would be worst case for multi-stream KV caches:
+            //
+            // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
+            //
+            auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp, model.hparams.no_alloc, nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute pp buffers");
+            }
         }
     }
 
@@ -2657,12 +2709,60 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             const size_t unheld_routed_layers = homes && homes->total_layers() > 0
                 ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
                 : size_t(1);
-            const uint32_t target = llama_prefill_target_ubatch(
+            uint32_t target = llama_prefill_target_ubatch(
                 prefill_tokens,
                 cpu_prefill_configured_ubatch,
                 cpu_prefill_graph_granularity,
                 cparams.causal_attn,
                 unheld_routed_layers);
+            last_prefill_refit_failure = {};
+            cpu_prefill_trimmed_this_request = false;
+            cpu_prefill_used_memo = false;
+            const uint32_t cur_mem_gen = memory ? memory->get_generation() : 0;
+            const uint64_t cur_homes_gen = expert_homes_generation();
+            if (prefill_memo.valid &&
+                    (prefill_memo.mem_gen != cur_mem_gen || prefill_memo.homes_gen != cur_homes_gen)) {
+                prefill_memo.valid = false;
+            }
+            if (prefill_memo.valid && !cpu_prefill_compute_retained && cparams.causal_attn &&
+                    target > 1 && prefill_memo.dev != nullptr && prefill_memo.bytes_per_tok > 0.0) {
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
+                if (total > 0) {
+                    if (free > total) { free = 0; }
+                    const uint64_t avail = free > prefill_memo.keep_bytes ? free - prefill_memo.keep_bytes : 0;
+                    const double needed_d = prefill_memo.bytes_per_tok * double(target);
+                    const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
+                    if (needed > avail) {
+                        const uint32_t req = prefill_tokens ? prefill_tokens : target;
+                        const uint32_t memo_u = llama_prefill_estimate_ubatch(
+                            target, req, cpu_prefill_graph_granularity, avail, needed, 128);
+                        if (memo_u > 0 && memo_u < target) {
+                            // Still let the reserve -> prefill_refit path trim retained decode CUDA graphs
+                            // when reclaiming up to 64 MiB of idle graph memory could achieve fewer chunks.
+                            constexpr uint64_t kRetainedGraphTrimHeadroom = 64ULL << 20;
+                            const uint64_t avail_with_trim = avail <= UINT64_MAX - kRetainedGraphTrimHeadroom
+                                ? avail + kRetainedGraphTrimHeadroom
+                                : UINT64_MAX;
+                            const uint32_t trim_u = avail_with_trim >= needed
+                                ? target
+                                : llama_prefill_estimate_ubatch(
+                                      target, req, cpu_prefill_graph_granularity, avail_with_trim, needed, 128);
+                            const uint32_t chunks_memo = (req + memo_u - 1) / memo_u;
+                            const uint32_t chunks_trim = trim_u > 0 ? (req + trim_u - 1) / trim_u : chunks_memo;
+                            if (chunks_trim >= chunks_memo) {
+                                LLAMA_LOG_INFO(
+                                    "[ssd_cpu_prefill_graph] event=memo_target requested_tokens=%u raw_target=%u "
+                                    "memo_ubatch=%u avail_mib=%.1f needed_mib=%.1f bytes_per_tok=%.0f\n",
+                                    prefill_tokens, target, memo_u,
+                                    avail / 1048576.0, needed / 1048576.0, prefill_memo.bytes_per_tok);
+                                target = memo_u;
+                                cpu_prefill_used_memo = true;
+                            }
+                        }
+                    }
+                }
+            }
             // The prompt's own graph is reserved once, by its first ubatch (process_ubatch): the graph built from the
             // prompt, after its input rows' reads are issued (llm_graph_input_i::prefetch). Until then the context
             // keeps the decode graph's scheduler. A graph that does not fit takes a smaller ubatch there, the batch
@@ -2879,26 +2979,106 @@ bool llama_context::reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon) {
 bool llama_context::prefill_refit() {
     if (!cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending || cparams.n_ubatch <= 1) { return false; }
     const int64_t start_us = ggml_time_us();
+    if (cpu_prefill_used_memo) {
+        prefill_memo.valid = false;
+        cpu_prefill_used_memo = false;
+    }
+    const prefill_refit_failure initial_fail = last_prefill_refit_failure;
+    const uint32_t failed = cparams.n_ubatch;
+    // Release the prior/unreserved scheduler before trimming idle decode graphs and sampling live VRAM.
+    drop_scheduler();
     // Explicitly release idle RAM-cache host imports before retrying smaller prompt ubatches so
     // their GPU working-set footprint is returned without evicting RAM cache slots.
     if (cpu_sink_runtime && cpu_sink_runtime->has_active_sink()) {
         cpu_sink_runtime->release_host_imports();
     }
-    const uint32_t failed = cparams.n_ubatch;
-    const uint32_t fallback = llama_prefill_ubatch_search(failed, cpu_prefill_graph_granularity, [&](uint32_t ubatch) {
-        return ubatch < failed && reserve_graph_ubatch(ubatch, ubatch > 1 ? cpu_prefill_horizon :
+    const bool can_retry_failed_after_trim = !cpu_prefill_trimmed_this_request;
+    size_t free_before_trim = 0, free_after_trim = 0, total_lim = 0;
+    if (initial_fail.valid && initial_fail.limiting_dev) {
+        ggml_backend_dev_memory(initial_fail.limiting_dev, &free_before_trim, &total_lim);
+        if (total_lim > 0 && free_before_trim > total_lim) { free_before_trim = 0; }
+    }
+    // Evict and trim idle retained decode graphs ONLY after a prefill reserve has actually failed.
+    const size_t trimmed_instances = trim_backend_graph_caches();
+    cpu_prefill_trimmed_this_request = true;
+
+    struct refit_probe_guard {
+        bool & flag;
+        bool   prev;
+        explicit refit_probe_guard(bool & f) : flag(f), prev(f) { flag = true; }
+        ~refit_probe_guard() { flag = prev; }
+    } probe_guard{in_prefill_refit_probe};
+
+    uint64_t refreshed_avail = initial_fail.avail_bytes;
+    bool have_refreshed_mem = false;
+    if (initial_fail.valid && initial_fail.limiting_dev) {
+        ggml_backend_dev_memory(initial_fail.limiting_dev, &free_after_trim, &total_lim);
+        if (total_lim > 0) {
+            if (free_after_trim > total_lim) { free_after_trim = 0; }
+            refreshed_avail = free_after_trim > initial_fail.limiting_keep
+                ? free_after_trim - initial_fail.limiting_keep
+                : 0;
+            have_refreshed_mem = true;
+        }
+    }
+    const bool freed_graph_mem = trimmed_instances > 0 || (have_refreshed_mem && free_after_trim > free_before_trim);
+
+    auto try_reserve = [&](uint32_t ubatch) {
+        return reserve_graph_ubatch(ubatch, ubatch > 1 ? cpu_prefill_horizon :
             reserve_horizon_bucket(memory_n_pos() + 1));
-    });
+    };
+
+    uint32_t fallback = 0;
+    if (can_retry_failed_after_trim && freed_graph_mem &&
+            initial_fail.valid && initial_fail.failed_ubatch == failed &&
+            initial_fail.needed_bytes > 0 &&
+            double(refreshed_avail) * 0.95 >= double(initial_fail.needed_bytes)) {
+        if (try_reserve(failed)) {
+            fallback = failed;
+        }
+    }
+
+    if (!fallback) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = cpu_prefill_requested_tokens;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        const prefill_refit_failure & tel =
+            (last_prefill_refit_failure.valid && last_prefill_refit_failure.failed_ubatch == failed)
+                ? last_prefill_refit_failure
+                : initial_fail;
+        if (tel.valid && tel.failed_ubatch == failed && tel.needed_bytes > 0) {
+            uint64_t avail_for_est = tel.avail_bytes;
+            if (tel.limiting_dev) {
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(tel.limiting_dev, &f, &t);
+                if (t > 0) {
+                    if (f > t) { f = 0; }
+                    avail_for_est = f > tel.limiting_keep ? f - tel.limiting_keep : 0;
+                }
+            }
+            if (avail_for_est < tel.needed_bytes) {
+                hint.initial_probe = llama_prefill_estimate_ubatch(
+                    failed, cpu_prefill_requested_tokens, cpu_prefill_graph_granularity,
+                    avail_for_est, tel.needed_bytes, hint.min_step);
+            }
+        }
+        fallback = llama_prefill_ubatch_search(failed, cpu_prefill_graph_granularity, [&](uint32_t ubatch) {
+            return ubatch < failed && try_reserve(ubatch);
+        }, hint);
+    }
     if (!fallback) {
         LLAMA_LOG_ERROR("[ssd_cpu_prefill_graph] event=activate_failed requested_tokens=%u target_ubatch=%u "
-            "transition_ms=%.3f\n", cpu_prefill_requested_tokens, failed, (ggml_time_us() - start_us) / 1000.0);
+            "transition_ms=%.3f trimmed_graphs=%zu\n", cpu_prefill_requested_tokens, failed,
+            (ggml_time_us() - start_us) / 1000.0, trimmed_instances);
         return false;
     }
     cparams.n_ubatch = fallback;
     cpu_prefill_selected_ubatch = fallback;
     if (ssd_runtime && !ssd_runtime->diagnostics.prefill_graph(cpu_prefill_requested_tokens, 0, fallback)) { return false; }
     LLAMA_LOG_WARN("[ssd_cpu_prefill_graph] event=fallback requested_tokens=%u target_ubatch=%u selected_ubatch=%u "
-        "transition_ms=%.3f\n", cpu_prefill_requested_tokens, failed, fallback, (ggml_time_us() - start_us) / 1000.0);
+        "transition_ms=%.3f trimmed_graphs=%zu\n", cpu_prefill_requested_tokens, failed, fallback,
+        (ggml_time_us() - start_us) / 1000.0, trimmed_instances);
     return true;
 }
 
@@ -5052,7 +5232,13 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     bool any_existing_realloc = false;
     std::map<ggml_backend_dev_t, uint64_t> shared_bytes; // the growth on each device that shares the host's memory
     std::map<ggml_backend_dev_t, uint64_t> device_growth;
+    std::map<ggml_backend_dev_t, uint64_t> device_required;
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const bool host = ggml_backend_buft_is_host(backend_buft[i]);
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (!host && dev && required[i] > 0) {
+            device_required[dev] += required[i];
+        }
         const size_t cur_size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
         const bool needs_realloc = required[i] > cur_size ||
             ggml_backend_sched_prepared_needs_realloc(sched.get(), backend_ptrs[i]);
@@ -5060,7 +5246,6 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             if (cur_size > 0) {
                 any_existing_realloc = true;
             }
-            const bool host = ggml_backend_buft_is_host(backend_buft[i]);
             auto & bytes = host ? host_bytes : device_bytes;
             if (required[i] > UINT64_MAX - bytes) {
                 rollback_pass();
@@ -5068,7 +5253,6 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                 return false;
             }
             bytes += required[i];
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
             if (!host && dev) {
                 device_growth[dev] += required[i];
                 if (ssd::gpu::shares_host_memory(dev)) {
@@ -5111,6 +5295,56 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // (where the GPU tier is on unified memory, it has given back its blocks by then); if homed expert layers occupy
     // the working set, give back tail layers and have the caller rebuild. A discrete device's allocation fails below.
     const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
+    auto record_device_failure = [&](const std::map<ggml_backend_dev_t, uint64_t> & demands) {
+        if (!prefill || pass_tokens <= 1 || demands.empty()) {
+            return;
+        }
+        prefill_refit_failure fail;
+        fail.failed_ubatch = pass_tokens;
+        for (const auto & [d, need] : demands) {
+            if (need == 0) {
+                continue;
+            }
+            const double bpt = double(need) / double(pass_tokens);
+            if (bpt > fail.max_bytes_per_tok) {
+                fail.max_bytes_per_tok = bpt;
+            }
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(d, &f, &t);
+            if (t == 0) {
+                continue;
+            }
+            if (f > t) { f = 0; }
+            const uint64_t rt_headroom = ssd::gpu::shares_host_memory(d)
+                ? std::min<uint64_t>(512ULL << 20, t / 16)
+                : 0;
+            const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
+                ? UINT64_MAX
+                : gpu_reserve + rt_headroom;
+            const uint64_t av = f > k ? f - k : 0;
+            const double ratio = double(av) / double(need);
+            if (!fail.valid || ratio < fail.min_avail_ratio) {
+                fail.valid           = true;
+                fail.avail_bytes     = av;
+                fail.needed_bytes    = need;
+                fail.min_avail_ratio = ratio;
+                fail.limiting_dev    = d;
+                fail.limiting_keep   = k;
+            }
+        }
+        if (fail.valid) {
+            last_prefill_refit_failure = fail;
+            if (pass_tokens >= 256 && fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
+                prefill_memo.valid         = true;
+                prefill_memo.bytes_per_tok = double(fail.needed_bytes) / double(pass_tokens);
+                prefill_memo.sample_ubatch = pass_tokens;
+                prefill_memo.mem_gen       = memory ? memory->get_generation() : 0;
+                prefill_memo.homes_gen     = expert_homes_generation();
+                prefill_memo.dev           = fail.limiting_dev;
+                prefill_memo.keep_bytes    = fail.limiting_keep;
+            }
+        }
+    };
     for (const auto & [dev, bytes] : shared_bytes) {
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(dev, &free, &total);
@@ -5143,6 +5377,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                 ggml_backend_sched_reset(sched.get());
                 return false;
             }
+            record_device_failure(shared_bytes);
             LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free (keeping %.1f MiB headroom)\n",
                 __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0, keep / 1048576.0);
             room_ticket.cancel();
@@ -5174,6 +5409,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // the room is taken, the pages the graph gathers among it: what reads them may start
     if (admitted) { admitted(); }
     if (!ggml_backend_sched_reserve_prepared(sched.get(), graph)) {
+        record_device_failure(device_growth);
         if (!refit_before_evict) {
             bool evicted = false;
             // First evict only the actual free-memory deficit on devices short of their compute
@@ -5225,6 +5461,44 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     }
     // New host COMPUTE chunks have already been touched by the allocator.
     room_ticket.commit();
+    if (prefill && pass_tokens >= 256 && !device_required.empty()) {
+        prefill_cost_memo memo;
+        double worst_ratio = 0.0;
+        for (const auto & [d, req] : device_required) {
+            if (req == 0) {
+                continue;
+            }
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(d, &f, &t);
+            if (t == 0) {
+                continue;
+            }
+            if (f > t) { f = 0; }
+            const uint64_t rt_headroom = ssd::gpu::shares_host_memory(d)
+                ? std::min<uint64_t>(512ULL << 20, t / 16)
+                : 0;
+            const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
+                ? UINT64_MAX
+                : gpu_reserve + rt_headroom;
+            // After allocation succeeds, approximate pre-allocation headroom as free + req - keep.
+            const uint64_t pre_free = f <= UINT64_MAX - req ? f + req : UINT64_MAX;
+            const uint64_t av = pre_free > k ? pre_free - k : 0;
+            const double ratio = av > 0 ? double(req) / double(av) : double(req);
+            if (!memo.valid || ratio > worst_ratio) {
+                worst_ratio        = ratio;
+                memo.valid         = true;
+                memo.bytes_per_tok = double(req) / double(pass_tokens);
+                memo.sample_ubatch = pass_tokens;
+                memo.mem_gen       = memory ? memory->get_generation() : 0;
+                memo.homes_gen     = expert_homes_generation();
+                memo.dev           = d;
+                memo.keep_bytes    = k;
+            }
+        }
+        if (memo.valid) {
+            prefill_memo = memo;
+        }
+    }
     return true;
 }
 
@@ -5392,15 +5666,109 @@ bool llama_context::ssd_homes_status(llama_ssd_homes_status & out) const {
     return true;
 }
 
-uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve) {
-    if (reserve(target)) {
+uint32_t llama_prefill_estimate_ubatch(
+        uint32_t failed_ubatch,
+        uint32_t requested_tokens,
+        uint32_t granularity,
+        uint64_t avail_bytes,
+        uint64_t needed_bytes,
+        uint32_t align_step) {
+    if (failed_ubatch <= 1 || needed_bytes == 0 || avail_bytes == 0) {
+        return 0;
+    }
+    const uint64_t gran = std::max<uint32_t>(1u, granularity);
+    const uint64_t step = align_step > 0
+        ? ((std::max<uint64_t>(align_step, gran) + gran - 1) / gran) * gran
+        : gran;
+    const double ratio  = std::min<double>(1.0, double(avail_bytes) / double(needed_bytes));
+    const double scaled = std::floor(0.95 * double(failed_ubatch) * ratio);
+    if (!(scaled >= 1.0)) {
+        return 0;
+    }
+    const uint32_t raw = std::min<uint32_t>(failed_ubatch - 1, uint32_t(scaled));
+    if (raw < gran) {
+        return 0;
+    }
+    uint32_t snapped = uint32_t((uint64_t(raw) / step) * step);
+    if (snapped == 0) {
+        snapped = uint32_t((uint64_t(raw) / gran) * gran);
+    }
+    if (requested_tokens > 0) {
+        const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
+        const uint32_t k_min = (requested_tokens + raw - 1) / raw;
+        for (uint32_t k = k_min; k <= k_min + 1; ++k) {
+            if (k == 0) {
+                continue;
+            }
+            const uint32_t per_chunk = (requested_tokens + k - 1) / k;
+            const uint64_t aligned64 = ((uint64_t(per_chunk) + chunk_align - 1) / chunk_align) * chunk_align;
+            if (aligned64 >= gran && aligned64 <= raw && aligned64 < failed_ubatch) {
+                const uint32_t boundary = uint32_t(aligned64);
+                const uint32_t chunks_b = (requested_tokens + boundary - 1) / boundary;
+                const uint32_t chunks_s = snapped > 0
+                    ? (requested_tokens + snapped - 1) / snapped
+                    : UINT32_MAX;
+                const bool crosses_floor =
+                    snapped > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
+                    boundary <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                if (chunks_b < chunks_s || (chunks_b == chunks_s && !crosses_floor)) {
+                    return boundary;
+                }
+                break;
+            }
+        }
+    }
+    return snapped;
+}
+
+uint32_t llama_prefill_ubatch_search(
+        uint32_t target,
+        uint32_t granularity,
+        const std::function<bool(uint32_t)> & reserve,
+        const llama_prefill_ubatch_hint & hint) {
+    if (!hint.target_already_failed && reserve(target)) {
         return target;
     }
-    const uint32_t step = std::min<uint32_t>(std::max<uint32_t>(256, granularity), std::max<uint32_t>(1, target / 2));
+    const uint32_t min_step = hint.min_step > 0 ? hint.min_step : 256u;
+    const uint32_t step = std::min<uint32_t>(std::max<uint32_t>(min_step, granularity), std::max<uint32_t>(1, target / 2));
     // the largest size in (0, target) that reserve accepts, and the smallest it refused
     uint32_t lo = 0, found = 0, failed = target;
     // whether the last reserve was the one of found: a refused probe after it left no graph
     bool holds_found = false;
+    if (hint.initial_probe > 0 && hint.initial_probe < failed) {
+        const uint32_t p = hint.initial_probe;
+        if (reserve(p)) {
+            return p;
+        }
+        failed = p;
+        // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
+        // of equal or lower chunk count (without crossing the homes-protection floor).
+        const uint64_t gran = std::max<uint32_t>(1u, granularity);
+        uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
+        if (hint.requested_tokens > 0 && p > 0) {
+            const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
+            const uint32_t k_next = (hint.requested_tokens + p - 1) / p + 1;
+            const uint32_t per = (hint.requested_tokens + k_next - 1) / k_next;
+            const uint64_t aligned64 = ((uint64_t(per) + chunk_align - 1) / chunk_align) * chunk_align;
+            if (aligned64 >= gran && aligned64 < failed) {
+                const uint32_t b = uint32_t(aligned64);
+                const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
+                const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
+                const bool crosses_floor =
+                    p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
+                    b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
+                    p2 = b;
+                }
+            }
+        }
+        if (p2 > 0 && p2 < failed) {
+            if (reserve(p2)) {
+                return p2;
+            }
+            failed = p2;
+        }
+    }
     uint32_t recheck_failures = 0;
     for (;;) {
         while (failed > lo + step) {
@@ -5437,6 +5805,10 @@ uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, cons
         return 1;
     }
     return 0;
+}
+
+uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve) {
+    return llama_prefill_ubatch_search(target, granularity, reserve, llama_prefill_ubatch_hint{});
 }
 
 uint32_t llama_prefill_target_ubatch(
@@ -6858,6 +7230,14 @@ bool llama_ssd_homes_status_get(const llama_context * ctx, llama_ssd_homes_statu
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD homes status failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD homes status failed\n"); }
     return false;
+}
+
+uint64_t llama_ssd_backend_graph_captures(const llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    try { return ctx->backend_graph_captures(); }
+    catch (...) { return 0; }
 }
 
 uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {

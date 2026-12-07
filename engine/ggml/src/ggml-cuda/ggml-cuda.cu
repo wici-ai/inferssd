@@ -1029,6 +1029,63 @@ static void ggml_backend_cuda_graph_cache_end_phase(ggml_backend_t backend, int 
         (unsigned long long) (cuda_ctx->graph_replay_calls - cuda_ctx->graph_cache_replay_start),
         free_before, free_after, (long long) free_after - (long long) free_before);
 }
+
+static uint64_t ggml_backend_cuda_graph_captures(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context) {
+        return 0;
+    }
+    const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    return cuda_ctx->graph_capture_calls +
+           cuda_ctx->graph_instantiate_calls +
+           cuda_ctx->graph_exec_update_calls;
+}
+
+static size_t ggml_backend_cuda_graph_cache_trim(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->is_stream_capturing_safe()) {
+        return 0;
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    // Synchronize the active stream before taking ggml_cuda_lock (matching end_phase lock order).
+    if (cuda_ctx->any_cuda_graph_has_instance()) {
+        cuda_ctx->sync_active_stream_for_graph_destroy();
+    }
+
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    size_t free_before = 0;
+    size_t free_after  = 0;
+    size_t total       = 0;
+    const bool have_mem = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
+    if (!have_mem) {
+        (void) cudaGetLastError();
+    }
+
+    const size_t evicted = ggml_cuda_graph_trim_all_instances(
+        cuda_ctx->cuda_graphs,
+        cuda_ctx->cuda_graph_keys_by_uid,
+        []() {},
+        [](ggml_cuda_graph & g) { ggml_backend_cuda_context::destroy_cuda_graph_instance(g); });
+
+    cuda_ctx->trim_device_graph_mem();
+
+    if (have_mem && cudaMemGetInfo(&free_after, &total) == cudaSuccess) {
+        if (evicted > 0 || free_after > free_before) {
+            GGML_LOG_INFO(
+                "%s: device=%d evicted_instances=%zu cuda_free_before=%zu cuda_free_after=%zu delta=%lld\n",
+                __func__, cuda_ctx->device, evicted,
+                free_before, free_after, (long long) free_after - (long long) free_before);
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    return evicted;
+}
 #endif
 
 
@@ -7960,6 +8017,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_graph_cache_end_phase") == 0) {
         return (void *)ggml_backend_cuda_graph_cache_end_phase;
+    }
+    if (strcmp(name, GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_graph_captures;
+    }
+    if (strcmp(name, GGML_BACKEND_GRAPH_CACHE_TRIM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_graph_cache_trim;
     }
 #endif
     return nullptr;

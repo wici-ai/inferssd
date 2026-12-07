@@ -62,6 +62,29 @@ constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 // reserve replaces the graph the previous one left, so on return the graph reserved is the one of the size returned.
 uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
 
+struct llama_prefill_ubatch_hint {
+    uint32_t requested_tokens      = 0;     // total prompt tokens (for chunk-count boundary snapping)
+    uint32_t initial_probe         = 0;     // direct first probe from failure telemetry (0 = none)
+    uint32_t min_step              = 256;   // search alignment granularity floor
+    bool     target_already_failed = false; // skip redundant reserve(target) call
+};
+
+// One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
+// granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
+uint32_t llama_prefill_estimate_ubatch(
+    uint32_t failed_ubatch,
+    uint32_t requested_tokens,
+    uint32_t granularity,
+    uint64_t avail_bytes,
+    uint64_t needed_bytes,
+    uint32_t align_step = 128);
+
+uint32_t llama_prefill_ubatch_search(
+    uint32_t target,
+    uint32_t granularity,
+    const std::function<bool(uint32_t)> & reserve,
+    const llama_prefill_ubatch_hint & hint);
+
 // Prompt ubatch target for actual-shape prefill graphs: rounds `prefill_tokens` up to `granularity`
 // within `configured_ubatch`, and caps causal prompts at LLAMA_PREFILL_RESIDENT_UBATCH_CAP when zero
 // routed expert layers are unheld (no SSD read amortization benefit from oversized single-ubatch passes).
@@ -125,6 +148,8 @@ struct llama_context {
     double ssd_sink_time_us() const;
     // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
     bool ssd_homes_status(llama_ssd_homes_status & out) const;
+    // monotonic sum of backend device graph capture / instantiate / exec-update events
+    uint64_t backend_graph_captures() const;
     // up, gate and down of every routed layer, in layer order
 
     // room in host memory for an allocation outside the RAM expert cache (llama_host_reserve)
@@ -349,6 +374,7 @@ private:
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);
     void dense_graph_cache_end_phase();
+    size_t trim_backend_graph_caches();
 
     // worst-case memory context for a graph reserve that covers sched_reserve_n_ctx positions
     std::unique_ptr<llama_memory_context_i> memory_init_reserve();
@@ -429,6 +455,32 @@ private:
     bool cpu_prefill_used_sink = false;
     bool in_reserve_compute_graph = false;
     bool in_refittable_prefill_reserve = false;
+    bool in_prefill_refit_probe = false;
+    bool cpu_prefill_trimmed_this_request = false;
+    bool cpu_prefill_used_memo = false;
+    struct prefill_refit_failure {
+        bool               valid             = false;
+        uint32_t           failed_ubatch     = 0;
+        uint64_t           avail_bytes       = 0;
+        uint64_t           needed_bytes      = 0;
+        double             max_bytes_per_tok = 0.0;
+        double             min_avail_ratio   = 1.0;
+        ggml_backend_dev_t limiting_dev      = nullptr;
+        uint64_t           limiting_keep     = 0;
+    };
+    prefill_refit_failure last_prefill_refit_failure;
+    struct prefill_cost_memo {
+        bool               valid         = false;
+        double             bytes_per_tok = 0.0;
+        uint32_t           sample_ubatch = 0;
+        uint32_t           mem_gen       = 0;
+        uint64_t           homes_gen     = 0;
+        ggml_backend_dev_t dev           = nullptr;
+        uint64_t           keep_bytes    = 0;
+    };
+    prefill_cost_memo prefill_memo;
+    mutable bool backend_graph_capture_procs_init = false;
+    mutable std::vector<std::pair<ggml_backend_t, ggml_backend_graph_captures_t>> backend_graph_capture_procs;
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;

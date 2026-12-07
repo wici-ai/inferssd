@@ -104,6 +104,10 @@ LLAMA_API void llama_ssd_host_reservation_finish(
 // interval. Contexts without a Linux SSD registration treat this as a no-op.
 LLAMA_API void llama_ssd_host_note_memory_change(struct llama_context * ctx);
 
+// Monotonic count of backend device graph capture / instantiate / update events across the context's
+// backends (returns 0 on backends without device graph capture, such as CPU or Metal).
+LLAMA_API uint64_t llama_ssd_backend_graph_captures(const struct llama_context * ctx);
+
 #ifdef __cplusplus
 }
 #endif

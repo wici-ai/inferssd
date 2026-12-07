@@ -816,6 +816,84 @@ void test_compat_check_caching() {
     cache.assert_invariants();
 }
 
+void test_trim_all_instances_preserves_metadata() {
+    mock_graph_cache cache;
+    ggml_backend_buffer wbuf {};
+    wbuf.usage = GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    ggml_backend_buffer cbuf {};
+    cbuf.usage = GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+
+    mock_split s1, s2, s3;
+    s1.init("dec-trim-1", 1, &wbuf, fake_ptr(0x1000), nullptr, nullptr, &cbuf, fake_ptr(0x2000), fake_ptr(0x3000), 11);
+    s2.init("dec-trim-2", 2, &wbuf, fake_ptr(0x4000), nullptr, nullptr, &cbuf, fake_ptr(0x5000), fake_ptr(0x6000), 22);
+    s3.init("dec-trim-3", 3, &wbuf, fake_ptr(0x7000), nullptr, nullptr, &cbuf, fake_ptr(0x8000), fake_ptr(0x9000), 33);
+
+    // No instances -> trim is a no-op without calling sync.
+    const uint64_t sync0 = cache.sync_calls;
+    const size_t none_trimmed = ggml_cuda_graph_trim_all_instances(
+        cache.graphs, cache.keys_by_uid,
+        [&]() { cache.sync_calls++; },
+        [&](mock_graph_entry & e) { e.instance = false; cache.instances_destroyed++; });
+    require(none_trimmed == 0 && cache.sync_calls == sync0, "empty trim must not sync or destroy");
+
+    // Populate two phase-2 (retained decode) instances and one phase-0 entry (only 2 with live instances).
+    cache.begin_phase(2);
+    auto k1 = ggml_cuda_graph_resolve_phase_key(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        2, cache.generation, &s1.cg, cache.max_ordinal, mock_buffer_usage, cache.signature_collisions);
+    auto & e1 = *cache.graphs.emplace(k1, std::make_unique<mock_graph_entry>()).first->second;
+    ggml_cuda_graph_sig_insert_ordinal(cache.ordinals_by_sig, k1);
+    ggml_cuda_graph_begin_phase_entry(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        k1, e1, s1.cg.uid, cache.generation, cache.max_phase_entries, cache.max_uid_entries,
+        cache.phase_seen, cache.topology_new, cache.topology_matched, cache.topology_invalidated,
+        [&]() { cache.sync_calls++; });
+    e1.warmup_complete = true;
+    e1.instance = true;
+
+    auto k2 = ggml_cuda_graph_resolve_phase_key(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        2, cache.generation, &s2.cg, cache.max_ordinal, mock_buffer_usage, cache.signature_collisions);
+    auto & e2 = *cache.graphs.emplace(k2, std::make_unique<mock_graph_entry>()).first->second;
+    ggml_cuda_graph_sig_insert_ordinal(cache.ordinals_by_sig, k2);
+    ggml_cuda_graph_begin_phase_entry(
+        cache.graphs, cache.ordinals_by_sig, cache.keys_by_uid,
+        k2, e2, s2.cg.uid, cache.generation, cache.max_phase_entries, cache.max_uid_entries,
+        cache.phase_seen, cache.topology_new, cache.topology_matched, cache.topology_invalidated,
+        [&]() { cache.sync_calls++; });
+    e2.warmup_complete = true;
+    e2.instance = false; // metadata only
+
+    ggml_cuda_graph_key k0 {};
+    k0.first_node_ptr = &s3.cg.nodes[0];
+    k0.phase = 0;
+    auto & e0 = *cache.graphs.emplace(k0, std::make_unique<mock_graph_entry>()).first->second;
+    e0.warmup_complete = true;
+    e0.instance = true;
+
+    const uint64_t sync_before = cache.sync_calls;
+    const size_t trimmed = ggml_cuda_graph_trim_all_instances(
+        cache.graphs, cache.keys_by_uid,
+        [&]() { cache.sync_calls++; },
+        [&](mock_graph_entry & e) { e.instance = false; cache.instances_destroyed++; });
+    require(trimmed == 2, "expected 2 live executable instances trimmed");
+    require(cache.sync_calls == sync_before + 1, "trim must synchronize once before destroying instances");
+    require(cache.graphs.size() == 3, "trim must keep entry metadata intact");
+    require(!e1.has_instance() && e1.warmup_complete, "e1 instance cleared with warmup_complete preserved");
+    require(!e2.has_instance() && e2.warmup_complete, "e2 metadata untouched");
+    require(!e0.has_instance() && e0.warmup_complete, "e0 instance cleared with warmup_complete preserved");
+    require(cache.keys_by_uid.find(s1.cg.uid) == cache.keys_by_uid.end(),
+            "trimmed entry uid binding cleared");
+
+    // Second trim is now a no-op with zero sync.
+    const size_t second = ggml_cuda_graph_trim_all_instances(
+        cache.graphs, cache.keys_by_uid,
+        [&]() { cache.sync_calls++; },
+        [&](mock_graph_entry & e) { e.instance = false; cache.instances_destroyed++; });
+    require(second == 0 && cache.sync_calls == sync_before + 1, "repeat trim is a no-op");
+    cache.assert_invariants();
+}
+
 } // namespace
 
 int main() {
@@ -825,6 +903,7 @@ int main() {
     test_cross_phase_retention_no_premature_sweep();
     test_lru_entry_instance_caps_and_oom();
     test_compat_check_caching();
+    test_trim_all_instances_preserves_metadata();
     std::fprintf(stderr, "test-cuda-graph-cache: ALL PASSED\n");
     return 0;
 }

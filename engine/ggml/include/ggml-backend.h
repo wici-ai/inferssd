@@ -230,6 +230,12 @@ extern "C" {
     // Optional per-device maximum byte size of a single tensor bound to a shader
     #define GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME "ggml_backend_dev_shader_tensor_limit"
     typedef size_t (*ggml_backend_dev_shader_tensor_limit_t)(ggml_backend_dev_t device);
+    // Optional monotonic count of device graph capture / instantiate / exec-update events
+    #define GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME "ggml_backend_graph_captures"
+    typedef uint64_t (*ggml_backend_graph_captures_t)(ggml_backend_t backend);
+    // Optional eviction of idle retained executable device graph instances (returns count destroyed)
+    #define GGML_BACKEND_GRAPH_CACHE_TRIM_PROC_NAME "ggml_backend_graph_cache_trim"
+    typedef size_t (*ggml_backend_graph_cache_trim_t)(ggml_backend_t backend);
 
     //
     // Backend registry
