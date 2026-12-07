@@ -867,8 +867,10 @@ public:
 
     int64_t max_nodes;
     int     n_spilled_fa = 0;
+    int     n_ssd_stream_fa = 0;
 
     static int spilled_fa_count(const ggml_cgraph * gf);
+    static int ssd_stream_fa_count(const ggml_cgraph * gf);
 
 private:
     // keep a copy of the previous graph parameters

@@ -40,9 +40,46 @@ public:
     // When out_offset is non-null and true is returned, stores byte offset from data().
     bool contains(const void * ptr, size_t bytes, size_t * out_offset = nullptr) const noexcept;
 
+    struct byte_range {
+        size_t offset = 0;
+        size_t bytes  = 0;
+    };
+
+    struct io_stats {
+        uint64_t async_reads     = 0;
+        uint64_t ring_sync_reads = 0;
+        uint64_t ring_bytes      = 0;
+        uint64_t fallback_reads  = 0;
+        uint64_t flush_batches   = 0;
+        uint64_t flush_ranges    = 0;
+        uint64_t flush_bytes     = 0;
+        uint64_t file_syncs      = 0;
+    };
+
     // Name of the active async direct-read ring backend once initialized ("io_uring",
     // "pool_ring", "ioring", "overlapped", or "sync"), or "uninitialized" beforehand.
     const char * async_backend_name() const noexcept;
+
+    // Mark the mapped view as potentially holding unflushed writes before subsequent direct reads.
+    void mark_mmap_dirty() noexcept;
+
+    // True when all known writes since construction or the last full flush have been flushed for
+    // coherent direct reads. Note: read_direct/begin_read_direct with already_flushed = false
+    // always flush regardless of this flag to keep standalone raw mmap callers 100% coherent.
+    bool is_clean_for_direct_read() const noexcept;
+
+    // Coalesce, outward-page-align, flush, and optionally evict the given byte ranges, issuing at
+    // most one FlushFileBuffers() on Windows across the entire batch.
+    // If mark_clean is true and all flushes succeed, marks clean_for_direct_read = true;
+    // on failure marks clean_for_direct_read = false.
+    bool flush_ranges(const byte_range * ranges, size_t count, bool evict = true, bool mark_clean = false) noexcept;
+
+    // Complete a batch of evict_pages(..., dirty = true) calls: issues one FlushFileBuffers()
+    // on Windows when Direct I/O is active, and marks clean_for_direct_read = true on success.
+    bool finalize_dirty_evict() noexcept;
+
+    // Snapshot of cumulative direct-I/O and flush counters for diagnostics and tests.
+    io_stats stats() const noexcept;
 
     // Flush dirty mapped pages covering [offset, offset + bytes) (and invalidate Linux page cache
     // or call FlushFileBuffers once on Windows) so subsequent read_direct / begin_read_direct calls

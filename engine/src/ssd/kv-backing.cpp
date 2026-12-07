@@ -51,8 +51,9 @@ constexpr unsigned k_async_ring_depth    = 32;                // io_uring / Wind
 constexpr unsigned k_pool_ring_depth     = 16;                // pool_ring reader concurrency (macOS / fallback)
 constexpr size_t   k_ring_min_sync_bytes = size_t(2) << 20;   // parallel read_ring threshold for sync read_direct
 constexpr size_t   k_ring_warm_min_bytes = size_t(256) << 10; // sync read_direct threshold once ring is initialized
-constexpr size_t   k_ring_chunk_small    = size_t(1) << 20;   // 1 MiB chunks for 2..16 MiB parallel direct reads
-constexpr size_t   k_ring_chunk_large    = size_t(2) << 20;   // 2 MiB chunks for > 16 MiB parallel direct reads
+constexpr size_t   k_ring_chunk_kernel     = size_t(16) << 20; // 16 MiB chunks for io_uring / Windows IoRing (driver splits internally)
+constexpr size_t   k_ring_chunk_pool_small = size_t(2) << 20;  // 2 MiB chunks for 2..16 MiB pool_ring parallel preads
+constexpr size_t   k_ring_chunk_pool_large = size_t(4) << 20;  // 4 MiB chunks for > 16 MiB pool_ring parallel preads
 constexpr unsigned k_max_chunk_retries   = 8;
 constexpr uint64_t k_noop_async_token    = 1;
 
@@ -236,10 +237,15 @@ struct kv_backing::impl {
 #endif
     std::atomic<bool>         ring_ready{false};
     std::atomic<const char *> ring_backend_name{"uninitialized"};
+    std::atomic<bool>         clean_for_direct_read{true};
     std::atomic<uint64_t>     stat_async_reads{0};
     std::atomic<uint64_t>     stat_ring_sync_reads{0};
     std::atomic<uint64_t>     stat_ring_bytes{0};
     std::atomic<uint64_t>     stat_fallback_reads{0};
+    std::atomic<uint64_t>     stat_flush_batches{0};
+    std::atomic<uint64_t>     stat_flush_ranges{0};
+    std::atomic<uint64_t>     stat_flush_bytes{0};
+    std::atomic<uint64_t>     stat_file_syncs{0};
 
 #ifdef _WIN32
     HANDLE file          = INVALID_HANDLE_VALUE;
@@ -305,7 +311,17 @@ struct kv_backing::impl {
         if (bytes < k_ring_min_sync_bytes) {
             return bytes;
         }
-        const size_t target  = bytes <= (size_t(16) << 20) ? k_ring_chunk_small : k_ring_chunk_large;
+        const bool is_kernel_ring =
+#if defined(__linux__)
+            active_kind == ring_kind::linux_uring;
+#elif defined(_WIN32)
+            active_kind == ring_kind::win;
+#else
+            false;
+#endif
+        const size_t target  = is_kernel_ring
+            ? k_ring_chunk_kernel
+            : (bytes <= (size_t(16) << 20) ? k_ring_chunk_pool_small : k_ring_chunk_pool_large);
         const size_t align   = std::max<size_t>(direct_align, size_t(4096));
         const size_t max_len = size_t(std::numeric_limits<int32_t>::max()) & ~(align - 1);
         const size_t aligned = std::min(align_up(target, align), max_len);
@@ -483,13 +499,18 @@ struct kv_backing::impl {
         const uint64_t n_async = stat_async_reads.load(std::memory_order_relaxed);
         const uint64_t n_sync  = stat_ring_sync_reads.load(std::memory_order_relaxed);
         if (ring_initialized && (n_async > 0 || n_sync > 0)) {
-            const double mib = double(stat_ring_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
-            LLAMA_LOG_INFO("[ssd_kv_reader] summary backend=%s async_reads=%llu ring_sync_reads=%llu fallback_reads=%llu ring_mib=%.2f\n",
+            const double mib  = double(stat_ring_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+            const double fmib = double(stat_flush_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+            LLAMA_LOG_INFO("[ssd_kv_reader] summary backend=%s async_reads=%llu ring_sync_reads=%llu fallback_reads=%llu ring_mib=%.2f flush_batches=%llu flush_ranges=%llu flush_mib=%.2f file_syncs=%llu\n",
                     ring_backend_name.load(std::memory_order_relaxed),
                     static_cast<unsigned long long>(n_async),
                     static_cast<unsigned long long>(n_sync),
                     static_cast<unsigned long long>(stat_fallback_reads.load(std::memory_order_relaxed)),
-                    mib);
+                    mib,
+                    static_cast<unsigned long long>(stat_flush_batches.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(stat_flush_ranges.load(std::memory_order_relaxed)),
+                    fmib,
+                    static_cast<unsigned long long>(stat_file_syncs.load(std::memory_order_relaxed)));
         }
 #if defined(__linux__)
         if (linux_reader) { linux_reader->close_ring(); linux_reader.reset(); }
@@ -1185,6 +1206,181 @@ const char * kv_backing::async_backend_name() const noexcept {
     return pimpl->ring_backend_name.load(std::memory_order_acquire);
 }
 
+void kv_backing::mark_mmap_dirty() noexcept {
+    pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+}
+
+bool kv_backing::is_clean_for_direct_read() const noexcept {
+    return pimpl->clean_for_direct_read.load(std::memory_order_acquire);
+}
+
+kv_backing::io_stats kv_backing::stats() const noexcept {
+    io_stats out{};
+    out.async_reads     = pimpl->stat_async_reads.load(std::memory_order_relaxed);
+    out.ring_sync_reads = pimpl->stat_ring_sync_reads.load(std::memory_order_relaxed);
+    out.ring_bytes      = pimpl->stat_ring_bytes.load(std::memory_order_relaxed);
+    out.fallback_reads  = pimpl->stat_fallback_reads.load(std::memory_order_relaxed);
+    out.flush_batches   = pimpl->stat_flush_batches.load(std::memory_order_relaxed);
+    out.flush_ranges    = pimpl->stat_flush_ranges.load(std::memory_order_relaxed);
+    out.flush_bytes     = pimpl->stat_flush_bytes.load(std::memory_order_relaxed);
+    out.file_syncs      = pimpl->stat_file_syncs.load(std::memory_order_relaxed);
+    return out;
+}
+
+bool kv_backing::finalize_dirty_evict() noexcept {
+#if defined(_WIN32)
+    if (pimpl->direct_io && pimpl->direct_file != INVALID_HANDLE_VALUE) {
+        pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
+        if (FlushFileBuffers(pimpl->file) == 0) {
+            pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+            return false;
+        }
+    }
+#endif
+    pimpl->clean_for_direct_read.store(true, std::memory_order_release);
+    return true;
+}
+
+bool kv_backing::flush_ranges(const byte_range * ranges, size_t count, bool evict, bool mark_clean) noexcept {
+    if (!pimpl->address) {
+        return false;
+    }
+    if (count == 0 || !ranges) {
+        return mark_clean ? finalize_dirty_evict() : true;
+    }
+
+    const size_t ps = pimpl->page_size;
+    std::vector<std::pair<size_t, size_t>> merged;
+    try {
+        merged.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const byte_range & r = ranges[i];
+            if (r.bytes == 0) {
+                continue;
+            }
+            if (r.offset > pimpl->logical_bytes || r.bytes > pimpl->logical_bytes - r.offset) {
+                pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+                return false;
+            }
+            const size_t ps_start = align_down(r.offset, ps);
+            const size_t ps_end   = std::min(pimpl->alloc_bytes, align_up(r.offset + r.bytes, ps));
+            if (ps_end > ps_start) {
+                merged.emplace_back(ps_start, ps_end);
+            }
+        }
+    } catch (...) {
+        pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+        return false;
+    }
+
+    if (merged.empty()) {
+        return mark_clean ? finalize_dirty_evict() : true;
+    }
+
+    std::sort(merged.begin(), merged.end());
+    size_t write_idx = 0;
+    for (size_t i = 1; i < merged.size(); ++i) {
+        if (merged[i].first <= merged[write_idx].second) {
+            merged[write_idx].second = std::max(merged[write_idx].second, merged[i].second);
+        } else {
+            merged[++write_idx] = merged[i];
+        }
+    }
+    merged.resize(write_idx + 1);
+
+    size_t total_bytes = 0;
+    for (const auto & span : merged) {
+        total_bytes += (span.second - span.first);
+    }
+    pimpl->stat_flush_batches.fetch_add(1, std::memory_order_relaxed);
+    pimpl->stat_flush_ranges.fetch_add(merged.size(), std::memory_order_relaxed);
+    pimpl->stat_flush_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
+
+    auto * base = static_cast<uint8_t *>(pimpl->address);
+    bool ok = true;
+
+#if defined(_WIN32)
+    for (const auto & span : merged) {
+        if (!FlushViewOfFile(base + span.first, span.second - span.first)) {
+            ok = false;
+        }
+    }
+    if (pimpl->direct_io && pimpl->direct_file != INVALID_HANDLE_VALUE) {
+        pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
+        if (FlushFileBuffers(pimpl->file) == 0) {
+            ok = false;
+        }
+    }
+    if (evict) {
+        for (const auto & span : merged) {
+            (void) VirtualUnlock(base + span.first, span.second - span.first);
+        }
+    }
+#elif defined(__linux__)
+    if (merged.size() == 1) {
+        const size_t len = merged[0].second - merged[0].first;
+        if (msync(base + merged[0].first, len, MS_SYNC) != 0) {
+            ok = false;
+        }
+    } else {
+        // Kick off dirty writeback across all touched spans in parallel, then commit with one
+        // fdatasync() instead of N serial msync(MS_SYNC) journal/NVMe flush barriers.
+#if defined(SYNC_FILE_RANGE_WRITE)
+        for (const auto & span : merged) {
+            (void) sync_file_range(pimpl->file, static_cast<off_t>(span.first),
+                                   static_cast<off_t>(span.second - span.first),
+                                   SYNC_FILE_RANGE_WRITE);
+        }
+#endif
+        int fds_rc = 0;
+        do {
+            fds_rc = ::fdatasync(pimpl->file);
+        } while (fds_rc < 0 && errno == EINTR);
+        if (fds_rc != 0) {
+            for (const auto & span : merged) {
+                if (msync(base + span.first, span.second - span.first, MS_SYNC) != 0) {
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (evict) {
+        for (const auto & span : merged) {
+            const size_t len = span.second - span.first;
+            (void) madvise(base + span.first, len, MADV_DONTNEED);
+            (void) posix_fadvise(pimpl->file, off_t(span.first), off_t(len), POSIX_FADV_DONTNEED);
+        }
+    }
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
+#elif defined(__APPLE__)
+    const int flags = evict ? (MS_SYNC | MS_INVALIDATE) : MS_SYNC;
+    for (const auto & span : merged) {
+        if (msync(base + span.first, span.second - span.first, flags) != 0) {
+            ok = false;
+        }
+    }
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
+#else
+    for (const auto & span : merged) {
+        const size_t len = span.second - span.first;
+        if (msync(base + span.first, len, MS_SYNC) != 0) {
+            ok = false;
+        }
+        if (evict) {
+            (void) madvise(base + span.first, len, MADV_DONTNEED);
+        }
+    }
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
+#endif
+
+    if (!ok) {
+        pimpl->clean_for_direct_read.store(false, std::memory_order_release);
+    } else if (mark_clean) {
+        pimpl->clean_for_direct_read.store(true, std::memory_order_release);
+    }
+    return ok;
+}
+
 bool kv_backing::flush_for_direct_read(size_t offset, size_t bytes) noexcept {
     if (bytes == 0) {
         return true;
@@ -1195,22 +1391,29 @@ bool kv_backing::flush_for_direct_read(size_t offset, size_t bytes) noexcept {
     const size_t page_start = align_down(offset, pimpl->page_size);
     const size_t page_end   = std::min(pimpl->alloc_bytes, align_up(offset + bytes, pimpl->page_size));
     const size_t page_len   = page_end - page_start;
+    pimpl->stat_flush_batches.fetch_add(1, std::memory_order_relaxed);
+    pimpl->stat_flush_ranges.fetch_add(1, std::memory_order_relaxed);
+    pimpl->stat_flush_bytes.fetch_add(page_len, std::memory_order_relaxed);
 #if defined(__APPLE__)
     pimpl->flush_covering(page_start, page_len);
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
     return true;
 #elif defined(__linux__)
     pimpl->flush_and_evict_covering(page_start, page_len);
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
     return true;
 #elif defined(_WIN32)
     // FlushViewOfFile is asynchronous on Windows; FlushFileBuffers guarantees mapped writes
     // have reached storage before unbuffered ReadFile(FILE_FLAG_NO_BUFFERING) reads from disk.
     pimpl->flush_covering(page_start, page_len);
     if (pimpl->direct_io && pimpl->direct_file != INVALID_HANDLE_VALUE) {
+        pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
         return FlushFileBuffers(pimpl->file) != 0;
     }
     return true;
 #else
     pimpl->flush_and_evict_covering(page_start, page_len);
+    pimpl->stat_file_syncs.fetch_add(1, std::memory_order_relaxed);
     return true;
 #endif
 }
@@ -1326,6 +1529,8 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes, boo
         pimpl->flush_and_evict_covering(cs, ce - cs);
         done += chunk;
     }
+    // FlushViewOfFile is asynchronous on Windows; require one FlushFileBuffers before direct reads.
+    pimpl->clean_for_direct_read.store(false, std::memory_order_release);
     return true;
 #else
     if (!already_flushed) {
@@ -1357,6 +1562,8 @@ bool kv_backing::zero_direct(size_t offset, size_t bytes) noexcept {
         pimpl->flush_and_evict_covering(cs, ce - cs);
         done += chunk;
     }
+    // FlushViewOfFile is asynchronous on Windows; require one FlushFileBuffers before direct reads.
+    pimpl->clean_for_direct_read.store(false, std::memory_order_release);
     return true;
 #else
     const size_t page_start = align_down(offset, pimpl->page_size);
@@ -1610,6 +1817,7 @@ void kv_backing::evict_pages(size_t offset, size_t bytes, bool dirty) noexcept {
 #elif defined(_WIN32)
     if (dirty && flush_end > flush_start) {
         (void) FlushViewOfFile(base + flush_start, flush_end - flush_start);
+        pimpl->clean_for_direct_read.store(false, std::memory_order_release);
     }
     if (evict_end > evict_start) {
         (void) VirtualUnlock(base + evict_start, evict_end - evict_start);

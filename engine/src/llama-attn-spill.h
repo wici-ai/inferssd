@@ -508,6 +508,12 @@ static inline bool llm_spilled_kv_should_use_cpu_decode(
     if (!ggml_backend_tensor_is_ssd_kv(k) || !ggml_backend_tensor_is_ssd_kv(v)) {
         return false;
     }
+    // Keep Tier-3 SSD-backed layers on the GPU's async direct-I/O streaming pipeline
+    // (io_uring / IoRing / pool_ring) instead of forcing synchronous CPU mmap page faults.
+    if (ggml_backend_sched_kv_has_direct_stream(sched, k) ||
+        ggml_backend_sched_kv_has_direct_stream(sched, v)) {
+        return false;
+    }
     if (k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
         return false;
     }

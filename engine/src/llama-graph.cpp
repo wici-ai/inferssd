@@ -1231,9 +1231,14 @@ int64_t llm_graph_result::get_max_nodes() const {
 }
 
 namespace {
+struct spilled_fa_counts {
+    int host       = 0;
+    int ssd_stream = 0;
+};
+
 struct spilled_fa_registry {
     std::mutex mtx;
-    std::unordered_map<const ggml_cgraph *, int> counts;
+    std::unordered_map<const ggml_cgraph *, spilled_fa_counts> counts;
 };
 
 spilled_fa_registry & get_spilled_fa_registry() {
@@ -1241,13 +1246,13 @@ spilled_fa_registry & get_spilled_fa_registry() {
     return reg;
 }
 
-void set_spilled_fa_count(const ggml_cgraph * gf, int count) {
+void set_spilled_fa_counts(const ggml_cgraph * gf, int host, int ssd_stream) {
     if (!gf) {
         return;
     }
     auto & reg = get_spilled_fa_registry();
     std::lock_guard<std::mutex> lock(reg.mtx);
-    reg.counts[gf] = count;
+    reg.counts[gf] = { host, ssd_stream };
 }
 
 void erase_spilled_fa_count(const ggml_cgraph * gf) {
@@ -1267,19 +1272,30 @@ int llm_graph_result::spilled_fa_count(const ggml_cgraph * gf) {
     auto & reg = get_spilled_fa_registry();
     std::lock_guard<std::mutex> lock(reg.mtx);
     const auto it = reg.counts.find(gf);
-    return it != reg.counts.end() ? it->second : 0;
+    return it != reg.counts.end() ? it->second.host : 0;
+}
+
+int llm_graph_result::ssd_stream_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return 0;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    const auto it = reg.counts.find(gf);
+    return it != reg.counts.end() ? it->second.ssd_stream : 0;
 }
 
 llm_graph_result::~llm_graph_result() {
-    if (n_spilled_fa > 0) {
+    if (n_spilled_fa > 0 || n_ssd_stream_fa > 0) {
         erase_spilled_fa_count(gf);
     }
 }
 
 void llm_graph_result::reset() {
-    if (n_spilled_fa > 0) {
+    if (n_spilled_fa > 0 || n_ssd_stream_fa > 0) {
         erase_spilled_fa_count(gf);
-        n_spilled_fa = 0;
+        n_spilled_fa    = 0;
+        n_ssd_stream_fa = 0;
     }
     cpu_sink_nodes.clear();
     t_inp_tokens  = nullptr;
@@ -2894,6 +2910,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const bool is_spilled_fa = use_flash_attn &&
         ggml_backend_tensor_is_ssd_kv(k) && ggml_backend_tensor_is_ssd_kv(v);
+    bool is_ssd_stream_fa = is_spilled_fa && cparams.offload_kqv &&
+        (ggml_backend_sched_kv_has_direct_stream(sched, k) ||
+         ggml_backend_sched_kv_has_direct_stream(sched, v));
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
     bool has_unified_gpu = false;
     const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
@@ -2907,6 +2926,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // Rows are compacted to [0..count) within capacity (<= n_kv_max + KQ_STRIDE - 1);
             // dispatch dense FlashAttention directly without redundant GPU sparse compaction.
             n_kv_max = 0;
+            is_ssd_stream_fa = false;
         }
     }
 
@@ -2971,7 +2991,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
         if (is_spilled_fa && res != nullptr && gf != nullptr) {
-            set_spilled_fa_count(gf, ++res->n_spilled_fa);
+            if (is_ssd_stream_fa) {
+                ++res->n_ssd_stream_fa;
+            } else {
+                ++res->n_spilled_fa;
+            }
+            set_spilled_fa_counts(gf, res->n_spilled_fa, res->n_ssd_stream_fa);
         }
         cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 

@@ -204,6 +204,7 @@ public:
     bool     ssd_backing_direct_io() const;
     bool     ssd_backing_nocache() const;
     size_t   ssd_backing_alignment() const;
+    ssd::kv_backing::io_stats ssd_backing_stats() const noexcept;
     void     evict_ssd_pages(bool flush_dirty = false) const noexcept;
     static bool has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept;
     static void evict_ssd_pages_for_budget(const llama_kv_spill_budget * budget, bool flush_dirty = false) noexcept;

@@ -432,17 +432,56 @@ struct fake_gpu {
     static bool shares_host_memory(ggml_backend_dev_t dev) {
         return static_cast<fake_gpu *>(dev->context)->unified;
     }
+    static void * kv_create(ggml_backend_t, ggml_backend_buffer_type_t) {
+        static int dummy_ctx = 1;
+        return &dummy_ctx;
+    }
+    static void   kv_destroy(void *) {}
+    static uint64_t kv_record_release(void *, ggml_backend_t) { return 1; }
+    static bool   kv_wait_release(void *, uint64_t) { return true; }
+    static bool   kv_copy_h2d(void *, struct ggml_tensor * dst, size_t dst_off, const void * src, size_t nbytes) {
+        if (!dst || !dst->data || !src) { return false; }
+        std::memcpy(static_cast<uint8_t *>(dst->data) + dst_off, src, nbytes);
+        return true;
+    }
+    static uint64_t kv_record_ready(void *) { return 1; }
+    static bool   kv_wait_ready(void *, ggml_backend_t, uint64_t) { return true; }
+    static bool   kv_wait_host_read(void *, uint64_t) { return true; }
+    static bool   kv_patch_h2d(void *, ggml_backend_t, struct ggml_tensor * dst, size_t dst_off, const void * src, size_t nbytes) {
+        if (!dst || !dst->data || !src) { return false; }
+        std::memcpy(static_cast<uint8_t *>(dst->data) + dst_off, src, nbytes);
+        return true;
+    }
+    static void   kv_synchronize(void *) {}
+    static const struct ggml_backend_kv_stream_i * get_kv_stream_v1() {
+        static const ggml_backend_kv_stream_i api = {
+            GGML_BACKEND_KV_STREAM_VERSION,
+            sizeof(ggml_backend_kv_stream_i),
+            0,
+            kv_create, kv_destroy, kv_record_release, kv_wait_release,
+            kv_copy_h2d, kv_record_ready, kv_wait_ready, kv_wait_host_read,
+            kv_patch_h2d, kv_synchronize,
+        };
+        return &api;
+    }
     static void * get_proc_address(ggml_backend_reg_t, const char * name) {
         if (std::strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
             return reinterpret_cast<void *>(&shares_host_memory);
         }
         return nullptr;
     }
+    static void * get_proc_address_with_kv_stream(ggml_backend_reg_t r, const char * name) {
+        if (std::strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_kv_stream_v1);
+        }
+        return get_proc_address(r, name);
+    }
     static const char * backend_name(ggml_backend_t b) {
         return dev_name(b->device);
     }
 
-    void init(ggml_backend_t cpu, bool is_unified, enum ggml_backend_dev_type dev_t = GGML_BACKEND_DEVICE_TYPE_GPU) {
+    void init(ggml_backend_t cpu, bool is_unified, enum ggml_backend_dev_type dev_t = GGML_BACKEND_DEVICE_TYPE_GPU,
+              bool enable_kv_stream = false) {
         unified = is_unified;
         dtype   = dev_t;
 
@@ -452,7 +491,7 @@ struct fake_gpu {
         buft.device = &device;
 
         reg = *ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
-        reg.iface.get_proc_address = get_proc_address;
+        reg.iface.get_proc_address = enable_kv_stream ? get_proc_address_with_kv_stream : get_proc_address;
 
         device = *ggml_backend_get_device(cpu);
         device.reg = &reg;
@@ -763,6 +802,107 @@ bool test_adaptive_cost_gating(ggml_backend_t cpu) {
     return ok;
 }
 
+bool test_tier2_vs_tier3_direct_stream_routing(ggml_backend_t cpu) {
+    bool ok = true;
+    fake_gpu gpu_stream;
+    gpu_stream.init(cpu, /*is_unified=*/ false, GGML_BACKEND_DEVICE_TYPE_GPU, /*enable_kv_stream=*/ true);
+    fake_gpu gpu_plain;
+    gpu_plain.init(cpu, /*is_unified=*/ false, GGML_BACKEND_DEVICE_TYPE_GPU, /*enable_kv_stream=*/ false);
+
+    ggml_backend_t s_backends[2] = { &gpu_stream.backend, cpu };
+    ggml_backend_t p_backends[2] = { &gpu_plain.backend,  cpu };
+    ggml_backend_sched_t s_sched = ggml_backend_sched_new(s_backends, nullptr, 2, 128, false, false);
+    ggml_backend_sched_t p_sched = ggml_backend_sched_new(p_backends, nullptr, 2, 128, false, false);
+
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 32, nullptr, true });
+    const int64_t DK = 256, DV = 256, n_head = 16, n_head_kv = 2, n_kv = 2048; // 4 MiB K+V
+    ggml_tensor * q_dec   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DK, n_head, 1, 1);
+    ggml_tensor * k_host  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DK, n_head_kv, n_kv, 1);
+    ggml_tensor * v_host  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DV, n_head_kv, n_kv, 1);
+    ggml_tensor * k_ssd   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DK, n_head_kv, n_kv, 1);
+    ggml_tensor * v_ssd   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DV, n_head_kv, n_kv, 1);
+
+    ggml_context * hctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+    ggml_tensor * hk = ggml_new_tensor_4d(hctx, GGML_TYPE_F16, DK, n_head_kv, n_kv, 1);
+    ggml_tensor * hv = ggml_new_tensor_4d(hctx, GGML_TYPE_F16, DV, n_head_kv, n_kv, 1);
+    ggml_backend_buffer_t tier2_buf = ggml_backend_alloc_ctx_tensors(hctx, cpu);
+    ggml_backend_buffer_set_usage(tier2_buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+
+    ggml_context * sctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+    ggml_tensor * sk = ggml_new_tensor_4d(sctx, GGML_TYPE_F16, DK, n_head_kv, n_kv, 1);
+    ggml_tensor * sv = ggml_new_tensor_4d(sctx, GGML_TYPE_F16, DV, n_head_kv, n_kv, 1);
+    ggml_backend_buffer_t tier3_buf = ggml_backend_alloc_ctx_tensors(sctx, cpu);
+    ggml_backend_buffer_set_usage(tier3_buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+
+    k_host->buffer = tier2_buf; k_host->data = hk->data;
+    v_host->buffer = tier2_buf; v_host->data = hv->data;
+    k_ssd->buffer  = tier3_buf; k_ssd->data  = sk->data;
+    v_ssd->buffer  = tier3_buf; v_ssd->data  = sv->data;
+
+    struct mock_reader_ctx {
+        const uint8_t * base = nullptr;
+        size_t          size = 0;
+        bool            direct_io = true;
+    } rctx{ static_cast<const uint8_t *>(ggml_backend_buffer_get_base(tier3_buf)),
+            ggml_backend_buffer_get_size(tier3_buf), true };
+
+    ggml_backend_kv_direct_reader reader{};
+    reader.ctx = &rctx;
+    reader.owns_range = [](void * c, const void * ptr, size_t nbytes) -> bool {
+        auto * m = static_cast<mock_reader_ctx *>(c);
+        const auto * p = static_cast<const uint8_t *>(ptr);
+        return p >= m->base && nbytes <= m->size && size_t(p - m->base) <= m->size - nbytes;
+    };
+    reader.read_range = [](void *, const void * src, void * dst, size_t nbytes, bool) -> bool {
+        std::memcpy(dst, src, nbytes);
+        return true;
+    };
+    reader.is_direct_io = [](void * c, const void *, size_t) -> bool {
+        return static_cast<mock_reader_ctx *>(c)->direct_io;
+    };
+
+    ggml_backend_sched_set_kv_direct_reader(s_sched, &reader);
+    ggml_backend_sched_set_kv_direct_reader(p_sched, &reader);
+
+    // Tier-2 Host RAM stays on CPU decode.
+    ok = require(!ggml_backend_sched_kv_has_direct_stream(s_sched, k_host),
+        "tier2 host tensor reports has_direct_stream=false") && ok;
+    ok = require(llm_spilled_kv_should_use_cpu_decode(s_sched, cpu, q_dec, k_host, v_host, nullptr, nullptr, 0, false),
+        "tier2 host tensor routes 1-token decode to CPU") && ok;
+
+    // Tier-3 SSD with direct I/O + active kv_stream routes to GPU kv_stream (not CPU mmap).
+    ok = require(ggml_backend_sched_kv_has_direct_stream(s_sched, k_ssd),
+        "tier3 SSD tensor with direct I/O reports has_direct_stream=true") && ok;
+    ok = require(!llm_spilled_kv_should_use_cpu_decode(s_sched, cpu, q_dec, k_ssd, v_ssd, nullptr, nullptr, 0, false),
+        "tier3 SSD direct-stream tensor stays on GPU kv_stream (not CPU mmap)") && ok;
+    ok = require(!llm_spilled_kv_should_use_cpu_decode(s_sched, cpu, q_dec, k_host, v_ssd, nullptr, nullptr, 0, false),
+        "mixed tier2 K + tier3 SSD V stays on GPU kv_stream") && ok;
+
+    // GPU without kv_stream support reports has_direct_stream=false.
+    ok = require(!ggml_backend_sched_kv_has_direct_stream(p_sched, k_ssd),
+        "GPU without kv_stream reports has_direct_stream=false") && ok;
+    ok = require(llm_spilled_kv_should_use_cpu_decode(p_sched, cpu, q_dec, k_ssd, v_ssd, nullptr, nullptr, 0, false),
+        "GPU without kv_stream falls back to existing CPU decode policy") && ok;
+
+    // tmpfs / non-direct-IO backing (is_direct_io=false) does not suppress CPU decode.
+    rctx.direct_io = false;
+    ok = require(!ggml_backend_sched_kv_has_direct_stream(s_sched, k_ssd),
+        "non-direct-io (tmpfs) backing reports has_direct_stream=false") && ok;
+    ok = require(llm_spilled_kv_should_use_cpu_decode(s_sched, cpu, q_dec, k_ssd, v_ssd, nullptr, nullptr, 0, false),
+        "non-direct-io (tmpfs) backing keeps CPU decode enabled") && ok;
+
+    ggml_backend_sched_set_kv_direct_reader(s_sched, nullptr);
+    ggml_backend_sched_set_kv_direct_reader(p_sched, nullptr);
+    ggml_backend_sched_free(s_sched);
+    ggml_backend_sched_free(p_sched);
+    ggml_backend_buffer_free(tier2_buf);
+    ggml_backend_buffer_free(tier3_buf);
+    ggml_free(hctx);
+    ggml_free(sctx);
+    ggml_free(ctx);
+    return ok;
+}
+
 bool test_scheduler_end_to_end(
         ggml_backend_t cpu,
         ggml_backend_t gpu,
@@ -917,6 +1057,7 @@ int main() {
     ok = test_cpu_fa_numerical_parity(cpu) && ok;
     ok = test_routing_policy(cpu) && ok;
     ok = test_adaptive_cost_gating(cpu) && ok;
+    ok = test_tier2_vs_tier3_direct_stream_routing(cpu) && ok;
 
     const llm_spilled_kv_cpu_decode_costs costs_cpu_wins{ 24.0, 0.0, 80.0, 0.0 };
     const llm_spilled_kv_cpu_decode_costs costs_gpu_wins{ 55.0, 0.0, 32.0, 0.0 };

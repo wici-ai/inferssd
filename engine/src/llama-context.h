@@ -99,7 +99,9 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
     // The scheduler and its graphs dropped, a new one reserved on the next sched_reserve().
-    void drop_scheduler();
+    // When keep_kv_stage is true, direct-I/O host staging buffers are retained in kv_stage_cache
+    // so the replacement scheduler reuses pinned allocations instead of re-locking them.
+    void drop_scheduler(bool keep_kv_stage = false);
     uint64_t sched_compute_bytes() const;
     bool shrink_idle_compute_buffers();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
@@ -522,6 +524,12 @@ private:
 
     std::vector<swap_info> output_swaps;
 
+    struct kv_stage_cache_deleter {
+        void operator()(ggml_backend_kv_stage_cache * p) const noexcept {
+            ggml_backend_kv_stage_cache_free(p);
+        }
+    };
+    std::unique_ptr<ggml_backend_kv_stage_cache, kv_stage_cache_deleter> kv_stage_cache;
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve = true;

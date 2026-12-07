@@ -579,6 +579,12 @@ llama_context::llama_context(
             spill_budget->synchronize = [this](int32_t spilled_delta) {
                 if (sched) {
                     ggml_backend_sched_synchronize(sched.get());
+                    if (kv_spilled_layers > 0 && kv_spill_budget &&
+                            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
+                        if (!ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
+                            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+                        }
+                    }
                     ggml_backend_sched_reset(sched.get());
                 }
                 if (gf_res_prev) { gf_res_prev->reset(); }
@@ -904,8 +910,10 @@ llama_context::~llama_context() {
     }
     if (sched) {
         synchronize();
+        ggml_backend_sched_set_kv_stage_cache(sched.get(), nullptr);
         ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
     }
+    kv_stage_cache.reset();
     clear_gf_cache();
     if (expert_homes_bound && model.expert_homes()) {
         if (sched) { synchronize(); }
@@ -2338,6 +2346,10 @@ void llama_context::sched_reserve() {
             ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
         }
         if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
+            if (!kv_stage_cache) {
+                kv_stage_cache.reset(ggml_backend_kv_stage_cache_new());
+            }
+            ggml_backend_sched_set_kv_stage_cache(sched.get(), kv_stage_cache.get());
             const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
             ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
         }
@@ -2349,6 +2361,9 @@ void llama_context::sched_reserve() {
             prefill_refit_protects_homes(true, nt);
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         while (!gf && !model.hparams.no_alloc) {
+            if (kv_stage_cache) {
+                ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
+            }
             if (refit_before_evict) {
                 // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
                 // GPU-homed expert layers or spilling resident KV layers.
@@ -2484,9 +2499,23 @@ void llama_context::synchronize() {
     const int  queued_tokens = n_queued_tokens;
     const int64_t t_sync_start_us = graph_profile ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
-    if (queued_tokens >= 1 && kv_spilled_layers > 0 && kv_spill_budget &&
+    // Inside an explicit multi-batch prefill phase, defer multi-token flush/evict (~1 ubatch)
+    // to the next pass's off-thread kv_stream worker instead of blocking periodic synchronize()
+    // calls on main-thread FlushFileBuffers/fdatasync; drained on prefill phase exit/re-entry,
+    // drop_scheduler(), tier-move synchronize(), set_embeddings(), and ~llama_context().
+    if (queued_tokens >= 1 && !(prefill_phase_active && queued_tokens > 1) &&
+            kv_spilled_layers > 0 && kv_spill_budget &&
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
-        llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+        // Coalesce tiny per-token SET_ROWS dirty tail pages during 1-token decode up to a strict
+        // 2 MiB host bound so Windows/Linux avoid a full FlushFileBuffers/fdatasync barrier on
+        // every single generated token; prefill, sync/tier-move, and teardown flush immediately.
+        constexpr size_t k_max_decode_defer_bytes = size_t(2) << 20;
+        const bool fin_ok = (queued_tokens == 1)
+            ? ggml_backend_sched_kv_finish_ssd_pass_deferred(sched.get(), k_max_decode_defer_bytes)
+            : ggml_backend_sched_kv_finish_ssd_pass(sched.get());
+        if (!fin_ok) {
+            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+        }
     }
     if (graph_profile) {
         const auto published = ssd_runtime->diagnostics.graph(false,
@@ -2541,6 +2570,13 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     if (drop_expert_mmap_pages_pending) {
         drop_expert_mmap_pages_pending = false;
         model.drop_expert_mmap_pages_after_prompt();
+    }
+    if (prefill_phase_active && sched && kv_spilled_layers > 0 && kv_spill_budget &&
+            llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
+        ggml_backend_sched_synchronize(sched.get());
+        if (!ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
+            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+        }
     }
     if (!active) {
         prefill_phase_active = false;
@@ -2675,7 +2711,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             // the prompt's size may have (graph_max_nodes), a scheduler of that capacity, still unreserved.
             const size_t prompt_nodes = graph_max_nodes(target);
             if (!sched || sched_max_nodes < prompt_nodes) {
-                drop_scheduler();
+                drop_scheduler(/*keep_kv_stage=*/true);
                 if (cpu_sink_runtime) {
                     cpu_sink_runtime->release_workspace();
                     cpu_sink_runtime->release_pass();
@@ -2797,6 +2833,10 @@ void llama_context::make_scheduler(size_t max_nodes) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
     if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
+        if (!kv_stage_cache) {
+            kv_stage_cache.reset(ggml_backend_kv_stage_cache_new());
+        }
+        ggml_backend_sched_set_kv_stage_cache(sched.get(), kv_stage_cache.get());
         const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
         ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
     }
@@ -2804,12 +2844,18 @@ void llama_context::make_scheduler(size_t max_nodes) {
     sched_max_nodes = max_nodes;
 }
 
-void llama_context::drop_scheduler() {
+void llama_context::drop_scheduler(bool keep_kv_stage) {
     const bool had_sched = sched != nullptr;
     if (sched) {
         synchronize();
+        if (!keep_kv_stage) {
+            ggml_backend_sched_set_kv_stage_cache(sched.get(), nullptr);
+        }
         ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
         dense_graph_cache_end_phase();
+    }
+    if (!keep_kv_stage && kv_stage_cache) {
+        ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
     }
     clear_gf_cache();
     gf_res_prev.reset();
@@ -3323,8 +3369,12 @@ void llama_context::set_embeddings(bool value) {
     if (cpu_prefill_output_sizing_enabled && cparams.embeddings != value) {
         if (sched) {
             synchronize();
+            ggml_backend_sched_set_kv_stage_cache(sched.get(), nullptr);
             ggml_backend_sched_set_kv_direct_reader(sched.get(), nullptr);
             dense_graph_cache_end_phase();
+        }
+        if (kv_stage_cache) {
+            ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
         }
         clear_gf_cache();
         gf_res_prev.reset();
@@ -4121,7 +4171,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             n_tokens_all);
         cpu_sink_decode_rows = n_tokens_all;
         if (!cpu_prefill_compute_retained || n_tokens_all > cpu_prefill_buffer_ubatch) {
-            drop_scheduler();
+            drop_scheduler(/*keep_kv_stage=*/true);
         }
     }
     const bool cpu_sink_non_decode_phase = !cpu_sink_cache_batch_decode && cpu_sink_runtime &&
@@ -4188,7 +4238,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
         if (n_pos > sched_reserve_n_ctx) {
             const uint32_t prev = sched_reserve_n_ctx;
-            drop_scheduler();
+            drop_scheduler(/*keep_kv_stage=*/true);
             sched_reserve_n_ctx = reserve_horizon_bucket(n_pos);
             reserve_grown = true;
             LLAMA_LOG_INFO("[reserve_horizon] grow n_pos=%u from=%u to=%u\n",
@@ -4200,7 +4250,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // state restore grew it) has its graphs reserved again too.
     const bool cells_grow = memory->cells_short(n_tokens_all);
     if (cells_grow || memory->get_generation() != memory_generation_reserved) {
-        drop_scheduler();
+        drop_scheduler(/*keep_kv_stage=*/true);
         reserve_grown = true;
     }
     // A decode step that outgrows the reserve takes the larger buffers the way a prefill does:
@@ -4306,7 +4356,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (cpu_prefill_output_sizing_enabled && n_outputs > 0 &&
                     static_cast<uint32_t>(n_outputs) > sched_reserve_n_outputs) {
                 const uint32_t previous = sched_reserve_n_outputs;
-                drop_scheduler();
+                drop_scheduler(/*keep_kv_stage=*/true);
                 sched_reserve_n_outputs = static_cast<uint32_t>(n_outputs);
                 LLAMA_LOG_INFO("[prefill_reserve_outputs] event=grow from=%u to=%u ubatch_tokens=%u\n",
                     previous, sched_reserve_n_outputs, ubatch.n_tokens);
@@ -4606,13 +4656,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
             model.drop_expert_mmap_pages_after_prompt();
         }
     }
-    if (n_outputs == 0 && batch_inp.n_tokens >= 1 &&
+    // Outside an explicit multi-batch prefill phase, flush & evict immediately when n_outputs == 0
+    // so standalone callers leave zero dirty SSD KV pages behind. Inside prefill_phase_active,
+    // leave the final ubatch's dirty spans (~1 ubatch) for the next decode() pass's kv_stream
+    // worker to flush off-thread overlapped with early GPU splits (drained on final synchronize(),
+    // scheduler drop, tier move, or prefill_phase exit).
+    if (n_outputs == 0 && !prefill_phase_active && batch_inp.n_tokens >= 1 &&
             kv_spilled_layers > 0 && kv_spill_budget &&
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }
-        llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+        if (!sched || !ggml_backend_sched_kv_finish_ssd_pass(sched.get())) {
+            llama_kv_cache::evict_ssd_pages_for_budget(kv_spill_budget.get(), /*flush_dirty=*/true);
+        }
     }
 
     return 0;
@@ -5520,12 +5577,17 @@ llm_graph_params llama_context::graph_params(
 }
 
 namespace {
+struct llama_spilled_kv_log_shape {
+    int    cpu_fa        = -1;
+    int    total_fa      = -1;
+    int    ssd_stream_fa = -1;
+    size_t last_bytes    = 0;
+};
+
 struct llama_spilled_kv_log_state {
-    uint64_t last_uid      = 0;
-    int      last_cpu_fa   = -1;
-    int      last_total_fa = -1;
-    size_t   last_bytes    = 0;
-    bool     has_costs     = false;
+    uint64_t last_uid = 0;
+    std::vector<llama_spilled_kv_log_shape> shapes;
+    bool     has_costs = false;
     llm_spilled_kv_cpu_decode_costs costs = {};
 };
 
@@ -5550,12 +5612,10 @@ static void llama_set_spilled_kv_cpu_decode_log_costs(
     }
     auto & st = reg.states[ctx_key];
     if (!st.has_costs || st.costs != costs) {
-        st.costs         = costs;
-        st.has_costs     = true;
-        st.last_uid      = 0;
-        st.last_cpu_fa   = -1;
-        st.last_total_fa = -1;
-        st.last_bytes    = 0;
+        st.costs     = costs;
+        st.has_costs = true;
+        st.last_uid  = 0;
+        st.shapes.clear();
     }
 }
 
@@ -5591,6 +5651,10 @@ static void llama_log_spilled_kv_cpu_decode_attn(
         if (!is_spilled) {
             continue;
         }
+        if (ggml_backend_sched_kv_has_direct_stream(sched, node->src[1]) ||
+            ggml_backend_sched_kv_has_direct_stream(sched, node->src[2])) {
+            continue;
+        }
         ++n_spilled_fa;
         if (ggml_backend_sched_get_tensor_backend(sched, node) == backend_cpu) {
             ++n_cpu_fa;
@@ -5598,8 +5662,9 @@ static void llama_log_spilled_kv_cpu_decode_attn(
         }
     }
     // ggml_backend_sched_split_graph rewrites GPU-placed FA nodes' K/V srcs to device copy tensors,
-    // clearing SSD_KV buffer usage on src[1]/[2]; include the pre-split spilled FA count.
+    // clearing SSD_KV buffer usage on src[1]/[2]; include the pre-split spilled FA counts.
     n_spilled_fa = std::max(n_spilled_fa, llm_graph_result::spilled_fa_count(gf));
+    const int n_ssd_stream_fa = llm_graph_result::ssd_stream_fa_count(gf);
 
     bool should_log = false;
     bool adaptive = false;
@@ -5617,33 +5682,57 @@ static void llama_log_spilled_kv_cpu_decode_attn(
         }
         adaptive = llm_spilled_kv_cpu_decode_is_adaptive(active_costs);
         st.last_uid = gf->uid;
-        const size_t delta = avoided_bytes > st.last_bytes ? avoided_bytes - st.last_bytes : st.last_bytes - avoided_bytes;
-        if (n_cpu_fa > 0 && (n_cpu_fa != st.last_cpu_fa || n_spilled_fa != st.last_total_fa ||
-                st.last_bytes == 0 || avoided_bytes >= st.last_bytes * 2 || delta >= (64ULL << 20))) {
-            st.last_cpu_fa   = n_cpu_fa;
-            st.last_total_fa = n_spilled_fa;
-            st.last_bytes    = avoided_bytes;
-            should_log       = true;
-        } else if (n_cpu_fa == 0 && adaptive && n_spilled_fa > 0 &&
-                (st.last_cpu_fa != 0 || n_spilled_fa != st.last_total_fa)) {
-            st.last_cpu_fa   = 0;
-            st.last_total_fa = n_spilled_fa;
-            st.last_bytes    = 0;
-            should_log       = true;
-        } else if (n_cpu_fa == 0 && st.last_cpu_fa > 0) {
-            st.last_cpu_fa   = 0;
-            st.last_total_fa = n_spilled_fa;
-            st.last_bytes    = 0;
+        // Track distinct (cpu_fa, total_fa, ssd_stream_fa) tuples so alternating target and
+        // embedded MTP draft graphs on the same context do not re-log on every decode token.
+        llama_spilled_kv_log_shape * found = nullptr;
+        for (auto & sh : st.shapes) {
+            if (sh.cpu_fa == n_cpu_fa && sh.total_fa == n_spilled_fa && sh.ssd_stream_fa == n_ssd_stream_fa) {
+                found = &sh;
+                break;
+            }
+        }
+        const bool want_log_shape =
+            (n_cpu_fa > 0) ||
+            (n_ssd_stream_fa > 0) ||
+            (adaptive && n_spilled_fa > 0);
+        if (want_log_shape) {
+            if (!found) {
+                if (st.shapes.size() >= 16) {
+                    st.shapes.clear();
+                }
+                st.shapes.push_back({ n_cpu_fa, n_spilled_fa, n_ssd_stream_fa, avoided_bytes });
+                should_log = true;
+            } else if (n_cpu_fa > 0) {
+                const size_t prev = found->last_bytes;
+                const size_t delta = avoided_bytes > prev ? avoided_bytes - prev : prev - avoided_bytes;
+                if (prev == 0 || avoided_bytes >= prev * 2 || delta >= (64ULL << 20)) {
+                    found->last_bytes = avoided_bytes;
+                    should_log = true;
+                }
+            }
+        } else if (!st.shapes.empty() && n_spilled_fa == 0 && n_ssd_stream_fa == 0) {
+            st.shapes.clear();
         }
     }
     if (should_log) {
         if (adaptive) {
             const bool has_link = llm_spilled_kv_pos_finite(active_costs.link_gbps);
-            LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok mode=adaptive %s=%.1f dram_gbps=%.1f\n",
-                n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0,
-                has_link ? "link_gbps" : "pageable_gbps",
-                has_link ? active_costs.link_gbps : active_costs.pageable_gbps,
-                active_costs.dram_gbps);
+            if (n_ssd_stream_fa > 0) {
+                LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d ssd_stream_layers=%d avoided_pcie_h2d=%.1f MiB/tok mode=adaptive %s=%.1f dram_gbps=%.1f\n",
+                    n_cpu_fa, n_spilled_fa, n_ssd_stream_fa, avoided_bytes / 1048576.0,
+                    has_link ? "link_gbps" : "pageable_gbps",
+                    has_link ? active_costs.link_gbps : active_costs.pageable_gbps,
+                    active_costs.dram_gbps);
+            } else {
+                LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok mode=adaptive %s=%.1f dram_gbps=%.1f\n",
+                    n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0,
+                    has_link ? "link_gbps" : "pageable_gbps",
+                    has_link ? active_costs.link_gbps : active_costs.pageable_gbps,
+                    active_costs.dram_gbps);
+            }
+        } else if (n_ssd_stream_fa > 0) {
+            LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d ssd_stream_layers=%d avoided_pcie_h2d=%.1f MiB/tok\n",
+                n_cpu_fa, n_spilled_fa, n_ssd_stream_fa, avoided_bytes / 1048576.0);
         } else {
             LLAMA_LOG_INFO("[ssd_kv_attn] cpu_decode_layers=%d/%d avoided_pcie_h2d=%.1f MiB/tok\n",
                 n_cpu_fa, n_spilled_fa, avoided_bytes / 1048576.0);

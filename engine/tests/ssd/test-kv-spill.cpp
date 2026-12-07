@@ -2123,6 +2123,9 @@ struct fake_gpu_kv_stream {
     ggml_backend_kv_stream_i stream_api = {};
     std::atomic<uint64_t> copy_h2d_calls{0};
     std::atomic<uint64_t> patch_h2d_calls{0};
+    std::atomic<uint64_t> wait_host_read_calls{0};
+    std::atomic<uint64_t> pin_calls{0};
+    std::atomic<uint64_t> unpin_calls{0};
     std::atomic<uint64_t> next_tok{1};
 
     static fake_gpu_kv_stream * s_active;
@@ -2157,7 +2160,19 @@ struct fake_gpu_kv_stream {
         return static_cast<fake_gpu_kv_stream *>(ctx)->next_tok.fetch_add(1, std::memory_order_relaxed);
     }
     static bool kv_wait_ready(void *, ggml_backend_t, uint64_t) { return true; }
-    static bool kv_wait_host_read(void *, uint64_t) { return true; }
+    static bool kv_wait_host_read(void * ctx, uint64_t) {
+        static_cast<fake_gpu_kv_stream *>(ctx)->wait_host_read_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    static bool kv_pin_host_rw(ggml_backend_dev_t, void * buf, size_t size) {
+        if (!buf || size == 0 || !s_active) { return false; }
+        s_active->pin_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    static void kv_unpin_host_rw(ggml_backend_dev_t, void * buf) {
+        if (!buf || !s_active) { return; }
+        s_active->unpin_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     static bool kv_patch_h2d(void * ctx, ggml_backend_t, struct ggml_tensor * dst, size_t dst_off,
                              const void * src, size_t nbytes) {
         if (!dst || !dst->data || !src) { return false; }
@@ -2180,6 +2195,12 @@ struct fake_gpu_kv_stream {
         }
         if (std::strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
             return reinterpret_cast<void *>(&get_kv_stream_v1);
+        }
+        if (std::strcmp(name, GGML_BACKEND_KV_PIN_HOST_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&kv_pin_host_rw);
+        }
+        if (std::strcmp(name, GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&kv_unpin_host_rw);
         }
         return nullptr;
     }
@@ -2333,7 +2354,11 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         std::atomic<uint64_t> owns_true{0};
         std::atomic<uint64_t> read_calls{0};
         std::atomic<uint64_t> begin_calls{0};
+        std::atomic<uint64_t> begin_already_flushed{0};
         std::atomic<uint64_t> wait_calls{0};
+        std::atomic<uint64_t> flush_range_calls{0};
+        std::atomic<uint64_t> flush_range_bytes{0};
+        std::atomic<uint64_t> flush_all_calls{0};
         std::atomic<int64_t>  inflight{0};
     } cctx{};
     cctx.inner = llama_kv_cache::make_kv_direct_reader(budget.get());
@@ -2346,16 +2371,23 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         if (yes) { c->owns_true.fetch_add(1, std::memory_order_relaxed); }
         return yes;
     };
-    hook.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes) -> bool {
+    hook.is_direct_io = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * c = static_cast<counting_ctx *>(ctx);
+        return c->inner.is_direct_io ? c->inner.is_direct_io(c->inner.ctx, ptr, nbytes) : true;
+    };
+    hook.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed) -> bool {
         auto * c = static_cast<counting_ctx *>(ctx);
         c->read_calls.fetch_add(1, std::memory_order_relaxed);
-        return c->inner.read_range(c->inner.ctx, src, dst, nbytes);
+        return c->inner.read_range(c->inner.ctx, src, dst, nbytes, already_flushed);
     };
-    hook.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes) -> uint64_t {
+    hook.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed) -> uint64_t {
         auto * c = static_cast<counting_ctx *>(ctx);
-        const uint64_t tok = c->inner.begin_prefetch(c->inner.ctx, src, dst, nbytes);
+        const uint64_t tok = c->inner.begin_prefetch(c->inner.ctx, src, dst, nbytes, already_flushed);
         if (tok != 0) {
             c->begin_calls.fetch_add(1, std::memory_order_relaxed);
+            if (already_flushed) {
+                c->begin_already_flushed.fetch_add(1, std::memory_order_relaxed);
+            }
             c->inflight.fetch_add(1, std::memory_order_relaxed);
         }
         return tok;
@@ -2365,6 +2397,19 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         c->wait_calls.fetch_add(1, std::memory_order_relaxed);
         c->inflight.fetch_sub(1, std::memory_order_relaxed);
         return c->inner.wait_prefetch(c->inner.ctx, tok);
+    };
+    hook.flush_ranges = [](void * ctx, const void * const * ptrs, const size_t * sizes, size_t count, bool evict) -> bool {
+        auto * c = static_cast<counting_ctx *>(ctx);
+        c->flush_range_calls.fetch_add(1, std::memory_order_relaxed);
+        uint64_t sum = 0;
+        for (size_t i = 0; i < count; ++i) { sum += sizes[i]; }
+        c->flush_range_bytes.fetch_add(sum, std::memory_order_relaxed);
+        return c->inner.flush_ranges(c->inner.ctx, ptrs, sizes, count, evict);
+    };
+    hook.flush_all_dirty = [](void * ctx, bool force) -> bool {
+        auto * c = static_cast<counting_ctx *>(ctx);
+        c->flush_all_calls.fetch_add(1, std::memory_order_relaxed);
+        return c->inner.flush_all_dirty(c->inner.ctx, force);
     };
 
     // 14a: Pure read pass across 4 separate GPU splits (interleaved with CPU adds so each layer is its own group).
@@ -2420,10 +2465,19 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         ok = require(cctx.begin_calls.load() >= nl, "14a: async begin_prefetch used for all 4 layers") && ok;
         ok = require(cctx.wait_calls.load() == cctx.begin_calls.load() && cctx.inflight.load() == 0,
                      "14a: all async prefetches drained cleanly") && ok;
+        ok = require(cctx.begin_already_flushed.load() >= nl,
+                     "14a: pure read pass streamed with already_flushed=true (zero per-tensor fsync)") && ok;
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(sched),
+                     "14a: pure read pass finished cleanly with no full-layer sweep") && ok;
         if (host_direct) {
             // Group 0 is read straight into input_cpy->data without copy_h2d!
             ok = require(gpu.copy_h2d_calls.load() < nl,
                          "14a: HOST_DIRECT skipped intermediate copy_h2d on direct-into-shared-memory reads") && ok;
+            ok = require(gpu.pin_calls.load() == 0,
+                         "14a: HOST_DIRECT did not pin host staging buffers") && ok;
+        } else {
+            ok = require(gpu.pin_calls.load() >= 1 && gpu.wait_host_read_calls.load() >= 1,
+                         "14a: discrete GPU pinned direct_stage and waited host read before reuse") && ok;
         }
 #if defined(__APPLE__)
         {
@@ -2447,6 +2501,8 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
+        ok = require(gpu.pin_calls.load() == gpu.unpin_calls.load(),
+                     "14a: all pinned direct_stage buffers unpinned cleanly on detach/free") && ok;
     }
 
     // 14b: SET_ROWS patch coherency (CPU updates row 105 on every SSD layer; GPU reads BOTH row 20 and row 105),
@@ -2542,7 +2598,7 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
             ggml_tensor * tk = kv.get_k(vctx, int32_t(il), max_c, sinfo);
             test_aligned_buf verify_buf;
             ok = require(verify_buf.alloc(ggml_nbytes(tk), 65536), "14b: alloc verify_buf") && ok;
-            ok = require(cctx.inner.read_range(cctx.inner.ctx, tk->data, verify_buf.ptr, ggml_nbytes(tk)),
+            ok = require(cctx.inner.read_range(cctx.inner.ctx, tk->data, verify_buf.ptr, ggml_nbytes(tk), /*already_flushed=*/false),
                          "14b: direct read after post-decode evict succeeded") && ok;
             const float * f = reinterpret_cast<const float *>(verify_buf.ptr);
             for (uint32_t i = 0; i < rw && ok; ++i) {
@@ -2564,6 +2620,489 @@ bool test_scheduler_kv_direct_reader(ggml_backend_t cpu, const std::filesystem::
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
         ok = require(cctx.inflight.load() == 0, "14b: zero inflight prefetches after sched_free") && ok;
+        ok = require(gpu.pin_calls.load() == gpu.unpin_calls.load(),
+                     "14b: all pinned direct_stage buffers unpinned cleanly on sched_free") && ok;
+    }
+
+    // 14c: Multi-token decode simulation verifying surgical dirty-page flush/evict, single batched
+    // file sync per pass (<= 1 instead of nl), already_flushed=true across tokens, and mincore()==0.
+    {
+        const int32_t old_cell = 20;
+        const int32_t r1_cell  = 106;
+        const int32_t r2_cell  = 107;
+        auto tok_val = [](uint32_t tok_id, uint32_t il, uint32_t i) -> float {
+            return float(tok_id * 1000000 + il * 1000 + i);
+        };
+
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, false);
+        ggml_backend_sched_set_kv_direct_reader(sched, &hook);
+
+        ggml_context * gctx = ggml_init({
+            ggml_tensor_overhead() * 192 + ggml_graph_overhead_custom(192, false), nullptr, true,
+        });
+        ggml_tensor * write_idx = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, 1);
+        ggml_set_input(write_idx);
+        ggml_tensor * read_ids = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 3);
+        ggml_set_input(read_ids);
+
+        std::vector<ggml_tensor *> write_vals, gpu_ops, cpu_ops;
+        ggml_tensor * acc = nullptr;
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_tensor * wval = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, rw, 1);
+            ggml_set_input(wval);
+            write_vals.push_back(wval);
+
+            ggml_tensor * k_store = kv.get_k_storage(int32_t(il));
+            ggml_tensor * k_dst   = ggml_view_2d(gctx, k_store, rw, max_c, k_store->nb[1], 0);
+            ggml_tensor * sw      = ggml_set_rows(gctx, k_dst, wval, write_idx);
+            cpu_ops.push_back(sw);
+
+            ggml_tensor * k4 = kv.get_k(gctx, int32_t(il), max_c, sinfo);
+            ggml_tensor * k2 = ggml_reshape_2d(gctx, k4, rw, max_c);
+            ggml_tensor * r  = ggml_get_rows(gctx, k2, read_ids);
+            gpu_ops.push_back(r);
+            acc = acc ? ggml_add(gctx, acc, r) : r;
+            gpu_ops.push_back(acc);
+        }
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 192, false);
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_build_forward_expand(gf, cpu_ops[il]);
+            ggml_build_forward_expand(gf, gpu_ops[size_t(il) * 2]);
+            ggml_build_forward_expand(gf, gpu_ops[size_t(il) * 2 + 1]);
+        }
+        for (ggml_tensor * t : cpu_ops) { ggml_backend_sched_set_tensor_backend(sched, t, cpu); }
+        for (ggml_tensor * t : gpu_ops) { ggml_backend_sched_set_tensor_backend(sched, t, &gpu.backend); }
+
+        ok = require(ggml_backend_sched_alloc_graph(sched, gf), "14c: decode graph allocated") && ok;
+
+        const size_t full_k_bytes = size_t(nl) * max_c * rw * sizeof(float);
+        const size_t page_align   = kv.ssd_backing_alignment();
+
+        // Token 1: append r1 on a freshly attached scheduler over an already-clean backing.
+        // Confirm re-attaching a scheduler does NOT force a redundant full-backing flush.
+        const auto st_before_tok1 = kv.ssd_backing_stats();
+        const int64_t w1 = r1_cell;
+        const int32_t r1_ids[3] = { old_cell, r1_cell, old_cell };
+        ggml_backend_tensor_set(write_idx, &w1, 0, sizeof(w1));
+        ggml_backend_tensor_set(read_ids, r1_ids, 0, sizeof(r1_ids));
+        for (uint32_t il = 0; il < nl; ++il) {
+            std::vector<float> wbuf(rw);
+            for (uint32_t i = 0; i < rw; ++i) { wbuf[i] = tok_val(8, il, i); }
+            ggml_backend_tensor_set(write_vals[il], wbuf.data(), 0, wbuf.size() * sizeof(float));
+        }
+        ok = require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "14c: token 1 computed") && ok;
+        const auto st_before_fin1 = kv.ssd_backing_stats();
+        ok = require(st_before_fin1.flush_bytes == st_before_tok1.flush_bytes &&
+                     st_before_fin1.file_syncs == st_before_tok1.file_syncs,
+                     "14c: new scheduler on already-clean backing skipped redundant initial full flush") && ok;
+        const uint64_t fr_bytes_before1 = cctx.flush_range_bytes.load();
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(sched), "14c: token 1 used surgical flush_ranges") && ok;
+        const auto st_after_fin1 = kv.ssd_backing_stats();
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(sched),
+                     "14c: repeated finish_ssd_pass with no new compute pass is idempotent") && ok;
+        const auto st_after_fin1_dup = kv.ssd_backing_stats();
+        ok = require(st_after_fin1_dup.flush_bytes == st_after_fin1.flush_bytes &&
+                     st_after_fin1_dup.file_syncs == st_after_fin1.file_syncs,
+                     "14c: repeated finish_ssd_pass issued zero extra flushes or syncs") && ok;
+        const uint64_t fr_bytes_tok1 = cctx.flush_range_bytes.load() - fr_bytes_before1;
+        ok = require(fr_bytes_tok1 == size_t(nl) * rw * sizeof(float) && fr_bytes_tok1 < full_k_bytes / 16,
+                     "14c: token 1 surgical flush_ranges bytes << full backing size") && ok;
+        ok = require(st_after_fin1.flush_bytes - st_before_fin1.flush_bytes <= size_t(nl) * page_align,
+                     "14c: token 1 flushed at most 1 OS page per SSD tensor") && ok;
+        ok = require(st_after_fin1.file_syncs - st_before_fin1.file_syncs <= 1,
+                     "14c: token 1 issued at most 1 batched file sync (not per tensor)") && ok;
+#if defined(__APPLE__)
+        ok = require(sum_k_resident() == 0, "14c: macOS token 1 surgical evict left UBC at 0") && ok;
+#elif defined(__linux__)
+        if (kv.ssd_backing_direct_io()) {
+            ok = require(sum_k_resident() == 0, "14c: Linux token 1 surgical evict left page cache at 0") && ok;
+        }
+#endif
+
+        // Token 2: append r2 while GPU reads old_cell, r1 (persisted by token 1), and r2 (live patched).
+        const auto st_before_tok2 = kv.ssd_backing_stats();
+        const uint64_t af_before_tok2 = cctx.begin_already_flushed.load();
+        const uint64_t fr_bytes_before2 = cctx.flush_range_bytes.load();
+        const int64_t w2 = r2_cell;
+        const int32_t r2_ids[3] = { old_cell, r1_cell, r2_cell };
+        ggml_backend_tensor_set(write_idx, &w2, 0, sizeof(w2));
+        ggml_backend_tensor_set(read_ids, r2_ids, 0, sizeof(r2_ids));
+        for (uint32_t il = 0; il < nl; ++il) {
+            std::vector<float> wbuf(rw);
+            for (uint32_t i = 0; i < rw; ++i) { wbuf[i] = tok_val(9, il, i); }
+            ggml_backend_tensor_set(write_vals[il], wbuf.data(), 0, wbuf.size() * sizeof(float));
+        }
+        ok = require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "14c: token 2 computed") && ok;
+        const auto st_after_cmp2 = kv.ssd_backing_stats();
+        ok = require(st_after_cmp2.file_syncs == st_before_tok2.file_syncs,
+                     "14c: token 2 begin_pass + prefetch performed ZERO file syncs") && ok;
+        ok = require(cctx.begin_already_flushed.load() - af_before_tok2 >= nl,
+                     "14c: token 2 prefetched all layers with already_flushed=true") && ok;
+
+        std::vector<float> out2(3 * rw);
+        ggml_backend_tensor_get(acc, out2.data(), 0, out2.size() * sizeof(float));
+        for (uint32_t i = 0; i < rw && ok; ++i) {
+            float want_old = 0.0f, want_r1 = 0.0f, want_r2 = 0.0f;
+            for (uint32_t il = 0; il < nl; ++il) {
+                want_old += cell_val(il, uint32_t(old_cell), i);
+                want_r1  += tok_val(8, il, i);
+                want_r2  += tok_val(9, il, i);
+            }
+            if (out2[i] != want_old || out2[rw + i] != want_r1 || out2[2 * rw + i] != want_r2) {
+                std::fprintf(stderr, "FAIL: 14c[%s,hd=%d] i=%u old=%g(%g) r1=%g(%g) r2=%g(%g)\n",
+                             tag, int(host_direct), i,
+                             out2[i], want_old, out2[rw + i], want_r1, out2[2 * rw + i], want_r2);
+                ok = false;
+            }
+        }
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(sched), "14c: token 2 used surgical flush_ranges") && ok;
+        const auto st_after_fin2 = kv.ssd_backing_stats();
+        const uint64_t fr_bytes_tok2 = cctx.flush_range_bytes.load() - fr_bytes_before2;
+        ok = require(fr_bytes_tok2 == size_t(nl) * rw * sizeof(float) &&
+                     st_after_fin2.flush_bytes - st_before_tok2.flush_bytes <= size_t(nl) * page_align,
+                     "14c: token 2 total flushed bytes <= 1 OS page per SSD tensor") && ok;
+        ok = require(st_after_fin2.file_syncs - st_before_tok2.file_syncs <= 1,
+                     "14c: entire token 2 decode pass issued at most 1 file sync total") && ok;
+#if defined(__APPLE__)
+        ok = require(sum_k_resident() == 0, "14c: macOS token 2 surgical evict left UBC at 0") && ok;
+#elif defined(__linux__)
+        if (kv.ssd_backing_direct_io()) {
+            ok = require(sum_k_resident() == 0, "14c: Linux token 2 surgical evict left page cache at 0") && ok;
+        }
+#endif
+        ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ok = require(gpu.pin_calls.load() == gpu.unpin_calls.load(),
+                     "14c: all pinned direct_stage buffers unpinned cleanly") && ok;
+    }
+
+    // 14d: Safety fallbacks: (i) non-SET_ROWS CPU write and (ii) CPU GET_ROWS read on SSD tensor
+    // both cause finish_ssd_pass() to return false so caller runs full-layer eviction (mincore()==0).
+    {
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, false);
+        ggml_backend_sched_set_kv_direct_reader(sched, &hook);
+
+        // (i) Non-SET_ROWS CPU write (ggml_cpy into layer 0 SSD row 5).
+        {
+            ggml_context * gctx = ggml_init({
+                ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false), nullptr, true,
+            });
+            ggml_tensor * src = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, rw);
+            ggml_set_input(src);
+            ggml_tensor * k_store = kv.get_k_storage(0);
+            ggml_tensor * row5 = ggml_view_1d(gctx, k_store, rw, 5 * k_store->nb[1]);
+            ggml_tensor * cp = ggml_cpy(gctx, src, row5);
+            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 64, false);
+            ggml_build_forward_expand(gf, cp);
+            ggml_backend_sched_set_tensor_backend(sched, cp, cpu);
+            ok = require(ggml_backend_sched_alloc_graph(sched, gf), "14d(i): alloc") && ok;
+            std::vector<float> vals(rw, 12345.5f);
+            ggml_backend_tensor_set(src, vals.data(), 0, vals.size() * sizeof(float));
+            ok = require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "14d(i): compute") && ok;
+            ok = require(!ggml_backend_sched_kv_finish_ssd_pass(sched),
+                         "14d(i): non-SET_ROWS CPU write triggered full-evict safety fallback") && ok;
+            llama_kv_cache::evict_ssd_pages_for_budget(budget.get(), /*flush_dirty=*/true);
+#if defined(__APPLE__)
+            ok = require(sum_k_resident() == 0, "14d(i): macOS fallback evict left UBC at 0") && ok;
+#elif defined(__linux__)
+            if (kv.ssd_backing_direct_io()) {
+                ok = require(sum_k_resident() == 0, "14d(i): Linux fallback evict left page cache at 0") && ok;
+            }
+#endif
+            ggml_tensor * tk0 = kv.get_k(vctx, 0, max_c, sinfo);
+            test_aligned_buf vb;
+            ok = require(vb.alloc(ggml_nbytes(tk0), 65536), "14d(i): alloc verify") && ok;
+            ok = require(cctx.inner.read_range(cctx.inner.ctx, tk0->data, vb.ptr, ggml_nbytes(tk0), /*already_flushed=*/true),
+                         "14d(i): direct read with already_flushed=true sees fallback-flushed ggml_cpy") && ok;
+            const float * f = reinterpret_cast<const float *>(vb.ptr);
+            ok = require(f[5 * rw] == 12345.5f && f[5 * rw + rw - 1] == 12345.5f,
+                         "14d(i): ggml_cpy row persisted cleanly") && ok;
+            ggml_free(gctx);
+        }
+
+        // (ii) CPU GET_ROWS read directly from layer 1 SSD tensor.
+        {
+            ggml_backend_sched_reset(sched);
+            ggml_context * gctx = ggml_init({
+                ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false), nullptr, true,
+            });
+            ggml_tensor * ids = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
+            ggml_set_input(ids);
+            ggml_tensor * k4 = kv.get_k(gctx, 1, max_c, sinfo);
+            ggml_tensor * k2 = ggml_reshape_2d(gctx, k4, rw, max_c);
+            ggml_tensor * r  = ggml_get_rows(gctx, k2, ids);
+            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 64, false);
+            ggml_build_forward_expand(gf, r);
+            ggml_backend_sched_set_tensor_backend(sched, r, cpu);
+            ok = require(ggml_backend_sched_alloc_graph(sched, gf), "14d(ii): alloc") && ok;
+            const int32_t cell = 12;
+            ggml_backend_tensor_set(ids, &cell, 0, sizeof(cell));
+            ok = require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "14d(ii): compute") && ok;
+            ok = require(!ggml_backend_sched_kv_finish_ssd_pass(sched),
+                         "14d(ii): CPU GET_ROWS read triggered full-evict safety fallback") && ok;
+            llama_kv_cache::evict_ssd_pages_for_budget(budget.get(), /*flush_dirty=*/true);
+#if defined(__APPLE__)
+            ok = require(sum_k_resident() == 0, "14d(ii): macOS fallback evict left UBC at 0") && ok;
+#elif defined(__linux__)
+            if (kv.ssd_backing_direct_io()) {
+                ok = require(sum_k_resident() == 0, "14d(ii): Linux fallback evict left page cache at 0") && ok;
+            }
+#endif
+            ggml_free(gctx);
+        }
+
+        ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+        ggml_backend_sched_free(sched);
+    }
+
+    // 14e: Standalone kv_backing::read_direct(..., already_flushed=false) stays 100% coherent
+    // after raw mmap writes even when clean_for_direct_read is true.
+    {
+        const size_t sz = size_t(256) << 10;
+        ssd::kv_backing raw(directory, sz);
+        ok = require(raw.is_clean_for_direct_read(), "14e: fresh preallocated backing starts clean") && ok;
+        auto * mapped = static_cast<uint8_t *>(raw.data());
+        constexpr uint32_t sentinel = 0xCAFEBABEu;
+        const size_t off = 65536 + 128;
+        std::memcpy(mapped + off, &sentinel, sizeof(sentinel));
+        test_aligned_buf dst;
+        ok = require(dst.alloc(65536, 65536), "14e: alloc dst") && ok;
+        ok = require(raw.read_direct(65536, dst.ptr, 65536), "14e: standalone read_direct succeeded") && ok;
+        uint32_t got = 0;
+        std::memcpy(&got, static_cast<const uint8_t *>(dst.ptr) + 128, sizeof(got));
+        ok = require(got == sentinel, "14e: standalone read_direct saw raw mmap write while clean flag was true") && ok;
+    }
+
+    // 14f: Bounded deferred dirty-tail coalescing across multi-token 1-token decode passes:
+    // deferred passes skip per-token file syncs, preserve exact byte parity via patch_h2d overlay
+    // (including across non-Windows tail-trimmed direct reads), flush automatically when exceeding
+    // max_defer_bytes or on explicit finish_ssd_pass(sched), and return mincore() to 0.
+    {
+        kv.evict_ssd_pages(/*flush_dirty=*/true);
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, false);
+        ggml_backend_sched_set_kv_direct_reader(sched, &hook);
+
+        auto tok_val = [](uint32_t tok_id, uint32_t il, uint32_t i) -> float {
+            return float(tok_id * 1000000 + il * 1000 + i);
+        };
+        ggml_context * gctx = ggml_init({
+            ggml_tensor_overhead() * 192 + ggml_graph_overhead_custom(192, false), nullptr, true,
+        });
+        ggml_tensor * write_idx = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, 1);
+        ggml_set_input(write_idx);
+        ggml_tensor * read_ids = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 4);
+        ggml_set_input(read_ids);
+        std::vector<ggml_tensor *> write_vals, gpu_ops, cpu_ops;
+        ggml_tensor * acc = nullptr;
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_tensor * wval = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, rw, 1);
+            ggml_set_input(wval);
+            write_vals.push_back(wval);
+
+            ggml_tensor * k_store = kv.get_k_storage(int32_t(il));
+            ggml_tensor * k_dst   = ggml_view_2d(gctx, k_store, rw, max_c, k_store->nb[1], 0);
+            ggml_tensor * sw      = ggml_set_rows(gctx, k_dst, wval, write_idx);
+            cpu_ops.push_back(sw);
+
+            ggml_tensor * k4 = kv.get_k(gctx, int32_t(il), max_c, sinfo);
+            ggml_tensor * k2 = ggml_reshape_2d(gctx, k4, rw, max_c);
+            ggml_tensor * r  = ggml_get_rows(gctx, k2, read_ids);
+            gpu_ops.push_back(r);
+            acc = acc ? ggml_add(gctx, acc, r) : r;
+            gpu_ops.push_back(acc);
+        }
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 192, false);
+        for (uint32_t il = 0; il < nl; ++il) {
+            ggml_build_forward_expand(gf, cpu_ops[il]);
+            ggml_build_forward_expand(gf, gpu_ops[size_t(il) * 2]);
+            ggml_build_forward_expand(gf, gpu_ops[size_t(il) * 2 + 1]);
+        }
+        for (ggml_tensor * t : cpu_ops) { ggml_backend_sched_set_tensor_backend(sched, t, cpu); }
+        for (ggml_tensor * t : gpu_ops) { ggml_backend_sched_set_tensor_backend(sched, t, &gpu.backend); }
+        ok = require(ggml_backend_sched_alloc_graph(sched, gf), "14f: alloc graph") && ok;
+
+        const size_t page_align = kv.ssd_backing_alignment();
+        const int32_t old_cell = 20;
+        const int32_t d1_cell  = int32_t(max_c - 3);
+        const int32_t d2_cell  = int32_t(max_c - 2);
+        const int32_t d3_cell  = int32_t(max_c - 1);
+        const size_t generous_defer = size_t(2) << 20;
+
+        auto run_tok = [&](uint32_t tok_tag, int64_t wcell, const int32_t rids[4], size_t defer_cap, const char * lbl) {
+            ggml_backend_tensor_set(write_idx, &wcell, 0, sizeof(wcell));
+            ggml_backend_tensor_set(read_ids, rids, 0, 4 * sizeof(int32_t));
+            for (uint32_t il = 0; il < nl; ++il) {
+                std::vector<float> wbuf(rw);
+                for (uint32_t i = 0; i < rw; ++i) { wbuf[i] = tok_val(tok_tag, il, i); }
+                ggml_backend_tensor_set(write_vals[il], wbuf.data(), 0, wbuf.size() * sizeof(float));
+            }
+            ok = require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, lbl) && ok;
+            ok = require(ggml_backend_sched_kv_finish_ssd_pass_deferred(sched, defer_cap), lbl) && ok;
+        };
+
+        const auto st0 = kv.ssd_backing_stats();
+        const int32_t ids1[4] = { old_cell, d1_cell, old_cell, d1_cell };
+        run_tok(21, d1_cell, ids1, generous_defer, "14f: deferred tok 1");
+        const int32_t ids2[4] = { old_cell, d1_cell, d2_cell, d1_cell };
+        run_tok(22, d2_cell, ids2, generous_defer, "14f: deferred tok 2");
+        const int32_t ids3[4] = { old_cell, d1_cell, d2_cell, d3_cell };
+        run_tok(23, d3_cell, ids3, generous_defer, "14f: deferred tok 3");
+
+        const auto st_def = kv.ssd_backing_stats();
+        ok = require(st_def.file_syncs == st0.file_syncs && st_def.flush_batches == st0.flush_batches,
+                     "14f: 3 consecutive deferred tail tokens issued ZERO file syncs") && ok;
+
+        std::vector<float> out3(4 * rw);
+        ggml_backend_tensor_get(acc, out3.data(), 0, out3.size() * sizeof(float));
+        for (uint32_t i = 0; i < rw && ok; ++i) {
+            float w_old = 0.0f, w_d1 = 0.0f, w_d2 = 0.0f, w_d3 = 0.0f;
+            for (uint32_t il = 0; il < nl; ++il) {
+                w_old += cell_val(il, uint32_t(old_cell), i);
+                w_d1  += tok_val(21, il, i);
+                w_d2  += tok_val(22, il, i);
+                w_d3  += tok_val(23, il, i);
+            }
+            if (out3[i] != w_old || out3[rw + i] != w_d1 || out3[2 * rw + i] != w_d2 || out3[3 * rw + i] != w_d3) {
+                std::fprintf(stderr, "FAIL: 14f[%s,hd=%d] i=%u old=%g(%g) d1=%g(%g) d2=%g(%g) d3=%g(%g)\n",
+                             tag, int(host_direct), i,
+                             out3[i], w_old, out3[rw + i], w_d1, out3[2 * rw + i], w_d2, out3[3 * rw + i], w_d3);
+                ok = false;
+            }
+        }
+
+        // Explicit immediate finish_ssd_pass(sched) with no new compute pass MUST drain deferred spans.
+        ok = require(ggml_backend_sched_kv_finish_ssd_pass(sched), "14f: immediate finish drained deferred spans") && ok;
+        const auto st_flushed = kv.ssd_backing_stats();
+        ok = require(st_flushed.file_syncs == st0.file_syncs + 1 && st_flushed.flush_batches == st0.flush_batches + 1,
+                     "14f: single batched flush committed all 3 deferred tokens") && ok;
+        ok = require(st_flushed.flush_bytes - st0.flush_bytes <= size_t(nl) * 4 * page_align,
+                     "14f: coalesced flush remained bounded to dirty tail pages") && ok;
+#if defined(__APPLE__)
+        ok = require(sum_k_resident() == 0, "14f: macOS drained deferred spans left UBC at 0") && ok;
+#elif defined(__linux__)
+        if (kv.ssd_backing_direct_io()) {
+            ok = require(sum_k_resident() == 0, "14f: Linux drained deferred spans left page cache at 0") && ok;
+        }
+#endif
+        // Verify direct read with already_flushed=true sees all 3 persisted rows on disk.
+        for (uint32_t il = 0; il < nl && ok; ++il) {
+            ggml_tensor * tk = kv.get_k(vctx, int32_t(il), max_c, sinfo);
+            test_aligned_buf vb;
+            ok = require(vb.alloc(ggml_nbytes(tk), 65536), "14f: alloc verify") && ok;
+            ok = require(cctx.inner.read_range(cctx.inner.ctx, tk->data, vb.ptr, ggml_nbytes(tk), /*already_flushed=*/true),
+                         "14f: direct read after deferred drain succeeded") && ok;
+            const float * f = reinterpret_cast<const float *>(vb.ptr);
+            ok = require(f[size_t(d1_cell) * rw] == tok_val(21, il, 0) &&
+                         f[size_t(d2_cell) * rw] == tok_val(22, il, 0) &&
+                         f[size_t(d3_cell) * rw] == tok_val(23, il, 0),
+                         "14f: all 3 deferred rows persisted verbatim") && ok;
+        }
+
+        // Verify tiny max_defer_bytes (1 byte) triggers automatic flush at end of pass.
+        const auto st_cap0 = kv.ssd_backing_stats();
+        run_tok(24, d3_cell, ids3, /*defer_cap=*/1, "14f: cap-exceeded auto-flush");
+        const auto st_cap1 = kv.ssd_backing_stats();
+        ok = require(st_cap1.file_syncs == st_cap0.file_syncs + 1,
+                     "14f: exceeding max_defer_bytes flushed automatically") && ok;
+
+        // Verify non-tail deferred write (cell 0) stays coherent on subsequent pass (flushed on POSIX,
+        // overlaid directly on Windows).
+        const int32_t ids_nt1[4] = { 0, d1_cell, d2_cell, d3_cell };
+        run_tok(25, 0, ids_nt1, generous_defer, "14f: non-tail deferred tok");
+        run_tok(26, d3_cell, ids_nt1, /*defer_cap=*/0, "14f: follow-up after non-tail");
+        ggml_backend_tensor_get(acc, out3.data(), 0, out3.size() * sizeof(float));
+        for (uint32_t i = 0; i < rw && ok; ++i) {
+            float w_c0 = 0.0f, w_d3 = 0.0f;
+            for (uint32_t il = 0; il < nl; ++il) {
+                w_c0 += tok_val(25, il, i);
+                w_d3 += tok_val(26, il, i);
+            }
+            if (out3[i] != w_c0 || out3[3 * rw + i] != w_d3) {
+                ok = false;
+            }
+        }
+        ok = require(ok, "14f: non-tail deferred write remained byte-exact") && ok;
+
+        ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ok = require(gpu.pin_calls.load() == gpu.unpin_calls.load(),
+                     "14f: all triple-buffered pinned direct_stage buffers unpinned cleanly") && ok;
+    }
+
+    // 14g: Cross-scheduler direct_stage reuse via ggml_backend_kv_stage_cache: dropping and
+    // rebuilding sched retains allocated/pinned staging slots with zero redundant pin/unpin churn,
+    // preserves exact output parity on the replacement scheduler, and unpins all slots on cache free.
+    if (!host_direct) {
+        ggml_backend_kv_stage_cache_t stage_cache = ggml_backend_kv_stage_cache_new();
+        ok = require(stage_cache != nullptr, "14g: stage cache allocated") && ok;
+        const int pins_before   = gpu.pin_calls.load();
+        const int unpins_before = gpu.unpin_calls.load();
+
+        auto run_with_fresh_sched = [&](std::vector<float> & out, const char * lbl) -> bool {
+            ggml_backend_t backends[2] = { &gpu.backend, cpu };
+            ggml_backend_sched_t s = ggml_backend_sched_new(backends, nullptr, 2, 128, false, false);
+            ggml_backend_sched_set_kv_stage_cache(s, stage_cache);
+            ggml_backend_sched_set_kv_direct_reader(s, &hook);
+
+            ggml_context * gctx = ggml_init({
+                ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), nullptr, true,
+            });
+            ggml_tensor * read_ids = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 2);
+            ggml_set_input(read_ids);
+            ggml_tensor * acc = nullptr;
+            std::vector<ggml_tensor *> gpu_ops;
+            for (uint32_t il = 0; il < nl; ++il) {
+                ggml_tensor * k4 = kv.get_k(gctx, int32_t(il), max_c, sinfo);
+                ggml_tensor * k2 = ggml_reshape_2d(gctx, k4, rw, max_c);
+                ggml_tensor * r  = ggml_get_rows(gctx, k2, read_ids);
+                gpu_ops.push_back(r);
+                acc = acc ? ggml_add(gctx, acc, r) : r;
+                gpu_ops.push_back(acc);
+            }
+            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 128, false);
+            ggml_build_forward_expand(gf, acc);
+            for (ggml_tensor * t : gpu_ops) { ggml_backend_sched_set_tensor_backend(s, t, &gpu.backend); }
+            bool step_ok = require(ggml_backend_sched_alloc_graph(s, gf), lbl);
+            const int32_t ids[2] = { 0, int32_t(max_c - 1) };
+            ggml_backend_tensor_set(read_ids, ids, 0, sizeof(ids));
+            step_ok = require(ggml_backend_sched_graph_compute(s, gf) == GGML_STATUS_SUCCESS, lbl) && step_ok;
+            step_ok = require(ggml_backend_sched_kv_finish_ssd_pass(s), lbl) && step_ok;
+            out.resize(2 * rw);
+            ggml_backend_tensor_get(acc, out.data(), 0, out.size() * sizeof(float));
+            // Simulate drop_scheduler(keep_kv_stage=true): stash staging slots instead of freeing.
+            ggml_backend_sched_set_kv_direct_reader(s, nullptr);
+            ggml_backend_sched_free(s);
+            ggml_free(gctx);
+            return step_ok;
+        };
+
+        std::vector<float> out1, out2;
+        ok = run_with_fresh_sched(out1, "14g: sched1 pass") && ok;
+        const int pins_after_s1   = gpu.pin_calls.load();
+        const int unpins_after_s1 = gpu.unpin_calls.load();
+#if !defined(_WIN32)
+        ok = require(pins_after_s1 > pins_before && unpins_after_s1 == unpins_before,
+                     "14g: sched1 pinned direct_stage and stashed without unpinning") && ok;
+#else
+        (void) pins_before;
+        (void) unpins_before;
+        (void) pins_after_s1;
+        (void) unpins_after_s1;
+#endif
+        ok = run_with_fresh_sched(out2, "14g: sched2 reused pass") && ok;
+        ok = require(out1 == out2, "14g: reused direct_stage produced byte-identical output") && ok;
+#if !defined(_WIN32)
+        ok = require(gpu.pin_calls.load() == pins_after_s1 && gpu.unpin_calls.load() == unpins_after_s1,
+                     "14g: sched2 reused cached pinned direct_stage with zero new pin/unpin calls") && ok;
+#endif
+        ggml_backend_kv_stage_cache_free(stage_cache);
+        ok = require(gpu.pin_calls.load() == gpu.unpin_calls.load(),
+                     "14g: stage cache free unpinned all retained direct_stage buffers") && ok;
     }
 
     ggml_free(vctx);

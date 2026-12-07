@@ -1120,6 +1120,10 @@ bool llama_kv_cache::ensure_ssd_backing() {
     std::shared_ptr<ssd::kv_backing> created;
     try {
         created = std::make_shared<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes);
+        // Require one initial flush_all_dirty() per backing lifetime before the first scheduler
+        // pass with already_flushed=true (covers any pre-scheduler raw mmap writes) without
+        // forcing full-backing flushes whenever sched_reserve rebuilds the scheduler.
+        created->mark_mmap_dirty();
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
         return false;
@@ -1352,28 +1356,68 @@ size_t llama_kv_cache::ssd_backing_alignment() const {
     return spill ? spill->page_alignment() : ssd::kv_backing::alignment();
 }
 
+ssd::kv_backing::io_stats llama_kv_cache::ssd_backing_stats() const noexcept {
+    return spill ? spill->stats() : ssd::kv_backing::io_stats{};
+}
+
 void llama_kv_cache::evict_ssd_pages(bool flush_dirty) const noexcept {
     if (!spill) {
         return;
     }
     const uint32_t active_cells = get_size();
     const size_t align = spill->page_alignment();
+    const size_t backing_sz = spill->size();
+    auto layer_active_bytes = [&](const kv_store & store, size_t offset, size_t slot_bytes) -> size_t {
+        if (!store.buf || slot_bytes == 0 || offset >= backing_sz) {
+            return 0;
+        }
+        const size_t clamped_slot = std::min(slot_bytes, backing_sz - offset);
+        if (n_grow == 0) {
+            return clamped_slot;
+        }
+        const size_t active = ggml_row_size(store.type, store.ne0) * size_t(active_cells) * size_t(std::max<uint32_t>(1, n_stream));
+        return std::min(clamped_slot, GGML_PAD(active, align));
+    };
+
+    if (flush_dirty) {
+        try {
+            std::vector<ssd::kv_backing::byte_range> ranges;
+            ranges.reserve(layers.size() * 2);
+            for (const auto & layer : layers) {
+                if (layer.tier != kv_tier::SSD) {
+                    continue;
+                }
+                const size_t kb = layer_active_bytes(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes);
+                if (kb > 0) {
+                    ranges.push_back({ layer.ssd_k_offset, kb });
+                }
+                const size_t vb = layer_active_bytes(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes);
+                if (vb > 0) {
+                    ranges.push_back({ layer.ssd_v_offset, vb });
+                }
+            }
+            (void) spill->flush_ranges(ranges.data(), ranges.size(), /*evict=*/true, /*mark_clean=*/true);
+            return;
+        } catch (...) {
+            // Fall back to direct per-layer eviction + single finalize_dirty_evict().
+        }
+    }
+
     for (const auto & layer : layers) {
         if (layer.tier != kv_tier::SSD) {
             continue;
         }
-        if (layer.k_store.buf && layer.ssd_k_slot_bytes > 0) {
-            const size_t bytes = n_grow > 0
-                ? std::min(layer.ssd_k_slot_bytes, GGML_PAD(ggml_row_size(layer.k_store.type, layer.k_store.ne0) * active_cells, align))
-                : layer.ssd_k_slot_bytes;
-            spill->evict_pages(layer.ssd_k_offset, bytes, flush_dirty);
+        const size_t kb = layer_active_bytes(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes);
+        if (kb > 0) {
+            spill->evict_pages(layer.ssd_k_offset, kb, flush_dirty);
         }
-        if (layer.v_store.buf && layer.ssd_v_slot_bytes > 0) {
-            const size_t bytes = n_grow > 0
-                ? std::min(layer.ssd_v_slot_bytes, GGML_PAD(ggml_row_size(layer.v_store.type, layer.v_store.ne0) * active_cells, align))
-                : layer.ssd_v_slot_bytes;
-            spill->evict_pages(layer.ssd_v_offset, bytes, flush_dirty);
+        const size_t vb = layer_active_bytes(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes);
+        if (vb > 0) {
+            spill->evict_pages(layer.ssd_v_offset, vb, flush_dirty);
         }
+    }
+    if (flush_dirty) {
+        (void) spill->finalize_dirty_evict();
     }
 }
 
@@ -1442,23 +1486,28 @@ ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_
         auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
         return find_ssd_backing_for_budget(b, ptr, nbytes, nullptr) != nullptr;
     };
-    reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes) -> bool {
+    reader.is_direct_io = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        auto backing = find_ssd_backing_for_budget(b, ptr, nbytes, nullptr);
+        return backing != nullptr && backing->is_direct_io();
+    };
+    reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed) -> bool {
         auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
         size_t offset = 0;
         auto backing = find_ssd_backing_for_budget(b, src, nbytes, &offset);
         if (!backing) {
             return false;
         }
-        return backing->read_direct(offset, dst, nbytes);
+        return backing->read_direct(offset, dst, nbytes, already_flushed);
     };
-    reader.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes) -> uint64_t {
+    reader.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed) -> uint64_t {
         auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
         size_t offset = 0;
         auto backing = find_ssd_backing_for_budget(b, src, nbytes, &offset);
         if (!backing) {
             return 0;
         }
-        const uint64_t inner = backing->begin_read_direct(offset, dst, nbytes);
+        const uint64_t inner = backing->begin_read_direct(offset, dst, nbytes, already_flushed);
         if (inner == 0) {
             return 0;
         }
@@ -1494,6 +1543,104 @@ ggml_backend_kv_direct_reader llama_kv_cache::make_kv_direct_reader(const llama_
             g_pending_kv_prefetches.erase(it);
         }
         return entry.backing && entry.backing->wait_read_direct(entry.inner_token);
+    };
+    reader.flush_ranges = [](void * ctx, const void * const * ptrs, const size_t * sizes, size_t count, bool evict) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        if (!b || count == 0) {
+            return true;
+        }
+        if (!ptrs || !sizes) {
+            return false;
+        }
+        try {
+            struct backing_batch {
+                std::shared_ptr<ssd::kv_backing> backing;
+                std::vector<ssd::kv_backing::byte_range> ranges;
+            };
+            std::vector<backing_batch> batches;
+            {
+                std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+                auto it = g_spill_registry.find(b);
+                if (it == g_spill_registry.end()) {
+                    return false;
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    if (sizes[i] == 0) {
+                        continue;
+                    }
+                    if (!ptrs[i]) {
+                        return false;
+                    }
+                    std::shared_ptr<ssd::kv_backing> found;
+                    size_t off = 0;
+                    for (const llama_kv_cache * kv : it->second) {
+                        if (kv && kv->spill && kv->spill->contains(ptrs[i], sizes[i], &off)) {
+                            found = kv->spill;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        return false;
+                    }
+                    backing_batch * target = nullptr;
+                    for (auto & batch : batches) {
+                        if (batch.backing.get() == found.get()) {
+                            target = &batch;
+                            break;
+                        }
+                    }
+                    if (!target) {
+                        batches.push_back(backing_batch{ std::move(found), {} });
+                        target = &batches.back();
+                    }
+                    target->ranges.push_back({ off, sizes[i] });
+                }
+            }
+            bool all_ok = true;
+            for (auto & batch : batches) {
+                // Keep mark_clean = false so partial range flushes never clear an external dirty flag;
+                // flush_all_dirty() / evict_ssd_pages(true) transition clean_for_direct_read false -> true.
+                if (!batch.backing->flush_ranges(batch.ranges.data(), batch.ranges.size(), evict, /*mark_clean=*/false)) {
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        } catch (...) {
+            return false;
+        }
+    };
+    reader.flush_all_dirty = [](void * ctx, bool force) -> bool {
+        auto * b = static_cast<const llama_kv_spill_budget *>(ctx);
+        if (!b) {
+            return true;
+        }
+        try {
+            std::vector<llama_kv_cache *> caches;
+            {
+                std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+                auto it = g_spill_registry.find(b);
+                if (it == g_spill_registry.end()) {
+                    return true;
+                }
+                caches = it->second;
+            }
+            bool all_ok = true;
+            for (const llama_kv_cache * kv : caches) {
+                if (!kv || !kv->spill) {
+                    continue;
+                }
+                if (!force && kv->spill->is_clean_for_direct_read()) {
+                    continue;
+                }
+                kv->evict_ssd_pages(/*flush_dirty=*/true);
+                if (!kv->spill->is_clean_for_direct_read()) {
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        } catch (...) {
+            return false;
+        }
     };
     return reader;
 }
@@ -3651,6 +3798,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 }
             }
         }
+        if (spill) {
+            spill->mark_mmap_dirty();
+            evict_ssd_pages(/*flush_dirty=*/true);
+        }
     }
 
     if (do_shift) {
@@ -5738,6 +5889,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    if (spill && cell_count > 0) {
+        spill->mark_mmap_dirty();
+    }
     auto & cells = v_cells[strm];
 
     uint32_t v_trans;

@@ -420,12 +420,49 @@ extern "C" {
     struct ggml_backend_kv_direct_reader {
         void * ctx;
         bool (*owns_range)(void * ctx, const void * ptr, size_t nbytes);
-        bool (*read_range)(void * ctx, const void * src, void * dst, size_t nbytes);
-        uint64_t (*begin_prefetch)(void * ctx, const void * src, void * dst, size_t nbytes);
+        bool (*read_range)(void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed);
+        uint64_t (*begin_prefetch)(void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed);
         bool (*wait_prefetch)(void * ctx, uint64_t token);
+        // Optional callbacks (may be NULL for minimal callers):
+        bool (*is_direct_io)(void * ctx, const void * ptr, size_t nbytes);
+        bool (*flush_ranges)(void * ctx, const void * const * ptrs, const size_t * sizes, size_t count, bool evict);
+        bool (*flush_all_dirty)(void * ctx, bool force);
     };
     GGML_API void ggml_backend_sched_set_kv_direct_reader(ggml_backend_sched_t sched,
         const struct ggml_backend_kv_direct_reader * reader);
+
+    // Opaque pool retaining idle direct-I/O host staging buffers across scheduler rebuilds so
+    // pinned allocations (CUDA_Host / ROCm_Host / registered POSIX buffers) are reused instead
+    // of freed and re-locked at every reserve_horizon or cell-growth transition.
+    // Owned by the caller (e.g., llama_context); detach and free before backend teardown.
+    typedef struct ggml_backend_kv_stage_cache * ggml_backend_kv_stage_cache_t;
+    GGML_API ggml_backend_kv_stage_cache_t ggml_backend_kv_stage_cache_new(void);
+    GGML_API void ggml_backend_kv_stage_cache_free(ggml_backend_kv_stage_cache_t cache);
+    GGML_API void ggml_backend_kv_stage_cache_clear(ggml_backend_kv_stage_cache_t cache);
+    GGML_API void ggml_backend_sched_set_kv_stage_cache(
+        ggml_backend_sched_t sched,
+        ggml_backend_kv_stage_cache_t cache);
+
+    // Returns true when tensor resides in an SSD-backed KV range served by an active async
+    // direct-I/O GPU streaming pipeline on sched (distinguishes Tier-3 SSD from Tier-2 Host RAM).
+    GGML_API bool ggml_backend_sched_kv_has_direct_stream(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * tensor);
+
+    // Flush and evict only the exact SSD KV dirty pages recorded during completed pass(es) on
+    // sched. Returns true if surgical flush/eviction completely covered all SSD accesses since
+    // the last finish call; returns false when the caller should fall back to full-layer eviction.
+    GGML_API bool ggml_backend_sched_kv_finish_ssd_pass(ggml_backend_sched_t sched);
+
+    // Same as ggml_backend_sched_kv_finish_ssd_pass(), except when max_defer_bytes > 0 and only
+    // exact SET_ROWS dirty spans were written (no CPU SSD reads or unknown writes), flushing may
+    // be deferred and coalesced across consecutive passes until total page-aligned deferred dirty
+    // bytes exceed max_defer_bytes. Subsequent GPU KV stream passes overlay deferred bytes via
+    // patch_h2d; passing max_defer_bytes == 0 (or calling ggml_backend_sched_kv_finish_ssd_pass(),
+    // detaching the reader, freeing sched, or triggering fallback) flushes everything immediately.
+    GGML_API bool ggml_backend_sched_kv_finish_ssd_pass_deferred(
+        ggml_backend_sched_t sched,
+        size_t max_defer_bytes);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
