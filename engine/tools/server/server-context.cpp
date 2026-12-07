@@ -3052,10 +3052,18 @@ private:
 
     bool prepare_adaptive_prompt(server_task & task, bool use_trimmed, bool * out_used_trimmed = nullptr) {
         const auto published = prompt_cache->published_prefix(task.adaptive.digest);
+        if (published.tokens.empty()) {
+            SRV_INF("task %d | pinned prefix skipped: published cache %.12s not loaded\n",
+                    task.id, task.adaptive.digest.c_str());
+            return false;
+        }
         server_task_prompt candidate;
         bool used_trimmed = false;
         if (!task.adaptive.build_prompt(published, use_trimmed, slots.front().n_ctx,
                 candidate.tokens, candidate.points, candidate.n_conversation_prefix, &used_trimmed)) {
+            SRV_INF("task %d | pinned prefix skipped: build_prompt failed (digest=%.12s, trimmed=%d, published=%zu, checkpoints=%zu, mtmd=%d)\n",
+                    task.id, task.adaptive.digest.c_str(), use_trimmed ? 1 : 0,
+                    published.tokens.size(), published.checkpoints.size(), published.tokens.has_mtmd ? 1 : 0);
             return false;
         }
         candidate.trimmed = used_trimmed;
@@ -3090,7 +3098,8 @@ private:
             }
             server_slot * slot = get_available_slot(task, lora, true);
             const int64_t required = identical ? task.adaptive_prompt->points.n_shared : task.points.n_shared;
-            if (slot && !slot->is_processing() && slot->prompt_reuse(task.tokens) >= required) {
+            const int64_t reuse    = (slot && !slot->is_processing()) ? int64_t(slot->prompt_reuse(task.tokens)) : -1;
+            if (slot && !slot->is_processing() && reuse >= required) {
                 SRV_INF("id %2d | task %d | %s: using %" PRId64 " published tokens, conversation opening %" PRId64 "\n",
                         slot->id, task.id, label, required, task.n_conversation_prefix);
                 task.adaptive_prompt.reset();
@@ -3115,6 +3124,8 @@ private:
             if (!slot || slot->is_processing()) {
                 return slot; // retry when a slot is free
             }
+            SRV_INF("id %2d | task %d | pinned prefix skipped: slot reuse %" PRId64 " < required %" PRId64 " (digest=%.12s)\n",
+                    slot->id, task.id, reuse, required, task.adaptive.digest.c_str());
             if (task.adaptive_prompt->params && !task.adaptive_trimmed_params) {
                 task.adaptive_trimmed_params = std::move(task.adaptive_prompt->params);
             }
@@ -4524,8 +4535,14 @@ private:
 
             if (monitor_slot && monitor_slot->task) {
                 const auto & policy = monitor_slot->task->adaptive;
-                prefill_monitor.prev_cb        = params_base.cb_eval;
-                prefill_monitor.prev_user_data = params_base.cb_eval_user_data;
+                prefill_monitor.ubatch_fn = [](void * data) -> int {
+                    const auto * lctx = static_cast<const llama_context *>(data);
+                    const uint32_t active = llama_ssd_active_ubatch_tokens(lctx);
+                    return int(active > 0 ? active : llama_n_ubatch(lctx));
+                };
+                prefill_monitor.ubatch_user_data = ctx;
+                prefill_monitor.prev_cb          = params_base.cb_eval;
+                prefill_monitor.prev_user_data   = params_base.cb_eval_user_data;
                 prefill_monitor.begin(
                         llama_model_n_layer(llama_get_model(ctx)),
                         llama_n_ubatch(ctx),
@@ -5233,6 +5250,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     task.params.cache_prompt && task.params.n_cmpl == 1 && !params.prefix_cache.empty() &&
                     data.contains("prefix_splice")) {
                 task.adaptive = server_client_prefix(req, data, ctx_server.vocab, ctx_server.adaptive_sessions);
+                if (!task.adaptive.active()) {
+                    const std::string pinned = server_pinned_prefix_header(req);
+                    if (!pinned.empty()) {
+                        SRV_INF("task %d | pinned prefix skipped: invalid splice plan (digest=%.12s)\n",
+                                task.id, pinned.c_str());
+                    }
+                }
                 if (task.adaptive.has_trimmed() && data.contains("trimmed_chat_syntax") &&
                         data.at("trimmed_chat_syntax").is_object()) {
                     json trimmed_data = json::object();
@@ -5258,6 +5282,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     tp.oaicompat_cmpl_id = completion_id;
                     tp.oaicompat_model   = meta->model_name;
                     task.adaptive_trimmed_params = std::move(tp);
+                }
+            } else if (!params.prefix_cache.empty()) {
+                const std::string pinned = server_pinned_prefix_header(req);
+                if (!pinned.empty()) {
+                    SRV_INF("task %d | pinned prefix skipped: %s (digest=%.12s)\n",
+                            task.id,
+                            !data.contains("prefix_splice") ? "missing prefix_splice" :
+                            (!files.empty() || task.tokens.has_mtmd) ? "multimodal input" :
+                            !task.params.cache_prompt ? "cache_prompt disabled" : "ineligible request",
+                            pinned.c_str());
                 }
             }
 
@@ -5920,8 +5954,14 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         const bool has_prev = raw_body.contains("previous_response_id") && !raw_body.at("previous_response_id").is_null();
-        if (!has_prev && !params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
-            body[SERVER_PINNED_PREFIX] = true;
+        const std::string pinned_digest = params.prefix_cache.empty() ? std::string() : server_pinned_prefix_header(req);
+        if (!pinned_digest.empty()) {
+            if (has_prev) {
+                SRV_INF("pinned prefix skipped: previous_response_id present (digest=%.12s)\n",
+                        pinned_digest.c_str());
+            } else {
+                body[SERVER_PINNED_PREFIX] = true;
+            }
         }
         json body_parsed = oaicompat_chat_params_parse(
             body,

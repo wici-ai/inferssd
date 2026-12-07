@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <new>
 #include <stdexcept>
 
 //
@@ -1020,17 +1021,45 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     io.read_to(&cell_count, sizeof(cell_count));
 
     bool res = true;
+    bool capacity_error = false;
+    std::string err_msg;
 
-    res = res && state_read_meta(io, cell_count, seq_id);
-    res = res && state_read_data(io, cell_count);
+    try {
+        res = res && state_read_meta(io, cell_count, seq_id);
+        res = res && state_read_data(io, cell_count);
+    } catch (const llama_state_capacity_error & err) {
+        capacity_error = true;
+        err_msg = err.what();
+        res = false;
+    } catch (const std::bad_alloc & err) {
+        capacity_error = true;
+        err_msg = err.what();
+        res = false;
+    } catch (const std::exception & err) {
+        err_msg = err.what();
+        capacity_error =
+            std::strstr(err_msg.c_str(), "ErrorOutOfDeviceMemory") != nullptr ||
+            std::strstr(err_msg.c_str(), "ErrorOutOfHostMemory") != nullptr ||
+            std::strstr(err_msg.c_str(), "OutOfMemory") != nullptr ||
+            std::strstr(err_msg.c_str(), "out of memory") != nullptr;
+        res = false;
+    } catch (...) {
+        res = false;
+    }
 
     if (!res) {
+        if (!err_msg.empty()) {
+            LLAMA_LOG_ERROR("%s: failed to restore recurrent state: %s\n", __func__, err_msg.c_str());
+        }
         if (seq_id == -1) {
             clear(true);
         } else {
             seq_rm(seq_id, -1, -1);
         }
-        throw std::runtime_error("failed to restore kv cache");
+        if (capacity_error) {
+            throw llama_state_capacity_error(err_msg.empty() ? "failed to restore recurrent state: out of memory" : err_msg);
+        }
+        throw std::runtime_error(err_msg.empty() ? "failed to restore kv cache" : "failed to restore kv cache: " + err_msg);
     }
     // a restored state is the state itself: nothing to roll back to
     for (uint32_t s = 0; s < size; ++s) {

@@ -453,6 +453,7 @@ void server_prefill_monitor::begin(int n_layer_in, int n_ubatch_in, int total_un
     pending_layer      = -1;
     anchor_layer       = -1;
     has_anchor         = false;
+    ubatch_overflow    = false;
     triggered          = false;
     estimated_seconds  = 0.0;
     measured_tps       = 0.0;
@@ -495,28 +496,48 @@ void server_prefill_monitor::begin(int n_layer_in, int n_ubatch_in, int total_un
     }
 }
 
-bool server_prefill_monitor::want_layer(int il) {
+bool server_prefill_monitor::want_layer(int il, int actual_ubatch_tokens) {
     if (disarmed || triggered || il < 0 || il >= n_layer) {
         return false;
     }
-    if (max_layer_seen >= 0 && il < max_layer_seen) {
-        // Entered the next physical ubatch inside the same llama_decode() call.
-        ubatch_done_tokens = std::min(batch_tokens, ubatch_done_tokens + ubatch_tokens);
-        ubatch_tokens      = std::min(n_ubatch, std::max(0, batch_tokens - ubatch_done_tokens));
-        max_layer_seen     = il;
-        if (ubatch_tokens <= 0 || total_uncached - (batch_start_done + ubatch_done_tokens) <= trimmed_tokens) {
-            disarmed          = true;
-            next_target_layer = n_layer;
-            return false;
+    if (max_layer_seen < 0) {
+        // Adopt the actual executing physical ubatch size on the first layer (prefill_refit may
+        // have shrunk n_ubatch inside llama_decode after begin() snapshotted it).
+        if (actual_ubatch_tokens > 0) {
+            n_ubatch      = actual_ubatch_tokens;
+            ubatch_tokens = std::min(batch_tokens, actual_ubatch_tokens);
         }
-        const int step = (measured_tps > 0.0 && estimated_seconds < max_seconds * 0.5)
-                ? std::max(stride, n_layer / 4)
-                : stride;
-        next_target_layer = step - 1;
-        const bool final_ubatch = ubatch_done_tokens + ubatch_tokens >= batch_tokens;
-        if (final_ubatch && next_target_layer >= n_layer - 1) {
-            next_target_layer = n_layer;
-            return false;
+        max_layer_seen = il;
+    } else if (il < max_layer_seen) {
+        // Entered the next physical ubatch inside the same llama_decode() call.
+        if (!ubatch_overflow) {
+            ubatch_done_tokens = std::min(batch_tokens, ubatch_done_tokens + ubatch_tokens);
+        }
+        const int remaining_in_batch = std::max(0, batch_tokens - ubatch_done_tokens);
+        max_layer_seen = il;
+        if (ubatch_overflow || remaining_in_batch <= 0) {
+            // A ubatch is still executing past our estimated batch total (stale initial n_ubatch
+            // without a live token counter): keep the hard elapsed-time cap armed instead of disarming.
+            ubatch_overflow   = true;
+            ubatch_tokens     = 0;
+            next_target_layer = stride - 1;
+        } else {
+            const int ubatch_limit = actual_ubatch_tokens > 0 ? actual_ubatch_tokens : n_ubatch;
+            ubatch_tokens = std::min(ubatch_limit, remaining_in_batch);
+            if (total_uncached - (batch_start_done + ubatch_done_tokens) <= trimmed_tokens) {
+                disarmed          = true;
+                next_target_layer = n_layer;
+                return false;
+            }
+            const int step = (measured_tps > 0.0 && estimated_seconds < max_seconds * 0.5)
+                    ? std::max(stride, n_layer / 4)
+                    : stride;
+            next_target_layer = step - 1;
+            const bool final_ubatch = ubatch_done_tokens + ubatch_tokens >= batch_tokens;
+            if (final_ubatch && next_target_layer >= n_layer - 1) {
+                next_target_layer = n_layer;
+                return false;
+            }
         }
     } else {
         max_layer_seen = il;
@@ -532,6 +553,18 @@ bool server_prefill_monitor::on_layer_done(int il, int64_t now_us) {
     if (disarmed || triggered || il < 0 || il >= n_layer) {
         return !triggered;
     }
+    const double call_elapsed_s  = std::max(0.0, double(now_us - call_start_us) / 1e6);
+    const double total_elapsed_s = prior_elapsed_s + call_elapsed_s;
+    if (ubatch_overflow) {
+        if (total_elapsed_s >= max_seconds) {
+            estimated_seconds = total_elapsed_s;
+            triggered         = true;
+            return false;
+        }
+        next_target_layer = il + stride;
+        return true;
+    }
+
     const int done_layers = il + 1;
     const double done_work = std::min(
             double(total_uncached),
@@ -543,9 +576,6 @@ bool server_prefill_monitor::on_layer_done(int il, int64_t now_us) {
         next_target_layer = n_layer;
         return true;
     }
-
-    const double call_elapsed_s  = std::max(0.0, double(now_us - call_start_us) / 1e6);
-    const double total_elapsed_s = prior_elapsed_s + call_elapsed_s;
 
     if (!has_anchor) {
         const double warmup_work = done_work - double(batch_start_done);
@@ -602,8 +632,9 @@ bool server_prefill_monitor::eval_callback(struct ggml_tensor * t, bool ask, voi
     auto * self = static_cast<server_prefill_monitor *>(user_data);
     if (ask) {
         const bool prev_need = self->prev_cb ? self->prev_cb(t, true, self->prev_user_data) : false;
-        const int  il        = server_prefill_layer_index(ggml_get_name(t), self->n_layer);
-        const bool self_need = il >= 0 && self->want_layer(il);
+        const int  il          = server_prefill_layer_index(ggml_get_name(t), self->n_layer);
+        const int  live_ubatch = (il >= 0 && self->ubatch_fn) ? self->ubatch_fn(self->ubatch_user_data) : 0;
+        const bool self_need   = il >= 0 && self->want_layer(il, live_ubatch);
         self->prev_target    = prev_need ? t : nullptr;
         self->self_target    = self_need ? t : nullptr;
         return prev_need || self_need;

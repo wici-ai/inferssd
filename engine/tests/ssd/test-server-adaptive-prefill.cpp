@@ -4,6 +4,7 @@
 #include "server-http.h"
 #include "server-queue.h"
 #include "gguf.h"
+#include "llama-ssd.h"
 #include "../src/llama-ext.h"
 
 #include <algorithm>
@@ -510,6 +511,62 @@ int main(int argc, char ** argv) {
             require(!server_prefill_monitor::check_between_batches(1024, 800, 300, 50.0, 40.0, est, tps),
                     "between-batch skips when trimmed tail exceeds remaining tokens");
         }
+
+        // 6i. Dynamic prefill_refit shrink inside llama_decode (5863 -> 1024 on 5596-token batch):
+        //     live physical ubatch prevents 5.5x throughput inflation and aborts on ubatch 0 layer 6.
+        {
+            server_prefill_monitor m;
+            m.begin(40, 5863, 5863, 0, 5596, 267, 0.0, 0);
+            int64_t now = 0;
+            const std::vector<int> chunks = { 1024, 1024, 1024, 1024, 1024, 476 };
+            int su = -1, sl = -1;
+            bool aborted = false;
+            for (int u = 0; u < int(chunks.size()) && !aborted; ++u) {
+                for (int il = 0; il < 40; ++il) {
+                    const bool want = m.want_layer(il, chunks[u]);
+                    now += 720000; // 0.72 s/layer => 28.8 s per 1024-token ubatch (~165 s total)
+                    if (want && !m.on_layer_done(il, now)) {
+                        su = u;
+                        sl = il;
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            require(aborted && m.triggered && su == 0 && sl == 6,
+                    "live ubatch refit aborts slow 5863->1024 prefill at ubatch 0 layer 6");
+            require(m.estimated_seconds > 150.0 && m.estimated_seconds < 180.0,
+                    "projected duration reflects refitted 1024-token ubatch, not stale 5863");
+        }
+
+        // 6j. Unequal live ubatches complete cleanly when fast, and stale n_ubatch without a live
+        //     counter still enforces the 40 s hard cap instead of disarming on ubatch overflow.
+        {
+            server_prefill_monitor fast;
+            fast.begin(40, 4096, 2524, 0, 2524, 200, 0.0, 0);
+            const std::vector<int> chunks = { 1024, 1024, 476 };
+            int64_t now = 0;
+            bool ok = true;
+            for (int u = 0; u < int(chunks.size()) && ok; ++u) {
+                for (int il = 0; il < 40; ++il) {
+                    const bool want = fast.want_layer(il, chunks[u]);
+                    now += 50000; // 0.05 s/layer => ~6 s total
+                    if (want && !fast.on_layer_done(il, now)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            require(ok && !fast.triggered && !fast.ubatch_overflow,
+                    "fast unequal live ubatches finish without false abort or overflow");
+
+            server_prefill_monitor stale;
+            stale.begin(40, 5863, 5863, 0, 5596, 267, 0.0, 0);
+            int syncs = 0, su = -1, sl = -1;
+            const bool stale_ok = run_layers(stale, 6, 40, [&](int, int) { return 720000; }, syncs, su, sl);
+            require(!stale_ok && stale.triggered && stale.ubatch_overflow && su == 1,
+                    "stale n_ubatch without live counter still enforces 40 s wall cap on ubatch 2");
+        }
     }
 
     // 7. End-to-end llama_decode mid-graph abort (ret == 2) and clean post-abort recovery.
@@ -639,18 +696,34 @@ int main(int argc, char ** argv) {
             };
 
             // Slow cap (25 ms) must abort at warm-up (l_out-0) on slow runners or after l_out-1,
-            // skipping l_out-2 and l_out-3 in either case.
+            // skipping l_out-2 and l_out-3 in either case. Also verify live active ubatch reporting.
+            require(llama_ssd_active_ubatch_tokens(ctx.get()) == 0, "active ubatch is 0 when idle");
             llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
             layer_observer slow_obs;
             slow_obs.delay_layer = 1;
+            struct ubatch_probe {
+                llama_context * ctx;
+                int observed = 0;
+            } probe{ ctx.get(), 0 };
             server_prefill_monitor slow_mon;
-            slow_mon.prev_cb        = layer_observer::cb;
-            slow_mon.prev_user_data = &slow_obs;
+            slow_mon.ubatch_fn = [](void * data) -> int {
+                auto * p = static_cast<ubatch_probe *>(data);
+                const int n = int(llama_ssd_active_ubatch_tokens(p->ctx));
+                if (n > 0) {
+                    p->observed = n;
+                }
+                return n;
+            };
+            slow_mon.ubatch_user_data = &probe;
+            slow_mon.prev_cb          = layer_observer::cb;
+            slow_mon.prev_user_data   = &slow_obs;
             slow_mon.begin(n_layer, 32, int(full_toks.size()), 0, int(full_toks.size()),
                            int(trimmed_toks.size()), 0.0, ggml_time_us(), 0.025, 0.005);
             llama_set_eval_callback(ctx.get(), server_prefill_monitor::eval_callback, &slow_mon);
             const int abort_ret = llama_decode(ctx.get(), llama_batch_get_one(full_toks.data(), int32_t(full_toks.size())));
             llama_set_eval_callback(ctx.get(), nullptr, nullptr);
+            require(llama_ssd_active_ubatch_tokens(ctx.get()) == 0, "active ubatch resets to 0 after abort");
+            require(probe.observed == int(full_toks.size()), "active ubatch matches executing physical ubatch size");
             require(abort_ret == 2 && slow_mon.triggered, "llama_decode returns 2 when monitor triggers mid-graph");
             require(slow_obs.seen == std::vector<int>({ 0 }) || slow_obs.seen == std::vector<int>({ 0, 1 }),
                     "later layers 2 and 3 never ran after mid-graph abort (seen=" +
@@ -778,6 +851,66 @@ int main(int argc, char ** argv) {
         deferred.id = q.get_new_id();
         q.defer(std::move(deferred));
         require(q.has_pending_foreground_task(), "deferred completion counts as foreground task");
+    }
+
+    // 10. Responses request declaring tools solely via input `additional_tools` (Codex Desktop style)
+    //     produces a valid pinned prefix splice against a published cache with a closed-system checkpoint.
+    {
+        const std::string pub_sys =
+            "<|im_start|>system\npinned desktop base prompt<|im_end|>\n";
+        const std::string pub_extra =
+            "<|im_start|>system\nshort marker<|im_end|>\n"
+            "<|im_start|>user\n<environment_context>\n  <cwd>/tmp/base</cwd>\n</environment_context>\n";
+        const auto pub_cp_toks   = common_tokenize(vocab, pub_sys, false, true);
+        const auto pub_full_toks = common_tokenize(vocab, pub_sys + pub_extra, false, true);
+        server_prompt_cache::published_entry pub;
+        pub.tokens      = server_tokens(pub_full_toks, false);
+        pub.checkpoints = { int64_t(pub_cp_toks.size()) };
+
+        const json responses_req = {
+            {"model", "test"},
+            {"instructions", "newer desktop v0.174 instructions"},
+            {"input", json::array({
+                {{"type", "additional_tools"}, {"role", "developer"}, {"tools", json::array({
+                    {{"type", "function"}, {"name", "shell"}, {"description", "run shell"},
+                     {"parameters", {{"type", "object"}, {"properties", json::object()}}}},
+                })}},
+                {{"type", "message"}, {"role", "developer"}, {"content", json::array({
+                    {{"type", "input_text"}, {"text", "<permissions instructions>\nDefault.\n</permissions instructions>"}},
+                })}},
+                {{"type", "message"}, {"role", "developer"}, {"content", json::array({
+                    {{"type", "input_text"}, {"text", "<skills_instructions>\n- extra: heavy user plugin\n</skills_instructions>"}},
+                })}},
+                {{"type", "message"}, {"role", "user"}, {"content", json::array({
+                    {{"type", "input_text"}, {"text", "<environment_context>\n  <cwd>/tmp/work</cwd>\n</environment_context>"}},
+                })}},
+                {{"type", "message"}, {"role", "user"}, {"content", json::array({
+                    {{"type", "input_text"}, {"text", "hello desktop"}},
+                })}},
+            })},
+        };
+        const json converted = server_chat_convert_responses_to_chatcmpl(
+                responses_req, "Codex Desktop/0.174.0-alpha.17 (Windows 10.0.26300; x86_64)");
+        const json data = parse_pinned(converted, chat, true);
+        require(data.contains("prefix_splice"), "additional_tools Responses request emits prefix_splice");
+
+        req.headers["X-WiCi-Prefill-Prefix"] = digest_a;
+        const auto plan = server_client_prefix(req, data, vocab, sessions);
+        require(plan.active(), "additional_tools Responses request yields active adaptive plan");
+
+        server_tokens out;
+        server_prompt_points pts;
+        int64_t conv_prefix = 0;
+        bool used_trimmed = false;
+        require(plan.build_prompt(pub, false, 8192, out, pts, conv_prefix, &used_trimmed),
+                "additional_tools request builds pinned prompt against closed-system checkpoint");
+        require(pts.n_shared == int64_t(pub_cp_toks.size()),
+                "closed-system checkpoint reused cleanly");
+        const std::string text = common_detokenize(vocab, out.get_tokens(), true);
+        require(text.find("pinned desktop base prompt") != std::string::npos &&
+                text.find("newer desktop v0.174 instructions") == std::string::npos &&
+                text.find("hello desktop") != std::string::npos,
+                "pinned base replaces drifted desktop prompt while keeping user turn: " + text);
     }
 
     return 0;

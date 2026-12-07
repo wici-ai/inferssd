@@ -49,6 +49,10 @@ LLAMA_API bool llama_ssd_model_facts(const char * const * paths, size_t n_paths,
 LLAMA_API bool llama_ssd_prefill_phase(struct llama_context * ctx, bool active,
     uint32_t prompt_tokens, uint32_t prefill_tokens);
 
+// Token count of the physical ubatch currently running inside llama_decode (including after
+// prefill_refit shrinks n_ubatch mid-call), or 0 when no ubatch is executing.
+LLAMA_API uint32_t llama_ssd_active_ubatch_tokens(const struct llama_context * ctx);
+
 // KV storage refused while importing saved states since the context was created. A cache can compare before and
 // after a failed read to distinguish a temporary resource limit from unusable file contents.
 LLAMA_API uint64_t llama_ssd_state_resource_refusals(const struct llama_context * ctx);

@@ -3912,6 +3912,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             ggml_status status = GGML_STATUS_FAILED;
             const llm_graph_result * res = nullptr;
+            struct scoped_active_ubatch {
+                uint32_t & target;
+                scoped_active_ubatch(uint32_t & t, uint32_t n) : target(t) { target = n; }
+                ~scoped_active_ubatch() { target = 0; }
+            } active_ubatch_guard(cur_ubatch_tokens, ubatch.n_tokens);
             try {
                 res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
             } catch (const std::exception & error) {
@@ -6201,6 +6206,10 @@ bool llama_ssd_prefill_phase(llama_context * ctx, bool active,
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD phase transition failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD phase transition failed\n"); }
     return false;
+}
+
+uint32_t llama_ssd_active_ubatch_tokens(const llama_context * ctx) {
+    return ctx ? ctx->active_ubatch_tokens() : 0;
 }
 
 bool llama_ssd_preload(llama_context * ctx) {

@@ -223,6 +223,7 @@ struct llama_context {
 
     uint64_t state_resource_refusals() const { return n_state_resource_refusals; }
     void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
+    uint32_t active_ubatch_tokens() const { return cur_ubatch_tokens; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -445,6 +446,7 @@ private:
     uint32_t reserve_horizon_min = 0; // smallest horizon: the configured ubatch
     bool cpu_sink_decode_active = false;
     uint64_t n_state_resource_refusals = 0;
+    uint32_t cur_ubatch_tokens = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;

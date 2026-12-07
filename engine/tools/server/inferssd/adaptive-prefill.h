@@ -124,15 +124,20 @@ struct server_prefill_monitor {
     int     next_target_layer  = 0;
     int     pending_layer      = -1;
     bool    has_anchor         = false;
+    bool    ubatch_overflow    = false;
     bool    disarmed           = true;
     bool    triggered          = false;
     double  estimated_seconds  = 0.0;
     double  measured_tps       = 0.0;
 
-    ggml_backend_sched_eval_callback prev_cb        = nullptr;
-    void *                           prev_user_data = nullptr;
-    const struct ggml_tensor *       prev_target    = nullptr;
-    const struct ggml_tensor *       self_target    = nullptr;
+    using ubatch_tokens_fn = int (*)(void *);
+
+    ubatch_tokens_fn                 ubatch_fn        = nullptr;
+    void *                           ubatch_user_data = nullptr;
+    ggml_backend_sched_eval_callback prev_cb          = nullptr;
+    void *                           prev_user_data   = nullptr;
+    const struct ggml_tensor *       prev_target      = nullptr;
+    const struct ggml_tensor *       self_target      = nullptr;
 
     void begin(int n_layer, int n_ubatch, int total_uncached, int batch_start_done,
                int batch_tokens, int trimmed_tokens, double prior_elapsed_s,
@@ -141,8 +146,10 @@ struct server_prefill_monitor {
 
     bool armed() const { return !disarmed; }
 
-    // Called during graph split node scan (`ask == true`).
-    bool want_layer(int il);
+    // Called during graph split node scan (`ask == true`). `actual_ubatch_tokens`, when > 0,
+    // supplies the true token count of the currently executing physical ubatch (e.g. after
+    // prefill_refit dynamically shrinks n_ubatch inside llama_decode).
+    bool want_layer(int il, int actual_ubatch_tokens = 0);
 
     // Called after layer `il` has completed and synchronized (`ask == false`).
     // Returns true to continue computing, false to abort (`triggered == true`).

@@ -2142,6 +2142,10 @@ json oaicompat_chat_params_parse(
                         splice["prefix_chars"]    = p_chars;
                         splice["has_user_extras"] = keep_len < context.size();
                         llama_params["prefix_splice"] = std::move(splice);
+                    } else if (sys_end > 0 && sys_end < prompt.size()) {
+                        splice["mode"]         = "system_only";
+                        splice["prefix_chars"] = sys_end;
+                        llama_params["prefix_splice"] = std::move(splice);
                     }
                 } else if (!user_context_system && n_context_chars > n_chars && n_context_chars <= prompt.size()) {
                     splice["mode"]         = "user_context";
