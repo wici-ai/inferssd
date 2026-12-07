@@ -645,7 +645,12 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
-        const int n_draft_max = get_n_draft_max();
+        // When token 0 of a streaming request was held back (incomplete UTF-8 or partial stop
+        // string), the client is still waiting for its first SSE byte: skip speculative drafting
+        // on this single step and leave t_plain_start_us unarmed so spec_adapt stats stay clean.
+        const bool defer_spec_for_first_text =
+            n_decoded == 1 && task && task->params.stream && n_sent_text == 0;
+        const int n_draft_max = defer_spec_for_first_text ? 0 : get_n_draft_max();
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
 
@@ -708,7 +713,7 @@ struct server_slot {
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.n_tokens;
-            if (spec_adaptive) {
+            if (spec_adaptive && !defer_spec_for_first_text) {
                 t_plain_start_us = ggml_time_us();
             }
 
@@ -1499,7 +1504,13 @@ private:
             // try speculative decoding
             const bool require_paired = common_speculative_is_paired(params_base.speculative.type) ||
                     common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
-            if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            const bool standalone_suffix_full_ckpt =
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_SUFFIX &&
+                    !params_base.speculative.has_dft() &&
+                    ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            if (standalone_suffix_full_ckpt) {
+                SRV_WRN("%s", "standalone suffix speculative decoding disabled: target requires full checkpoint rollback\n");
+            } else if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
                 slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 
                 if (slot.spec) {
@@ -1515,6 +1526,9 @@ private:
                 return false;
             }
             slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
+            // Paired external drafters keep ascending 0..n_max warm-up; embedded MTP (pre-gated by
+            // decode-probe breakeven) warms {n_max, n_max - 1} first to cut cold CUDA graph captures.
+            slot.spec_adapt.warm_high_first = !require_paired;
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -4560,14 +4574,16 @@ private:
 
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             const int ret = llama_decode(ctx, batch_view);
             if (eval_guard.active) {
                 llama_set_eval_callback(ctx, eval_guard.prev_cb, eval_guard.prev_data);
                 eval_guard.active = false;
             }
             const int64_t decode_elapsed_us = std::max<int64_t>(0, ggml_time_us() - t_decode_start_us);
-            const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&
-                    llama_perf_context(ctx).n_reused == n_reused_before;
+            const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 && (
+                    llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before);
 
             metrics.on_decoded(slots);
 
@@ -4707,6 +4723,7 @@ private:
                 }
             }
 
+            std::vector<server_slot *> prefill_done_slots;
             for (auto & slot : slots) {
                 // optionally send prompt processing progress
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -4719,6 +4736,7 @@ private:
                     continue; // continue loop of slots
                 }
 
+                bool finished_prompt = false;
                 if (slot.state == SLOT_STATE_DONE_PROMPT) {
                     if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                         // prompt evaluated for embedding
@@ -4745,14 +4763,9 @@ private:
 
                     GGML_ASSERT(slot.task->need_sampling());
 
-                    // prompt evaluated for next-token prediction
-                    if (!server_moe_phase_report(
-                            slot.ctx, "prefill_done", slot.task ? slot.task->id : -1)) {
-                        send_error(slot, "failed to restore decode memory after prompt processing", ERROR_TYPE_SERVER);
-                        slot.release();
-                        slot.i_batch = -1;
-                        continue;
-                    }
+                    // prompt evaluated for next-token prediction; defer prefill_done until after
+                    // token 0 is sampled and flushed so decode workspace restore stays off TTFT.
+                    finished_prompt = true;
                     slot.state = SLOT_STATE_GENERATING;
 
                     if (slot.can_speculate()) {
@@ -4781,6 +4794,11 @@ private:
                 }
                 slot.i_batch = -1;
                 common_sampler_accept(slot.smpl.get(), id, true);
+                if (!llama_vocab_is_eog(vocab, id)) {
+                    if (const auto * prev = slot.prompt.tokens.get_tokens_if_text_only()) {
+                        llama_ssd_prefetch_next_tokens(slot.ctx, prev->data(), prev->size(), &id, 1);
+                    }
+                }
 
                 // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
                 const int64_t t_current = ggml_time_us();
@@ -4812,13 +4830,17 @@ private:
                 }
 
                 if (!process_token(result, slot)) {
-                    // release slot because of stop condition
+                    // release slot because of stop condition (end_request reports request_end)
                     slot.print_timings();
                     send_final_response(slot);
                     metrics.on_prediction(slot);
                     slot.release();
 
                     continue;
+                }
+
+                if (finished_prompt) {
+                    prefill_done_slots.push_back(&slot);
                 }
             }
 
@@ -5011,6 +5033,17 @@ private:
                 }
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
+            }
+
+            // Transition prompt-finishing slots into decode phase after all slots in this batch
+            // (including concurrent speculative slots) have read logits and flushed SSE tokens.
+            for (server_slot * slot : prefill_done_slots) {
+                if (!server_moe_phase_report(
+                        slot->ctx, "prefill_done", slot->task ? slot->task->id : -1)) {
+                    send_error(*slot, "failed to restore decode memory after prompt processing", ERROR_TYPE_SERVER);
+                    slot->release();
+                    slot->i_batch = -1;
+                }
             }
         }
 

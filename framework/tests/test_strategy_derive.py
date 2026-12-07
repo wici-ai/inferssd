@@ -29,10 +29,12 @@ from inferssd.launch.typed import threadpools
 from inferssd.launch.types import Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.strategy.derive import (
+    COST_MAX,
     SERVER_ARGS,
     cpu_line,
     decode_threads,
     derive,
+    dram_rate,
     drive_rate,
     io_cpu,
     launch_conflicts,
@@ -103,10 +105,12 @@ def test_x86_uniform_machine_with_a_discrete_gpu(models):
     assert sorted(terms) == [
         "cpu_fixed_us",
         "cpu_route_us",
+        "dram_gbps",
         "drive_gbps",
         "link_gbps",
         "pageable_gbps",
     ]
+    assert terms["dram_gbps"] == pytest.approx(97.5561)
     # The largest copies: 28.2812e9 B/s pinned and 16.563e9 pageable, in 1e9 bytes per second.
     assert terms["link_gbps"] == pytest.approx(28.2812)
     assert terms["pageable_gbps"] == pytest.approx(16.563)
@@ -245,7 +249,8 @@ def test_arm_unified_memory(models):
     )
     terms = costs(s)
     # GB10 shares host memory: no copy over a link is priced.
-    assert sorted(terms) == ["cpu_fixed_us", "cpu_route_us", "drive_gbps"]
+    assert sorted(terms) == ["cpu_fixed_us", "cpu_route_us", "dram_gbps", "drive_gbps"]
+    assert terms["dram_gbps"] == pytest.approx(99.3077)
     # A 10136235-byte mean role read takes the 16 MiB reads, best at the knee, QD 2.
     assert terms["drive_gbps"] == pytest.approx(12.6298)
     # The automatic VRAM tier shares the host memory envelope with the RAM cache there.
@@ -516,7 +521,7 @@ def test_macos_measured_thread_counts_and_budget(models):
     # macOS keeps the engine's host margin: no share of memory is kept out of the RAM cache.
     assert "host.headroom_mib" not in s.settings
     assert "vram.budget" not in s.settings
-    assert sorted(costs(s)) == ["cpu_fixed_us", "cpu_route_us", "drive_gbps"]
+    assert sorted(costs(s)) == ["cpu_fixed_us", "cpu_route_us", "dram_gbps", "drive_gbps"]
     assert threadpools(s.threads, "darwin") == s.threads
     without = derive(c, models["dsv"], runtime(range(10)), "darwin", model_drive_key=drive(c))
     assert "host.budget_mib" not in without.settings
@@ -541,7 +546,7 @@ def test_unmeasured_format_falls_back(models, tmp_path):
     s = derive(c, q3, runtime(range(10)), "darwin", model_drive_key=drive(c))
     # Q3_K was not measured: every allowed CPU but one for both pools, and no CPU line.
     assert s.threads == Threads(9, 9, ())
-    assert sorted(costs(s)) == ["drive_gbps"]
+    assert sorted(costs(s)) == ["dram_gbps", "drive_gbps"]
     assert any("no CPU compute measurement of Q3_K" in note for note in s.notes)
 
 
@@ -559,7 +564,7 @@ def test_no_usable_gpu_sets_a_zero_vram_budget(models):
     s = derive(c, models["dsv"], runtime(range(61)), "linux", model_drive_key=drive(c))
     assert s.settings["vram.budget"].value_text == "0"
     assert "although the machine has 1" in s.settings["vram.budget"].reason
-    assert sorted(costs(s)) == ["cpu_fixed_us", "cpu_route_us", "drive_gbps"]
+    assert sorted(costs(s)) == ["cpu_fixed_us", "cpu_route_us", "dram_gbps", "drive_gbps"]
     c["identity"]["hard"]["gpus"], c["gpus"] = [], []
     c["identity"]["soft"]["probe_versions"].pop("memory")
     # A CUDA engine on a machine without a GPU.
@@ -1024,7 +1029,7 @@ def test_bf16_uses_direct_measurements_and_avoids_f16_proxy(tmp_path):
     s = derive(
         c, bf16, runtime(range(8), backends=("Vulkan",)), "windows", model_drive_key=drive(c)
     )
-    assert sorted(costs(s)) == ["drive_gbps"]
+    assert sorted(costs(s)) == ["dram_gbps", "drive_gbps"]
     assert s.threads == Threads(7, 7, ())
     assert "place.costs: cpu omitted, no CPU compute measurement of BF16" in s.notes
     assert (
@@ -1049,7 +1054,7 @@ def test_bf16_uses_direct_measurements_and_avoids_f16_proxy(tmp_path):
         model_drive_key=drive(c),
     )
     terms = costs(measured_s)
-    assert sorted(terms) == ["cpu_fixed_us", "cpu_route_us", "drive_gbps"]
+    assert sorted(terms) == ["cpu_fixed_us", "cpu_route_us", "dram_gbps", "drive_gbps"]
     assert terms["cpu_fixed_us"] >= 0 and terms["cpu_route_us"] > 0
     assert measured_s.threads == Threads(4, 7, (), (0, 1, 2, 3))
 
@@ -1112,3 +1117,56 @@ def test_link_rate_notes_distinguish_vulkan_uma_discrete_vulkan_dual_gpu_and_met
     assert (
         "place.costs: link omitted, the GPU shares host memory: no copy over a link" in s_mac.notes
     )
+
+
+def test_dram_rate_interpolation_clamping_empty_and_bounds(models):
+    c = copy.deepcopy(machine(ARM))
+    c["memory"]["dram_read_Bps"] = [
+        {"threads": 4, "Bps": 40e9},
+        {"threads": 12, "Bps": 100e9},
+        {"threads": 2, "Bps": 0.0},
+        {"threads": 8, "Bps": -10e9},
+    ]
+    # Exact match ignores non-positive entries.
+    rate, why = dram_rate(c, 4)
+    assert rate == pytest.approx(40.0)
+    assert "the 4-thread measurement" in why
+
+    # Linear interpolation between bracketing positive measurements (4 and 12).
+    rate, why = dram_rate(c, 8)
+    assert rate == pytest.approx(70.0)
+    assert "the 4- and 12-thread measurements" in why
+
+    # Clamping outside measured thread range (below min and above max).
+    rate_low, why_low = dram_rate(c, 1)
+    assert rate_low == pytest.approx(40.0)
+    assert "the 4-thread measurement" in why_low
+    rate_high, why_high = dram_rate(c, 32)
+    assert rate_high == pytest.approx(100.0)
+    assert "the 12-thread measurement" in why_high
+
+    # Empty or all non-positive measurements omit dram_gbps.
+    c["memory"]["dram_read_Bps"] = []
+    rate, why = dram_rate(c, 8)
+    assert rate is None
+    assert "no host DRAM read measurement" in why
+    s_empty = derive(
+        c,
+        models["muse"],
+        runtime(range(20), [GPUState(ARM_GPU, None, 0)]),
+        "linux",
+        model_drive_key=drive(c),
+    )
+    assert "dram_gbps" not in costs(s_empty)
+    assert "place.costs: dram omitted, no host DRAM read measurement" in s_empty.notes
+
+    # Bound check against COST_MAX.
+    c["memory"]["dram_read_Bps"] = [{"threads": 4, "Bps": (COST_MAX + 1.0) * 1e9}]
+    rate, why = dram_rate(c, 4)
+    assert rate is None
+    assert "beyond the cost term range" in why
+
+    # Boundary value exactly equal to COST_MAX is accepted.
+    c["memory"]["dram_read_Bps"] = [{"threads": 4, "Bps": COST_MAX * 1e9}]
+    rate, _ = dram_rate(c, 4)
+    assert rate == pytest.approx(COST_MAX)

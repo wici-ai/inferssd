@@ -24,7 +24,10 @@ class llama_batch_allocr;
 class llama_io_read_i;
 class llama_io_write_i;
 
-namespace ssd { class ple_warmer; }
+namespace ssd {
+class ple_reader;
+class ple_warmer;
+}
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -61,6 +64,29 @@ constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 // with one token.  reserve(n): reserve the graph of n tokens.  Returns the selected ubatch, 0 if none fits.  Each
 // reserve replaces the graph the previous one left, so on return the graph reserved is the one of the size returned.
 uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
+
+struct llama_prefill_ubatch_hint {
+    uint32_t requested_tokens      = 0;     // total prompt tokens (for chunk-count boundary snapping)
+    uint32_t initial_probe         = 0;     // direct first probe from failure telemetry (0 = none)
+    uint32_t min_step              = 256;   // search alignment granularity floor
+    bool     target_already_failed = false; // skip redundant reserve(target) call
+};
+
+// One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
+// granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
+uint32_t llama_prefill_estimate_ubatch(
+    uint32_t failed_ubatch,
+    uint32_t requested_tokens,
+    uint32_t granularity,
+    uint64_t avail_bytes,
+    uint64_t needed_bytes,
+    uint32_t align_step = 128);
+
+uint32_t llama_prefill_ubatch_search(
+    uint32_t target,
+    uint32_t granularity,
+    const std::function<bool(uint32_t)> & reserve,
+    const llama_prefill_ubatch_hint & hint);
 
 // Prompt ubatch target for actual-shape prefill graphs: rounds `prefill_tokens` up to `granularity`
 // within `configured_ubatch`, and caps causal prompts at LLAMA_PREFILL_RESIDENT_UBATCH_CAP when zero
@@ -123,12 +149,19 @@ struct llama_context {
     bool ssd_preload();
     // the wall time the CPU expert sink's calls took, in microseconds (llama_ssd_sink_time_us)
     double ssd_sink_time_us() const;
+    // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
+    bool ssd_homes_status(llama_ssd_homes_status & out) const;
+    // monotonic sum of backend device graph capture / instantiate / exec-update events
+    uint64_t backend_graph_captures() const;
     // up, gate and down of every routed layer, in layer order
 
     // room in host memory for an allocation outside the RAM expert cache (llama_host_reserve)
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    void prefetch_next_tokens(
+        const llama_token * prev_tokens, size_t n_prev,
+        const llama_token * next_tokens, size_t n_next);
 
 
     const llama_model   & get_model()   const;
@@ -349,6 +382,7 @@ private:
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);
     void dense_graph_cache_end_phase();
+    size_t trim_backend_graph_caches();
 
     // worst-case memory context for a graph reserve that covers sched_reserve_n_ctx positions
     std::unique_ptr<llama_memory_context_i> memory_init_reserve();
@@ -364,6 +398,9 @@ private:
     std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
     uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
+    // Update proactive F16 -> Q8_0 soft ceilings on kv_spill_budget so growing KV compresses
+    // in-place before cannibalizing hot expert caches or GPU-homed layer weights.
+    void update_kv_q8_limits(bool log_quota = false);
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
@@ -381,6 +418,8 @@ private:
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     bool expert_homes_bound = false;
+    bool expert_homes_plain_target_fits = false;
+    bool vram_tier_reserved = false;
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
     uint32_t memory_generation_reserved = 0;
     // smallest reserve horizon (n_ubatch times a power of two, at most n_ctx) that holds n_pos
@@ -424,6 +463,32 @@ private:
     bool cpu_prefill_used_sink = false;
     bool in_reserve_compute_graph = false;
     bool in_refittable_prefill_reserve = false;
+    bool in_prefill_refit_probe = false;
+    bool cpu_prefill_trimmed_this_request = false;
+    bool cpu_prefill_used_memo = false;
+    struct prefill_refit_failure {
+        bool               valid             = false;
+        uint32_t           failed_ubatch     = 0;
+        uint64_t           avail_bytes       = 0;
+        uint64_t           needed_bytes      = 0;
+        double             max_bytes_per_tok = 0.0;
+        double             min_avail_ratio   = 1.0;
+        ggml_backend_dev_t limiting_dev      = nullptr;
+        uint64_t           limiting_keep     = 0;
+    };
+    prefill_refit_failure last_prefill_refit_failure;
+    struct prefill_cost_memo {
+        bool               valid         = false;
+        double             bytes_per_tok = 0.0;
+        uint32_t           sample_ubatch = 0;
+        uint32_t           mem_gen       = 0;
+        uint64_t           homes_gen     = 0;
+        ggml_backend_dev_t dev           = nullptr;
+        uint64_t           keep_bytes    = 0;
+    };
+    prefill_cost_memo prefill_memo;
+    mutable bool backend_graph_capture_procs_init = false;
+    mutable std::vector<std::pair<ggml_backend_t, ggml_backend_graph_captures_t>> backend_graph_capture_procs;
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;
@@ -445,13 +510,18 @@ private:
     uint32_t sched_reserve_n_outputs = 0; // prompt outputs covered by the current scheduler
     uint32_t reserve_horizon_min = 0; // smallest horizon: the configured ubatch
     bool cpu_sink_decode_active = false;
+    bool prefill_phase_active = false;
+    bool drop_expert_mmap_pages_pending = false;
     uint64_t n_state_resource_refusals = 0;
     uint32_t cur_ubatch_tokens = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
+    uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;
     std::atomic<bool> ssd_sink_pass_active { false };
     std::unique_ptr<ssd::ple_warmer> ple_warmer;
+    std::unique_ptr<ssd::ple_reader> ple_reader; // destroyed before ple_warmer (borrows warmer via query callback)
+    size_t ple_tok_region_idx = SIZE_MAX;
 
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
     bool mtp_draft  = false;

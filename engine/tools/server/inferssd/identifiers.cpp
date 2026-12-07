@@ -770,12 +770,51 @@ void learn_working_directories(const std::string & text, const server_identifier
     }
 }
 
+bool is_windows_root(const std::string & path) {
+    return (path.size() >= 2 && std::isalpha((unsigned char) path[0]) && path[1] == ':') ||
+           path.compare(0, 2, "\\\\") == 0;
+}
+
+// Canonical spelling for matching a Codex writable root against <cwd>: on Windows, paths are case-insensitive and
+// may differ in separator ('/' vs '\'), extended-length prefix (\\?\), or trailing separators; POSIX paths keep case
+// and only drop trailing separators.
+std::string canonical_root_path(std::string path) {
+    if (is_windows_root(path)) {
+        path = with_slashes(std::move(path));
+        for (char & c : path) {
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+        }
+        if (path.size() >= 6 && path.compare(0, 4, "//?/") == 0 && path[4] >= 'a' && path[4] <= 'z' && path[5] == ':') {
+            path.erase(0, 4);
+        } else if (path.size() >= 8 && path.compare(0, 8, "//?/unc/") == 0) {
+            path.replace(0, 8, "//");
+        }
+        const size_t min_len = path.size() >= 3 && path[1] == ':' && path[2] == '/' ? 3 :
+                               path.compare(0, 2, "//") == 0                       ? 2 : 1;
+        while (path.size() > min_len && path.back() == '/') {
+            path.pop_back();
+        }
+    } else {
+        while (path.size() > 1 && path.back() == '/') {
+            path.pop_back();
+        }
+    }
+    return path;
+}
+
 // Takes the root that is the cwd out of Codex's sentences " The writable root is `<root>`." and " The writable
 // roots are `<root>`, `<root>`.", and writes the sentence again as Codex writes it for the roots left; with none left
 // the sentence goes with the line break before it, as Codex writes its instructions without writable roots.
 void drop_root(std::string & text, const std::string & cwd) {
     static const std::string stem = " The writable root", one = stem + " is ", many = stem + "s are ";
-    for (size_t at = text.find(stem); at != std::string::npos; at = text.find(stem, at + 1)) {
+    size_t at = text.find(stem);
+    if (at == std::string::npos) {
+        return;
+    }
+    const std::string target = canonical_root_path(cwd);
+    for (; at != std::string::npos; at = text.find(stem, at + 1)) {
         const std::string & lead = text.compare(at, one.size(), one) == 0 ? one : many;
         if (text.compare(at, lead.size(), lead) != 0) {
             continue;
@@ -794,7 +833,9 @@ void drop_root(std::string & text, const std::string & cwd) {
             }
             i += 2;
         }
-        const auto it = std::find(roots.begin(), roots.end(), cwd);
+        const auto it = std::find_if(roots.begin(), roots.end(), [&](const std::string & root) {
+            return canonical_root_path(root) == target;
+        });
         if (i >= text.size() || text[i] != '.' || it == roots.end()) {
             continue;
         }

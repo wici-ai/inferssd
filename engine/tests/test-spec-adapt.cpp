@@ -454,12 +454,40 @@ static int settle(double t1, double row_ms, double step_ms, int ok, int n_max, b
 }
 
 int main() {
-    // every length runs a burst first
+    // when >= 3 lengths exist and none are measured yet (or acceptance is poor), warm-up runs descending n_max .. n_min
     {
         common_speculative_adapt a;
         for (int i = 0; i < 4 * common_speculative_adapt::burst; ++i) {
-            require(a.choose(0, 3) == i / common_speculative_adapt::burst, "warm-up order");
+            require(a.choose(0, 3) == 3 - i / common_speculative_adapt::burst, "descending warm-up order");
         }
+    }
+    // when {n_max, n_max - 1} are healthy, warm-up exits early without probing 1 and 0
+    {
+        common_speculative_adapt a;
+        for (int i = 0; i < 2 * common_speculative_adapt::burst; ++i) {
+            const int n = a.choose(0, 3);
+            require(n == (i < common_speculative_adapt::burst ? 3 : 2), "healthy warm-up probes {3, 2}");
+            a.on_block(n, n, 100.0 + n * 12.0);
+        }
+        require(a.choose(0, 3) == 3, "healthy warm-up picks optimal n=3 without warming n=1,0");
+        require(!a.is_probing(0, 3), "healthy warm-up exits probing after finalizing {3, 2}");
+        require(a.c_len[0] == 0 && a.c_len[1] == 0 && a.c_len[2] > 0 && a.c_len[3] > 0,
+                "n=0 and n=1 remain unprobed after healthy early-exit warm-up");
+    }
+    // when {n_max, n_max - 1} show poor acceptance, warm-up continues immediately to n_max - 2 .. 0
+    {
+        common_speculative_adapt a;
+        for (int i = 0; i < 4 * common_speculative_adapt::burst; ++i) {
+            const int n = a.choose(0, 3);
+            require(n == 3 - i / common_speculative_adapt::burst, "poor acceptance warms all 3,2,1,0");
+            if (n == 0) {
+                a.on_plain(100.0);
+            } else {
+                a.on_block(n, 0, 100.0 + n * 12.0);
+            }
+        }
+        require(a.c_len[0] > 0 && a.c_len[1] > 0 && a.c_len[2] > 0 && a.c_len[3] > 0,
+                "poor acceptance measures every length 0..3");
     }
     // a change of length that costs a lot once does not make the length that keeps running look slow
     require(settle(100.0, 100.0, 5.0, 3, 3, true, 400.0) == 0, "switching cost, rows dear");
@@ -474,13 +502,53 @@ int main() {
     require(settle(100.0, 10.0, 2.0, 0, 3) == 0, "nothing accepted");
     // the head never proposes: its steps only cost time
     require(settle(100.0, 10.0, 2.0, 3, 3, false) == 0, "never proposed");
-    // a length slow in its first burst (a cold expert cache) and fast later: probed again, it is compared by that
-    // burst, not by a mean that reaches back to the cold start, and wins. Length 0 takes 200 ms a token in its warm-up
-    // and 60 ms after; length 1 gives 2 tokens in 130 ms, 65 ms a token.
+    // Periodic re-probe caps prior sample weight (reprobe_prior_cap) rather than zeroing history:
+    // (a) 30 clean samples are NOT discarded by 3 unlucky tokens on a single re-probe;
+    // (b) a length slow in its cold start (200 ms) and fast later (60 ms vs 65 ms/tok) still converges and wins.
     {
         common_speculative_adapt a;
         const int burst = common_speculative_adapt::burst;
-        // both warm-up bursts, the best length until the probe, and the probe's burst of length 0
+        // Build 30+ clean samples at length 2 (rate = 3/120 = 0.025) and length 3 (rate = 3.2/125 = 0.0256).
+        for (int i = 0; i < 40; ++i) {
+            a.on_block(2, 2, 120.0);
+        }
+        for (int i = 0; i < 40; ++i) {
+            a.on_block(3, 2, 125.0);
+        }
+        a.n_len[3] = 3.2;
+        a.n_warm = 2; // steady state on [2, 3]
+        a.n_best = common_speculative_adapt::probe_every;
+        // Trigger re-probe of length 2.
+        const int p = a.choose(2, 3);
+        require(p == 2, "re-probe selects non-best length 2");
+        require(a.c_len[2] == common_speculative_adapt::reprobe_prior_cap &&
+                a.cn_len[2] == common_speculative_adapt::reprobe_prior_cap,
+                "re-probe caps prior weight instead of zeroing history");
+        // Inject 3 unlucky 0-accept steps on length 2: n_len[2] must stay smoothed > 1.5 (not collapse to 1.0).
+        a.on_block(2, 0, 120.0);
+        for (int k = 1; k < burst; ++k) {
+            require(a.choose(2, 3) == 2, "stays in re-probe burst");
+            a.on_block(2, 0, 120.0);
+        }
+        require(a.n_len[2] > 1.5, "capped prior weight prevents 3 unlucky tokens from erasing history");
+        // Finalize previous re-probe burst with 1 steady-state step at length 3, then test rebuild skip mid-reprobe.
+        require(a.choose(2, 3) == 3, "returns to best length 3 after re-probe");
+        a.on_block(3, 2, 125.0, false);
+        a.probe_wait[2] = 0;
+        a.n_best = common_speculative_adapt::probe_every;
+        require(a.choose(2, 3) == 2, "second re-probe starts");
+        a.on_block(2, 2, 120.0, false); // step 0 (!same_len)
+        require(a.choose(2, 3) == 2, "re-probe step 1");
+        a.on_block(2, 2, 500.0, /*graph_rebuilt=*/true); // skipped, must extend hold!
+        require(a.hold == 2, "graph rebuild mid-reprobe extends burst using burst_samples");
+        require(std::fabs(a.t_len[2] - 120.0) < 1e-6, "500 ms capture spike skipped during re-probe");
+    }
+    {
+        common_speculative_adapt a;
+        const int burst = common_speculative_adapt::burst;
+        // Length 0 starts cold (200 ms) then runs warm (60 ms); length 1 gives 2 tok in 130 ms (65 ms/tok).
+        // With reprobe_prior_cap=4, the first re-probe blends smoothly (200 -> 130 ms) rather than zeroing,
+        // and repeated re-probes converge below 65 ms so length 0 wins.
         for (int i = 0; i < 2 * burst + common_speculative_adapt::probe_every + burst; ++i) {
             if (a.choose(0, 1) == 0) {
                 a.on_plain(i < burst ? 200.0 : 60.0);
@@ -488,7 +556,30 @@ int main() {
                 a.on_block(1, 1, 130.0);
             }
         }
-        require(a.choose(0, 1) == 0, "a length probed again after a cold start");
+        require(std::fabs(a.t_len[0] - 130.0) < 1e-6, "first re-probe blends cold start smoothly (200 -> 130 ms)");
+        for (int i = 0; i < 36 * (common_speculative_adapt::probe_every + burst); ++i) {
+            if (a.choose(0, 1) == 0) {
+                a.on_plain(60.0);
+            } else {
+                a.on_block(1, 1, 130.0);
+            }
+        }
+        require(a.best(0, 1) == 0, "a length probed again after a cold start converges smoothly and wins");
+    }
+    // when rows are cost-dominated (100% acceptance, but marginal row slower than rate_of(n_max - 1)),
+    // warm-up still continues immediately to n_max - 2 .. 0 instead of exiting early
+    {
+        common_speculative_adapt a;
+        for (int i = 0; i < 4 * common_speculative_adapt::burst; ++i) {
+            const int n = a.choose(0, 3);
+            require(n == 3 - i / common_speculative_adapt::burst, "cost-dominated rows warm all 3,2,1,0");
+            if (n == 0) {
+                a.on_plain(100.0);
+            } else {
+                a.on_block(n, n, 100.0 + n * 105.0);
+            }
+        }
+        require(a.best(0, 3) == 0, "cost-dominated rows immediately identify plain decode best");
     }
     // nothing to draft
     {

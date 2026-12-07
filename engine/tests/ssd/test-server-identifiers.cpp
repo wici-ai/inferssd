@@ -1017,6 +1017,52 @@ static void test_codex_projects_share_their_context() {
     require(text_of(w["messages"][0]).find("\n The writable root is `C:\\Users\\infer\\AppData\\Local\\Temp`.\n") !=
                 std::string::npos,
             "Windows roots: " + text_of(w["messages"][0]));
+
+    // Windows casing, separators, trailing slash, extended-length prefix and UNC paths
+    json w_case = codex_request("\r\n The writable root is `C:\\Windows\\System32`.", "C:\\WINDOWS\\system32");
+    prepare(w_case, win);
+    require(text_of(w_case["messages"][0]) ==
+                "<permissions instructions>\nApproval policy is currently never.\r\n</permissions instructions>",
+            "Windows case mismatch: " + text_of(w_case["messages"][0]));
+
+    json w_slash = codex_request("\n The writable roots are `c:" + users("Bob") + "/App/`, `C:\\Users\\bob\\Temp`.",
+                                 "C:\\Users\\bob\\app");
+    prepare(w_slash, win);
+    require(text_of(w_slash["messages"][0]).find("\n The writable root is `C:\\Users\\infer\\Temp`.\n") !=
+                std::string::npos,
+            "Windows slash/case/trailing separator: " + text_of(w_slash["messages"][0]));
+
+    json w_ext = codex_request("\n The writable root is `\\\\?\\C:\\Windows\\System32`.", "C:\\WINDOWS\\system32");
+    prepare(w_ext, win);
+    require(text_of(w_ext["messages"][0]) ==
+                "<permissions instructions>\nApproval policy is currently never.\n</permissions instructions>",
+            "Windows extended-length prefix: " + text_of(w_ext["messages"][0]));
+
+    json w_drive = codex_request("\n The writable root is `C:\\`.", "c:/");
+    prepare(w_drive, win);
+    require(text_of(w_drive["messages"][0]) ==
+                "<permissions instructions>\nApproval policy is currently never.\n</permissions instructions>",
+            "Windows drive root: " + text_of(w_drive["messages"][0]));
+
+    json w_unc = codex_request("\n The writable root is `\\\\?\\UNC\\Server\\Share\\Proj\\`.",
+                               "\\\\server\\share\\proj");
+    prepare(w_unc, win);
+    require(text_of(w_unc["messages"][0]) ==
+                "<permissions instructions>\nApproval policy is currently never.\n</permissions instructions>",
+            "Windows UNC path: " + text_of(w_unc["messages"][0]));
+
+    // POSIX stays case-sensitive while dropping a trailing slash
+    json p_case = codex_request("\n The writable root is `" + alice.home + "/code/App`.", a_cwd);
+    prepare(p_case, alice);
+    require(text_of(p_case["messages"][0]).find(" The writable root is `" + STAND_IN + "/code/App`.") !=
+                std::string::npos,
+            "POSIX keeps case: " + text_of(p_case["messages"][0]));
+
+    json p_slash = codex_request("\n The writable root is `" + a_cwd + "/`.", a_cwd);
+    prepare(p_slash, alice);
+    require(text_of(p_slash["messages"][0]) ==
+                "<permissions instructions>\nApproval policy is currently never.\n</permissions instructions>",
+            "POSIX trailing slash: " + text_of(p_slash["messages"][0]));
 }
 
 // A server on one system can render another system's requests as their users' servers do (INFERSSD_IDENTIFIERS_OS).

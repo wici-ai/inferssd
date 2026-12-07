@@ -1111,6 +1111,7 @@ struct ssd_cpu_sink {
                 static_cast<const sink_vram *>(p)->held(layer, experts, count, out); };
             cache.tier_held_arg = &vram;
             vram.set_ram_holds(cache);
+            vram.set_ram_demote(cache);
         }
         refresh_floor("init");
         if (vram.deferred_upload) {
@@ -5390,11 +5391,12 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
         // Explicit homed-layer exclusion update (quota == INT_MIN, budget == 0): updates the set of
-        // GPU-homed layers excluded from RAM cache capacity without dropping or resetting the arena.
+        // GPU-homed layers excluded from VRAM tier and RAM cache capacity without resetting the RAM arena.
         if (quota == std::numeric_limits<int>::min() && budget == 0) {
             if (n < 0 || n > 256 || (n && !priority)) {
                 throw std::runtime_error("invalid CPU sink homed layers list");
             }
+            sink->vram.set_homed_layers(sink->cache, priority, size_t(n));
             sink->cache.set_homed_layers(priority, size_t(n));
             return true;
         }
@@ -5523,6 +5525,26 @@ extern "C" bool ssd_cpu_sink_vram_reserve(struct ssd_cpu_sink * sink, int expert
     sink->lookahead_quiesce(); // the ring's reserve needs it idle
     try {
         sink->reserve_tier(experts_used);
+        return true;
+    }
+    catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
+}
+
+extern "C" uint64_t ssd_cpu_sink_vram_device_bytes(struct ssd_cpu_sink * sink) {
+    if (!sink) { return 0; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    return sink->vram.device_bytes();
+}
+
+extern "C" bool ssd_cpu_sink_vram_release(struct ssd_cpu_sink * sink, char * error, size_t error_size) {
+    sink_error(error, error_size, "");
+    if (!sink) { return true; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
+    try {
+        if (!sink->vram.release_storage(sink->cache)) {
+            sink_error(error, error_size, "GPU tier is not quiescent");
+            return false;
+        }
         return true;
     }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }

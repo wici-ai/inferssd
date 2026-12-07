@@ -140,7 +140,13 @@ struct vk_tier {
         std::set<std::pair<int, size_t>> warmed;
     };
     std::vector<expert_format> formats;
-    std::vector<int> layer_format, priority;
+    std::vector<int> layer_format, priority, active_priority;
+    // GPU-homed routed layers excluded from active_priority, pool_classes, logical_max, and seed divisors.
+    std::vector<int32_t> homed_layers;
+    bool homed_dirty = false;
+    struct saved_layer_heat { std::vector<double> counts; uint64_t observed = 0; };
+    uint64_t saved_heat_step = 0;
+    std::vector<saved_layer_heat> saved_heat;
     size_t cur = 0, stride = 0;
 
     // Size-class metadata for mixed-quant models.
@@ -164,6 +170,8 @@ struct vk_tier {
     bool   reclaimer_registered = false, reclaimer_armed = false, poisoned = false;
     bool   decode_growth_done = false;
     bool   growth_deferred = false, settled = false;
+    bool   init_deferred = false;
+    uint64_t init_deferred_events = 0;
     size_t settle_free = SIZE_MAX;
     size_t block_slots = default_block_slots;
     size_t base_slots = 0, max_slots = 0;
@@ -189,6 +197,9 @@ struct vk_tier {
     uint64_t admission_updates = 0;
     int (*ram_holds)(void *, int32_t, int32_t) = nullptr;
     void * ram_holds_arg = nullptr;
+    ssd_vram_ram_demote_fn ram_demote = nullptr;
+    void * ram_demote_arg = nullptr;
+    uint64_t demotions_attempted = 0, demotions_saved = 0;
 
     // Decode workspace & async worker state.
     struct decode_group {
@@ -277,8 +288,8 @@ struct vk_tier {
     uint64_t seed_plan_generation = UINT64_MAX;
     uint64_t prompt_count = 0;
     bool     prompt_open = false;
-    uint64_t seeds_planned = 0, seeds_published = 0, seeds_cancelled = 0, seeds_released = 0;
-    uint64_t seed_copies = 0, seed_bytes = 0;
+    uint64_t seeds_planned = 0, seeds_swapped = 0, seeds_published = 0, seeds_cancelled = 0, seeds_released = 0;
+    uint64_t seed_copies = 0, seed_bytes = 0, seed_swap_bytes_used = 0;
     double   seed_wait_us = 0;
     std::vector<int32_t> sink_seed_routes;
     std::vector<int>     sink_seed_slot;
@@ -518,6 +529,35 @@ struct vk_tier {
         }
     }
 
+    bool is_homed(int layer) const {
+        return std::binary_search(homed_layers.begin(), homed_layers.end(), int32_t(layer));
+    }
+
+    void rebuild_active_priority() {
+        active_priority.clear();
+        active_priority.reserve(priority.size());
+        for (int id : priority) {
+            if (!is_homed(id)) { active_priority.push_back(id); }
+        }
+        pool_classes = (active_priority.empty() || n_experts <= 0)
+            ? std::vector<uint8_t>{}
+            : vram_slot_table::sequence(layer_class, active_priority, active_priority.size() * size_t(n_experts));
+    }
+
+    void save_table_heat() {
+        saved_heat.clear();
+        saved_heat_step = 0;
+        if (!table || !table->count_decay || table->step == 0) { return; }
+        saved_heat_step = table->step;
+        saved_heat.resize(table->layers.size());
+        for (int id : table->pool_layers) {
+            if (id >= 0 && size_t(id) < table->layers.size()) {
+                saved_heat[size_t(id)].counts = std::move(table->layers[size_t(id)].counts);
+                saved_heat[size_t(id)].observed = table->layers[size_t(id)].observed;
+            }
+        }
+    }
+
     bool has_storage() const { return !blocks.empty(); }
 
     size_t slot_bytes(size_t slot) const {
@@ -537,7 +577,7 @@ struct vk_tier {
         if (class_bytes.size() <= 1) { return stride ? std::min(most, size_t(bytes / stride)) : 0; }
         if (global) {
             size_t n = 0; uint64_t used = 0;
-            while (n < most) {
+            while (n < most && first + n < pool_classes.size()) {
                 const size_t b = slot_bytes(first + n);
                 if (used + b > bytes) { break; }
                 used += b; ++n;
@@ -545,13 +585,14 @@ struct vk_tier {
             return n;
         }
         // Per-layer non-global pool fallback.
+        if (active_priority.empty()) { return 0; }
         size_t lo = 0, hi = most;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo + 1) / 2;
             uint64_t used = 0;
-            for (size_t i = 0; i < priority.size(); ++i) {
-                const size_t per = mid / priority.size() + (i < mid % priority.size());
-                used += uint64_t(per) * class_bytes[layer_class[size_t(priority[i])]];
+            for (size_t i = 0; i < active_priority.size(); ++i) {
+                const size_t per = mid / active_priority.size() + (i < mid % active_priority.size());
+                used += uint64_t(per) * class_bytes[layer_class[size_t(active_priority[i])]];
             }
             if (used <= bytes) { lo = mid; } else { hi = mid - 1; }
         }
@@ -707,7 +748,7 @@ struct vk_tier {
             layer_class[size_t(layer)] = uint8_t(
                 std::lower_bound(class_bytes.begin(), class_bytes.end(), b) - class_bytes.begin());
         }
-        pool_classes = vram_slot_table::sequence(layer_class, priority, priority.size() * size_t(L.experts));
+        rebuild_active_priority();
     }
 
     void select(int32_t layer) {
@@ -757,6 +798,13 @@ struct vk_tier {
         std::lock_guard<std::mutex> lock(mutex);
         return std::all_of(deferred.begin(), deferred.end(),
             [](const deferred_job & d) { return d.completed; });
+    }
+
+    // Requires lifecycle_mutex.
+    bool deferred_empty() {
+        if (!deferred_upload) { return true; }
+        std::lock_guard<std::mutex> lock(mutex);
+        return deferred.empty();
     }
 
     // Requires lifecycle_mutex.
@@ -862,46 +910,129 @@ struct vk_tier {
         return true;
     }
 
-    // Requires lifecycle_mutex.
-    bool free_last_block(const char * reason, bool reactive) {
-        if (blocks.empty()) { return false; }
-        const auto block = blocks.back();
-        cancel_seeds(block.first_slot);
-        const size_t moved = std::strcmp(reason, "release") ? compact_into(block.first_slot) : 0;
-        ggml_backend_buffer_free(block.buffer);
-        if (table && elastic_active) { table->resize_global(block.first_slot); }
-        slot_locations.resize(block.first_slot);
-        blocks.pop_back();
-        capacity_bytes -= block.bytes;
-        if (reactive) {
-            ++reactive_blocks;
-            if (block.first_slot < base_slots) { ++base_blocks_reclaimed; }
-        } else if (!std::strcmp(reason, "prefill")) {
-            ++proactive_blocks;
+    size_t blocks_for_shortfall(size_t shortfall, size_t max_blocks) const {
+        const size_t limit = std::min(max_blocks, blocks.size());
+        if (limit == 0) { return 0; }
+        size_t count = 0, sum = 0;
+        while (count < limit) {
+            const size_t b = blocks[blocks.size() - 1 - count].bytes;
+            sum = b > SIZE_MAX - sum ? SIZE_MAX : sum + b;
+            ++count;
+            if (sum >= shortfall) { break; }
         }
+        return count;
+    }
+
+    // Requires lifecycle_mutex.
+    bool free_last_blocks(size_t n_blocks, const char * reason, bool reactive) {
+        n_blocks = std::min(n_blocks, blocks.size());
+        if (!n_blocks) { return false; }
+        const size_t keep_slot = blocks[blocks.size() - n_blocks].first_slot;
+        cancel_seeds(keep_slot);
+        const size_t moved = std::strcmp(reason, "release") ? compact_into(keep_slot) : 0;
+        size_t freed_slots = 0, freed_bytes = 0;
+        bool touched_base = false;
+        for (size_t i = 0; i < n_blocks; ++i) {
+            const auto block = blocks.back();
+            ggml_backend_buffer_free(block.buffer);
+            blocks.pop_back();
+            capacity_bytes -= block.bytes;
+            freed_slots += block.slot_count;
+            freed_bytes += block.bytes;
+            if (block.first_slot < base_slots) { touched_base = true; }
+            if (reactive) {
+                ++reactive_blocks;
+                if (block.first_slot < base_slots) { ++base_blocks_reclaimed; }
+            } else if (!std::strcmp(reason, "prefill")) {
+                ++proactive_blocks;
+            }
+        }
+        if (table && elastic_active) { table->resize_global(keep_slot); }
+        slot_locations.resize(keep_slot);
         GGML_LOG_INFO("[ssd_vram_elastic] event=shrink status=pass reason=%s generation=%llu class=%s "
-            "freed_slots=%zu freed_bytes=%zu moved=%zu slots=%zu blocks=%zu\n",
+            "freed_slots=%zu freed_bytes=%zu moved=%zu slots=%zu blocks=%zu freed_blocks=%zu\n",
             reason, (unsigned long long) phase_generation,
-            block.first_slot >= base_slots ? "elastic" : "base",
-            block.slot_count, block.bytes, moved, slot_locations.size(), blocks.size());
+            touched_base ? "base" : "elastic",
+            freed_slots, freed_bytes, moved, slot_locations.size(), blocks.size(), n_blocks);
         return true;
     }
 
+    // Requires lifecycle_mutex.
+    bool free_last_block(const char * reason, bool reactive) {
+        return free_last_blocks(1, reason, reactive);
+    }
+
     // Requires lifecycle_mutex and !busy().
-    bool reclaim_last_block(const char * reason, bool reactive) {
-        if (blocks.empty()) { return false; }
+    bool reclaim_last_blocks(size_t n_blocks, const char * reason, bool reactive) {
+        n_blocks = std::min(n_blocks, blocks.size());
+        if (!n_blocks) { return false; }
         if (deferred_upload) {
             drain_deferred();
-            const size_t first = blocks.back().first_slot;
+            const size_t keep_slot = blocks[blocks.size() - n_blocks].first_slot;
             std::lock_guard<std::mutex> lock(mutex);
             for (auto & d : deferred) {
-                if (d.aborted || size_t(d.slot) < first) { continue; }
+                if (d.aborted || size_t(d.slot) < keep_slot) { continue; }
                 if (table) { table->cancel_upload(size_t(d.slot), d.key); }
                 d.aborted = true;
                 ++deferred_aborted;
             }
         }
-        return free_last_block(reason, reactive);
+        return free_last_blocks(n_blocks, reason, reactive);
+    }
+
+    // Requires lifecycle_mutex and !busy().
+    bool reclaim_last_block(const char * reason, bool reactive) {
+        return reclaim_last_blocks(1, reason, reactive);
+    }
+
+    // Requires lifecycle_mutex, quiescent(), and deferred_empty().
+    void release_table_locked() {
+        reclaimer_armed = false;
+        cancel_seeds();
+        seed_planned.clear();
+        seed_plan_generation = UINT64_MAX;
+        save_table_heat();
+        if (table) { table->abort(); }
+        if (!blocks.empty()) { free_last_blocks(blocks.size(), "release", false); }
+        table.reset();
+        elastic_active = false;
+        decode_growth_done = false;
+        base_slots = max_slots = 0;
+        slot_locations.clear();
+        capacity_bytes = 0;
+        growth_deferred = settled = false;
+        settle_free = SIZE_MAX;
+        adopt_next_decode = false;
+        init_deferred = false;
+        rebuild_active_priority();
+        homed_dirty = false;
+    }
+
+    void set_homed_layers(const int32_t * layers, int count) {
+        if (count < 0 || (count > 0 && !layers)) { return; }
+        std::vector<int32_t> next;
+        if (count > 0) {
+            next.reserve(size_t(count));
+            for (int i = 0; i < count; ++i) {
+                if (layers[i] >= 0 && layers[i] < SSD_VRAM_MAX_LAYERS) { next.push_back(layers[i]); }
+            }
+            std::sort(next.begin(), next.end());
+            next.erase(std::unique(next.begin(), next.end()), next.end());
+        }
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        if (next == homed_layers) { return; }
+        homed_layers = std::move(next);
+        init_deferred = false;
+        if (!table && !has_storage()) {
+            rebuild_active_priority();
+            homed_dirty = false;
+            return;
+        }
+        if (!quiescent() || !deferred_empty()) {
+            homed_dirty = true;
+            return;
+        }
+        release_table_locked();
     }
 
     int reclaim_one(size_t requested, size_t * freed) {
@@ -918,8 +1049,23 @@ struct vk_tier {
             return 0;
         }
         ++phase_reclaim_requests;
+        size_t n_blocks = 1;
+        if (requested > 0 && blocks.size() > 1) {
+            size_t free_bytes = 0, total = 0;
+            mem_info(&free_bytes, &total);
+            if (total > 0) {
+                const size_t reserve = watermark ? (watermark_low_mib << 20) : 0;
+                constexpr size_t vk_page_bytes = size_t(2) << 20;
+                const size_t req_aligned = requested > (SIZE_MAX - (vk_page_bytes - 1))
+                    ? SIZE_MAX
+                    : align_up(requested, vk_page_bytes);
+                const size_t need = req_aligned > SIZE_MAX - reserve ? SIZE_MAX : req_aligned + reserve;
+                const size_t shortfall = need > free_bytes ? need - free_bytes : 0;
+                n_blocks = blocks_for_shortfall(shortfall, blocks.size());
+            }
+        }
         const uint64_t before = capacity_bytes;
-        if (!reclaim_last_block("oom", true)) { return 0; }
+        if (!reclaim_last_blocks(n_blocks, "oom", true)) { return 0; }
         *freed = size_t(before - capacity_bytes);
         GGML_LOG_INFO("[ssd_vram_elastic] event=reactive_reclaim status=pass generation=%llu "
             "request_bytes=%zu freed_bytes=%zu below_base=%d\n",
@@ -956,11 +1102,14 @@ struct vk_tier {
     }
 
     // Requires lifecycle_mutex (or single-threaded init).
-    void allocate_base() {
+    bool allocate_base(bool allow_defer = false) {
         while (slot_locations.size() < base_slots) {
             const size_t count = std::min(block_slots, base_slots - slot_locations.size());
             if (allocate_block(count, "base")) { continue; }
             if (blocks.empty() || !elastic_active) {
+                if (allow_defer && elastic_active && blocks.empty()) {
+                    return false;
+                }
                 throw std::runtime_error("Vulkan VRAM base allocation failed");
             }
             GGML_LOG_INFO("[ssd_vram_elastic] event=base_short planned_slots=%zu slots=%zu blocks=%zu\n",
@@ -970,6 +1119,7 @@ struct vk_tier {
             break;
         }
         if (elastic_active) { register_oom_reclaimer(); }
+        return true;
     }
 
     void prepare_prefill_reclaim() {
@@ -985,8 +1135,13 @@ struct vk_tier {
         phase_reactive_start = reactive_blocks;
         phase_base_reclaimed_start = base_blocks_reclaimed;
         phase_reclaim_requests = 0;
-        if (!elastic_demand_reclaim) {
-            while (slot_locations.size() > base_slots) { free_last_block("prefill", false); }
+        if (!elastic_demand_reclaim && slot_locations.size() > base_slots) {
+            size_t n = 0;
+            while (n < blocks.size() &&
+                    blocks[blocks.size() - 1 - n].first_slot + blocks[blocks.size() - 1 - n].slot_count > base_slots) {
+                ++n;
+            }
+            if (n > 0) { free_last_blocks(n, "prefill", false); }
         }
         decode_growth_done = false;
         reclaimer_armed = true;
@@ -1209,8 +1364,11 @@ struct vk_tier {
         if (!quiescent()) { return; }
         size_t free_bytes = 0, total = 0;
         mem_info(&free_bytes, &total);
-        const size_t floor = need + (watermark_low_mib << 20);
-        while (free_bytes < floor && blocks.size() > 1 && free_last_block(reason, false)) {
+        const size_t low = watermark_low_mib << 20;
+        const size_t floor = need > SIZE_MAX - low ? SIZE_MAX : need + low;
+        while (free_bytes < floor && blocks.size() > 1) {
+            const size_t n = blocks_for_shortfall(floor - free_bytes, blocks.size() - 1);
+            if (!free_last_blocks(n, reason, false)) { break; }
             mem_info(&free_bytes, &total);
         }
     }
@@ -1360,7 +1518,10 @@ struct vk_tier {
 
     void probe_upload() {
         if (blocks.empty() || formats.empty()) { return; }
-        const expert_format & f = formats.front();
+        const size_t first_bytes = slot_bytes(0);
+        const auto it = std::find_if(formats.begin(), formats.end(),
+            [&](const expert_format & x) { return x.bytes == first_bytes; });
+        const expert_format & f = it != formats.end() ? *it : formats.front();
         std::vector<uint8_t> zeros(std::max({ f.payload[0], f.payload[1], f.payload[2] }), 0);
         const void * ptrs[3] = { zeros.data(), zeros.data(), zeros.data() };
         const auto start = clock_type::now();
@@ -1401,16 +1562,32 @@ struct vk_tier {
         if (prefill_transient_phase && prefill_wanted_rows > 0) {
             reserve_prefill_buffers(prefill_wanted_rows);
         }
-        if (!allocate_cache) { return; }
+        if (!allocate_cache || active_priority.empty()) { return; }
+        const bool auto_elastic = budget == automatic_budget && elastic_requested &&
+            configuration.global && keep_across_requests;
+        if (auto_elastic && init_deferred) { return; }
 
         size_t free_bytes = 0, total = 0;
         mem_info(&free_bytes, &total);
-        if (free_bytes <= safety_bytes || std::min<uint64_t>(budget, free_bytes - safety_bytes) < stride) {
+        size_t active_stride = 0;
+        for (int id : active_priority) {
+            active_stride = std::max(active_stride, class_bytes[layer_class[size_t(id)]]);
+        }
+        if (free_bytes <= safety_bytes || std::min<uint64_t>(budget, free_bytes - safety_bytes) < active_stride) {
+            if (auto_elastic) {
+                init_deferred = true;
+                ++init_deferred_events;
+                GGML_LOG_INFO(
+                    "[ssd_vram_elastic] event=init_deferred reason=insufficient_free "
+                    "free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes, (unsigned long long) safety_bytes, active_stride);
+                return;
+            }
             throw std::runtime_error("no Vulkan VRAM cache capacity after safety reserve: " +
                 std::to_string(free_bytes >> 20) + " MiB free, " +
                 std::to_string(safety_bytes >> 20) + " MiB kept free");
         }
-        const size_t logical_max = priority.size() * size_t(n_experts);
+        const size_t logical_max = active_priority.size() * size_t(n_experts);
         const bool global = configuration.global;
         // Pre-compute block_slots before initial_slots so automatic budget starts cleanly.
         block_slots = std::max<size_t>(default_block_slots, (logical_max + 511) / 512);
@@ -1422,16 +1599,48 @@ struct vk_tier {
         const size_t count = initial_slots(free_bytes, logical_max, global);
         if (!count) { throw std::runtime_error("Vulkan VRAM budget fits zero expert slots"); }
         base_slots = count;
-        table = std::make_unique<vram_slot_table>(count, priority, configuration.count_policy,
+        table = std::make_unique<vram_slot_table>(count, active_priority, configuration.count_policy,
             configuration.min_count, global, configuration.half_life, 0, SSD_VRAM_MAX_LAYERS - 1, n_experts);
         table->set_classes(layer_class);
         table->ram_holds = ram_holds;
         table->ram_holds_arg = ram_holds_arg;
+        if (saved_heat_step > 0 && table->count_decay) {
+            table->step = saved_heat_step;
+            for (int id : active_priority) {
+                if (id >= 0 && size_t(id) < saved_heat.size() && size_t(id) < table->layers.size() &&
+                        saved_heat[size_t(id)].counts.size() == size_t(n_experts)) {
+                    table->layers[size_t(id)].counts = std::move(saved_heat[size_t(id)].counts);
+                    table->layers[size_t(id)].observed = saved_heat[size_t(id)].observed;
+                    table->layers[size_t(id)].score_step = 0;
+                    table->layers[size_t(id)].score_factor = 1.0;
+                }
+            }
+        }
+        saved_heat.clear();
+        saved_heat_step = 0;
         configure_elastic(global, logical_max);
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
-            allocate_base();
+            if (!allocate_base(auto_elastic)) {
+                save_table_heat();
+                table.reset();
+                elastic_active = false;
+                decode_growth_done = false;
+                base_slots = max_slots = 0;
+                slot_locations.clear();
+                blocks.clear();
+                capacity_bytes = 0;
+                growth_deferred = false;
+                init_deferred = true;
+                ++init_deferred_events;
+                GGML_LOG_INFO(
+                    "[ssd_vram_elastic] event=init_deferred reason=base_alloc_oom "
+                    "free_bytes=%zu safety_bytes=%llu active_stride=%zu fallback=cpu_ram\n",
+                    free_bytes, (unsigned long long) safety_bytes, active_stride);
+                return;
+            }
         }
+        init_deferred = false;
         probe_upload();
         arena_epoch = epoch;
         table->next_token();
@@ -2670,45 +2879,77 @@ struct vk_tier {
 
     // ---- Prefill Seeding ----
 
+    void demote_victim(int slot, const ssd_vram_request & victim, const ssd_vram_request * promoted) {
+        if (!ram_demote || poisoned || slot < 0 || !table) { return; }
+        if (size_t(slot) >= slot_locations.size() || size_t(slot) >= table->slots.size()) { return; }
+        if (ram_holds && ram_holds(ram_holds_arg, victim.layer, victim.expert)) { return; }
+        const expert_format * vf = format_of(victim.layer);
+        if (!vf) { return; }
+        for (int role = 0; role < 3; ++role) {
+            if (victim.role[role].bytes != vf->payload[role]) { return; }
+        }
+        struct copy_ctx {
+            vk_tier * self;
+            size_t slot;
+            const expert_format * fmt;
+        } ctx{ this, size_t(slot), vf };
+        auto copy_d2h = [](void * arg, void * up, void * gate, void * down) -> int {
+            auto * c = static_cast<copy_ctx *>(arg);
+            if (!up || !gate || !down) { return 0; }
+            void * dst[3] = { up, gate, down };
+            try {
+                if (c->slot >= c->self->slot_locations.size()) { return 0; }
+                const slot_location & loc = c->self->slot_locations[c->slot];
+                if (!loc.buffer) { return 0; }
+                for (int r = 0; r < 3; ++r) {
+                    read_buffer(loc.buffer, loc.offset + c->fmt->role_offset[r], dst[r], c->fmt->payload[r]);
+                }
+                return 1;
+            } catch (...) { return 0; }
+        };
+        ++demotions_attempted;
+        if (ram_demote(ram_demote_arg, &victim, promoted, copy_d2h, &ctx)) { ++demotions_saved; }
+    }
+
     void plan_sink_seeds(const ssd_vram_request * r, int count, const std::vector<int32_t> & routes) {
         sink_seed_slot.assign(size_t(count), -1);
         sink_seed_pending.assign(size_t(count), 0);
         if (!count || routes.size() != size_t(count) || !table) { return; }
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        const int layer = r[0].layer;
-        if (poisoned || !has_storage() ||
-                std::find(table->pool_layers.begin(), table->pool_layers.end(), layer) == table->pool_layers.end()) {
-            return;
-        }
-        if (seed_plan_generation != prompt_count) {
-            seed_plan_generation = prompt_count;
-            seed_planned.clear();
-        }
-        if (!seed_planned.insert(layer).second) { return; }
-        size_t left = 0;
-        for (int id : table->pool_layers) {
-            left += table->class_of(id) == table->class_of(layer) && (id == layer || !seed_planned.count(id));
-        }
-        const size_t quota = table->free_slots(layer) / std::max<size_t>(left, 1);
-        if (!quota) { return; }
-        std::vector<int> order;
-        order.reserve(size_t(count));
-        for (int j = 0; j < count; ++j) { if (routes[size_t(j)] > 0) { order.push_back(j); } }
-        std::stable_sort(order.begin(), order.end(),
-            [&](int a, int b) { return routes[size_t(a)] > routes[size_t(b)]; });
-        size_t taken = 0;
-        for (int j : order) {
-            if (taken == quota) { break; }
-            if (table->find(r[j], [](const vram_slot_table::entry & e) { return e.valid || e.uploading; }) >= 0) {
-                continue;
+        struct seed_demotion { int slot; ssd_vram_request victim; };
+        std::vector<seed_demotion> demotions;
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            const int layer = r[0].layer;
+            if (poisoned || !has_storage() || is_homed(layer) ||
+                    std::find(table->pool_layers.begin(), table->pool_layers.end(), layer) == table->pool_layers.end()) {
+                return;
             }
-            const int slot = table->reserve_cold_prefill(r[j]);
-            if (slot < 0) { break; }
-            seeds.push_back({ slot, r[j], 0 });
-            sink_seed_slot[size_t(j)] = slot;
-            ++taken;
+            if (seed_plan_generation != prompt_count) {
+                seed_plan_generation = prompt_count;
+                seed_planned.clear();
+                seed_swap_bytes_used = 0;
+            }
+            if (!seed_planned.insert(layer).second) { return; }
+            size_t left = 0, total_class = 0;
+            const uint8_t cls = table->class_of(layer);
+            for (int id : table->pool_layers) {
+                if (is_homed(id) || table->class_of(id) != cls) { continue; }
+                ++total_class;
+                left += (id == layer || !seed_planned.count(id));
+            }
+            const expert_format * lf = format_of(layer);
+            const uint64_t xfer_bytes = lf ? uint64_t(moved_bytes(*lf)) : uint64_t(class_bytes[cls]);
+            const auto planned = table->plan_layer_seeds(
+                r, routes.data(), size_t(count), left, total_class, prompt_count > 1, xfer_bytes, seed_swap_bytes_used);
+            for (const auto & p : planned) {
+                seeds.push_back({ p.slot, r[size_t(p.request_index)], 0 });
+                sink_seed_slot[size_t(p.request_index)] = p.slot;
+                if (p.swapped) { ++seeds_swapped; }
+                if (p.has_evicted) { demotions.push_back({ p.slot, p.evicted }); }
+            }
+            seeds_planned += planned.size();
         }
-        seeds_planned += taken;
+        for (const auto & d : demotions) { demote_victim(d.slot, d.victim, nullptr); }
     }
 
     pending_seed * sink_seed(int32_t request) {
@@ -2752,13 +2993,13 @@ struct vk_tier {
     // ---- Public Tier Lifecycle & ABI Methods ----
 
     void reserve() {
-        if (table || has_storage() || priority.empty()) { return; }
+        if (table || has_storage() || active_priority.empty()) { return; }
         if (!(budget == automatic_budget && elastic_requested && configuration.global && keep_across_requests)) {
             return;
         }
         growth_deferred = true;
-        initialize_format(priority.front(), true);
-        if (!elastic_active) { growth_deferred = false; }
+        initialize_format(active_priority.front(), true);
+        if (!table || !elastic_active) { growth_deferred = false; }
     }
 
     size_t preload_slots() {
@@ -2770,7 +3011,10 @@ struct vk_tier {
 
     bool preload(const ssd_vram_request & r, const void * const * data) {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (!table || !has_storage() || poisoned || active || prefill_live) { return false; }
+        if (!table || !has_storage() || poisoned || active || prefill_live ||
+                is_homed(r.layer) || size_t(r.layer) >= table->layers.size()) {
+            return false;
+        }
         const expert_format * x = format_of(r.layer);
         if (!x) { return false; }
         static const char * const refused = "preloaded expert has another layout than its layer's format";
@@ -2812,7 +3056,9 @@ struct vk_tier {
         }
         prefill_wanted_rows = ntokens;
         if (!formats.empty()) {
-            if (!backend_ready) { initialize_format(priority.front(), false); }
+            if (!backend_ready) {
+                initialize_format(active_priority.empty() ? priority.front() : active_priority.front(), false);
+            }
             reserve_prefill_buffers(ntokens);
         }
     }
@@ -2826,6 +3072,7 @@ struct vk_tier {
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         reclaimer_armed = false;
+        init_deferred = false;
         if (decode && table) { publish_seeds(); }
         if (!elastic_active) { return; }
         if (decode && adopt_next_decode && !have_token) { decode_growth_done = false; }
@@ -2864,14 +3111,21 @@ struct vk_tier {
             seed_planned.clear();
             seed_plan_generation = UINT64_MAX;
             if (table) { table->abort(); }
-            while (!blocks.empty()) { free_last_block("release", false); }
+            if (!blocks.empty()) { free_last_blocks(blocks.size(), "release", false); }
             table.reset();
             elastic_active = false;
             decode_growth_done = false;
             base_slots = max_slots = 0;
             slot_locations.clear();
+            saved_heat.clear();
+            saved_heat_step = 0;
+            if (homed_dirty) {
+                rebuild_active_priority();
+                homed_dirty = false;
+            }
             growth_deferred = settled = false;
             settle_free = SIZE_MAX;
+            init_deferred = false;
         }
         capacity_bytes = 0;
         have_token = false;
@@ -2899,9 +3153,16 @@ struct vk_tier {
 
     void begin(uint64_t e, uint64_t t, bool decode) {
         prefill_transient_phase = !decode;
+        if (!decode) { init_deferred = false; }
         const bool new_prompt = !decode && !prompt_open;
         prompt_count += new_prompt;
         prompt_open = !decode;
+        if (homed_dirty && table) {
+            drain();
+            drain_deferred();
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
+        }
         if (!decode && keep_across_requests && has_storage()) {
             drain();
             drain_deferred();
@@ -2958,7 +3219,13 @@ struct vk_tier {
         }
         if (count) { std::fill(slots, slots + count, -1); }
         if (!active || !count) { return; }
+        if (is_homed(r[0].layer)) { cpu_requests += size_t(count); return; }
+        if (homed_dirty && table) {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
+        }
         initialize_format(r[0].layer, true);
+        if (!table || size_t(r[0].layer) >= table->layers.size()) { cpu_requests += size_t(count); return; }
         for (int j = 0; j < count; ++j) {
             if (!std::isfinite(r[j].weight) || r[j].weight < 0.0f) {
                 throw std::runtime_error("Vulkan VRAM routing weight");
@@ -2970,6 +3237,13 @@ struct vk_tier {
         }
         table->prepare(r, size_t(count), UINT32_MAX, counted < 0 ? SIZE_MAX : size_t(counted));
         std::copy(table->hits.begin(), table->hits.end(), slots);
+        if (ram_demote) {
+            for (size_t j = 0; j < table->admissions.size(); ++j) {
+                if (table->admissions[j] >= 0 && j < table->has_evicted.size() && table->has_evicted[j]) {
+                    demote_victim(table->admissions[j], table->evicted[j], &r[j]);
+                }
+            }
+        }
         for (int slot : table->hits) {
             gpu_hits += slot >= 0;
             cpu_requests += slot < 0;
@@ -3176,7 +3450,7 @@ struct vk_tier {
             reserve_prefill_buffers(prefill_wanted_rows);
         }
         prefill_slots.resize(size_t(count));
-        if (!table) {
+        if (!table || is_homed(r[0].layer) || size_t(r[0].layer) >= table->layers.size()) {
             std::fill(prefill_slots.begin(), prefill_slots.end(), -1);
             cpu_requests += size_t(count);
             return;
@@ -3836,6 +4110,41 @@ void policy_set_ram_holds(void * p, int (*holds)(void *, int32_t, int32_t), void
     t->ram_holds_arg = arg;
     if (t->table) { t->table->ram_holds = holds; t->table->ram_holds_arg = arg; }
 }
+void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return; }
+    t->ram_demote = demote;
+    t->ram_demote_arg = arg;
+}
+void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return; }
+    try {
+        t->set_homed_layers(layers, count);
+    } catch (const std::exception & x) {
+        GGML_LOG_INFO("[ssd_vk_vram] event=set_homed_layers status=fail error=%s\n", x.what());
+    }
+}
+uint64_t policy_device_bytes(void * p) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return 0; }
+    std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+    return t->poisoned ? 0 : t->capacity_bytes;
+}
+int policy_release_storage(void * p) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return 0; }
+    try {
+        std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+        if (!t->table && !t->has_storage()) { return 0; }
+        if (t->poisoned || !t->quiescent() || !t->deferred_empty()) { return 1; }
+        t->release_table_locked();
+        return 0;
+    } catch (const std::exception & x) {
+        GGML_LOG_INFO("[ssd_vk_vram] event=release_storage status=fail error=%s\n", x.what());
+        return 1;
+    }
+}
 
 void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::runtime_services * services,
                               char * error, size_t size) noexcept {
@@ -3864,7 +4173,7 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
         options.async_upload = options.keep_across_requests = options.elastic = options.demand_reclaim = true;
         options.deferred_upload = options.global = options.count_policy = options.adaptive_admission = true;
         options.min_count = 2.5;
-        options.half_life = 16.0;
+        options.half_life = 64.0;
         if (services->debug) {
             options.memory_trace = services->debug->ledger;
             options.timing = services->debug->profile;
@@ -3932,9 +4241,10 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    5, sizeof(ssd_vram_policy_api),
+    8, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
+    policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,

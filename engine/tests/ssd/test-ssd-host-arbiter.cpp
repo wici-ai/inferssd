@@ -1507,6 +1507,129 @@ static void reclaimable_file_accounting_and_ple_warmer() {
     }
 }
 
+static void ple_warmer_discrete_margin_and_atomic_watermarks() {
+    const long page_long = sysconf(_SC_PAGESIZE);
+    require(page_long > 0, "discrete_margin: sysconf(_SC_PAGESIZE) failed");
+    const size_t page = size_t(page_long);
+
+    // Default options preserve UMA 1 GiB safety margin clamped to floor.
+    {
+        const ssd::ple_warmer_options defaults;
+        require(defaults.min_safety_margin_bytes == 1 * GiB, "discrete_margin: default margin changed");
+        require(defaults.clamp_margin_to_floor, "discrete_margin: default clamp_margin_to_floor must stay true");
+    }
+
+    const size_t reg0_bytes = 12 * MiB;
+    const size_t reg1_offs  = reg0_bytes + 192; // unaligned start to check region_rel_start()
+    const size_t reg1_bytes = 8 * MiB;
+    const size_t total_file = reg1_offs + reg1_bytes;
+
+    char path[64] = "/tmp/test-ple-discrete-XXXXXX";
+    const int fd = mkstemp(path);
+    require(fd >= 0, "discrete_margin: mkstemp failed");
+    struct temp_guard {
+        const char * p;
+        int f;
+        ~temp_guard() {
+            if (f >= 0) { close(f); }
+            unlink(p);
+        }
+    } guard{ path, fd };
+
+    std::vector<uint8_t> chunk(1 * MiB, 0x3Cu);
+    size_t written = 0;
+    while (written < total_file) {
+        const size_t to_write = std::min(chunk.size(), total_file - written);
+        const ssize_t n = write(fd, chunk.data(), to_write);
+        require(n > 0, "discrete_margin: fixture write failed");
+        written += size_t(n);
+    }
+
+    // floor = 512 MiB; available = 512 MiB + 256 MiB + 8 MiB => surplus = 264 MiB.
+    files f;
+    f.limit = 16 * GiB;
+    f.current = 1 * GiB;
+    f.available = 512 * MiB + 256 * MiB + 8 * MiB;
+    auto owner = std::make_shared<test_owner>(f.reader());
+    auto c = owner->make_client();
+    c->configure(config(false)); // discrete host
+
+    // 1. With clamp_margin_to_floor = true, safety_margin = max(256 MiB, 512 MiB) = 512 MiB > surplus (264 MiB).
+    {
+        ssd::ple_warmer_options clamped;
+        clamped.chunk_bytes = 2 * MiB;
+        clamped.min_target_bytes = 4 * MiB;
+        clamped.min_safety_margin_bytes = 256 * MiB;
+        clamped.clamp_margin_to_floor = true;
+        ssd::ple_warmer warmer({ { path, 0, reg0_bytes } }, c->raw.get(),
+            [](size_t, size_t, size_t) { return true; }, {}, {}, clamped);
+        warmer.start();
+        require(warmer.wait_idle(std::chrono::seconds(5)), "discrete_margin: clamped warmer did not idle");
+        require(warmer.warmed_bytes() == 0 && warmer.warmed_bytes(0) == 0,
+            "discrete_margin: clamped warmer must not warm when surplus <= floor");
+        warmer.stop();
+    }
+
+    // 2. With clamp_margin_to_floor = false, safety_margin = 256 MiB => target = 264 - 256 = 8 MiB.
+    //    Verify atomic per-region watermark shrinks BEFORE drop_pages runs on both reclaim() and stop().
+    {
+        ssd::ple_warmer_options opts;
+        opts.chunk_bytes = 2 * MiB;
+        opts.min_target_bytes = 4 * MiB;
+        opts.min_safety_margin_bytes = 256 * MiB;
+        opts.clamp_margin_to_floor = false;
+        opts.reclaim_cooldown = std::chrono::milliseconds(10);
+
+        ssd::ple_warmer * warmer_ptr = nullptr;
+        size_t drop_calls = 0;
+        size_t set_calls  = 0;
+        ssd::ple_warmer warmer(
+            { { path, 0, reg0_bytes }, { path, reg1_offs, reg1_bytes } },
+            c->raw.get(),
+            [&](size_t region_idx, size_t rel_offs, size_t len) {
+                require(warmer_ptr != nullptr, "discrete_margin: null warmer_ptr in drop_pages");
+                require(len > 0, "discrete_margin: empty drop_pages slice");
+                const uint64_t rel_start = warmer_ptr->region_rel_start(region_idx);
+                require(rel_offs >= rel_start, "discrete_margin: drop before rel_start");
+                // Critical invariant: atomic watermark must already be <= rel_offs - rel_start before evicting pages.
+                require(warmer_ptr->warmed_bytes(region_idx) <= uint64_t(rel_offs) - rel_start,
+                    "discrete_margin: warmed_bytes(region_idx) did not shrink before drop_pages");
+                ++drop_calls;
+                return true;
+            },
+            [&](size_t region_idx, uint64_t bytes) {
+                require(warmer_ptr != nullptr, "discrete_margin: null warmer_ptr in set_warmed");
+                require(warmer_ptr->warmed_bytes(region_idx) == bytes,
+                    "discrete_margin: atomic watermark out of sync with set_warmed");
+                ++set_calls;
+            },
+            {},
+            opts);
+        warmer_ptr = &warmer;
+
+        require(warmer.region_rel_start(0) == 0, "discrete_margin: expected rel_start 0 for aligned region 0");
+        require(warmer.region_rel_start(1) == page - (reg1_offs % page),
+            "discrete_margin: expected page lead pad for unaligned region 1");
+        require(warmer.warmed_bytes(99) == 0 && warmer.region_rel_start(99) == 0,
+            "discrete_margin: out-of-range region index must return 0");
+
+        warmer.start();
+        require(warmer.wait_idle(std::chrono::seconds(5)), "discrete_margin: unclamped warmer did not idle");
+        require(warmer.warmed_bytes(0) == 8 * MiB && warmer.warmed_bytes(1) == 0,
+            "discrete_margin: unclamped warmer did not hit 8 MiB target above 256 MiB margin");
+        require(set_calls >= 4, "discrete_margin: expected set_warmed callbacks during growth");
+
+        require(warmer.reclaim(4 * MiB), "discrete_margin: reclaim(4 MiB) returned false");
+        require(warmer.warmed_bytes(0) == 4 * MiB, "discrete_margin: region 0 watermark mismatch after reclaim");
+        require(drop_calls == 1, "discrete_margin: expected 1 drop_pages call during reclaim");
+
+        warmer.stop();
+        require(warmer.warmed_bytes(0) == 0 && warmer.warmed_bytes(1) == 0,
+            "discrete_margin: watermarks non-zero after stop");
+        require(drop_calls == 2, "discrete_margin: expected drop_pages call during stop");
+    }
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -1516,6 +1639,7 @@ int main() {
         discrete_cma_and_boost_oom_guard(); gpus_in_use(); homes_device_held_and_reclaimer();
         envelope_surplus_terms(); page_cache_reclaimer_step0_and_lifecycle(); page_cache_proactive_trim();
         ple_warmer_self_accounting_reclaim_and_stop(); reclaimable_file_accounting_and_ple_warmer();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, and reclaimable_file accounting passed\n";
+        ple_warmer_discrete_margin_and_atomic_watermarks();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, and reclaimable_file accounting passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

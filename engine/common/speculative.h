@@ -93,22 +93,25 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
 
 // The draft length that pays on this machine, for a draft head whose steps cost time (MTP). Each length 0 .. n_max
 // keeps the tokens a step at that length gave and the time it took, draft steps included, as measured, and the
-// length that gives the most tokens a second runs. A length runs in steps of its own: every length first for a
-// burst, then the best one, and every probe_every steps an eligible non-best length for a burst again (prioritizing
+// length that gives the most tokens a second runs. A length runs in steps of its own: when at least 3 lengths are
+// eligible, warm-up probes {n_max, n_max - 1} first and skips lower lengths unless acceptance is poor or extra rows
+// are cost-dominated (saving verify graph captures on healthy runs); unprobed lower lengths remain eligible for
+// periodic re-probe. Every probe_every steps an eligible non-best length runs for a burst again (prioritizing
 // stalest, then adjacent, then highest-rate lengths, with exponential backoff on dominated lengths and automatic
 // reset on regime shifts), so each stays measured and the choice follows the machine and the text. The step after a
 // change of length skips timing (what a change costs once is no measure of a length that keeps running) while still
-// counting tokens produced (acceptance is independent of switch latency). One-time graph rebuilds mid-burst (e.g.
-// KV/kpool padding growth or a first-seen verify row count) are likewise skipped up to max_rebuild_skips consecutive
-// times (extending the active burst so it still collects clean timing samples). A burst measures its length anew, its
-// steps replacing what the length had: a length probed again is compared by its latest burst with the recent steps of
-// the best one, not by a mean that reaches back to its first burst on a cold cache.
+// counting tokens produced (acceptance is independent of switch latency). One-time graph rebuilds or device graph
+// captures mid-burst (e.g. KV/kpool padding growth, unseen verify row count, or CUDA graph capture/instantiate) are
+// likewise skipped up to max_rebuild_skips consecutive times (extending the active burst so it still collects clean
+// timing samples). A periodic re-probe caps prior sample weight to reprobe_prior_cap rather than zeroing history so
+// recent bursts adapt smoothly without discarding steady-state measurements on 3 unlucky tokens.
 // The lengths it chooses from are n_min .. n_max: a minimum equal to the maximum fixes the length, so the drafts do
 // not depend on how long the steps took.
 struct common_speculative_adapt {
     static constexpr int    burst             = 3;
     static constexpr int    probe_every       = 64;
     static constexpr int    max_rebuild_skips = 2;    // cap consecutive graph-rebuild skips so non-reusing configs still measure
+    static constexpr int    reprobe_prior_cap = 4;    // cap retained prior weight on periodic re-probe instead of zeroing history
     static constexpr double rate              = 0.1;  // timing EWMA floor once a length has 1 / rate samples
     static constexpr double token_rate        = 0.03; // acceptance EWMA floor (smoother under temp > 0 stochastic variance)
     static constexpr double dominate_ratio    = 0.88; // re-probed length below this fraction of best rate backs off
@@ -116,8 +119,8 @@ struct common_speculative_adapt {
 
     std::vector<double> t_len;         // ms a step at length n took, index n; 0 while unmeasured
     std::vector<double> n_len;         // tokens it gave
-    std::vector<int>    c_len;         // timing measurements since its last burst began
-    std::vector<int>    cn_len;        // token/acceptance measurements since its last burst began
+    std::vector<int>    c_len;         // timing sample weight (capped on re-probe)
+    std::vector<int>    cn_len;        // token/acceptance sample weight (capped on re-probe)
     std::vector<int>    probe_backoff; // exponential backoff exponent per length [0..max_backoff]
     std::vector<int>    probe_wait;    // probe slots to skip before re-probing this length again
     std::vector<int>    probe_gen;     // logical clock of last probe of this length
@@ -134,12 +137,17 @@ struct common_speculative_adapt {
     bool   in_burst         = false;   // currently executing a warm-up or re-probe burst
     int    burst_len        = -1;      // length measured in the active burst
     bool   burst_is_reprobe = false;   // true iff the active burst is a re-probe (not warm-up)
+    int    burst_samples    = 0;       // clean timing samples collected inside the active burst
     int    probe_clock      = 0;       // logical counter stamped into probe_gen
     int    best_prev        = -1;      // previous best length seen in steady state
     double best_ref_rate    = 0.0;     // reference rate of best_prev for regime-change detection
+    bool   warm_high_first  = true;    // when true and n_lens >= 3, warm {n_max, n_max - 1} first with early exit
 
     // the draft length for a step that drafts from n_min to n_max tokens
     int choose(int n_min, int n_max);
+
+    // true while warming up, inside a burst, or due to launch a scheduled re-probe on the next choose()
+    bool is_probing(int n_min, int n_max) const;
 
     // a step decoded without drafts in ms: length 0's, or the length whose head proposed nothing (on_empty)
     void on_plain(double ms, bool graph_rebuilt = false);

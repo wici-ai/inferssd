@@ -68,12 +68,15 @@ int main(int argc, char ** argv) {
         "prefetch.depth = 4 # source=derived; input=measured CPUs\n"
         "cpu.io_cpus = 2-4\n"
         "expert.source = [\"/path # 1\",\"/unicode-\\ud83d\\udc08\"] # preserved\n"
-        "place.costs = cpu_fixed_us=204,link_gbps=12.3\n";
+        "place.costs = cpu_fixed_us=204,link_gbps=12.3,dram_gbps=84.5\n";
     auto parsed = parse(text, "fixture.ssd",
                         {
                             { "cpu.decode_participants", "2" }
     });
     assert(parsed);
+    assert(parsed.value.costs() && parsed.value.costs()->at("dram_gbps") == 84.5);
+    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=0\n", "dram-zero.ssd"));
+    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=1000000\n", "dram-max.ssd"));
     assert(*parsed.value.integer("prefetch.depth") == 4);
     assert(*parsed.value.cpus("cpu.io_cpus") == std::vector<uint32_t>({ 2, 3, 4 }));
     assert(parsed.value.sources()->at(0) == "/path # 1");
@@ -87,6 +90,8 @@ int main(int argc, char ** argv) {
          { "cpu.threads = 4", "cpu.compute_cpus = 0-1", "prefetch.depth = \"4\"", "prefetch.depth = 18446744073709551616",
            "cpu.io_cpus = 1,1", "cpu.io_cpus = 2-0", "cpu.io_cpus = 1-99999999", "cpu.decode_participants = 256", "unknown = 0",
            "place.costs = cpu_fixed_us=nan", "place.costs = link_gbps=0",
+           "place.costs = dram_gbps=-1", "place.costs = dram_gbps=nan",
+           "place.costs = dram_gbps=inf", "place.costs = dram_gbps=1000001",
            "place.costs = unknown=1", "place.costs = cpu_fixed_us=1,cpu_fixed_us=2", "vram.budget = \"123\"",
            "expert.source = [1]", "host.expert_cache_mib = 0", "prefetch.depth = 65" }) {
         const auto rejected = parse("inferssd-settings 1\n" + bad + "\n", "bad.ssd");
@@ -127,6 +132,12 @@ int main(int argc, char ** argv) {
             assert(scopes.at(key).object.at("backend").text == "CUDA,ROCm,Vulkan");
         }
         assert(!scopes.at("vram.budget").object.count("backend") && !scopes.at("cpu.io_cpus").object.count("backend"));
+        const auto & cost_props = scopes.at("place.costs").object.at("properties").object;
+        assert(cost_props.count("dram_gbps") == 1);
+        const auto & dram_schema = cost_props.at("dram_gbps").object;
+        assert(dram_schema.at("type").text == "number");
+        assert(dram_schema.at("minimum").text == "0");
+        assert(dram_schema.at("maximum").text == "1000000");
     }
     assert(reject_retired_environment({ "TASKRC", "TASKDATA", "INFERSSD_DEBUG" }));
     assert(!reject_retired_environment({ "TASK123_PROBE" }));

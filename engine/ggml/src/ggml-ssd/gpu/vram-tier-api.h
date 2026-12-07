@@ -384,8 +384,25 @@ struct ssd_vram_host_api {
 // set_ram_holds (version 5): the sink's RAM cache, which keeps its copy of an expert the tier takes (a backup it
 // drops first when it needs the slot): holds(arg, layer, expert) is nonzero while it has a copy. The tier asks it on
 // the sink's thread, in a decode layer's prepare, to price a replacement (vram_slot_table::ram_copy).
+// set_homed_layers (version 6): layer IDs natively homed on the GPU outside the CPU sink (count == 0 clears). The
+// tier excludes them from its active slot-class sequence, logical slot cap, and prefill seed divisor so remaining
+// VRAM concentrates on unheld layers; if the table is already initialized and the set changes, it releases and
+// rebuilds lazily on the next use once quiescent.
+// device_bytes (version 7): on a discrete GPU, the reclaimable slot storage bytes currently held by the tier
+// (0 on unified memory, where host_bytes tracks shared DRAM, or when poisoned).
+// release_storage (version 7): releases the tier's quiescent slot storage/table while preserving per-layer heat
+// counters so elastic full-fit homing can reclaim discrete tier VRAM before holding remaining layers.
+// Returns 0 when released or already empty, 1 when not quiescent, poisoned, or release failed.
+// set_ram_demote (version 8): optional D2H victim demotion callback invoked on the sink's thread before a discrete
+// tier overwrites a valid VRAM slot whose evicted expert has no RAM copy. copy_d2h synchronously copies the victim's
+// three role payloads into caller-supplied host buffers and returns nonzero on success. demote returns nonzero when
+// the victim was rescued into RAM (directly into an empty/backup slot or staged for swap-on-promote).
+typedef int (*ssd_vram_copy_d2h_fn)(void * copy_arg, void * up, void * gate, void * down);
+typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request * victim,
+                                      const struct ssd_vram_request * promoted,
+                                      ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg);
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 5
+    uint32_t version, size;   // 8
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -393,6 +410,10 @@ struct ssd_vram_policy_api {
     uint64_t (*host_bytes)(void * context);
     int (*set_thread_cpus)(void * context, const int * cpus, int count, char * error, size_t error_size);
     void (*set_ram_holds)(void * context, int (*holds)(void * arg, int32_t layer, int32_t expert), void * arg);
+    void (*set_homed_layers)(void * context, const int32_t * layers, int count);
+    uint64_t (*device_bytes)(void * context);
+    int (*release_storage)(void * context);
+    void (*set_ram_demote)(void * context, ssd_vram_ram_demote_fn demote, void * arg);
 };
 #ifdef __cplusplus
 extern "C" {

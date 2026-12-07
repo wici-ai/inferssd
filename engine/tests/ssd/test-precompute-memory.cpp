@@ -394,6 +394,62 @@ static void resident_prefill_ubatch_and_homes_protection() {
         require(got >= 512 && held_layers == 3 && evictions == 1,
                 "tight KV search should refuse >512 probes without eviction and evict one tail layer at floor");
     }
+
+    // One-shot estimator & chunk-boundary snapping (e.g. 2669 tokens @ 0.263 MiB/tok):
+    // 2048 fails (needed ~538.6 MiB); with 255 MiB available, raw = floor(0.95*2048*255/538.6) = 921
+    // -> snaps to 896 (3 balanced chunks: ceil(2669/896)=3) and reserves in 1 single probe!
+    {
+        const uint64_t needed = uint64_t(2048.0 * 0.263 * 1048576.0);
+        const uint64_t avail  = uint64_t(255.0 * 1048576.0);
+        const uint32_t est = llama_prefill_estimate_ubatch(2048, 2669, 1, avail, needed, 128);
+        require(est == 896, "2669-token 255 MiB estimate should pick 896 (3 chunks, not 768 = 4 chunks)");
+        uint32_t probes = 0;
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 2669;
+        hint.initial_probe         = est;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        const uint32_t got = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 960;
+        }, hint);
+        require(got == 896 && probes == 1, "guided search lands on 896 in 1 probe");
+    }
+
+    // Chunk boundary beats step=128 when it cuts chunk count (2669 tokens: ceil(2669/2)=1335 -> 1344).
+    {
+        const uint32_t est = llama_prefill_estimate_ubatch(2048, 2669, 1, 700, 1000, 128);
+        require(est == 1344, "estimator should pick 1344 (2 chunks) over 1280 (3 chunks)");
+    }
+
+    // Slight linear overestimate (1344 fails when limit=1000) steps down directly to 896 (3 chunks) in 2 probes.
+    {
+        uint32_t probes = 0;
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 2669;
+        hint.initial_probe         = 1344;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        const uint32_t got = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 1000;
+        }, hint);
+        require(got == 896 && probes == 2, "slight overestimate steps down to 3-chunk boundary 896 in 2 probes");
+    }
+
+    // Must not drop across LLAMA_PREFILL_REFIT_HOMES_FLOOR (512) solely to shrink same-chunk balance.
+    {
+        // raw = floor(0.95 * 2048 * 340 / 1000) = 661 -> snapped = 640 (> 512, 4 chunks for 2000),
+        // whereas ceil(2000/4) = 500 -> aligned 512 (<= 512). Keep 640 to protect GPU-homed experts.
+        const uint32_t est = llama_prefill_estimate_ubatch(2048, 2000, 1, 340, 1000, 128);
+        require(est == 640, "estimator must keep 640 rather than crossing 512 homes-protection floor");
+    }
+
+    // Non-power-of-two granularity respected by estimator.
+    {
+        const uint32_t est = llama_prefill_estimate_ubatch(2400, 5000, 300, 550, 1000, 128);
+        require(est > 0 && est % 300 == 0 && est < 2400, "estimator preserves exact granularity alignment");
+    }
 }
 
 int main() {

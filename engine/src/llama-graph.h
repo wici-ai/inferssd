@@ -6,6 +6,10 @@
 #include "llama-adapter.h"
 #include "llama-kimi-compat.h"
 
+#define LLAMA_ATTN_SPILL_TYPES_ONLY
+#include "llama-attn-spill.h"
+#undef LLAMA_ATTN_SPILL_TYPES_ONLY
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -24,6 +28,8 @@ struct llama_layer;
 struct llama_ssd_cpu_sink_node;
 struct llama_ssd_executor_group;
 class llama_expert_homes;
+
+namespace ssd { class ple_reader; }
 
 struct llama_memory_context_i;
 
@@ -146,6 +152,10 @@ public:
 
     // the token embedding where it is host memory: a batch's rows are prefetched (llama_prefetch_rows)
     const ggml_tensor * table = nullptr;
+
+    // optional lazy PLE direct-I/O reader (e.g. Gemma 4 per_layer_tok_embd)
+    ssd::ple_reader * ple_reader     = nullptr;
+    size_t            ple_region_idx = SIZE_MAX;
 
     const int64_t n_embd = 0;
 };
@@ -720,6 +730,12 @@ struct llm_graph_params {
     // compute greedy argmax on the backend instead of transferring MTP logits to the host
     bool mtp_argmax = false;
 
+    // measured place.costs bandwidth/latency terms for spilled-KV 1-token CPU decode gating
+    llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs = {};
+
+    // cross-OS parallel direct-I/O cold-row reader for lazily mapped PLE tables (context-owned)
+    ssd::ple_reader * ple_reader = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -791,6 +807,8 @@ struct llm_graph_params {
             arch  == other.arch  &&
             gtype == other.gtype &&
             mtp_argmax == other.mtp_argmax &&
+            kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
+            ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -855,9 +873,12 @@ public:
 
     ggml_context_ptr ctx_compute;
 
-    ggml_cgraph * gf;
+    ggml_cgraph * gf = nullptr;
 
     int64_t max_nodes;
+    int     n_spilled_fa = 0;
+
+    static int spilled_fa_count(const ggml_cgraph * gf);
 
 private:
     // keep a copy of the previous graph parameters
@@ -923,6 +944,8 @@ struct llm_graph_context {
     const llama_expert_homes * const expert_homes;
     const std::vector<float> * const mtp_h;
     const bool mtp_argmax;
+    const llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs;
+    ssd::ple_reader * const ple_reader;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
     // token's for its prefetch, every token's of a sink prefill for its read-ahead.
     ggml_tensor * cpu_sink_prefetch_hint = nullptr;

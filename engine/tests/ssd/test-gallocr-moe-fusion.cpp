@@ -652,6 +652,13 @@ int main() {
         // 4. Warmup fallback safety: n_views (2) != down->ne[1] (8)
         { "warmup_q4k_k8_v2_t1",    GGML_TYPE_Q4_K,   LAYOUT_SEP_GATE_UP,          GGML_GLU_OP_SWIGLU,       false, false, false, DROP_NONE,          256, 256,  8,  8, 2, 1, 2,   0 },
         { "warmup_f16_k8_v2_t2",    GGML_TYPE_F16,    LAYOUT_MERGED_VIEWS,         GGML_GLU_OP_GEGLU,        true,  false, false, DROP_NONE,           64,  64,  8,  8, 2, 2, 2,   0 },
+
+        // 5. High-k (k = 16 -> raw subgraph length 34 >= 32, exercises ggml_can_fuse_subgraph_ext),
+        //    multi-token verify (T = 4), trailing shared-expert ADD, interleaved order, and dropped routes.
+        { "sep_q4k_k16_t1_shared",  GGML_TYPE_Q4_K,   LAYOUT_SEP_GATE_UP,          GGML_GLU_OP_SWIGLU,       true,  false, false, DROP_NONE,          256, 256, 24, 16, 0, 1, 2,  16 },
+        { "sep_q6k_k16_t4_interl",  GGML_TYPE_Q6_K,   LAYOUT_SEP_GATE_UP,          GGML_GLU_OP_SWIGLU,       false, false, true,  DROP_NONE,          256, 256, 24, 16, 0, 4, 2,  16 },
+        { "sep_iq4xs_k8_t4_shared", GGML_TYPE_IQ4_XS, LAYOUT_SEP_GATE_UP,          GGML_GLU_OP_SWIGLU,       true,  false, false, DROP_NONE,          256, 256, 16,  8, 0, 4, 2,  16 },
+        { "drop_some_q80_k16_t4",   GGML_TYPE_Q8_0,   LAYOUT_SEP_GATE_UP,          GGML_GLU_OP_SWIGLU,       true,  false, false, DROP_SOME,           64,  64, 24, 16, 0, 4, 2,   8 },
     };
 
     ggml_backend_t cpu = ggml_backend_cpu_init();

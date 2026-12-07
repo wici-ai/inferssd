@@ -83,6 +83,18 @@ LLAMA_API bool llama_ssd_preload(struct llama_context * ctx);
 // the sink's part of it is the time of its other work. 0 for a context without an SSD expert executor.
 LLAMA_API double llama_ssd_sink_time_us(const struct llama_context * ctx);
 
+// Snapshot of deferred routed-expert GPU homing state for --ssd-decode-probe.
+struct llama_ssd_homes_status {
+    uint32_t held;              // routed layers currently homed natively on GPU
+    uint32_t target;            // total target routed layers (il < n_layer)
+    uint32_t total;             // total routed layers including any loaded draft layers
+    bool     plain_target_fits; // true on a discrete GPU tier when all target routed layers would fit without draft layers
+};
+
+// Populates *out when the context has deferred routed experts; returns false otherwise.
+LLAMA_API bool llama_ssd_homes_status_get(
+    const struct llama_context * ctx, struct llama_ssd_homes_status * out);
+
 // Keep this reservation alive until allocation and first touch finish. NULL
 // means refusal. A context without the Linux SSD executor returns a valid no-op
 // handle. Finish exactly once before destroying the context; false cancels an
@@ -95,6 +107,21 @@ LLAMA_API void llama_ssd_host_reservation_finish(
 // A known external free/replacement invalidates the current memory-learning
 // interval. Contexts without a Linux SSD registration treat this as a no-op.
 LLAMA_API void llama_ssd_host_note_memory_change(struct llama_context * ctx);
+
+// Monotonic count of backend device graph capture / instantiate / update events across the context's
+// backends (returns 0 on backends without device graph capture, such as CPU or Metal).
+LLAMA_API uint64_t llama_ssd_backend_graph_captures(const struct llama_context * ctx);
+
+// Hints the context to begin asynchronous cold PLE direct-I/O row reads for
+// `n_next` upcoming sequential decode tokens immediately following `prev_tokens`
+// (oldest-first trailing context; only the last n_gram - 1 entries are read).
+// Safe no-op when the model has no lazy per-layer embedding table.
+LLAMA_API void llama_ssd_prefetch_next_tokens(
+    struct llama_context * ctx,
+    const llama_token    * prev_tokens,
+    size_t                 n_prev,
+    const llama_token    * next_tokens,
+    size_t                 n_next);
 
 #ifdef __cplusplus
 }

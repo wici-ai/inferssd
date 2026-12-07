@@ -9,6 +9,7 @@
 #include "ssd/cpu-runtime.h"
 #include "ssd/expert-homes.h"
 #include "ssd/model-adapter.h"
+#include "ssd/ple-reader.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -26,8 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 // dedup helpers
@@ -163,6 +166,11 @@ static ggml_tensor * ggml_mul_mat_aux(
 }
 
 void llm_graph_input_embd::prefetch(const llama_ubatch * ubatch) {
+    if (ple_reader && ple_region_idx != SIZE_MAX && ubatch->token) {
+        if (ple_reader->submit_async(ple_region_idx, ubatch->token, size_t(ubatch->n_tokens))) {
+            return;
+        }
+    }
     // the batch's rows of a mapped table come in as one read each, before the lookup faults them in
     if (table && ubatch->token) {
         (void) llama_prefetch_rows(table->data, ggml_row_size(table->type, table->ne[0]), table->ne[1],
@@ -1228,9 +1236,57 @@ int64_t llm_graph_result::get_max_nodes() const {
     return max_nodes;
 }
 
-llm_graph_result::~llm_graph_result() = default;
+namespace {
+struct spilled_fa_registry {
+    std::mutex mtx;
+    std::unordered_map<const ggml_cgraph *, int> counts;
+};
+
+spilled_fa_registry & get_spilled_fa_registry() {
+    static spilled_fa_registry reg;
+    return reg;
+}
+
+void set_spilled_fa_count(const ggml_cgraph * gf, int count) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts[gf] = count;
+}
+
+void erase_spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts.erase(gf);
+}
+} // namespace
+
+int llm_graph_result::spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return 0;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    const auto it = reg.counts.find(gf);
+    return it != reg.counts.end() ? it->second : 0;
+}
+
+llm_graph_result::~llm_graph_result() {
+    if (n_spilled_fa > 0) {
+        erase_spilled_fa_count(gf);
+    }
+}
 
 void llm_graph_result::reset() {
+    if (n_spilled_fa > 0) {
+        erase_spilled_fa_count(gf);
+        n_spilled_fa = 0;
+    }
     cpu_sink_nodes.clear();
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
@@ -1405,6 +1461,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
     mtp_argmax       (params.mtp_argmax),
+    kv_cpu_decode_costs (params.kv_cpu_decode_costs),
+    ple_reader       (params.ple_reader),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -2841,8 +2899,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const bool is_spilled_fa = use_flash_attn &&
+        ggml_backend_tensor_is_ssd_kv(k) && ggml_backend_tensor_is_ssd_kv(v);
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-    if (use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+    bool has_unified_gpu = false;
+    const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
+        llm_spilled_kv_should_use_cpu_decode(
+            sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs);
+    if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
@@ -2870,24 +2935,34 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_transpose(ctx0, v);
         }
 
+        // CPU FlashAttention reads F32 K/V natively; skip F32->F16 cast when running
+        // 1-token spilled-KV decode directly on CPU (unless a unified GPU in a mixed
+        // scheduler could still reclaim this layer in graph_get_cb).
+        const bool skip_f32_kv_cast = cpu_spilled_decode && !has_unified_gpu;
+
         // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
-        if (k->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && k->type == GGML_TYPE_F32) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(k->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, k, backend_cpu);
+                }
                 cb(k, "ssd_kv_cast_k", il);
             }
         }
 
-        if (v->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && v->type == GGML_TYPE_F32) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(v->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, v, backend_cpu);
+                }
                 cb(v, "ssd_kv_cast_v", il);
             }
         }
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (n_kv_max > 0) {
@@ -2898,6 +2973,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
+
+        if (cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur)) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+        if (is_spilled_fa && res != nullptr && gf != nullptr) {
+            set_spilled_fa_count(gf, ++res->n_spilled_fa);
+        }
+        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         if (v_mla) {
 #if 0

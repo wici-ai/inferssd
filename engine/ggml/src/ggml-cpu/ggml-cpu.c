@@ -2971,11 +2971,15 @@ struct ggml_cplan ggml_graph_plan(
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
-                        size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        // Per-thread: cache-line-aligned partials [neq2][2+DV] + Q_q [neq2] + V32 scratch
+                        size_t n_chunks       = n_tasks;
+                        size_t partial_stride = GGML_PAD((size_t)(2 + DV), GGML_FA_DECODE_ALIGN_F32);
+                        size_t q_stride       = GGML_PAD((size_t)DK, GGML_FA_DECODE_ALIGN_F32);
+                        size_t v_stride       = GGML_PAD((size_t)DV, GGML_FA_DECODE_ALIGN_F32);
+                        size_t decode         = sizeof(float)*n_chunks*((size_t)neq2*(partial_stride + q_stride) + v_stride);
+                        size_t legacy         = sizeof(float)*n_tasks*(DK + 2*DV + CACHE_LINE_SIZE/sizeof(float));
 
-                        cur += MAX(prefill, decode);
+                        cur += MAX(prefill, MAX(decode, legacy));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

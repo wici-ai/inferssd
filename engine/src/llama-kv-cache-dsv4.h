@@ -168,6 +168,10 @@ public:
     uint32_t max_context_cells() const override;
 
     void set_commit(const commit_cb & commit) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    bool can_spill() const override;
+    bool spill_one_device_layer() override;
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
     bool fit_cells(uint32_t n_tokens) override;

@@ -1,11 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
-#pragma once
+#ifndef LLAMA_ATTN_SPILL_COSTS_H
+#define LLAMA_ATTN_SPILL_COSTS_H
+
+// Measured bandwidth/latency terms from place.costs used to gate CPU-native
+// 1-token decode FlashAttention over host-spilled KV buffers.
+// Zero (or non-finite) means unmeasured.
+struct llm_spilled_kv_cpu_decode_costs {
+    double link_gbps     = 0.0; // measured pinned H2D link GB/s
+    double pageable_gbps = 0.0; // measured pageable H2D GB/s
+    double dram_gbps     = 0.0; // measured host DRAM read GB/s
+    double cpu_fixed_us  = 0.0; // optional measured CPU call fixed cost in us
+
+    bool operator==(const llm_spilled_kv_cpu_decode_costs & other) const noexcept {
+        return link_gbps     == other.link_gbps &&
+               pageable_gbps == other.pageable_gbps &&
+               dram_gbps     == other.dram_gbps &&
+               cpu_fixed_us  == other.cpu_fixed_us;
+    }
+
+    bool operator!=(const llm_spilled_kv_cpu_decode_costs & other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+#endif // LLAMA_ATTN_SPILL_COSTS_H
+
+#if !defined(LLAMA_ATTN_SPILL_TYPES_ONLY) && !defined(LLAMA_ATTN_SPILL_H)
+#define LLAMA_ATTN_SPILL_H
 
 #include "ggml.h"
 #include "ggml-attn-sparse.h"
 #include "ggml-backend.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -250,3 +279,264 @@ static inline ggml_tensor * llm_build_spilled_kv_rows(ggml_context * ctx0, int32
     sel = llm_view_1d_from_bytes(ctx0, packed, GGML_TYPE_F16, capacity, layout.mask_offset);
     return packed;
 }
+
+// Minimum active spilled KV bytes (K + V) per layer to execute 1-token decode FlashAttention
+// natively on CPU rather than staging K/V over PCIe H2D to a discrete GPU.
+static constexpr size_t  LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES   = 2ULL * 1024 * 1024; // 2 MiB
+// Lower clamp for the bandwidth-adaptive break-even threshold to avoid routing tiny contexts
+// through a GPU->CPU->GPU sync boundary.
+static constexpr size_t  LLAMA_SPILLED_KV_CPU_ATTN_FLOOR_BYTES = 1ULL << 20;         // 1 MiB
+// Maximum GQA head ratio (n_head / n_head_kv) for CPU-native decode attention.
+// Standard MHA/GQA (1..16) is memory-bandwidth bound (local host DRAM beats PCIe H2D);
+// absorbed MLA (e.g. rk2 = 64..128) is compute-bound (GPU tensor cores beat CPU even with PCIe copy).
+static constexpr int64_t LLAMA_SPILLED_KV_CPU_ATTN_MAX_GQA     = 16;
+
+static inline bool llm_spilled_kv_pos_finite(double v) noexcept {
+    return std::isfinite(v) && v > 0.0;
+}
+
+static inline double llm_spilled_kv_select_h2d_gbps(
+        const llm_spilled_kv_cpu_decode_costs & costs, bool prefer_pageable = false) noexcept {
+    if (prefer_pageable && llm_spilled_kv_pos_finite(costs.pageable_gbps)) {
+        return costs.pageable_gbps;
+    }
+    if (llm_spilled_kv_pos_finite(costs.link_gbps)) {
+        return costs.link_gbps;
+    }
+    if (llm_spilled_kv_pos_finite(costs.pageable_gbps)) {
+        return costs.pageable_gbps;
+    }
+    return 0.0;
+}
+
+static inline bool llm_spilled_kv_cpu_decode_is_adaptive(
+        const llm_spilled_kv_cpu_decode_costs & costs, bool prefer_pageable = false) noexcept {
+    return llm_spilled_kv_select_h2d_gbps(costs, prefer_pageable) > 0.0 &&
+           llm_spilled_kv_pos_finite(costs.dram_gbps);
+}
+
+static inline double llm_spilled_kv_cpu_decode_type_eff(ggml_type type, int64_t gqa) noexcept {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+            return (gqa <= 8) ? 0.75 : 0.55;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        default:
+            return (gqa <= 8) ? 0.60 : 0.45;
+    }
+}
+
+// Compute the break-even active spilled KV byte footprint (K + V) per layer above which
+// 1-token CPU decode attention beats staging K/V over PCIe H2D to a discrete GPU.
+// Returns default_min_bytes when either H2D or host DRAM bandwidth is unmeasured, and
+// SIZE_MAX when effective CPU KV streaming bandwidth cannot beat PCIe H2D asymptotically.
+static inline size_t llm_spilled_kv_cpu_decode_min_bytes(
+        const llm_spilled_kv_cpu_decode_costs & costs,
+        ggml_type k_type,
+        ggml_type v_type,
+        int64_t   gqa,
+        bool      prefer_pageable = false,
+        size_t    default_min_bytes = LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES) noexcept {
+    const double h2d_gbps = llm_spilled_kv_select_h2d_gbps(costs, prefer_pageable);
+    if (!(h2d_gbps > 0.0 && llm_spilled_kv_pos_finite(costs.dram_gbps))) {
+        return default_min_bytes;
+    }
+    const double eff = std::min(
+        llm_spilled_kv_cpu_decode_type_eff(k_type, gqa),
+        llm_spilled_kv_cpu_decode_type_eff(v_type, gqa));
+    const double cpu_kv_gbps = costs.dram_gbps * eff;
+    if (!(cpu_kv_gbps > h2d_gbps) || !std::isfinite(cpu_kv_gbps)) {
+        return SIZE_MAX;
+    }
+    // cpu_fixed_us in place.costs covers a full 3-role MoE expert intercept; halve and clamp
+    // to [50, 400] us for single-layer attention wakeup + Q/O sync overhead.
+    const double sync_us = llm_spilled_kv_pos_finite(costs.cpu_fixed_us)
+        ? std::clamp(costs.cpu_fixed_us * 0.5, 50.0, 400.0)
+        : 100.0;
+    // 1 GB/s (decimal 1e9 B/s) = 1000 bytes/us.
+    // delta_us_per_byte = 1/(h2d*1e3) - 1/(cpu_kv*1e3) = (cpu_kv - h2d) / (h2d * cpu_kv * 1e3).
+    const double diff_gbps = cpu_kv_gbps - h2d_gbps;
+    if (!(diff_gbps > 0.0)) {
+        return SIZE_MAX;
+    }
+    const double raw_bytes = (sync_us * 1e3) * h2d_gbps * (cpu_kv_gbps / diff_gbps);
+    // SIZE_MAX rounds up to 2^64 in IEEE-754 double; keep strictly below to avoid UB on cast.
+    constexpr double max_size_d = static_cast<double>(SIZE_MAX / 2);
+    if (!std::isfinite(raw_bytes) || raw_bytes >= max_size_d) {
+        return SIZE_MAX;
+    }
+    if (raw_bytes <= static_cast<double>(LLAMA_SPILLED_KV_CPU_ATTN_FLOOR_BYTES)) {
+        return LLAMA_SPILLED_KV_CPU_ATTN_FLOOR_BYTES;
+    }
+    return static_cast<size_t>(std::ceil(raw_bytes));
+}
+
+static inline bool llm_spilled_kv_same_storage(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    const ggml_tensor * a_base = a->view_src ? a->view_src : a;
+    const ggml_tensor * b_base = b->view_src ? b->view_src : b;
+    return a_base == b_base && a->view_offs == b->view_offs;
+}
+
+// Whether sched contains at least one discrete (non-unified-memory) GPU backend.
+// Optionally reports whether any unified-memory GPU backend is also present.
+static inline bool llm_spilled_kv_sched_has_discrete_gpu(
+        ggml_backend_sched_t sched, bool * out_has_unified_gpu = nullptr) {
+    bool has_discrete = false;
+    bool has_unified  = false;
+    if (sched != nullptr) {
+        const int n_backends = ggml_backend_sched_get_n_backends(sched);
+        for (int i = 0; i < n_backends; ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+            if (!dev) {
+                continue;
+            }
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                continue;
+            }
+            if (ssd::gpu::shares_host_memory(dev)) {
+                has_unified = true;
+            } else if (type == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                has_discrete = true;
+            }
+        }
+    }
+    if (out_has_unified_gpu) {
+        *out_has_unified_gpu = has_unified;
+    }
+    return has_discrete;
+}
+
+// Active K + V bytes read per 1-token decode step for pre-permute K/V views
+// ([DK, n_head_kv, n_kv, 1] and [DV, n_head_kv, n_kv, 1]).
+static inline size_t llm_spilled_kv_active_bytes_pre_permute(
+        const ggml_tensor * k, const ggml_tensor * v, int64_t n_kv_max) {
+    if (!k || !v || k->ne[2] <= 0 || v->ne[2] <= 0) {
+        return 0;
+    }
+    const int64_t active_rows = (n_kv_max > 0)
+        ? std::min<int64_t>(n_kv_max, k->ne[2])
+        : k->ne[2];
+    if (active_rows <= 0) {
+        return 0;
+    }
+    const size_t k_row   = k->nb[2];
+    const size_t v_row   = llm_spilled_kv_same_storage(k, v) ? 0 : v->nb[2];
+    const size_t per_tok = k_row <= SIZE_MAX - v_row ? k_row + v_row : SIZE_MAX;
+    const size_t rows    = static_cast<size_t>(active_rows);
+    if (per_tok > 0 && rows > SIZE_MAX / per_tok) {
+        return SIZE_MAX;
+    }
+    return rows * per_tok;
+}
+
+// Active K + V bytes read by a GGML_OP_FLASH_ATTN_EXT node (post-permute K/V:
+// [DK, n_kv, n_head_kv, 1] and [DV, n_kv, n_head_kv, 1]).
+static inline size_t llm_spilled_kv_active_bytes_fa(const ggml_tensor * fa) {
+    if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT || !fa->src[1] || !fa->src[2]) {
+        return 0;
+    }
+    const ggml_tensor * k    = fa->src[1];
+    const ggml_tensor * v    = fa->src[2];
+    const ggml_tensor * mask = fa->src[3];
+    int64_t active_rows = k->ne[1];
+    if (mask != nullptr) {
+        const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(fa);
+        if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+            int32_t n_kv_max = 0;
+            std::memcpy(&n_kv_max, fa->op_params + 4, sizeof(n_kv_max));
+            active_rows = (n_kv_max > 0)
+                ? std::min<int64_t>(n_kv_max, mask->ne[0])
+                : mask->ne[0];
+        }
+    }
+    if (active_rows <= 0) {
+        return 0;
+    }
+    const size_t k_row   = k->nb[1];
+    const size_t v_row   = llm_spilled_kv_same_storage(k, v) ? 0 : v->nb[1];
+    const size_t per_tok = k_row <= SIZE_MAX - v_row ? k_row + v_row : SIZE_MAX;
+    const size_t rows    = static_cast<size_t>(active_rows);
+    if (per_tok > 0 && rows > SIZE_MAX / per_tok) {
+        return SIZE_MAX;
+    }
+    return rows * per_tok;
+}
+
+// Decide whether 1-token decode FlashAttention over host-spilled KV (pre-permute Q/K/V)
+// should execute natively on CPU instead of copying K/V over PCIe H2D to a discrete GPU.
+static inline bool llm_spilled_kv_should_use_cpu_decode(
+        ggml_backend_sched_t sched,
+        ggml_backend_t       backend_cpu,
+        const ggml_tensor  * q,
+        const ggml_tensor  * k,
+        const ggml_tensor  * v,
+        const ggml_tensor  * kq_mask,
+        const ggml_tensor  * v_mla,
+        int64_t              n_kv_max,
+        bool                 v_trans,
+        bool               * out_has_unified_gpu = nullptr,
+        size_t               min_bytes = LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES,
+        const llm_spilled_kv_cpu_decode_costs * costs = nullptr,
+        bool                 prefer_pageable = false) {
+    if (out_has_unified_gpu) {
+        *out_has_unified_gpu = false;
+    }
+    if (!sched || !backend_cpu || ggml_backend_sched_get_n_backends(sched) <= 1) {
+        return false;
+    }
+    if (!q || !k || !v || v_trans || v_mla != nullptr) {
+        return false;
+    }
+    // 1-token single-stream decode only; prefill and multi-token batches stay on GPU.
+    if (q->type != GGML_TYPE_F32 || q->ne[2] != 1 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1) {
+        return false;
+    }
+    // Both K and V must reside in host-spilled SSD_KV buffers with row-contiguous heads.
+    if (!ggml_backend_tensor_is_ssd_kv(k) || !ggml_backend_tensor_is_ssd_kv(v)) {
+        return false;
+    }
+    if (k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
+        return false;
+    }
+    // Match GQA-tiled CPU decode kernel constraints and avoid compute-bound MLA regimes.
+    const int64_t n_head    = q->ne[1];
+    const int64_t n_head_kv = k->ne[1];
+    if (n_head <= 0 || n_head_kv <= 0 || n_head_kv != v->ne[1] || (n_head % n_head_kv) != 0) {
+        return false;
+    }
+    const int64_t gqa = n_head / n_head_kv;
+    if (gqa > LLAMA_SPILLED_KV_CPU_ATTN_MAX_GQA) {
+        return false;
+    }
+    // For sparse index masks, require n_kv_max >= mask->ne[0] so the GQA-tiled split-KV kernel triggers.
+    if (n_kv_max > 0 && kq_mask != nullptr && kq_mask->type == GGML_TYPE_I32 && n_kv_max < kq_mask->ne[0]) {
+        return false;
+    }
+    // Only route to CPU on discrete GPUs; unified-memory GPUs access host DRAM directly.
+    if (!llm_spilled_kv_sched_has_discrete_gpu(sched, out_has_unified_gpu)) {
+        return false;
+    }
+    const size_t effective_min_bytes = costs
+        ? llm_spilled_kv_cpu_decode_min_bytes(*costs, k->type, v->type, gqa, prefer_pageable, min_bytes)
+        : min_bytes;
+    if (effective_min_bytes == SIZE_MAX) {
+        return false;
+    }
+    const size_t active_bytes = llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max);
+    return active_bytes >= effective_min_bytes;
+}
+
+#endif // !LLAMA_ATTN_SPILL_TYPES_ONLY && !LLAMA_ATTN_SPILL_H

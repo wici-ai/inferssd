@@ -250,7 +250,70 @@ static void lane_window_contract() {
         cold.gpu.items.size() == 1,
         "first wide pass replaces cold-start narrow samples immediately");
 }
+
+static void homing_margin_contract() {
+    constexpr uint64_t MiB = 1ULL << 20;
+    constexpr uint64_t GiB = 1ULL << 30;
+
+    // Backend-aware discrete driver margin matches vk_tier (384 MiB) and vram-tier (64 MiB).
+    check(discrete_driver_margin_bytes("Vulkan") == 384 * MiB, "Vulkan driver margin must be 384 MiB");
+    check(discrete_driver_margin_bytes("CUDA") == 64 * MiB, "CUDA driver margin must be 64 MiB");
+    check(discrete_driver_margin_bytes("ROCm") == 64 * MiB, "ROCm driver margin must be 64 MiB");
+    check(discrete_driver_margin_bytes("MUSA") == 64 * MiB, "MUSA driver margin must be 64 MiB");
+    check(discrete_driver_margin_bytes("SYCL") == 64 * MiB, "unknown discrete backend defaults to 64 MiB margin");
+    check(discrete_driver_margin_bytes("") == 64 * MiB, "empty backend name defaults to 64 MiB margin");
+
+    // Unified memory (UMA): min(128 MiB, total / 16), never clamped up to discrete driver margin.
+    check(elastic_full_fit_safety_bytes(true, true, "Vulkan", 24 * GiB) == 128 * MiB, "UMA 24 GiB cap is 128 MiB");
+    check(elastic_full_fit_safety_bytes(true, true, "CUDA", 1 * GiB) == 64 * MiB, "UMA 1 GiB scales as total/16");
+    check(elastic_full_fit_safety_bytes(true, false, "Metal", 512 * MiB) == 32 * MiB, "UMA 512 MiB scales without clamp");
+    check(elastic_full_fit_safety_bytes(true, true, "Metal", 0) == 128 * MiB, "UMA total=0 keeps 128 MiB cap");
+
+    // Discrete Vulkan: min(384 MiB, total / 16), clamped >= min(384 MiB, total) when tier_capable.
+    check(elastic_full_fit_safety_bytes(false, true, "Vulkan", 24 * GiB) == 384 * MiB, "Vulkan 24 GiB full-fit safety is 384 MiB");
+    check(elastic_full_fit_safety_bytes(false, true, "Vulkan", 4 * GiB) == 384 * MiB, "Vulkan 4 GiB tier_capable clamps to 384 MiB");
+    check(elastic_full_fit_safety_bytes(false, false, "Vulkan", 4 * GiB) == 256 * MiB, "Vulkan 4 GiB non-tier uses total/16");
+    check(elastic_full_fit_safety_bytes(false, true, "Vulkan", 256 * MiB) == 256 * MiB, "Vulkan tiny GPU clamps at total");
+    check(elastic_full_fit_safety_bytes(false, true, "Vulkan", 0) == 384 * MiB, "Vulkan total=0 keeps 384 MiB cap");
+
+    // Discrete CUDA / ROCm / MUSA: min(256 MiB, total / 16), clamped >= min(64 MiB, total) when tier_capable.
+    for (const char * name : { "CUDA", "ROCm", "MUSA" }) {
+        check(elastic_full_fit_safety_bytes(false, true, name, 24 * GiB) == 256 * MiB,
+            "CUDA-family 24 GiB full-fit safety is 256 MiB");
+        check(elastic_full_fit_safety_bytes(false, false, name, 24 * GiB) == 256 * MiB,
+            "CUDA-family non-tier 24 GiB full-fit safety is 256 MiB");
+        check(elastic_full_fit_safety_bytes(false, true, name, 2 * GiB) == 128 * MiB,
+            "CUDA-family 2 GiB uses total/16 (128 MiB)");
+        check(elastic_full_fit_safety_bytes(false, true, name, 512 * MiB) == 64 * MiB,
+            "CUDA-family 512 MiB tier_capable clamps to 64 MiB");
+        check(elastic_full_fit_safety_bytes(false, false, name, 512 * MiB) == 32 * MiB,
+            "CUDA-family 512 MiB non-tier uses total/16 (32 MiB)");
+        check(elastic_full_fit_safety_bytes(false, true, name, 32 * MiB) == 32 * MiB,
+            "CUDA-family tiny GPU clamps at total");
+        check(elastic_full_fit_safety_bytes(false, true, name, 0) == 256 * MiB,
+            "CUDA-family total=0 keeps 256 MiB cap");
+    }
+
+    // Other discrete backends retain 512 MiB cap (clamped >= 64 MiB when tier_capable).
+    check(elastic_full_fit_safety_bytes(false, true, "Other", 24 * GiB) == 512 * MiB, "other discrete 24 GiB stays 512 MiB");
+    check(elastic_full_fit_safety_bytes(false, false, "Other", 4 * GiB) == 256 * MiB, "other discrete 4 GiB scales as total/16");
+    check(elastic_full_fit_safety_bytes(false, true, "Other", 512 * MiB) == 64 * MiB, "other discrete 512 MiB tier_capable clamps to 64 MiB");
+
+    // 24 GiB near-fit check: 20,129 MiB free vs 19,744 MiB total experts leaves 385 MiB free,
+    // which passes CUDA full-fit (256 MiB safety) while staying below partial-fit (512 MiB safety).
+    const uint64_t total_24g = 24 * GiB;
+    const uint64_t unheld = 19744 * MiB;
+    const uint64_t free_vram = unheld + 385 * MiB;
+    const uint64_t cuda_ff_safety = elastic_full_fit_safety_bytes(false, true, "CUDA", total_24g);
+    const uint64_t vk_ff_safety = elastic_full_fit_safety_bytes(false, true, "Vulkan", total_24g);
+    const uint64_t partial_safety = 512 * MiB;
+    check(free_vram - cuda_ff_safety >= unheld, "24 GiB CUDA full-fit admits case with 385 MiB free remaining");
+    check(free_vram - vk_ff_safety >= unheld, "24 GiB Vulkan full-fit admits case with 385 MiB free (>= 384 MiB)");
+    check(free_vram - partial_safety < unheld, "partial-fit 512 MiB safety remains stricter than 385 MiB");
+}
+
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();
-    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration");
+    homing_margin_contract();
+    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin");
 }

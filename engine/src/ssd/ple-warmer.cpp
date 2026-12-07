@@ -93,6 +93,13 @@ ple_warmer::ple_warmer(
         }
         regions_.push_back(std::move(st));
     }
+    region_count_ = regions_.size();
+    if (region_count_ > 0) {
+        region_warmed_ = std::make_unique<std::atomic<uint64_t>[]>(region_count_);
+        for (size_t i = 0; i < region_count_; ++i) {
+            region_warmed_[i].store(0, std::memory_order_relaxed);
+        }
+    }
 }
 
 ple_warmer::~ple_warmer() {
@@ -138,6 +145,7 @@ void ple_warmer::start() {
     }
     started_ = true;
     parked_ = false;
+    active_warming_.store(true, std::memory_order_release);
     worker_ = std::thread([this]() { worker_loop(); });
 }
 
@@ -149,6 +157,7 @@ void ple_warmer::resume() {
         }
         ++resume_gen_;
         parked_ = false;
+        active_warming_.store(true, std::memory_order_release);
     }
     cv_.notify_all();
 }
@@ -188,6 +197,7 @@ bool ple_warmer::reclaim(uint64_t bytes) {
                 const uint64_t need = target_drop - dropped_total;
                 const uint64_t peel = std::min<uint64_t>(reg.warmed_bytes, need);
                 reg.warmed_bytes -= peel;
+                region_warmed_[reg.region_idx].store(reg.warmed_bytes, std::memory_order_release);
                 if (set_warmed_) {
                     set_warmed_(reg.region_idx, reg.warmed_bytes);
                 }
@@ -221,6 +231,7 @@ void ple_warmer::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        active_warming_.store(false, std::memory_order_release);
         if (worker_.joinable()) {
             to_join = std::move(worker_);
         }
@@ -240,6 +251,7 @@ void ple_warmer::stop() {
             if (reg.warmed_bytes > 0) {
                 const uint64_t len = reg.warmed_bytes;
                 reg.warmed_bytes = 0;
+                region_warmed_[reg.region_idx].store(0, std::memory_order_release);
                 if (set_warmed_) {
                     set_warmed_(reg.region_idx, 0);
                 }
@@ -269,6 +281,20 @@ void ple_warmer::stop() {
 uint64_t ple_warmer::warmed_bytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return total_warmed_locked();
+}
+
+uint64_t ple_warmer::warmed_bytes(size_t region_idx) const noexcept {
+    if (region_idx >= region_count_ || !region_warmed_) {
+        return 0;
+    }
+    return region_warmed_[region_idx].load(std::memory_order_acquire);
+}
+
+uint64_t ple_warmer::region_rel_start(size_t region_idx) const noexcept {
+    if (region_idx >= region_count_) {
+        return 0;
+    }
+    return regions_[region_idx].rel_start;
 }
 
 bool ple_warmer::wait_idle(std::chrono::milliseconds timeout) const {
@@ -331,9 +357,11 @@ void ple_warmer::worker_loop() {
                     }
                     if (resume_gen_ == seen_resume_gen) {
                         parked_ = true;
+                        active_warming_.store(false, std::memory_order_release);
                         cv_idle_.notify_all();
                         cv_.wait(lock, [&]() { return stop_ || resume_gen_ != seen_resume_gen; });
                         parked_ = false;
+                        active_warming_.store(!stop_, std::memory_order_release);
                     }
                     phase_start = std::chrono::steady_clock::now();
                     continue;
@@ -378,7 +406,9 @@ void ple_warmer::worker_loop() {
             uint64_t target = 0;
             uint64_t counted = 0;
             if (measured && measured.value.fits()) {
-                const uint64_t safety_margin = std::max<uint64_t>(options_.min_safety_margin_bytes, measured.value.floor);
+                const uint64_t safety_margin = options_.clamp_margin_to_floor
+                    ? std::max<uint64_t>(options_.min_safety_margin_bytes, measured.value.floor)
+                    : options_.min_safety_margin_bytes;
                 const uint64_t surplus = measured.value.surplus();
                 counted = std::min<uint64_t>(cur_warmed_total, measured.value.reclaimable_file);
                 if (surplus > safety_margin) {
@@ -424,9 +454,11 @@ void ple_warmer::worker_loop() {
                     }
                     if (resume_gen_ == seen_resume_gen) {
                         parked_ = true;
+                        active_warming_.store(false, std::memory_order_release);
                         cv_idle_.notify_all();
                         cv_.wait(lock, [&]() { return stop_ || resume_gen_ != seen_resume_gen; });
                         parked_ = false;
+                        active_warming_.store(!stop_, std::memory_order_release);
                     }
                     phase_start = std::chrono::steady_clock::now();
                 }
@@ -477,6 +509,7 @@ void ple_warmer::worker_loop() {
                 } else {
                     auto & reg = regions_[region_idx];
                     reg.warmed_bytes += chunk;
+                    region_warmed_[reg.region_idx].store(reg.warmed_bytes, std::memory_order_release);
                     if (set_warmed_) {
                         set_warmed_(reg.region_idx, reg.warmed_bytes);
                     }
@@ -507,6 +540,7 @@ void ple_warmer::worker_loop() {
 
     std::lock_guard<std::mutex> lock(mutex_);
     parked_ = true;
+    active_warming_.store(false, std::memory_order_release);
     cv_idle_.notify_all();
 }
 

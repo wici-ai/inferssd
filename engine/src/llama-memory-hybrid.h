@@ -86,6 +86,8 @@ public:
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override { return mem_attn->kv_stage_bytes(); }
     uint32_t max_context_cells() const override { return mem_attn->max_context_cells(); }
     bool can_spill() const override { return mem_attn->can_spill(); }
+    bool has_compressible_device_f16_layers() const override { return mem_attn->has_compressible_device_f16_layers(); }
+    bool compress_one_device_f16_layer() override { return mem_attn->compress_one_device_f16_layer(); }
     bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }
     bool cells_short(uint32_t n_tokens) const override { return mem_attn->cells_short(n_tokens); }
     bool reserve_cells(uint32_t n_tokens) override { return mem_attn->reserve_cells(n_tokens); }

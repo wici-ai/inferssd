@@ -122,6 +122,7 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     assert sorted(dict(settings.at("place.costs").value)) == [
         "cpu_fixed_us",
         "cpu_route_us",
+        "dram_gbps",
         "drive_gbps",
         "link_gbps",
         "pageable_gbps",

@@ -85,6 +85,12 @@ public:
                kv_swa->set_kv_spill(budget);
     }
     bool can_spill() const override { return kv_base->can_spill() && kv_swa->can_spill(); }
+    bool has_compressible_device_f16_layers() const override {
+        return kv_base->has_compressible_device_f16_layers() || kv_swa->has_compressible_device_f16_layers();
+    }
+    bool compress_one_device_f16_layer() override {
+        return kv_base->compress_one_device_f16_layer() || kv_swa->compress_one_device_f16_layer();
+    }
     bool spill_one_device_layer() override {
         return kv_base->spill_one_device_layer() || kv_swa->spill_one_device_layer();
     }
