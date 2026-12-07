@@ -174,6 +174,7 @@ jobs:
           if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
           if defined INFERSSD_BUILD_DIR (
+            set "INFERSSD_PACKAGE_CACHE=%RUNNER_TOOL_CACHE%\wp"
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
           ) else (
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
