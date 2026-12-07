@@ -1183,21 +1183,37 @@ void llama_kv_cache::write_store_to_ssd(
         if (quantize) {
             const size_t f16_row = ggml_row_size(store.type, store.ne0);
             const size_t q8_row  = ggml_row_size(GGML_TYPE_Q8_0, store.ne0);
-            const uint32_t max_rows = aligned_chunk_rows(copy_cells, q8_row, align, k_chunk_target);
+            const bool src_is_same_ssd = store.t && store.t->data != nullptr &&
+                                         spill->contains(store.t->data, 1);
+            uint32_t max_rows = aligned_chunk_rows(copy_cells, q8_row, align, k_chunk_target);
+            if (src_is_same_ssd && max_rows < copy_cells) {
+                // Ensure chunk k's Q8_0 write never touches an OS/direct-I/O page still needed by chunk k+1's F16 read.
+                const size_t q8_end_pad     = GGML_PAD(size_t(max_rows) * q8_row, align);
+                const size_t f16_next_floor = (size_t(max_rows) * f16_row) & ~(align - 1);
+                if (q8_end_pad > f16_next_floor) {
+                    max_rows = copy_cells;
+                }
+            }
             aligned_host_buf q8_buf;
             const bool have_q8 = q8_buf.allocate(size_t(max_rows) * q8_row, align);
             std::vector<ggml_fp16_t> tmp_f16(size_t(max_rows) * size_t(store.ne0));
-            if (have_q8) {
+            if (have_q8 || src_is_same_ssd) {
                 // Flush & evict the OS-page-aligned SSD slot once instead of repeating msync per 4 MiB chunk.
                 spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                if (src_is_same_ssd) {
+                    spill->finalize_dirty_evict();
+                }
             }
             uint32_t done_rows = 0;
             while (done_rows < copy_cells) {
                 const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
                 const size_t f16_bytes = size_t(rows_now) * f16_row;
                 const size_t q8_bytes  = size_t(rows_now) * q8_row;
+                const size_t src_off   = ssd_offset + size_t(done_rows) * f16_row;
                 const size_t dst_off   = ssd_offset + size_t(done_rows) * q8_row;
-                ggml_backend_tensor_get(store.t, tmp_f16.data(), size_t(done_rows) * f16_row, f16_bytes);
+                if (!(src_is_same_ssd && spill->read_direct(src_off, tmp_f16.data(), f16_bytes, /*already_flushed=*/true))) {
+                    ggml_backend_tensor_get(store.t, tmp_f16.data(), size_t(done_rows) * f16_row, f16_bytes);
+                }
                 if (have_q8) {
                     convert_f16_to_hadamard_q8(tmp_f16.data(), q8_buf.ptr, rows_now, store.ne0, nrot);
                     if (!spill->write_direct(dst_off, q8_buf.ptr, q8_bytes, /*already_flushed=*/true)) {
@@ -1209,6 +1225,9 @@ void llama_kv_cache::write_store_to_ssd(
                     spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                 }
                 done_rows += rows_now;
+            }
+            if (src_is_same_ssd) {
+                spill->finalize_dirty_evict();
             }
         } else {
             const size_t row = ggml_row_size(store.type, store.ne0);
@@ -1999,6 +2018,7 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
 }
 
 void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
+    (void) zero_data; // commit_cells() zeroes newly allocated RESIDENT/HOST stores; clear(true) zeroes SSD stores.
     std::vector<size_t> q8_idxs;
     for (size_t i = 0; i < layers.size(); ++i) {
         if (layers[i].quantized) {
@@ -2009,9 +2029,22 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
         return;
     }
 
-    // Restore in promotion order (shared layers first, lower index first) so lower layers
-    // stay RESIDENT F16 if cur_n is still larger than F16 VRAM capacity before trim_cells.
+    // Restore in tier + promotion order (RESIDENT before HOST before SSD, shared layers first,
+    // lower index first) so hotter layers take priority for lossless F16 and monotonicity holds.
+    auto tier_rank = [](kv_tier t) -> int {
+        switch (t) {
+            case kv_tier::RESIDENT: return 0;
+            case kv_tier::HOST:     return 1;
+            case kv_tier::SSD:      return 2;
+        }
+        return 3;
+    };
     std::sort(q8_idxs.begin(), q8_idxs.end(), [&](size_t a, size_t b) {
+        const int ra = tier_rank(layers[a].tier);
+        const int rb = tier_rank(layers[b].tier);
+        if (ra != rb) {
+            return ra < rb;
+        }
         if (layers[a].reuse_count != layers[b].reuse_count) {
             return layers[a].reuse_count > layers[b].reuse_count;
         }
@@ -2024,7 +2057,12 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
 
     const uint32_t cur_n = get_size();
     bool any_restored = false;
+    bool any_resident_kept_q8 = false;
     int32_t spilled_delta = 0;
+    std::vector<ggml_backend_dev_t> dev_f16_failed;
+    auto is_dev_f16_failed = [&](ggml_backend_dev_t dev) {
+        return std::find(dev_f16_failed.begin(), dev_f16_failed.end(), dev) != dev_f16_failed.end();
+    };
 
     auto make_f16_store = [&](kv_store & dst, ggml_backend_buffer_type_t home_buft,
                               ggml_backend_buffer_type_t alloc_buft,
@@ -2062,30 +2100,6 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
         const std::string k_name = layer.k_store.name;
         const std::string v_name = layer.v_store.name;
 
-        if (old_tier == kv_tier::SSD) {
-            auto * base = static_cast<char *>(spill->data());
-            ggml_backend_buffer_ptr ssd_k_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, layer.ssd_k_size));
-            ggml_backend_buffer_ptr ssd_v_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, layer.ssd_v_size));
-            if (ssd_k_buf && ssd_v_buf) {
-                ggml_backend_buffer_set_usage(ssd_k_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
-                ggml_backend_buffer_set_usage(ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
-                rebuild_store_ssd(layer.k_store, orig_type_k, base + layer.ssd_k_offset, ssd_k_buf);
-                rebuild_store_ssd(layer.v_store, orig_type_v, base + layer.ssd_v_offset, ssd_v_buf);
-                if (zero_data) {
-                    zero_ssd_range(layer.ssd_k_offset, ggml_row_size(orig_type_k, k_ne0) * cur_n, layer.ssd_k_slot_bytes);
-                    zero_ssd_range(layer.ssd_v_offset, ggml_row_size(orig_type_v, v_ne0) * cur_n, layer.ssd_v_slot_bytes);
-                } else {
-                    spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/false);
-                    spill->evict_pages(layer.ssd_v_offset, layer.ssd_v_slot_bytes, /*dirty=*/false);
-                }
-                rebind_layer_views(layer);
-                layer.quantized = false;
-                layer.row_bytes = new_row;
-                any_restored = true;
-            }
-            continue;
-        }
-
         auto fits_resident_f16 = [&]() -> bool {
             if (!spill_budget) {
                 return true;
@@ -2096,14 +2110,42 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                     const uint32_t dev_sp = spill_budget->device_spilled_layers.count(layer.home_dev)
                         ? spill_budget->device_spilled_layers.at(layer.home_dev) : 0;
                     const uint32_t new_dev_sp = (old_tier != kv_tier::RESIDENT && dev_sp > 0) ? (dev_sp - 1) : dev_sp;
-                    const size_t stage_res = new_dev_sp > 0 ? device_stage_reserve(layer.home_dev, cur_n) : 0;
-                    size_t cap = lim_it->second > stage_res ? lim_it->second - stage_res : 0;
+                    const size_t used = spill_budget->device_used.count(layer.home_dev)
+                        ? spill_budget->device_used.at(layer.home_dev) : 0;
                     const auto q8_it = spill_budget->device_q8_limit.find(layer.home_dev);
+                    const size_t full_cap = (q8_it != spill_budget->device_q8_limit.end())
+                        ? std::min(lim_it->second, q8_it->second)
+                        : lim_it->second;
+                    bool clears_all_dev_spills = (new_dev_sp == 0);
+                    if (!clears_all_dev_spills) {
+                        // Mirror promote_layers(): if restoring every remaining spilled/Q8 layer on
+                        // this device fits in full_cap with no staging reserve, allow the batch through.
+                        uint32_t local_sp = 0;
+                        size_t delta_all = 0;
+                        for (const auto & other : layers) {
+                            if (other.home_is_host || other.home_dev != layer.home_dev) {
+                                continue;
+                            }
+                            if (other.tier != kv_tier::RESIDENT) {
+                                ++local_sp;
+                                delta_all += (other.quantized ? layer_f16_row_bytes(other) : other.row_bytes) * cur_n;
+                            } else if (other.quantized) {
+                                const size_t f16_b = layer_f16_row_bytes(other) * cur_n;
+                                const size_t cur_b = other.row_bytes * other.n_committed;
+                                if (f16_b > cur_b) {
+                                    delta_all += f16_b - cur_b;
+                                }
+                            }
+                        }
+                        if (local_sp == dev_sp && used + delta_all <= full_cap) {
+                            clears_all_dev_spills = true;
+                        }
+                    }
+                    const size_t stage_res = clears_all_dev_spills ? 0 : device_stage_reserve(layer.home_dev, cur_n);
+                    size_t cap = lim_it->second > stage_res ? lim_it->second - stage_res : 0;
                     if (q8_it != spill_budget->device_q8_limit.end()) {
                         cap = std::min(cap, q8_it->second);
                     }
-                    const size_t used = spill_budget->device_used.count(layer.home_dev)
-                        ? spill_budget->device_used.at(layer.home_dev) : 0;
                     const size_t old_dev = (old_tier == kv_tier::RESIDENT) ? old_row * old_c : 0;
                     if (used - old_dev + new_row * cur_n > cap) {
                         return false;
@@ -2113,7 +2155,34 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
             if (layer.home_is_host || layer_is_shared(layer)) {
                 const uint32_t new_total_sp = (old_tier != kv_tier::RESIDENT && spill_budget->total_spilled_layers > 0)
                     ? (spill_budget->total_spilled_layers - 1) : spill_budget->total_spilled_layers;
-                const size_t host_oh  = new_total_sp > 0 ? host_stage_reserve(cur_n) : 0;
+                const size_t full_host_cap = std::min(spill_budget->host_limit, spill_budget->host_q8_limit);
+                bool clears_all_host_spills = (new_total_sp == 0);
+                if (!clears_all_host_spills) {
+                    uint32_t local_sp = 0;
+                    size_t delta_all = 0;
+                    for (const auto & other : layers) {
+                        if (other.tier != kv_tier::RESIDENT) {
+                            ++local_sp;
+                        }
+                        if (!other.home_is_host && !layer_is_shared(other)) {
+                            continue;
+                        }
+                        if (other.tier == kv_tier::SSD) {
+                            delta_all += (other.quantized ? layer_f16_row_bytes(other) : other.row_bytes) * cur_n;
+                        } else if (other.quantized) {
+                            const size_t f16_b = layer_f16_row_bytes(other) * cur_n;
+                            const size_t cur_b = other.row_bytes * other.n_committed;
+                            if (f16_b > cur_b) {
+                                delta_all += f16_b - cur_b;
+                            }
+                        }
+                    }
+                    if (local_sp == spill_budget->total_spilled_layers &&
+                            spill_budget->host_used + delta_all <= full_host_cap) {
+                        clears_all_host_spills = true;
+                    }
+                }
+                const size_t host_oh = clears_all_host_spills ? 0 : host_stage_reserve(cur_n);
                 size_t host_cap = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
                 host_cap = std::min(host_cap, spill_budget->host_q8_limit);
                 const size_t old_host = (old_tier == kv_tier::RESIDENT || old_tier == kv_tier::HOST) ? old_row * old_c : 0;
@@ -2137,8 +2206,9 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
         };
 
         if (old_tier == kv_tier::RESIDENT) {
-            if (!fits_resident_f16()) {
+            if (is_dev_f16_failed(layer.home_dev) || !fits_resident_f16()) {
                 // Keep RESIDENT Q8_0 until trim_cells shrinks cur_n rather than demoting off GPU.
+                any_resident_kept_q8 = true;
                 continue;
             }
             // Release Q8_0 device buffers first so we don't transiently hold Q8_0 + F16 simultaneously.
@@ -2170,6 +2240,8 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
             }
             next_k = {};
             next_v = {};
+            dev_f16_failed.push_back(layer.home_dev);
+            any_resident_kept_q8 = true;
             // Fall back to keeping RESIDENT Q8_0 until trim_cells shrinks cur_n.
             GGML_ASSERT(make_f16_store(next_k, k_home_buft, nullptr, GGML_TYPE_Q8_0, k_ne0, k_name, layer, false) &&
                         make_f16_store(next_v, v_home_buft, nullptr, GGML_TYPE_Q8_0, v_ne0, v_name, layer, false));
@@ -2179,16 +2251,26 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
             continue;
         }
 
-        // old_tier == kv_tier::HOST: try direct promotion to RESIDENT F16 first, then in-place HOST F16.
-        if (fits_resident_f16()) {
+        // old_tier == kv_tier::HOST or kv_tier::SSD: try direct promotion to RESIDENT F16 first.
+        // Never decompress an SSD layer to F16 in place while it stays on SSD — doing so doubles
+        // NVMe bandwidth and GPU kv_stream staging VRAM (and breaks Q8_0 tier monotonicity).
+        if (!is_dev_f16_failed(layer.home_dev) && fits_resident_f16()) {
             kv_store next_k;
             kv_store next_v;
             if (make_f16_store(next_k, k_home_buft, nullptr, orig_type_k, k_ne0, k_name, layer, false) &&
                 make_f16_store(next_v, v_home_buft, nullptr, orig_type_v, v_ne0, v_name, layer, false)) {
                 layer.k_store = std::move(next_k);
                 layer.v_store = std::move(next_v);
+                if (old_tier == kv_tier::SSD && spill) {
+                    if (layer.ssd_k_slot_bytes > 0) {
+                        spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/false);
+                    }
+                    if (layer.ssd_v_slot_bytes > 0) {
+                        spill->evict_pages(layer.ssd_v_offset, layer.ssd_v_slot_bytes, /*dirty=*/false);
+                    }
+                }
                 rebind_layer_views(layer);
-                budget_account_row_bytes(layer, kv_tier::HOST, old_c, old_row,
+                budget_account_row_bytes(layer, old_tier, old_c, old_row,
                                          kv_tier::RESIDENT, cur_n, new_row);
                 layer.tier        = kv_tier::RESIDENT;
                 layer.n_committed = cur_n;
@@ -2198,9 +2280,13 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                 any_restored = true;
                 continue;
             }
+            dev_f16_failed.push_back(layer.home_dev);
         }
 
-        if (fits_host_f16()) {
+        // Only expand HOST Q8_0 -> HOST F16 when no hotter RESIDENT layer stayed quantized and no
+        // colder SSD layer remains spilled (preserving monotonic Q8_0 tiering and staging size).
+        if (old_tier == kv_tier::HOST && !any_resident_kept_q8 &&
+                get_n_layers_in_tier(kv_tier::SSD) == 0 && fits_host_f16()) {
             layer.k_store.pin.clear();
             layer.k_store.buf.reset();
             layer.k_store.ctx.reset();
@@ -2423,7 +2509,11 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     return;
                 }
                 if (entry.quantize) {
-                    write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/true, nrot);
+                    if (old_tier == kv_tier::SSD && max_stream_used() == 0) {
+                        zero_ssd_range(offset, ggml_row_size(GGML_TYPE_Q8_0, store.ne0) * copy_cells, slot_bytes);
+                    } else {
+                        write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/true, nrot);
+                    }
                     rebuild_store_ssd(store, GGML_TYPE_Q8_0, base + offset, ssd_buf);
                     return;
                 }
@@ -2759,6 +2849,9 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
                 }
                 const size_t bytes_at_n = planned_row_bytes(idx) * n;
                 planned_tier[idx] = kv_tier::SSD;
+                if (dyn_q8) {
+                    planned_q8[idx] = true;
+                }
                 GGML_ASSERT(proj_host >= bytes_at_n);
                 proj_host -= bytes_at_n;
             }
@@ -2772,6 +2865,9 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
                 }
                 const size_t bytes_at_n = planned_row_bytes(idx) * n;
                 planned_tier[idx] = kv_tier::SSD;
+                if (dyn_q8) {
+                    planned_q8[idx] = true;
+                }
                 GGML_ASSERT(proj_host >= bytes_at_n);
                 proj_host -= bytes_at_n;
                 if (layer.home_dev && !layer.home_is_host) {
@@ -2780,6 +2876,38 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
                     ++proj_dev_spilled[layer.home_dev];
                 }
                 ++proj_total_spilled;
+            }
+        }
+    }
+
+    // Preserve dynamic Q8_0 tier monotonicity (RESIDENT F16 > RESIDENT Q8_0 > HOST Q8_0 > SSD Q8_0):
+    // once any layer is quantized or on SSD, compress any pre-existing F16 spilled layers in place so
+    // stale F16 layers on SSD/HOST cannot double NVMe traffic or GPU kv_stream staging VRAM.
+    if (dyn_q8) {
+        bool any_q8_or_ssd = false;
+        bool any_res_q8    = false;
+        bool any_ssd       = false;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (planned_q8[i]) {
+                any_q8_or_ssd = true;
+                if (planned_tier[i] == kv_tier::RESIDENT) {
+                    any_res_q8 = true;
+                }
+            }
+            if (planned_tier[i] == kv_tier::SSD) {
+                any_q8_or_ssd = true;
+                any_ssd = true;
+            }
+        }
+        if (any_q8_or_ssd) {
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (planned_q8[i]) {
+                    continue;
+                }
+                if (planned_tier[i] == kv_tier::SSD ||
+                        (planned_tier[i] == kv_tier::HOST && (any_res_q8 || any_ssd))) {
+                    planned_q8[i] = true;
+                }
             }
         }
     }
@@ -2794,8 +2922,14 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
     for (size_t i = 0; i < layers.size(); ++i) {
         const bool need_q8 = planned_q8[i] && !layers[i].quantized;
         if (planned_tier[i] == layers[i].tier) {
-            if (need_q8 && layers[i].tier == kv_tier::RESIDENT) {
-                q8_resident_idxs.push_back(i);
+            if (need_q8) {
+                if (layers[i].tier == kv_tier::RESIDENT) {
+                    q8_resident_idxs.push_back(i);
+                } else if (layers[i].tier == kv_tier::SSD) {
+                    ssd_moves.push_back({i, kv_tier::SSD, true});
+                } else {
+                    host_moves.push_back({i, kv_tier::HOST, true});
+                }
             }
             continue;
         }
@@ -2816,7 +2950,7 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
     }
 }
 
-bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device) {
+bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device, bool allow_host_to_ssd) {
     if (!spill_budget) {
         return false;
     }
@@ -2865,7 +2999,9 @@ bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restori
     }
 
     if (can_ssd_spill()) {
-        size_t idx = pick_victim([](const kv_layer & l) { return l.tier == kv_tier::HOST; });
+        size_t idx = allow_host_to_ssd
+            ? pick_victim([](const kv_layer & l) { return l.tier == kv_tier::HOST; })
+            : SIZE_MAX;
         if (idx == SIZE_MAX) {
             idx = pick_victim([](const kv_layer & l) { return l.tier == kv_tier::RESIDENT; });
         }
@@ -2906,7 +3042,30 @@ bool llama_kv_cache::compress_one_device_f16_layer() {
             best = i;
         }
     }
-    return best != SIZE_MAX && compress_layers_to_q8({best}, /*restoring=*/false);
+    if (best != SIZE_MAX) {
+        return compress_layers_to_q8({best}, /*restoring=*/false);
+    }
+    // If all resident device layers are already Q8_0 (or none remain resident), compress any
+    // spilled F16 layer (SSD first, then HOST) to shrink GPU kv_stream staging slot_stride.
+    for (kv_tier tier : { kv_tier::SSD, kv_tier::HOST }) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const kv_layer & l = layers[i];
+            if (l.tier != tier || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+                continue;
+            }
+            if (best == SIZE_MAX ||
+                l.reuse_count < layers[best].reuse_count ||
+                (l.reuse_count == layers[best].reuse_count && i > best)) {
+                best = i;
+            }
+        }
+        if (best != SIZE_MAX) {
+            const uint32_t cur = get_size();
+            return apply_layer_moves({{best, tier, /*quantize=*/true}}, cur, cur, /*restoring=*/false,
+                                     /*allow_ssd_fallback=*/true);
+        }
+    }
+    return false;
 }
 
 bool llama_kv_cache::spill_one_device_layer() {
@@ -2914,7 +3073,7 @@ bool llama_kv_cache::spill_one_device_layer() {
         return false;
     }
     const uint32_t cur = get_size();
-    return spill_one_reactive(cur, cur, /*restoring=*/false, /*prefer_device=*/true);
+    return spill_one_reactive(cur, cur, /*restoring=*/false, /*prefer_device=*/true, /*allow_host_to_ssd=*/false);
 }
 
 void llama_kv_cache::promote_layers(uint32_t cur_n) {

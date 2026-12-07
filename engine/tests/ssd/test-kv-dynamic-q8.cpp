@@ -1543,6 +1543,185 @@ bool test_quota_coordination_and_proactive_q8(ggml_backend_t cpu, fake_gpu_growa
     return ok;
 }
 
+// Test 8: Back-to-back SSD Q8_0 retention across empty-cache reset, in-place spilled F16 -> Q8_0
+// compression during growth and recovery, and spill_one_device_layer() stopping at RESIDENT == 0.
+bool test_ssd_q8_retention_and_recovery(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr uint32_t n_layer  = 4;
+    constexpr uint32_t n_head   = 2;
+    constexpr uint32_t head_dim = 64;
+    constexpr int64_t  row      = int64_t(n_head) * int64_t(head_dim);
+    constexpr uint32_t grow     = 16;
+    constexpr uint32_t kv_size  = 64;
+    using T = llama_kv_cache::kv_tier;
+
+    // 8a + 8d: seq_rm + fit_cells(same size) and clear(true) at large cur_n keep SSD layers Q8_0,
+    // and spill_one_device_layer() does not churn HOST -> SSD once RESIDENT == 0.
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_vocab vocab;
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = true;
+        budget->device_limit[&gpu.device]  = 40960;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 38000;
+        ok = require(kv.set_kv_spill(budget), "8a: budget accepted") && ok;
+
+        ok = require(apply_tokens(kv, vocab, uint32_t(row), 0, int32_t(grow)), "8a: applied tokens") && ok;
+        ok = require(kv.grow_cells(4 * grow), "8a: grew to 64 (HOST+SSD Q8_0)") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::RESIDENT) == 0 &&
+                     kv.get_n_layers_in_tier(T::HOST) == 2 &&
+                     kv.get_n_layers_in_tier(T::SSD) == 2 &&
+                     kv.get_n_layers_quantized() == n_layer,
+                     "8a: expected 0/2/2 Q8_0 tiers at 64") && ok;
+
+        // 8d: spill_one_device_layer() must return false when RESIDENT == 0 instead of evicting HOST -> SSD.
+        ok = require(!kv.spill_one_device_layer(), "8d: spill_one_device_layer returns false at RESIDENT==0") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::HOST) == 2 && kv.get_n_layers_in_tier(T::SSD) == 2,
+                     "8d: HOST layers untouched when RESIDENT==0") && ok;
+
+        // Back-to-back large prompt (cache_prompt=false): seq_rm [0, end) + fit_cells(64).
+        ok = require(kv.seq_rm(0, -1, -1), "8a: seq_rm emptied") && ok;
+        ok = require(kv.fit_cells(4 * grow), "8a: fit_cells(64) succeeded") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::SSD) == 2 && kv.get_n_layers_quantized() == n_layer,
+                     "8a: SSD and HOST layers remained Q8_0 on same-size fit_cells (no F16 staging inflation)") && ok;
+
+        // clear(true) at 64 also must not decompress SSD layers back to F16.
+        kv.clear(true);
+        ok = require(kv.get_n_layers_in_tier(T::SSD) == 2 && kv.get_n_layers_quantized() == n_layer,
+                     "8a: clear(true) at 64 kept SSD layers Q8_0") && ok;
+
+        // Shrinking to 16 promotes all layers (including SSD Q8_0) cleanly back to RESIDENT F16.
+        kv.trim_cells(grow);
+        ok = require(kv.get_size() == grow &&
+                     kv.get_n_layers_in_tier(T::RESIDENT) == n_layer &&
+                     kv.get_n_layers_quantized() == 0 &&
+                     !kv.has_ssd_backing(),
+                     "8a: trim_cells(16) promoted SSD Q8_0 directly to RESIDENT F16") && ok;
+    }
+
+    // 8b: Partial trim_cells where lower layers restore to RESIDENT F16 and remaining SSD layers stay Q8_0.
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_vocab vocab;
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        const size_t f16_layer_16 = grow * 2 * ggml_row_size(GGML_TYPE_F16, row); // 8192 B
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = true;
+        // At n=16: room for 2 RESIDENT F16 (16384 B); 2 remaining layers must stay SSD Q8_0.
+        budget->device_limit[&gpu.device]  = 2 * f16_layer_16;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        ok = require(kv.set_kv_spill(budget), "8b: budget accepted") && ok;
+
+        ok = require(apply_tokens(kv, vocab, uint32_t(row), 0, int32_t(grow)), "8b: applied tokens") && ok;
+        ok = require(kv.grow_cells(4 * grow), "8b: grew to 64") && ok;
+        ok = require(kv.get_n_layers_quantized() == n_layer, "8b: all Q8_0 at 64") && ok;
+
+        ok = require(kv.seq_rm(0, -1, -1), "8b: seq_rm emptied") && ok;
+        kv.trim_cells(grow);
+        ok = require(kv.get_size() == grow && kv.get_n_layers_in_tier(T::SSD) > 0, "8b: partial SSD remains at 16") && ok;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (kv.get_layer_tier(int32_t(il)) == T::SSD) {
+                ok = require(kv.is_layer_quantized(int32_t(il)),
+                             "8b: unpromoted SSD layer remained Q8_0 after partial trim") && ok;
+            }
+        }
+        // Re-grow to 64 (r3_933 -> r4_27k_after_933 sequence): zero F16 stragglers.
+        ok = require(kv.grow_cells(4 * grow), "8b: re-grew to 64") && ok;
+        ok = require(kv.get_n_layers_quantized() == n_layer,
+                     "8b: all layers Q8_0 after partial trim + re-grow") && ok;
+    }
+
+    // 8c: Pre-existing SSD F16 and HOST F16 layers compress in place with live data preserved via both
+    // plan_and_apply_spills() and compress_one_device_f16_layer().
+    for (int mode = 0; mode < 2; ++mode) {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_vocab vocab;
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        const size_t f16_layer_32 = (2 * grow) * 2 * ggml_row_size(GGML_TYPE_F16, row); // 16384 B
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = false; // seed F16 spilled layers first
+        budget->device_limit[&gpu.device]  = 2 * f16_layer_32; // at n=32: 1 RESIDENT + 1 stage -> spills 3
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = f16_layer_32 + 1024; // 1 HOST F16 + 2 SSD F16
+        ok = require(kv.set_kv_spill(budget), "8c: budget accepted") && ok;
+
+        constexpr uint32_t n_live = 12;
+        std::vector<std::vector<ggml_fp16_t>> ref_k(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
+        std::vector<std::vector<ggml_fp16_t>> ref_v(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
+        ok = require(apply_tokens(kv, vocab, uint32_t(row), 0, int32_t(n_live)), "8c: applied live tokens") && ok;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (size_t i = 0; i < ref_k[il].size(); ++i) {
+                ref_k[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 13001 + mode * 97 + 3));
+                ref_v[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 29009 + mode * 53 + 7));
+            }
+            write_f16_layer_rows(kv, 0, int32_t(il), 0, n_live, row, ref_k[il]);
+            write_f16_layer_rows(kv, 1, int32_t(il), 0, n_live, row, ref_v[il]);
+        }
+
+        ok = require(kv.grow_cells(2 * grow), "8c: grew to 32 with F16 spills") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::SSD) >= 1 &&
+                     kv.get_n_layers_in_tier(T::HOST) >= 1 &&
+                     kv.get_n_layers_quantized() == 0,
+                     "8c: seeded uncompressed HOST+SSD F16 layers") && ok;
+
+        budget->dynamic_q8 = true;
+        if (mode == 0) {
+            ok = require(kv.grow_cells(4 * grow), "8c-grow: grew to 64 with dynamic_q8") && ok;
+            ok = require(kv.get_n_layers_quantized() == n_layer,
+                         "8c-grow: plan_and_apply_spills compressed pre-existing HOST/SSD F16 layers to Q8_0") && ok;
+        } else {
+            uint32_t compressed = 0;
+            while (kv.compress_one_device_f16_layer()) {
+                ++compressed;
+                if (compressed > n_layer) {
+                    break;
+                }
+            }
+            ok = require(compressed == n_layer && kv.get_n_layers_quantized() == n_layer,
+                         "8c-recover: compress_one_device_f16_layer compressed RESIDENT, SSD, and HOST F16 layers") && ok;
+        }
+
+        for (uint32_t il = 0; il < n_layer && ok; ++il) {
+            for (int kind = 0; kind < 2 && ok; ++kind) {
+                const auto got = dequant_layer_to_unrotated_f32(kv, kind, int32_t(il), n_live, row);
+                const auto & ref = (kind == 0) ? ref_k[il] : ref_v[il];
+                float max_err = 0.0f;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    max_err = std::max(max_err, std::fabs(got[i] - ggml_fp16_to_fp32(ref[i])));
+                }
+                if (max_err > 0.15f) {
+                    std::fprintf(stderr, "FAIL: 8c[mode=%d] layer=%u kind=%d max_err=%g\n",
+                                 mode, il, kind, max_err);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1569,6 +1748,7 @@ int main() {
         ok = test_state_checkpoint_roundtrip() && ok;
         ok = test_ineligible_caches_and_fit_context() && ok;
         ok = test_quota_coordination_and_proactive_q8(cpu, gpu, directory) && ok;
+        ok = test_ssd_q8_retention_and_recovery(cpu, gpu, directory) && ok;
     }
 
     std::filesystem::remove_all(directory, error);

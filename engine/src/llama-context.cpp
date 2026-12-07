@@ -2473,6 +2473,7 @@ void llama_context::sched_reserve() {
         const bool refit_before_evict = nt > ns && !cpu_sink_decode_active &&
             prefill_refit_protects_homes(true, nt);
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
+        bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
             if (kv_stage_cache) {
                 ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
@@ -2481,6 +2482,14 @@ void llama_context::sched_reserve() {
                 // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
                 // GPU-homed expert layers or spilling resident KV layers.
                 break;
+            }
+            if (!trimmed_graph_caches) {
+                trimmed_graph_caches = true;
+                if (trim_backend_graph_caches() > 0) {
+                    ggml_backend_sched_reset(sched.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get());
+                    continue;
+                }
             }
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);

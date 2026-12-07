@@ -1857,23 +1857,30 @@ bool test_kv_cache_ssd_direct_io_lifecycle(ggml_backend_t cpu, fake_gpu_growable
                 }
             }
 
-            // Re-spill Q8_0 to SSD and invoke clear(true) -> restore_dynamic_q8_layers zeroes F16 SSD via write_direct.
+            // Re-spill Q8_0 to SSD and invoke clear(true) at 2 * grow -> SSD layers remain Q8_0
+            // (avoiding F16 staging inflation while still spilled) and clear(true) zeroes the Q8_0 bytes.
+            // Subsequent trim_cells(grow) promotes both SSD Q8_0 layers directly back to RESIDENT F16.
             ok = require(kv.grow_cells(2 * grow) && kv.has_ssd_backing(), "12b: re-spilled Q8_0 to SSD") && ok;
             kv.clear(/*data=*/true);
-            ok = require(kv.get_n_layers_quantized() == 0, "12b: clear(true) restored SSD layers back to F16") && ok;
-            const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, 128) * 2 * grow;
+            ok = require(kv.get_n_layers_quantized() == 2 && kv.get_n_layers_in_tier(T::SSD) == 2,
+                         "12b: clear(true) kept unpromotable SSD layers Q8_0") && ok;
+            const size_t q8_all_bytes = ggml_row_size(GGML_TYPE_Q8_0, 128) * 2 * grow;
             for (int kind = 0; kind < 2 && ok; ++kind) {
                 for (uint32_t il = 0; il < 2 && ok; ++il) {
-                    std::vector<uint8_t> got(f16_bytes, 0xFF);
-                    ggml_backend_tensor_get(view(ctx, kv, kind, il, 2 * grow), got.data(), 0, f16_bytes);
+                    std::vector<uint8_t> got(q8_all_bytes, 0xFF);
+                    ggml_backend_tensor_get(view(ctx, kv, kind, il, 2 * grow), got.data(), 0, q8_all_bytes);
                     for (uint8_t b : got) {
                         if (b != 0) {
-                            ok = require(false, "12b: restore_dynamic_q8_layers zeroed SSD F16 bytes via write_direct");
+                            ok = require(false, "12b: clear(true) zeroed SSD Q8_0 bytes via zero_direct");
                             break;
                         }
                     }
                 }
             }
+            kv.trim_cells(grow);
+            ok = require(!kv.has_ssd_backing() && kv.get_n_layers_in_tier(T::RESIDENT) == 2 &&
+                         kv.get_n_layers_quantized() == 0,
+                         "12b: trim_cells(grow) promoted cleared SSD Q8_0 layers back to RESIDENT F16") && ok;
         }
         ggml_free(ctx);
     }

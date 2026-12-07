@@ -6183,6 +6183,12 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
             sched->node_backend_ids, sched->leaf_backend_ids);
     }
     const bool ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched);
+    if (!ok) {
+        // Release dedicated KV stream rings on failed reserve so a ring allocated before
+        // backend scratch reservation cannot stay pinned across caller recovery retries,
+        // without silently downgrading to unpipelined mmap copies before KV spill runs.
+        (void) ggml_backend_sched_kv_unbind_and_free_rings(sched);
+    }
     ggml_backend_sched_reset(sched);
     return ok;
 }
@@ -6251,6 +6257,7 @@ bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml
         galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
     }
     if (!galloc_ok || !ggml_backend_sched_reserve_backend_scratch(sched)) {
+        (void) ggml_backend_sched_kv_unbind_and_free_rings(sched);
         ggml_backend_sched_reset(sched);
         return false;
     }

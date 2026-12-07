@@ -614,7 +614,7 @@ private:
     // Proactive tier adjustment before growing to n cells.
     void plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring);
     // Reactive fallback when commit() refuses growth: demotes one layer to free room.
-    bool spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device);
+    bool spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device, bool allow_host_to_ssd = true);
     // Promotes spilled layers back toward HOST/RESIDENT after cells shrink to cur_n.
     void promote_layers(uint32_t cur_n);
 
