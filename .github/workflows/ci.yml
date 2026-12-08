@@ -166,47 +166,11 @@ jobs:
 
   linux-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (vars.INFERSSD_LINUX_CI_BUILD_RUNNER || vars.INFERSSD_LINUX_BUILD_RUNNER) || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Configure compiler cache backend
-        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
-        shell: bash
-        env:
-          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
-        run: |
-          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/cpu-unit\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.21.0
-      - uses: ./.github/actions/native-build-directory
-        with:
-          preset: linux-cpu
-          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
-      - name: Configure
-        run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-      - name: Build
-        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
-      - name: Package test binaries and manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
-            --build-dir "$INFERSSD_BUILD_DIR" \
-            --source-dir "$PWD" \
-            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
-          tar -cf "$RUNNER_TEMP/linux-ci-bundle.tar" -C "$INFERSSD_BUILD_DIR" -T "$INFERSSD_BUILD_DIR/ci-bundle-paths.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: linux-ci-bundle
-          path: ${{ runner.temp }}/linux-ci-bundle.tar
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+    # This commit is also allowed in the dedicated runner group. Update the
+    # allowlist before changing the pin and keep the policy commit reachable.
+    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@08ded3d9d0cba7e46dbec8b0d4ce98271176b402
+    with:
+      platform: linux
 
   cpu-unit-shard:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -327,13 +291,13 @@ jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
     needs: macos-build
-    runs-on: ${{ vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Keep hosted macOS fanout within the org's concurrent macOS runner cap.
-        shard: [1, 2, 3, 4]
+        # Keep hosted macOS fanout within the org's 5-runner concurrent macOS cap so all shards run in one wave.
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -362,7 +326,7 @@ jobs:
             --source-dir "$PWD" \
             --shard "$SHARD" \
             --shards "$SHARDS" \
-            --jobs "$(sysctl -n hw.logicalcpu)" \
+            --jobs 2 \
             --serial-gpu | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
@@ -383,65 +347,11 @@ jobs:
 
   windows-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.INFERSSD_WINDOWS_CI_BUILD_RUNNER || 'release-packaging-runner-windows' }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-      - name: Set up Windows compiler cache
-        uses: ./.github/actions/windows-compiler-cache
-        with:
-          backend: llvm-cpu
-          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
-      - uses: ./.github/actions/native-build-directory
-        with:
-          preset: windows-llvm
-          configure-flags: -DGGML_NATIVE=OFF
-      - name: Build the engine and the SSD executor tests
-        # As the packages build it: LLVM clang with the Visual Studio C++ tools' 14.44 toolset. The
-        # runner's newest toolset can be one whose standard library requires a newer clang than the
-        # runner has (STL1000), so it is not taken by default.
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
-          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
-          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-          cmake --preset windows-llvm -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
-          cmake --build "%INFERSSD_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
-      - name: Package test binaries and manifest
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $buildDir = $env:INFERSSD_BUILD_DIR
-          python scripts/inferssd/run-ci-manifest.py export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bundle = Join-Path $env:RUNNER_TEMP 'windows-ci-bundle.zip'
-          $paths = Join-Path $buildDir 'ci-bundle-paths.txt'
-          $sevenZip = $null
-          foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate; break }
-          }
-          Push-Location $buildDir
-          try {
-            if ($sevenZip) {
-              & $sevenZip a -tzip -mx=1 -mmt=on -bd -bso0 $bundle "@$paths"
-              if ($LASTEXITCODE -ne 0) { throw "7z pack failed ($LASTEXITCODE)" }
-            } else {
-              $items = Get-Content -LiteralPath $paths | Where-Object { $_ }
-              Compress-Archive -Path $items -DestinationPath $bundle -CompressionLevel Fastest -Force
-            }
-          } finally { Pop-Location }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: windows-ci-bundle
-          path: ${{ runner.temp }}/windows-ci-bundle.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+    # This commit is also allowed in the dedicated runner group. Update the
+    # allowlist before changing the pin and keep the policy commit reachable.
+    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@08ded3d9d0cba7e46dbec8b0d4ce98271176b402
+    with:
+      platform: windows
 
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

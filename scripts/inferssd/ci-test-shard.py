@@ -32,28 +32,37 @@ def _exact_patterns(names: list[str], max_chars: int = _MAX_PATTERN_CHARS) -> li
 
 def estimate(name: str) -> int:
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
-        return 35
+        return 48
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
-        return 35
+        return 48
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 20
+        return 12
     if name.startswith("ssd_cpu_sink_swiglu_q2"):
         return 72
     if name.startswith("ssd_cpu_sink_swiglu"):
-        return 55
+        return 42
     if name.startswith("ssd_cpu_sink_activation_"):
         return 10
     return {
         "test-kv-cache-grow-deepseek41": 100,
         "test-dsv41-engram-layouts": 55,
         "qwen4_dspark": 35,
-        "qwen4_tokenizer": 30,
+        "qwen4_tokenizer": 24,
         "sched_cpu_overlap": 28,
-        "gallocr_moe_fusion": 25,
+        "gallocr_moe_fusion": 20,
         "sched_uma_zero_copy": 38,
-        "ssd_spilled_kv_cpu_attn": 32,
+        "ssd_spilled_kv_cpu_attn": 26,
+        "ssd_kv_spill": 22,
+        "ssd_kv_dynamic_q8": 20,
+        "ssd_kv_tensor_limit": 18,
+        "ssd_cpu_growable": 14,
+        "fa_sparse_idx": 18,
+        "kv_cache_iswa_state_at": 18,
+        "kv_range_mask": 16,
         "test-cpu-softplus": 25,
-        "test-llama-archs-nextn": 22,
+        "test-llama-archs-nextn": 28,
+        "test-llama-archs-keep-at": 22,
+        "test-server-adaptive-prefill": 14,
     }.get(name, 2)
 
 
@@ -67,7 +76,7 @@ def partition(tests: list[dict], shard: int, count: int) -> list[dict]:
     ordered = sorted(tests, key=lambda test: (-estimate(test["name"]), test["name"]))
     # Give the longest fixtures a runner to themselves on wider matrices.
     isolated = [test for test in ordered if estimate(test["name"]) >= 70][: max(1, count // 4)]
-    if count <= 4:
+    if count < 12:
         isolated = []
     for index, test in enumerate(isolated):
         groups[index].append(test)
