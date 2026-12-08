@@ -200,6 +200,7 @@ public:
     // layer residency inspection (for telemetry and tests)
     kv_tier  get_layer_tier(int32_t il) const;
     uint32_t get_n_layers_in_tier(kv_tier tier) const;
+    bool     is_tensor_host_pinned(const ggml_tensor * t) const noexcept;
     bool     has_ssd_backing() const;
     bool     ssd_backing_direct_io() const;
     bool     ssd_backing_nocache() const;
@@ -728,6 +729,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool                 is_kv_tensor_host_pinned(const ggml_tensor * t) const override;
 
     //
     // llama_kv_cache_context specific API

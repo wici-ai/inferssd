@@ -876,8 +876,11 @@ public:
     ggml_cgraph * gf = nullptr;
 
     int64_t max_nodes;
-    int     n_spilled_fa = 0;
+    int     n_spilled_fa    = 0;
     int     n_ssd_stream_fa = 0;
+    int     n_pinned_fa     = 0;
+    int     n_pinned_cpu_fa = 0;
+    size_t  pinned_fa_bytes = 0;
 
     static int spilled_fa_count(const ggml_cgraph * gf);
     static int ssd_stream_fa_count(const ggml_cgraph * gf);

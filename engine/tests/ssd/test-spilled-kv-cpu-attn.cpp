@@ -794,9 +794,192 @@ bool test_adaptive_cost_gating(ggml_backend_t cpu) {
             LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &page_wins, true),
             "slower pageable rate routes 4 MiB to CPU when prefer_pageable=true") && ok;
 
+        // Pinned runtime override applies strictly to pinned (prefer_pageable=false) layers
+        // >= min_bytes and never redirects unpinned/pageable layers (e.g. Tier-3 cached mmap).
+        llm_spilled_kv_cpu_decode_costs force_gpu_empty{};
+        force_gpu_empty.pinned_override = LLM_SPILLED_KV_ROUTE_FORCE_GPU;
+        bool eligible = false;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &force_gpu_empty, false, &eligible),
+            "FORCE_GPU routes pinned 4 MiB decode to GPU even with empty place.costs") && ok;
+        ok = require(eligible, "pinned 4 MiB decode reports out_pinned_eligible=true") && ok;
+
+        eligible = true;
+        ok = require(llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &force_gpu_empty, true, &eligible),
+            "FORCE_GPU does not redirect unpinned/pageable 4 MiB decode away from CPU") && ok;
+        ok = require(!eligible, "pageable 4 MiB decode reports out_pinned_eligible=false") && ok;
+
+        llm_spilled_kv_cpu_decode_costs force_cpu_gpu_wins = gpu_wins;
+        force_cpu_gpu_wins.pinned_override = LLM_SPILLED_KV_ROUTE_FORCE_CPU;
+        eligible = false;
+        ok = require(llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_4m, v_4m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &force_cpu_gpu_wins, false, &eligible),
+            "FORCE_CPU overrides GPU-wins costs for pinned 4 MiB decode") && ok;
+        ok = require(eligible, "FORCE_CPU pinned 4 MiB reports out_pinned_eligible=true") && ok;
+
+        eligible = true;
+        ok = require(!llm_spilled_kv_should_use_cpu_decode(
+            sched, cpu, q_dec, k_1p5m, v_1p5m, nullptr, nullptr, 0, false, nullptr,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &force_cpu_gpu_wins, false, &eligible),
+            "FORCE_CPU respects min_bytes threshold (1.5 MiB stays on GPU)") && ok;
+        ok = require(!eligible, "below-min_bytes pinned layer reports out_pinned_eligible=false") && ok;
+
         ggml_backend_buffer_free(host_buf);
         ggml_free(ctx);
         ggml_backend_sched_free(sched);
+    }
+
+    return ok;
+}
+
+bool test_pinned_tuner_state_machine() {
+    bool ok = true;
+    const size_t mb255 = size_t(255) << 20;
+    const size_t mb257 = size_t(257) << 20;
+
+    // 1. GPU wins clearly over CPU baseline (>2% faster) with one outlier spike per arm.
+    {
+        llm_spilled_kv_pinned_tuner t;
+        llm_spilled_kv_pinned_tuner::step_event ev{};
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            ok = require(t.prepare_step(9, mb255, /*step_pinned_on_cpu=*/true), "tuner arms base warmup") && ok;
+            ev = t.record_sample(30000); // warmup ignored
+            ok = require(!ev.override_changed && !ev.decided, "warmup does not decide") && ok;
+        }
+
+        const int64_t cpu_samples[5] = { 22300, 55000, 22400, 22600, 22200 }; // median 22400
+        for (int i = 0; i < 5; ++i) {
+            ok = require(t.prepare_step(9, mb255, true), "base sample armed") && ok;
+            ev = t.record_sample(cpu_samples[i]);
+            if (i < 4) {
+                ok = require(!ev.override_changed && !ev.decided, "mid base sample stays AUTO") && ok;
+            }
+        }
+        ok = require(ev.override_changed && !ev.decided &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_FORCE_GPU,
+            "after 5 base samples flips to FORCE_GPU") && ok;
+
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_alt; ++i) {
+            ok = require(t.prepare_step(9, mb255, false), "alt warmup armed") && ok;
+            ev = t.record_sample(24000);
+            ok = require(!ev.override_changed && !ev.decided, "alt warmup does not decide") && ok;
+        }
+        // 5 alt samples (median 19050 -> -15.0% vs 22400)
+        const int64_t gpu_samples[5] = { 19100, 18900, 48000, 19000, 19050 };
+        for (int i = 0; i < 5; ++i) {
+            ok = require(t.prepare_step(9, mb255, false), "alt sample armed") && ok;
+            ev = t.record_sample(gpu_samples[i]);
+        }
+        ok = require(ev.decided && !ev.override_changed && !ev.winner_is_cpu && !ev.early_abort &&
+            ev.base_med_us == 22400 && ev.alt_med_us == 19050 &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_FORCE_GPU,
+            "GPU wins clearly and stays locked without extra re-reserve") && ok;
+
+        // invalidate_if_probing() must preserve an already-decided winner across between-request resets.
+        ok = require(!t.invalidate_if_probing() && t.is_decided() &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_FORCE_GPU,
+            "invalidate_if_probing preserves decided winner") && ok;
+
+        // Crossing 256 MiB power-of-two boundary must NOT spuriously re-probe (requires 2x shift).
+        bool reset_ov = false;
+        ok = require(!t.prepare_step(9, mb257, false, &reset_ov) && !reset_ov && t.is_decided(),
+            "255 -> 257 MiB stays decided without re-probing") && ok;
+
+        // 2x bytes shift resets override back to AUTO and asks for re-reserve.
+        ok = require(!t.prepare_step(9, mb255 * 2, false, &reset_ov) && reset_ov &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "2x bytes shift resets decided GPU override to AUTO") && ok;
+    }
+
+    // 2. Marginal CPU->GPU win (<2%) and GPU->CPU win (<5%) revert cleanly to baseline AUTO.
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(4, size_t(64) << 20, true); t.record_sample(20000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(4, size_t(64) << 20, true); t.record_sample(20000); }
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_alt; ++i) {
+            t.prepare_step(4, size_t(64) << 20, false); t.record_sample(19800);
+        }
+        llm_spilled_kv_pinned_tuner::step_event ev{};
+        for (int i = 0; i < 5; ++i) { t.prepare_step(4, size_t(64) << 20, false); ev = t.record_sample(19750); } // -1.25%
+        ok = require(ev.decided && ev.override_changed && ev.winner_is_cpu &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "marginal -1.25% CPU->GPU reverts to baseline AUTO") && ok;
+    }
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(4, size_t(64) << 20, false); t.record_sample(20000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(4, size_t(64) << 20, false); t.record_sample(20000); }
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_alt; ++i) {
+            t.prepare_step(4, size_t(64) << 20, true); t.record_sample(19500);
+        }
+        llm_spilled_kv_pinned_tuner::step_event ev{};
+        for (int i = 0; i < 5; ++i) { t.prepare_step(4, size_t(64) << 20, true); ev = t.record_sample(19300); } // -3.5%
+        ok = require(ev.decided && ev.override_changed && !ev.winner_is_cpu &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "marginal -3.5% GPU->CPU reverts to GPU baseline AUTO") && ok;
+    }
+
+    // 3. Slow alt arm (>=1.40x base on first 2 samples) early-aborts after 2 samples.
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(4, size_t(64) << 20, true); t.record_sample(20000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(4, size_t(64) << 20, true); t.record_sample(20000); }
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_alt; ++i) {
+            t.prepare_step(4, size_t(64) << 20, false); t.record_sample(32000);
+        }
+        t.prepare_step(4, size_t(64) << 20, false);
+        auto ev1 = t.record_sample(30000); // 1.50x
+        ok = require(!ev1.decided, "single slow alt sample waits for confirmation") && ok;
+        t.prepare_step(4, size_t(64) << 20, false);
+        auto ev2 = t.record_sample(29000); // 1.45x
+        ok = require(ev2.decided && ev2.early_abort && ev2.override_changed && ev2.winner_is_cpu &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "two >=1.40x slow alt samples trigger early abort to baseline") && ok;
+    }
+
+    // 4. Ineffective alt override locks baseline AUTO immediately; abort_alt_to_base locks baseline;
+    //    invalidate_if_probing resets an in-progress probe.
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(2, size_t(32) << 20, false); t.record_sample(15000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(2, size_t(32) << 20, false); t.record_sample(15000); }
+        ok = require(t.active_override() == LLM_SPILLED_KV_ROUTE_FORCE_CPU, "GPU baseline probes FORCE_CPU") && ok;
+        bool reset_ov = false;
+        ok = require(!t.prepare_step(2, size_t(32) << 20, /*still on GPU*/false, &reset_ov) &&
+            reset_ov && t.is_decided() && t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "ineffective alt flip locks baseline AUTO") && ok;
+    }
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(9, mb255, true); t.record_sample(22000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(9, mb255, true); t.record_sample(22000); }
+        ok = require(t.in_alt_arm() && t.invalidate_if_probing() && !t.is_decided() &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "invalidate_if_probing resets in-progress alt probe") && ok;
+    }
+    {
+        llm_spilled_kv_pinned_tuner t;
+        for (int i = 0; i < llm_spilled_kv_pinned_tuner::k_warmup_base; ++i) {
+            t.prepare_step(9, mb255, true); t.record_sample(22000);
+        }
+        for (int i = 0; i < 5; ++i) { t.prepare_step(9, mb255, true); t.record_sample(22000); }
+        ok = require(t.in_alt_arm() && t.abort_alt_to_base() && t.is_decided() &&
+            t.active_override() == LLM_SPILLED_KV_ROUTE_AUTO,
+            "abort_alt_to_base reverts to AUTO and locks decided") && ok;
     }
 
     return ok;
@@ -1057,6 +1240,7 @@ int main() {
     ok = test_cpu_fa_numerical_parity(cpu) && ok;
     ok = test_routing_policy(cpu) && ok;
     ok = test_adaptive_cost_gating(cpu) && ok;
+    ok = test_pinned_tuner_state_machine() && ok;
     ok = test_tier2_vs_tier3_direct_stream_routing(cpu) && ok;
 
     const llm_spilled_kv_cpu_decode_costs costs_cpu_wins{ 24.0, 0.0, 80.0, 0.0 };

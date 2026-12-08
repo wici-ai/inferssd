@@ -2,24 +2,294 @@
 #ifndef LLAMA_ATTN_SPILL_COSTS_H
 #define LLAMA_ATTN_SPILL_COSTS_H
 
+#include <cstddef>
+#include <cstdint>
+
+// Optional runtime override for pinned (zero-copy DMA) host-spilled KV layers.
+// Unpinned/pageable layers (Tier-3 cached mmap or unregistered Tier-2) ignore this field.
+enum llm_spilled_kv_route_override : uint8_t {
+    LLM_SPILLED_KV_ROUTE_AUTO      = 0,
+    LLM_SPILLED_KV_ROUTE_FORCE_GPU = 1,
+    LLM_SPILLED_KV_ROUTE_FORCE_CPU = 2,
+};
+
 // Measured bandwidth/latency terms from place.costs used to gate CPU-native
 // 1-token decode FlashAttention over host-spilled KV buffers.
 // Zero (or non-finite) means unmeasured.
 struct llm_spilled_kv_cpu_decode_costs {
-    double link_gbps     = 0.0; // measured pinned H2D link GB/s
-    double pageable_gbps = 0.0; // measured pageable H2D GB/s
-    double dram_gbps     = 0.0; // measured host DRAM read GB/s
-    double cpu_fixed_us  = 0.0; // optional measured CPU call fixed cost in us
+    double  link_gbps       = 0.0; // measured pinned H2D link GB/s
+    double  pageable_gbps   = 0.0; // measured pageable H2D GB/s
+    double  dram_gbps       = 0.0; // measured host DRAM read GB/s
+    double  cpu_fixed_us    = 0.0; // optional measured CPU call fixed cost in us
+    uint8_t pinned_override = LLM_SPILLED_KV_ROUTE_AUTO;
 
     bool operator==(const llm_spilled_kv_cpu_decode_costs & other) const noexcept {
-        return link_gbps     == other.link_gbps &&
-               pageable_gbps == other.pageable_gbps &&
-               dram_gbps     == other.dram_gbps &&
-               cpu_fixed_us  == other.cpu_fixed_us;
+        return link_gbps       == other.link_gbps &&
+               pageable_gbps   == other.pageable_gbps &&
+               dram_gbps       == other.dram_gbps &&
+               cpu_fixed_us    == other.cpu_fixed_us &&
+               pinned_override == other.pinned_override;
     }
 
     bool operator!=(const llm_spilled_kv_cpu_decode_costs & other) const noexcept {
         return !(*this == other);
+    }
+};
+
+// Lightweight 2-arm 1-token decode self-tuner for pinned (zero-copy DMA) host-spilled KV layers.
+// Static serialized bandwidth formulas miss async kv_stream copy overlap and GPU boost-clock droop
+// on discrete GPUs (especially hybrid DeltaNet/attention models). Unpinned/pageable layers
+// (Tier-3 cached mmap, unregistered Tier-2) are excluded because copy_bounce amplifies DRAM traffic.
+struct llm_spilled_kv_pinned_tuner {
+    static constexpr int     k_warmup_base       = 3;
+    static constexpr int     k_warmup_alt        = 3;
+    static constexpr int     k_samples           = 5;
+    static constexpr int64_t k_min_win_gpu_pct   = 2;       // switching CPU->GPU needs > 2% win (frees CPU cores)
+    static constexpr int64_t k_min_win_cpu_pct   = 5;       // switching GPU->CPU needs > 5% win
+    static constexpr int64_t k_early_abort_pct   = 140;     // abort alt after 2 steps if both >= 1.40x base
+    static constexpr int64_t k_max_valid_step_us = 5000000; // ignore extreme >5s external stalls
+    static constexpr int     k_max_skipped_steps = 8;
+
+    enum class phase : uint8_t {
+        idle = 0,
+        base_warmup,
+        base_sample,
+        alt_warmup,
+        alt_sample,
+        decided,
+    };
+
+    struct step_event {
+        bool    override_changed = false;
+        bool    decided          = false;
+        bool    early_abort      = false;
+        bool    base_is_cpu      = true;
+        bool    winner_is_cpu    = true;
+        int     pinned_layers    = 0;
+        size_t  active_bytes     = 0;
+        int64_t base_med_us      = 0;
+        int64_t alt_med_us       = 0;
+    };
+
+    phase   state          = phase::idle;
+    uint8_t cur_override   = LLM_SPILLED_KV_ROUTE_AUTO;
+    bool    base_is_cpu    = true;
+    int     key_layers     = 0;
+    size_t  key_bytes      = 0;
+    int     warmup_left    = 0;
+    int     n_base         = 0;
+    int     n_alt          = 0;
+    int     n_skipped      = 0;
+    int64_t base_us[k_samples] = {};
+    int64_t alt_us[k_samples]  = {};
+    int64_t base_med_us    = 0;
+    int64_t alt_med_us     = 0;
+
+    uint8_t active_override() const noexcept {
+        return cur_override;
+    }
+
+    bool in_alt_arm() const noexcept {
+        return state == phase::alt_warmup || state == phase::alt_sample;
+    }
+
+    bool is_decided() const noexcept {
+        return state == phase::decided;
+    }
+
+    // Reset all state back to AUTO (returns true if active override changed).
+    bool invalidate() noexcept {
+        const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
+        state        = phase::idle;
+        cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
+        base_is_cpu  = true;
+        key_layers   = 0;
+        key_bytes    = 0;
+        warmup_left  = 0;
+        n_base       = 0;
+        n_alt        = 0;
+        n_skipped    = 0;
+        base_med_us  = 0;
+        alt_med_us   = 0;
+        return changed;
+    }
+
+    // Abort only an in-progress probe (preserve an already-decided winner across between-request
+    // layer resets; prepare_step() still re-probes if pinned_layers or active_bytes shifts 2x).
+    bool invalidate_if_probing() noexcept {
+        if (state == phase::decided || state == phase::idle) {
+            return false;
+        }
+        return invalidate();
+    }
+
+    // Abort an in-progress alt probe (e.g. if reserving the alt graph triggered VRAM spill)
+    // and lock baseline AUTO for the current (pinned_layers, active_bytes) shape.
+    bool abort_alt_to_base() noexcept {
+        const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
+        cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
+        state        = (key_layers > 0 && key_bytes > 0) ? phase::decided : phase::idle;
+        warmup_left  = 0;
+        n_alt        = 0;
+        return changed;
+    }
+
+    static bool bytes_shifted(size_t prev, size_t cur) noexcept {
+        if (prev == 0 || cur == 0) {
+            return prev != cur;
+        }
+        return (cur >= prev * 2) || (prev >= cur * 2);
+    }
+
+    static int64_t median_of(const int64_t * vals, int n) noexcept {
+        int64_t tmp[k_samples] = {};
+        for (int i = 0; i < n; ++i) {
+            tmp[i] = vals[i];
+            for (int j = i; j > 0 && tmp[j] < tmp[j - 1]; --j) {
+                const int64_t t = tmp[j];
+                tmp[j] = tmp[j - 1];
+                tmp[j - 1] = t;
+            }
+        }
+        return n > 0 ? tmp[n / 2] : 0;
+    }
+
+    // Inspect the upcoming 1-token decode graph. Returns true when this step should be timed.
+    // Sets *out_override_changed if a shape shift reset an active non-AUTO override back to AUTO.
+    bool prepare_step(int pinned_layers, size_t active_bytes, bool step_pinned_on_cpu,
+                      bool * out_override_changed = nullptr) noexcept {
+        if (out_override_changed) {
+            *out_override_changed = false;
+        }
+        if (pinned_layers <= 0 || active_bytes == 0) {
+            return false;
+        }
+        if (state != phase::idle &&
+                (pinned_layers != key_layers || bytes_shifted(key_bytes, active_bytes))) {
+            const bool changed = invalidate();
+            if (out_override_changed) {
+                *out_override_changed = changed;
+            }
+            if (changed) {
+                // Current graph was still built with the previous override; wait for the next
+                // step (built with AUTO) before capturing baseline samples.
+                return false;
+            }
+        }
+        if (state == phase::decided) {
+            return false;
+        }
+        if (state == phase::idle) {
+            key_layers   = pinned_layers;
+            key_bytes    = active_bytes;
+            base_is_cpu  = step_pinned_on_cpu;
+            cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
+            warmup_left  = k_warmup_base;
+            n_base       = 0;
+            n_alt        = 0;
+            n_skipped    = 0;
+            base_med_us  = 0;
+            alt_med_us   = 0;
+            state        = phase::base_warmup;
+            return true;
+        }
+        if (in_alt_arm() && step_pinned_on_cpu == base_is_cpu) {
+            // Alt override did not move pinned layers (e.g. backend cannot run the op); lock AUTO.
+            const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
+            cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
+            state        = phase::decided;
+            if (out_override_changed) {
+                *out_override_changed = changed;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    step_event record_sample(int64_t step_us) noexcept {
+        step_event ev{};
+        ev.base_is_cpu   = base_is_cpu;
+        ev.winner_is_cpu = base_is_cpu;
+        ev.pinned_layers = key_layers;
+        ev.active_bytes  = key_bytes;
+
+        if (state == phase::idle || state == phase::decided) {
+            return ev;
+        }
+        if (step_us <= 0 || step_us > k_max_valid_step_us) {
+            if (++n_skipped > k_max_skipped_steps) {
+                ev.override_changed = abort_alt_to_base();
+                ev.decided          = true;
+                ev.early_abort      = true;
+            }
+            return ev;
+        }
+
+        switch (state) {
+            case phase::base_warmup:
+                if (--warmup_left <= 0) {
+                    state = phase::base_sample;
+                }
+                break;
+            case phase::base_sample:
+                base_us[n_base++] = step_us;
+                if (n_base >= k_samples) {
+                    base_med_us = median_of(base_us, k_samples);
+                    if (base_med_us <= 0) {
+                        state = phase::decided;
+                        break;
+                    }
+                    cur_override = base_is_cpu
+                        ? LLM_SPILLED_KV_ROUTE_FORCE_GPU
+                        : LLM_SPILLED_KV_ROUTE_FORCE_CPU;
+                    warmup_left         = k_warmup_alt;
+                    n_alt               = 0;
+                    state               = phase::alt_warmup;
+                    ev.override_changed = true;
+                }
+                break;
+            case phase::alt_warmup:
+                if (--warmup_left <= 0) {
+                    state = phase::alt_sample;
+                }
+                break;
+            case phase::alt_sample:
+                alt_us[n_alt++] = step_us;
+                if (n_alt == 2 &&
+                        alt_us[0] * 100 >= base_med_us * k_early_abort_pct &&
+                        alt_us[1] * 100 >= base_med_us * k_early_abort_pct) {
+                    alt_med_us          = (alt_us[0] + alt_us[1]) / 2;
+                    cur_override        = LLM_SPILLED_KV_ROUTE_AUTO;
+                    state               = phase::decided;
+                    ev.override_changed = true;
+                    ev.decided          = true;
+                    ev.early_abort      = true;
+                    ev.winner_is_cpu    = base_is_cpu;
+                    ev.base_med_us      = base_med_us;
+                    ev.alt_med_us       = alt_med_us;
+                    break;
+                }
+                if (n_alt >= k_samples) {
+                    alt_med_us = median_of(alt_us, k_samples);
+                    const int64_t min_win_pct = base_is_cpu ? k_min_win_gpu_pct : k_min_win_cpu_pct;
+                    const bool alt_wins = (alt_med_us > 0) &&
+                        (alt_med_us * 100 < base_med_us * (100 - min_win_pct));
+                    if (!alt_wins) {
+                        cur_override        = LLM_SPILLED_KV_ROUTE_AUTO;
+                        ev.override_changed = true;
+                    }
+                    state            = phase::decided;
+                    ev.decided       = true;
+                    ev.winner_is_cpu = alt_wins ? !base_is_cpu : base_is_cpu;
+                    ev.base_med_us   = base_med_us;
+                    ev.alt_med_us    = alt_med_us;
+                }
+                break;
+            case phase::idle:
+            case phase::decided:
+                break;
+        }
+        return ev;
     }
 };
 
@@ -490,9 +760,13 @@ static inline bool llm_spilled_kv_should_use_cpu_decode(
         bool               * out_has_unified_gpu = nullptr,
         size_t               min_bytes = LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES,
         const llm_spilled_kv_cpu_decode_costs * costs = nullptr,
-        bool                 prefer_pageable = false) {
+        bool                 prefer_pageable = false,
+        bool               * out_pinned_eligible = nullptr) {
     if (out_has_unified_gpu) {
         *out_has_unified_gpu = false;
+    }
+    if (out_pinned_eligible) {
+        *out_pinned_eligible = false;
     }
     if (!sched || !backend_cpu || ggml_backend_sched_get_n_backends(sched) <= 1) {
         return false;
@@ -535,13 +809,26 @@ static inline bool llm_spilled_kv_should_use_cpu_decode(
     if (!llm_spilled_kv_sched_has_discrete_gpu(sched, out_has_unified_gpu)) {
         return false;
     }
+    const size_t active_bytes = llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max);
+    if (!prefer_pageable && active_bytes >= min_bytes) {
+        if (out_pinned_eligible) {
+            *out_pinned_eligible = true;
+        }
+        if (costs != nullptr) {
+            if (costs->pinned_override == LLM_SPILLED_KV_ROUTE_FORCE_GPU) {
+                return false;
+            }
+            if (costs->pinned_override == LLM_SPILLED_KV_ROUTE_FORCE_CPU) {
+                return true;
+            }
+        }
+    }
     const size_t effective_min_bytes = costs
         ? llm_spilled_kv_cpu_decode_min_bytes(*costs, k->type, v->type, gqa, prefer_pageable, min_bytes)
         : min_bytes;
     if (effective_min_bytes == SIZE_MAX) {
         return false;
     }
-    const size_t active_bytes = llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max);
     return active_bytes >= effective_min_bytes;
 }
 

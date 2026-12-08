@@ -1383,6 +1383,32 @@ uint32_t llama_kv_cache::get_n_layers_in_tier(kv_tier tier) const {
     return count;
 }
 
+bool llama_kv_cache::is_tensor_host_pinned(const ggml_tensor * t) const noexcept {
+    if (!t) {
+        return false;
+    }
+    const ggml_tensor * base = t;
+    while (base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    auto store_matches_pinned = [&](const kv_store & store) noexcept -> bool {
+        if (!store.buf || !store.pin.pinned_ptr ||
+                store.pin.pinned_ptr != ggml_backend_buffer_get_base(store.buf.get())) {
+            return false;
+        }
+        return (store.t && store.t == base) || base->buffer == store.buf.get();
+    };
+    for (const auto & layer : layers) {
+        if (layer.tier != kv_tier::HOST) {
+            continue;
+        }
+        if (store_matches_pinned(layer.k_store) || store_matches_pinned(layer.v_store)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_kv_cache::has_ssd_backing() const {
     return spill != nullptr;
 }
@@ -6631,6 +6657,10 @@ bool llama_kv_cache_context::apply() {
 
 llama_memory_status llama_kv_cache_context::get_status() const {
     return status;
+}
+
+bool llama_kv_cache_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return kv != nullptr && kv->is_tensor_host_pinned(t);
 }
 
 const llama_ubatch & llama_kv_cache_context::get_ubatch() const {

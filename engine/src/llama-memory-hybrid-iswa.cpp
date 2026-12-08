@@ -301,6 +301,10 @@ llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
     return status;
 }
 
+bool llama_memory_hybrid_iswa_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return ctx_attn != nullptr && ctx_attn->is_kv_tensor_host_pinned(t);
+}
+
 const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
     return ubatches[i_next];

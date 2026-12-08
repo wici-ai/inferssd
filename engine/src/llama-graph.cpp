@@ -1303,6 +1303,9 @@ void llm_graph_result::reset() {
         n_spilled_fa    = 0;
         n_ssd_stream_fa = 0;
     }
+    n_pinned_fa     = 0;
+    n_pinned_cpu_fa = 0;
+    pinned_fa_bytes = 0;
     cpu_sink_nodes.clear();
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
@@ -2922,10 +2925,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_backend_sched_kv_has_direct_stream(sched, v));
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
     bool has_unified_gpu = false;
+    const bool prefer_pageable = is_spilled_fa && mctx != nullptr &&
+        !(mctx->is_kv_tensor_host_pinned(k) && mctx->is_kv_tensor_host_pinned(v));
+    bool pinned_eligible = false;
     const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
         llm_spilled_kv_should_use_cpu_decode(
             sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu,
-            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs);
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs,
+            prefer_pageable, &pinned_eligible);
+    const size_t pinned_active_bytes = pinned_eligible
+        ? llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max)
+        : 0;
     if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
@@ -2994,8 +3004,16 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
 
-        if (cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur)) {
+        const bool placed_on_cpu = cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur);
+        if (placed_on_cpu) {
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+        if (pinned_eligible && res != nullptr && gf != nullptr) {
+            ++res->n_pinned_fa;
+            res->pinned_fa_bytes += pinned_active_bytes;
+            if (placed_on_cpu) {
+                ++res->n_pinned_cpu_fa;
+            }
         }
         if (is_spilled_fa && res != nullptr && gf != nullptr) {
             if (is_ssd_stream_fa) {

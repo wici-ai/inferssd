@@ -142,6 +142,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool                 is_kv_tensor_host_pinned(const ggml_tensor * t) const override;
 
     //
     // llama_memory_hybrid_iswa_context

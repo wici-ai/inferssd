@@ -250,6 +250,13 @@ struct llama_memory_context_i {
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 
+    // return true when tensor t (or its underlying view source) resides in a host KV buffer
+    // currently pinned for zero-copy GPU DMA (e.g. cudaHostRegister / external host import).
+    virtual bool is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+        (void) t;
+        return false;
+    }
+
 private:
     enum class state { untouched, applied, restored, submitted, failed };
     state precompute_state = state::untouched;
