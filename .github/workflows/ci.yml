@@ -241,8 +241,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run all 5 macOS shards in one parallel wave at t=0 with sccache rather than serializing behind a separate build job.
-        shard: [1, 2, 3, 4, 5]
+        # Run 4 macOS shards in one parallel wave at t=0 with sccache (fits active m2-5-core concurrency with zero queue).
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -267,6 +267,9 @@ jobs:
           preset: macos-metal
           configure-flags: -DGGML_NATIVE=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
       - name: Build Metal and the SSD executor tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" \
             -DGGML_NATIVE=OFF \
@@ -275,7 +278,11 @@ jobs:
             -DCMAKE_INSTALL_RPATH=@loader_path \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops inferssd-ci-tests
+          targets=(inferssd-server inferssd-ci-tests)
+          if [ "$SHARD" = "$SHARDS" ]; then
+            targets+=(llama-cli inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops)
+          fi
+          cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target "${targets[@]}"
       - name: SSD executor and Muse rendering tests
         shell: bash
         env:

@@ -455,7 +455,7 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         Loader=yaml.BaseLoader,
     )
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
-    assert 1 <= len(shards) <= 5
+    assert 1 <= len(shards) <= 4
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
     assert "needs" not in ci["jobs"]["macos"]
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
