@@ -95,6 +95,14 @@ struct llama_ssd_homes_status {
 LLAMA_API bool llama_ssd_homes_status_get(
     const struct llama_context * ctx, struct llama_ssd_homes_status * out);
 
+// Releases idle retained compute buffers, elastic GPU residency tier cache storage,
+// or at least one elastic GPU-resident layer (routed expert homes, then dense homes)
+// covering at least `bytes` so a caller sharing the GPU (such as a multimodal encoder
+// allocating its compute graph) can retry after OOM.
+// Returns true if storage was released; callers may repeat until allocation succeeds or false.
+LLAMA_API bool llama_ssd_reclaim_device_homes(
+    struct llama_context * ctx, size_t bytes);
+
 // Keep this reservation alive until allocation and first touch finish. NULL
 // means refusal. A context without the Linux SSD executor returns a valid no-op
 // handle. Finish exactly once before destroying the context; false cancels an

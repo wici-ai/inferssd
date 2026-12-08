@@ -1200,6 +1200,9 @@ private:
             release_state_spares();
         }
 
+        mtmd_free(mctx);
+        mctx = nullptr;
+
         llama_init.reset();
 
         threadpool.reset();
@@ -1207,9 +1210,6 @@ private:
 
         ctx = nullptr;
         model = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
 
         llama_batch_free(batch);
     }
@@ -1379,7 +1379,42 @@ private:
                 adapter_identities.push_back(server_adapter_file_identity(adapter.path));
             }
         }
-        llama_init = common_init_from_params(params_base);
+        std::string & mmproj_path = params_base.mmproj.path;
+        bool mmproj_failed = false;
+        // Load mmproj after text-model weights and before llama_context creation so context
+        // fitting, elastic GPU weight homing, and expert caches account for its real footprint.
+        auto init_mmproj = [&](llama_model * loaded_model) -> bool {
+            mtmd_free(mctx);
+            mctx = nullptr;
+            if (mmproj_path.empty()) {
+                return true;
+            }
+            if (!is_resume) {
+                mtmd_helper_log_set(common_log_default_callback, nullptr);
+            }
+
+            mtmd_context_params mparams = mtmd_context_params_default();
+
+            mparams.use_gpu          = params_base.mmproj_use_gpu;
+            mparams.print_timings    = false;
+            mparams.n_threads        = params_base.cpuparams.n_threads;
+            mparams.flash_attn_type  = params_base.flash_attn_type;
+            mparams.warmup           = params_base.warmup;
+            mparams.image_min_tokens = params_base.image_min_tokens;
+            mparams.image_max_tokens = params_base.image_max_tokens;
+            mparams.media_marker     = get_media_marker();
+
+            mctx = mtmd_init_from_file(mmproj_path.c_str(), loaded_model, mparams);
+            if (mctx == nullptr) {
+                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                mmproj_failed = true;
+                return false;
+            }
+            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            return true;
+        };
+
+        llama_init = common_init_from_params(params_base, init_mmproj);
         // Do not label loaded weights with a file that changed while they were loading.
         for (size_t i = 0; i < adapter_identities.size(); ++i) {
             if (!adapter_identities[i].empty() &&
@@ -1396,7 +1431,13 @@ private:
             return false;
         }
 
+        if (mmproj_failed) {
+            return false;
+        }
+
         if (ctx == nullptr) {
+            mtmd_free(mctx);
+            mctx = nullptr;
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
@@ -1476,30 +1517,7 @@ private:
             params_base.speculative.draft.cparams.ctx_other = ctx;
         }
 
-        std::string & mmproj_path = params_base.mmproj.path;
-        if (!mmproj_path.empty()) {
-            if (!is_resume) {
-                mtmd_helper_log_set(common_log_default_callback, nullptr);
-            }
-
-            mtmd_context_params mparams = mtmd_context_params_default();
-
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
-            mparams.print_timings    = false;
-            mparams.n_threads        = params_base.cpuparams.n_threads;
-            mparams.flash_attn_type  = params_base.flash_attn_type;
-            mparams.warmup           = params_base.warmup;
-            mparams.image_min_tokens = params_base.image_min_tokens;
-            mparams.image_max_tokens = params_base.image_max_tokens;
-            mparams.media_marker     = get_media_marker();
-
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                return false;
-            }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
-
+        if (mctx != nullptr) {
             if (params_base.ctx_shift) {
                 params_base.ctx_shift = false;
                 SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");

@@ -9,6 +9,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -891,9 +892,13 @@ bool tty_can_use_colors();
 
 struct common_sampler;
 
+// Optional hook run after model and LoRA adapters are loaded and before llama_init_from_model().
+// Returning false aborts context creation while leaving the loaded model owned by common_init_result.
+using common_before_context_fn = std::function<bool(struct llama_model *)>;
+
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
-    common_init_result(common_params & params);
+    common_init_result(common_params & params, const common_before_context_fn & before_context = {});
     ~common_init_result();
 
     llama_model * model();
@@ -911,7 +916,9 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
-common_init_result_ptr common_init_from_params(common_params & params);
+common_init_result_ptr common_init_from_params(
+    common_params & params,
+    const common_before_context_fn & before_context = {});
 
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);

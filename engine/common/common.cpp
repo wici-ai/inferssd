@@ -1141,7 +1141,9 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
-common_init_result::common_init_result(common_params & params) :
+common_init_result::common_init_result(
+        common_params & params,
+        const common_before_context_fn & before_context) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -1182,6 +1184,12 @@ common_init_result::common_init_result(common_params & params) :
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
+    }
+
+    // Run caller hook (for example multimodal projector loading) before llama_init_from_model()
+    // so context fitting, elastic weight homing, and expert caches measure remaining device/host memory.
+    if (before_context && !before_context(model)) {
+        return;
     }
 
     // updates params.sampling
@@ -1266,8 +1274,22 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
 
-common_init_result_ptr common_init_from_params(common_params & params) {
-    common_init_result_ptr res(new common_init_result(params));
+common_init_result_ptr common_init_from_params(
+        common_params & params,
+        const common_before_context_fn & before_context) {
+    bool before_context_failed = false;
+    common_before_context_fn wrapped_before_context;
+    if (before_context) {
+        wrapped_before_context = [&](llama_model * model) {
+            if (!before_context(model)) {
+                before_context_failed = true;
+                return false;
+            }
+            return true;
+        };
+    }
+
+    common_init_result_ptr res(new common_init_result(params, wrapped_before_context));
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -1277,7 +1299,9 @@ common_init_result_ptr common_init_from_params(common_params & params) {
 
     llama_context * lctx = res->context();
     if (lctx == NULL) {
-        LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
+        if (!before_context_failed) {
+            LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
+        }
         return res;
     }
 

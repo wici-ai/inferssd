@@ -2221,6 +2221,38 @@ bool llama_context::give_expert_layers(ggml_backend_dev_t dev, size_t bytes, boo
     return true;
 }
 
+bool llama_context::reclaim_device_homes(size_t bytes) {
+    const size_t want = bytes > 0 ? bytes : 1;
+    if (shrink_idle_compute_buffers()) {
+        return true;
+    }
+    if (cpu_sink_runtime) {
+        const uint64_t before = cpu_sink_runtime->tier_device_bytes_for(nullptr);
+        if (before > 0) {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            (void) cpu_sink_runtime->release_tier();
+            const uint64_t after = cpu_sink_runtime->tier_device_bytes_for(nullptr);
+            if (after < before) {
+                host_note_memory_change();
+                update_kv_q8_limits(false);
+                LLAMA_LOG_INFO("[ssd_vram_tier] event=external_oom_reclaim freed_mib=%.1f\n",
+                    (before - after) / 1048576.0);
+                return true;
+            }
+        }
+    }
+    if (give_expert_layers(nullptr, want)) {
+        sync_cpu_sink_layer_priority();
+        return true;
+    }
+    if (give_dense_layers(want)) {
+        return true;
+    }
+    return false;
+}
+
 bool llama_context::prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const {
     const llama_expert_homes * homes = model.expert_homes();
     const size_t held_bytes = homes ? homes->held_bytes() : 0;
@@ -7531,6 +7563,16 @@ bool llama_ssd_homes_status_get(const llama_context * ctx, llama_ssd_homes_statu
     try { return ctx->ssd_homes_status(*out); }
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD homes status failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD homes status failed\n"); }
+    return false;
+}
+
+bool llama_ssd_reclaim_device_homes(llama_context * ctx, size_t bytes) {
+    if (!ctx) {
+        return false;
+    }
+    try { return ctx->reclaim_device_homes(bytes); }
+    catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD device home reclaim failed: %s\n", failure.what()); }
+    catch (...) { LLAMA_LOG_ERROR("SSD device home reclaim failed\n"); }
     return false;
 }
 

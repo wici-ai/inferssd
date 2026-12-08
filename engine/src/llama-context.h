@@ -153,6 +153,8 @@ struct llama_context {
     double ssd_sink_time_us() const;
     // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
     bool ssd_homes_status(llama_ssd_homes_status & out) const;
+    // release idle retained compute buffers or elastic GPU-resident layers (llama_ssd_reclaim_device_homes)
+    bool reclaim_device_homes(size_t bytes);
     // monotonic sum of backend device graph capture / instantiate / exec-update events
     uint64_t backend_graph_captures() const;
     // up, gate and down of every routed layer, in layer order

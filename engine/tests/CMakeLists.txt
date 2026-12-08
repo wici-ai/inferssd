@@ -1403,6 +1403,11 @@ llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+llama_build_and_test(ssd/test-mmproj-elastic-headroom.cpp)
+target_include_directories(test-mmproj-elastic-headroom PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-mmproj-elastic-headroom PRIVATE mtmd)
+inferssd_ci_test(test-mmproj-elastic-headroom test-mmproj-elastic-headroom)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
