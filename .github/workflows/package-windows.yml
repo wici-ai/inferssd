@@ -38,6 +38,15 @@ on:
   # By hand, on any branch: build and check. Only Release signs and publishes. Pull requests and
   # merges do not build packages.
   workflow_dispatch:
+    inputs:
+      backends:
+        description: JSON list of GPU backends to package (vulkan, cuda, or both).
+        type: string
+        default: '["vulkan", "cuda"]'
+      fast_check:
+        description: Run package verification inline in the build job to skip the second runner hop.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -56,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
-    runs-on: ${{ !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows' }}
+    runs-on: ${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
@@ -155,18 +164,21 @@ jobs:
         with:
           backend: package-${{ matrix.backend }}
           source-revision: ${{ inputs.source_ref || github.sha }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
       - name: Select the Windows package build directory
         if: runner.environment == 'self-hosted'
         uses: ./.workflow-tools/.github/actions/native-build-directory
         with:
           preset: ${{ matrix.backend == 'cuda' && 'windows-cuda' || 'windows-llvm' }}
           purpose: ${{ matrix.backend == 'cuda' && 'package' || 'package-vulkan' }}
+          configure-flags: backend=${{ matrix.backend }} -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
       - name: Build the relocatable engine package
         shell: cmd
         env:
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
           INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
+          INFERSSD_PACKAGE_COMPRESSION: Fast
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
@@ -180,6 +192,13 @@ jobs:
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
           )
           if errorlevel 1 exit /b 1
+      - name: Verify the test package inline without developer tools
+        if: github.event_name == 'workflow_dispatch' && inputs.fast_check != false
+        shell: powershell
+        run: |
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
+          & scripts/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-windows-x64-${{ matrix.backend }}
@@ -203,7 +222,7 @@ jobs:
     concurrency:
       group: windows-signing
       cancel-in-progress: false
-    runs-on: windows-2025
+    runs-on: ${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}
     timeout-minutes: 60
     environment: windows-signing
     steps:
@@ -242,6 +261,7 @@ jobs:
           name: package-windows-x64-${{ matrix.backend }}
           path: dist/windows-x64-${{ matrix.backend }}/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
           overwrite: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -254,8 +274,8 @@ jobs:
 
   check:
     needs: [build, sign]
-    # After the signing when the run signs, else on the built packages.
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    # After the signing when the run signs, else on the built packages (unless checked inline).
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.fast_check == false) && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:

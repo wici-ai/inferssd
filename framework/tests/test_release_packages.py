@@ -273,6 +273,9 @@ def test_every_published_package_is_a_release_of_main():
         "revision",
         "inherit_prefix_caches",
         "exclude_prefix_cache_models",
+        "platforms",
+        "fast_check",
+        "include_docker",
     }
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
@@ -282,13 +285,19 @@ def test_every_published_package_is_a_release_of_main():
     assert inputs["inherit_prefix_caches"]["default"] == "true"
     assert inputs["exclude_prefix_cache_models"]["type"] == "string"
     assert inputs["exclude_prefix_cache_models"]["default"] == ""
+    assert inputs["platforms"]["type"] == "choice"
+    assert inputs["platforms"]["default"] == "all"
+    assert inputs["fast_check"]["type"] == "boolean"
+    assert inputs["fast_check"]["default"] == "false"
+    assert inputs["include_docker"]["type"] == "boolean"
+    assert inputs["include_docker"]["default"] == "false"
     jobs = workflow["jobs"]
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
         "release_tag": "${{ needs.validate.outputs.tag }}",
     }
     assert jobs["macos"]["uses"] == "./.github/workflows/package-macos.yml"
-    assert jobs["macos"]["with"] == release_with
+    assert jobs["macos"]["with"] == {**release_with, "fast_check": "${{ inputs.fast_check }}"}
     # Each Windows package in a call of its own, so one does not wait for the other.
     for backend in ("vulkan", "cuda"):
         call = jobs[f"windows-{backend}"]
@@ -309,7 +318,11 @@ def test_every_published_package_is_a_release_of_main():
             name: f"${{{{ secrets.{name} }}}}" for name in declared
         }
     version = next(s for s in jobs["validate"]["steps"] if s.get("id") == "version")
-    assert version["env"] == {"REVISION": "${{ inputs.revision }}"}
+    assert version["env"] == {
+        "REVISION": "${{ inputs.revision }}",
+        "GITHUB_RELEASE": "${{ inputs.github_release }}",
+        "PLATFORMS": "${{ inputs.platforms }}",
+    }
     choice = version["run"]
     assert "refs/heads/main" in choice
     # The commit named must be main's head or in its history.
@@ -343,9 +356,10 @@ def test_every_published_package_is_a_release_of_main():
     )
     assert "scripts/publish-prefix-caches.py" in reg_run
     assert "--register-engine" in reg_run and "--from-engine auto" in reg_run
-    # The GitHub release comes last, once every package is published, and only when asked for.
+    # The GitHub release comes last, once every package is published, and only when asked for with
+    # all platforms.
     release = jobs["release"]
-    assert release["if"] == "inputs.github_release"
+    assert release["if"] == "inputs.github_release && inputs.platforms == 'all'"
     assert set(release["needs"]) == {"validate", *(p for p, _, _ in published.values()), *published}
     preparation = next(s["run"] for s in release["steps"] if "Prepare both" in s.get("name", ""))
     assert "--signed-install-ps1 dist/install-windows/install.ps1" in preparation
@@ -364,16 +378,19 @@ def test_every_published_package_is_a_release_of_main():
         assert windows["jobs"][job]["strategy"]["matrix"]["backend"] == every
     assert "inputs.backends" in windows["concurrency"]["group"]
     assert windows["jobs"]["check"]["strategy"]["matrix"]["phase"] == ["Relocate", "Install"]
-    # Manual package builds can reuse the dedicated builder. Both release builds take the larger
-    # hosted runner, and signing and checking use the standard hosted runner.
+    # Package builds route CUDA and Vulkan to dedicated build runners when configured,
+    # falling back to the larger hosted runner; checks keep using windows-2025.
     build_on = windows["jobs"]["build"]["runs-on"]
     assert build_on == (
-        "${{ !inputs.source_ref && vars.INFERSSD_WINDOWS_BUILD_RUNNER"
-        " || 'release-packaging-runner-windows' }}"
+        "${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER"
+        " || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows')"
+        " || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER"
+        " || 'release-packaging-runner-windows') }}"
     )
-    assert (
-        windows["jobs"]["sign"]["runs-on"] == windows["jobs"]["check"]["runs-on"] == "windows-2025"
+    assert windows["jobs"]["sign"]["runs-on"] == (
+        "${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}"
     )
+    assert windows["jobs"]["check"]["runs-on"] == "windows-2025"
     sign = windows["jobs"]["sign"]
     assert sign["concurrency"] == {"group": "windows-signing", "cancel-in-progress": "false"}
     installer = [
@@ -391,4 +408,47 @@ def test_every_published_package_is_a_release_of_main():
         )
         assert set(package_workflow["on"]) == {"workflow_call", "workflow_dispatch"}
         assert "publish" not in package_workflow["jobs"]
-        assert "inputs" not in (package_workflow["on"]["workflow_dispatch"] or {})
+        dispatch_inputs = (package_workflow["on"]["workflow_dispatch"] or {}).get("inputs") or {}
+        assert set(dispatch_inputs) <= {"backends", "fast_check"}
+
+
+def test_ctest_shard_emits_exact_anchored_regexes_for_ctest_328():
+    shard_spec = importlib.util.spec_from_file_location(
+        "ci_test_shard", ROOT / "scripts/inferssd/ci-test-shard.py"
+    )
+    shard_mod = importlib.util.module_from_spec(shard_spec)
+    shard_spec.loader.exec_module(shard_mod)
+
+    names = ["qwen4_tokenizer", "ssd.cpu+sink(a)", "qwen4_tokenizer_extra"]
+    patterns = shard_mod._exact_patterns(names[:2], max_chars=200)
+    assert len(patterns) == 1
+    regex = re.compile(patterns[0])
+    assert regex.search("qwen4_tokenizer")
+    assert regex.search("ssd.cpu+sink(a)")
+    assert not regex.search("qwen4_tokenizer_extra")
+    assert not regex.search("ssdXcpu+sink(a)")
+
+    chunked = shard_mod._exact_patterns(["test_alpha", "test_beta", "test_gamma"], max_chars=24)
+    assert len(chunked) >= 2
+    matched = {
+        n for p in chunked for n in ["test_alpha", "test_beta", "test_gamma"] if re.search(p, n)
+    }
+    assert matched == {"test_alpha", "test_beta", "test_gamma"}
+
+
+def test_native_build_directory_hashes_cmakelists_and_configure_flags():
+    text = (ROOT / ".github/actions/native-build-directory/action.yml").read_text(encoding="utf-8")
+    assert "CMakeLists.txt" in text
+    assert "engine/**/CMakeLists.txt" in text
+    assert "configure-flags:" in text
+    assert "$CONFIGURE_FLAGS" in text
+
+
+def test_ci_macos_shards_stay_within_org_concurrency_budget():
+    yaml = pytest.importorskip("yaml")
+    ci = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
+    assert 1 <= len(shards) <= 4

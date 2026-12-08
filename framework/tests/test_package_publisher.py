@@ -55,12 +55,27 @@ def test_publish_verified_package_to_its_platform_list(
             return 200, b'{"url":"https://config.example/list"}'
         raise AssertionError((method, address))
 
+    def head(address):
+        requests.append(("HEAD", address, None))
+        assert address == url
+        return 200, archive.stat().st_size
+
     monkeypatch.setattr(module, "call", call)
+    monkeypatch.setattr(module, "head", head)
     monkeypatch.setenv("APP_VERSIONING_TOKEN", "test-only-token")
     monkeypatch.setattr(module.sys, "argv", [str(script), str(tmp_path)])
     module.main()
     assert requests[0][1].endswith("/config/" + listing)
+    assert ("HEAD", url, None) in requests
+    assert not any(m == "GET" and a == url for m, a, _ in requests)
     assert requests[-1][1].endswith("/config/" + listing)
+
+    # --verify-download performs a full GET and SHA-256 verification.
+    requests.clear()
+    monkeypatch.setattr(module.sys, "argv", [str(script), "--verify-download", str(tmp_path)])
+    module.main()
+    assert any(m == "GET" and a == url for m, a, _ in requests)
+    assert not any(m == "HEAD" for m, _, _ in requests)
 
 
 @pytest.mark.parametrize(

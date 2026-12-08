@@ -14,7 +14,10 @@ param(
   [string]$MinimumNvidiaDriver = '576.57',
   # The oldest driver that runs its real code: CUDA minor version compatibility runs a CUDA 12 runtime
   # on any CUDA 12 driver from 528.33 on Windows, but cannot compile PTX newer than the driver.
-  [string]$MinimumNvidiaDriverNative = '528.33'
+  [string]$MinimumNvidiaDriverNative = '528.33',
+  # Fast uses multi-threaded level-1 zip (for unsigned test packages or pre-signing handoff);
+  # Release uses multi-threaded level-5 zip (with .NET ZipFile fallback when 7z is absent).
+  [ValidateSet('Release', 'Fast')][string]$Compression = $(if ($env:INFERSSD_PACKAGE_COMPRESSION) { $env:INFERSSD_PACKAGE_COMPRESSION } else { 'Release' })
 )
 # Build tools are used here, in CI, never by the machine installing the resulting ZIP.
 $ErrorActionPreference = 'Stop'
@@ -52,6 +55,25 @@ function Download([string]$Url, [string]$Path, [string]$Sha256) {
       }
     }
   }
+}
+function Find-SevenZip {
+  $command = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+  if ($command) { return $command.Source }
+  foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+  }
+  return $null
+}
+function New-PackageArchive([string]$SourceRoot, [string]$ArchivePath, [string]$Mode) {
+  $sevenZip = Find-SevenZip
+  if ($sevenZip) {
+    $level = if ($Mode -eq 'Fast') { '1' } else { '5' }
+    Native $sevenZip @('a', '-tzip', "-mx=$level", '-mmt=on', '-bd', '-bso0', $ArchivePath, (Join-Path $SourceRoot '*'))
+    return
+  }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $netLevel = if ($Mode -eq 'Fast') { [IO.Compression.CompressionLevel]::Fastest } else { [IO.Compression.CompressionLevel]::Optimal }
+  [IO.Compression.ZipFile]::CreateFromDirectory($SourceRoot, $ArchivePath, $netLevel, $false)
 }
 function Copy-Tree([string]$Source, [string]$Destination) {
   & robocopy.exe $Source $Destination /E /MT:16 /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
@@ -91,6 +113,9 @@ function Install-PythonRuntime([string]$Package, [string]$Stage) {
   }
 }
 $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP.TrimEnd('\').Length -lt $temporary.Length) {
+  $temporary = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+}
 # A short name: Windows PowerShell 5's .NET refuses paths of 260 characters or more, and the archive's
 # deepest file (a __pycache__ entry of huggingface_hub) sits about 200 characters below it.
 $stage = Join-Path $temporary ('ip-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -203,8 +228,7 @@ try {
   [IO.Directory]::CreateDirectory($out) | Out-Null
   $archive = Join-Path $out ($name + '.zip')
   if (Test-Path -LiteralPath $archive) { throw "An immutable package already exists: $archive" }
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  [IO.Compression.ZipFile]::CreateFromDirectory($archiveRoot, $archive, [IO.Compression.CompressionLevel]::Optimal, $false)
+  New-PackageArchive $archiveRoot $archive $Compression
   # minimum_windows is for the installers that refuse an older build by it; the current one runs the package
   # instead. The binaries import Windows 10 functions (the CPU set API), so Windows 10's first build refuses
   # nothing they start on.

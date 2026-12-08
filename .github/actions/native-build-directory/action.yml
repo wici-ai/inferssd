@@ -11,6 +11,9 @@ inputs:
   purpose:
     description: Separate build outputs for jobs with different CMake options.
     default: ci
+  configure-flags:
+    description: Explicit CMake configure options that affect cached defaults.
+    default: ''
 runs:
   using: composite
   steps:
@@ -20,11 +23,12 @@ runs:
         PRESET: ${{ inputs.preset }}
         TOOLCHAIN_IMAGE: ${{ inputs.toolchain-image }}
         BUILD_PURPOSE: ${{ inputs.purpose }}
-        PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'engine/cmake/**') }}
+        CONFIGURE_FLAGS: ${{ inputs.configure-flags }}
+        PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'engine/cmake/**') }}
       run: |
         set -euo pipefail
         toolchain_identity() {
-            printf '%s\n' "$GITHUB_REPOSITORY" "$PWD" "$PRESET_INPUTS" "$TOOLCHAIN_IMAGE"
+            printf '%s\n' "$GITHUB_REPOSITORY" "$PWD" "$PRESET_INPUTS" "$TOOLCHAIN_IMAGE" "$CONFIGURE_FLAGS"
             cmake --version
             ninja --version
             case "$RUNNER_OS" in

@@ -14,12 +14,22 @@ if (( shards > 1 )); then
         | "${PYTHON:-python3}" "$(dirname "$0")/ci-test-shard.py" "$shard" "$shards" "$manifest"
     # Tests in distinct shards run on separate runners. Resource-sensitive
     # device fixtures within each shard still use the runner serially.
+    # Use anchored -R patterns instead of --tests-from-file, which CTest 3.28 ignores.
     status=0
-    if [[ -s "$manifest/portable" ]]; then
-        ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --tests-from-file "$manifest/portable" --parallel "$jobs" || status=$?
+    run_patterns() {
+        local file=$1
+        local parallel=$2
+        local pattern
+        while IFS= read -r pattern; do
+            [[ -n "$pattern" ]] || continue
+            ctest --test-dir "$build_dir" --output-on-failure --no-tests=error -L '^ci$' -R "$pattern" --parallel "$parallel" || status=$?
+        done < "$file"
+    }
+    if [[ -s "$manifest/portable.regex" ]]; then
+        run_patterns "$manifest/portable.regex" "$jobs"
     fi
-    if [[ -s "$manifest/device" ]]; then
-        ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --tests-from-file "$manifest/device" --parallel 1 || status=$?
+    if [[ -s "$manifest/device.regex" ]]; then
+        run_patterns "$manifest/device.regex" 1
     fi
     exit "$status"
 fi

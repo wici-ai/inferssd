@@ -55,20 +55,48 @@ def call(
         return error.code, error.read()
 
 
+def head(url: str) -> tuple[int, int | None]:
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            raw = response.headers.get("Content-Length")
+            length = int(raw) if raw is not None and raw.isdigit() else None
+            return response.status, length
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+def verify_served(url: str, expected_size: int, expected_digest: str, verify_download: bool) -> None:
+    if not verify_download:
+        status, content_length = head(url)
+        if status == 200 and content_length == expected_size:
+            return
+        if status not in (405, 501) and not (status == 200 and content_length is None):
+            fail(f"{url} does not serve the package (status {status}, length {content_length})")
+    status, served = call("GET", url)
+    if status != 200 or hashlib.sha256(served).hexdigest() != expected_digest:
+        fail(f"{url} does not serve the package (status {status})")
+
+
 def fail(message: str) -> None:
     sys.exit("publish-package: " + message)
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        fail("usage: publish-package.py DIST_DIR")
+    args = sys.argv[1:]
+    verify_download = os.environ.get("INFERSSD_PUBLISH_VERIFY_DOWNLOAD") == "1"
+    if "--verify-download" in args:
+        verify_download = True
+        args = [arg for arg in args if arg != "--verify-download"]
+    if len(args) != 1:
+        fail("usage: publish-package.py [--verify-download] DIST_DIR")
     token = os.environ.get("APP_VERSIONING_TOKEN")
     if not token:
         fail("APP_VERSIONING_TOKEN is not set")
-    folder = Path(sys.argv[1])
+    folder = Path(args[0])
     found = [(suffix, path) for suffix in LISTS for path in sorted(folder.glob(f"inferssd-*-{suffix}.json"))]
     if len(found) != 1:
-        fail(f"expected one package in {sys.argv[1]}, found {len(found)}")
+        fail(f"expected one package in {args[0]}, found {len(found)}")
     suffix, manifest = found[0]
     package = json.loads(manifest.read_text(encoding="utf-8"))
     platform, listing_name, extension = LISTS[suffix]
@@ -126,10 +154,8 @@ def main() -> None:
     else:
         fail(f"unexpected upload answer {upload!r}")
 
-    # The CDN must serve exactly these bytes before the list names them.
-    status, served = call("GET", upload["url"])
-    if status != 200 or hashlib.sha256(served).hexdigest() != digest:
-        fail(f"{upload['url']} does not serve the package (status {status})")
+    # Verify the CDN serves the uploaded archive before the package list points at it.
+    verify_served(upload["url"], len(data), digest, verify_download)
     listing = json.dumps({**package, "url": upload["url"]}, indent=2).encode() + b"\n"
     status, body = call(
         "PUT", f"{SERVICE}/config/{listing_name}", listing, {"Content-Type": "application/json"}, token

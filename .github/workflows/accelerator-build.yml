@@ -68,6 +68,7 @@ jobs:
         with:
           backend: cuda-${{ matrix.arch }}
           toolchain-image: ${{ matrix.image }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
       - name: Prepare the driver stub for link-only validation
         shell: bash
         run: |
@@ -84,6 +85,7 @@ jobs:
         with:
           preset: linux-cuda
           toolchain-image: ${{ matrix.image }}
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }}
       - name: Configure
         run: cmake --preset linux-cuda -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
       - name: Build
@@ -107,10 +109,12 @@ jobs:
         with:
           backend: rocm
           toolchain-image: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
       - uses: ./.github/actions/native-build-directory
         with:
           preset: linux-rocm
           toolchain-image: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+          configure-flags: -DGGML_NATIVE=OFF -DGPU_TARGETS=gfx1201
       - name: Configure
         # A hosted runner has no GPU to build for: name one architecture (RDNA4).
         run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_HIP_COMPILER_LAUNCHER=sccache -DGPU_TARGETS=gfx1201
@@ -160,9 +164,11 @@ jobs:
         uses: ./.github/actions/windows-compiler-cache
         with:
           backend: cuda
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
       - uses: ./.github/actions/native-build-directory
         with:
           preset: windows-cuda
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=120a
       - name: Size the CUDA build to the machine
         shell: pwsh
         run: |

@@ -104,34 +104,82 @@ function Get-Java {
   throw 'Signing needs a Java runtime, 11 or later: set JAVA_HOME.'
 }
 
-function Install-CodeSignTool {
-  $root = Join-Path $temporary 'CodeSignTool-1.3.2'
-  if (!(Test-Path -LiteralPath (Join-Path $root 'jar\code_sign_tool-1.3.2.jar') -PathType Leaf)) {
-    $archive = Join-Path $temporary 'CodeSignTool-1.3.2.zip'
-    & curl.exe -s -f -L --retry 3 -o $archive $toolUrl
-    if ($LASTEXITCODE -ne 0) { throw 'CodeSignTool could not be downloaded.' }
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $toolSha256) { throw 'CodeSignTool checksum mismatch' }
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $root)
-    Remove-Item -LiteralPath $archive
+function Invoke-Parallel([object[]]$Items, [scriptblock]$ScriptBlock, [hashtable]$Shared = @{}, [int]$MaxThreads = 8) {
+  if (!$Items.Count) { return @() }
+  if ($Items.Count -eq 1) { return @( & $ScriptBlock $Items[0] $Shared ) }
+  $threads = [Math]::Max(1, [Math]::Min($MaxThreads, $Items.Count))
+  $pool = [runspacefactory]::CreateRunspacePool(1, $threads)
+  $pool.Open()
+  $jobs = [Collections.Generic.List[object]]::new()
+  try {
+    foreach ($item in $Items) {
+      $ps = [powershell]::Create()
+      $ps.RunspacePool = $pool
+      [void]$ps.AddScript($ScriptBlock).AddArgument($item).AddArgument($Shared)
+      $jobs.Add([pscustomobject]@{PS = $ps; Handle = $ps.BeginInvoke()})
+    }
+    $results = [Collections.Generic.List[object]]::new()
+    foreach ($job in $jobs) {
+      try {
+        $out = $job.PS.EndInvoke($job.Handle)
+        if ($job.PS.HadErrors -and $job.PS.Streams.Error.Count) {
+          throw $job.PS.Streams.Error[0].Exception
+        }
+        foreach ($entry in $out) { $results.Add($entry) }
+      } finally {
+        $job.PS.Dispose()
+      }
+    }
+    return @($results)
+  } finally {
+    $pool.Close()
+    $pool.Dispose()
   }
-  $endpoints = $(if ($test) {
-    # SSL.com's public sandbox, from its eSigner demo credentials guide.
-    @('CLIENT_ID=qOUeZCCzSqgA93acB3LYq6lBNjgZdiOxQc-KayC3UMw', 'OAUTH2_ENDPOINT=https://oauth-sandbox.ssl.com/oauth2/token',
-      'CSC_API_ENDPOINT=https://cs-try.ssl.com', 'TSA_URL=http://ts.ssl.com')
-  } else {
-    @('CLIENT_ID=kaXTRACNijSWsFdRKg_KAfD3fqrBlzMbWs6TwWHwAn8', 'OAUTH2_ENDPOINT=https://login.ssl.com/oauth2/token',
-      'CSC_API_ENDPOINT=https://cs.ssl.com', 'TSA_URL=http://ts.ssl.com')
-  })
-  [IO.File]::WriteAllLines((Join-Path $root 'conf\code_sign_tool.properties'), [string[]]$endpoints)
+}
+
+function Install-CodeSignTool {
+  $base = if ($env:RUNNER_TOOL_CACHE -and (Test-Path -LiteralPath $env:RUNNER_TOOL_CACHE -PathType Container)) {
+    $env:RUNNER_TOOL_CACHE
+  } else { $temporary }
+  $root = Join-Path $base "CodeSignTool-1.3.2-$store"
+  $jar = Join-Path $root 'jar\code_sign_tool-1.3.2.jar'
+  if (!(Test-Path -LiteralPath $jar -PathType Leaf)) {
+    $nonce = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $archive = Join-Path $temporary "CodeSignTool-1.3.2-$nonce.zip"
+    $staging = Join-Path $base "CodeSignTool-1.3.2-$store-$nonce.tmp"
+    try {
+      & curl.exe -s -f -L --retry 3 -o $archive $toolUrl
+      if ($LASTEXITCODE -ne 0) { throw 'CodeSignTool could not be downloaded.' }
+      if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $toolSha256) { throw 'CodeSignTool checksum mismatch' }
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      [IO.Compression.ZipFile]::ExtractToDirectory($archive, $staging)
+      $endpoints = $(if ($test) {
+        # SSL.com's public sandbox, from its eSigner demo credentials guide.
+        @('CLIENT_ID=qOUeZCCzSqgA93acB3LYq6lBNjgZdiOxQc-KayC3UMw', 'OAUTH2_ENDPOINT=https://oauth-sandbox.ssl.com/oauth2/token',
+          'CSC_API_ENDPOINT=https://cs-try.ssl.com', 'TSA_URL=http://ts.ssl.com')
+      } else {
+        @('CLIENT_ID=kaXTRACNijSWsFdRKg_KAfD3fqrBlzMbWs6TwWHwAn8', 'OAUTH2_ENDPOINT=https://login.ssl.com/oauth2/token',
+          'CSC_API_ENDPOINT=https://cs.ssl.com', 'TSA_URL=http://ts.ssl.com')
+      })
+      [IO.File]::WriteAllLines((Join-Path $staging 'conf\code_sign_tool.properties'), [string[]]$endpoints)
+      if (!(Test-Path -LiteralPath $jar -PathType Leaf)) {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+        try { [IO.Directory]::Move($staging, $root) } catch {
+          if (!(Test-Path -LiteralPath $jar -PathType Leaf)) { throw }
+        }
+      }
+    } finally {
+      if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+  }
   return $root
 }
 
 # Runs CodeSignTool with the eSigner account and returns what it printed. The tool exits 0 whatever
 # happens, so its callers judge the outcome by its message.
-function Invoke-CodeSignTool([string]$Command, [string[]]$Arguments) {
-  $tool = Install-CodeSignTool
+function Invoke-CodeSignTool([string]$Command, [string[]]$Arguments, [string]$ToolRoot = '') {
+  $tool = if ($ToolRoot) { $ToolRoot } else { Install-CodeSignTool }
   $start = [Diagnostics.ProcessStartInfo]::new((Get-Java))
   $start.Arguments = Join-CommandLine (@('-jar', (Join-Path $tool 'jar\code_sign_tool-1.3.2.jar'), $Command,
     "-username=$env:ES_USERNAME", "-password=$env:ES_PASSWORD", "-credential_id=$env:ES_CREDENTIAL_ID") + $Arguments)
@@ -157,11 +205,42 @@ function Invoke-BatchSign([string]$Directory, [string]$Output) {
   foreach ($name in 'ES_USERNAME', 'ES_PASSWORD', 'ES_CREDENTIAL_ID', 'ES_TOTP_SECRET') {
     if (![Environment]::GetEnvironmentVariable($name)) { throw "$name is not set: signing needs the eSigner credential." }
   }
-  foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File)) {
-    $text = Invoke-CodeSignTool 'scan_code' @("-input_file_path=$($file.FullName)")
+  $tool = Install-CodeSignTool
+  $java = Get-Java
+  $toScan = @(Get-ChildItem -LiteralPath $Directory -File)
+  $scanShared = @{
+    Tool = $tool
+    Java = $java
+    Username = $env:ES_USERNAME
+    Password = $env:ES_PASSWORD
+    CredentialId = $env:ES_CREDENTIAL_ID
+  }
+  $null = Invoke-Parallel -Items $toScan -Shared $scanShared -MaxThreads 4 -ScriptBlock {
+    param($file, $cfg)
+    $ErrorActionPreference = 'Stop'
+    $args = @('-jar', (Join-Path $cfg.Tool 'jar\code_sign_tool-1.3.2.jar'), 'scan_code',
+      "-username=$($cfg.Username)", "-password=$($cfg.Password)", "-credential_id=$($cfg.CredentialId)",
+      "-input_file_path=$($file.FullName)")
+    $cmdLine = ($args | ForEach-Object {
+      if ($_ -and $_ -notmatch '[\s"]') { $_ }
+      else { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
+    }) -join ' '
+    $start = [Diagnostics.ProcessStartInfo]::new($cfg.Java)
+    $start.Arguments = $cmdLine
+    $start.WorkingDirectory = $cfg.Tool
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    [void]$start.EnvironmentVariables.Remove('APP_VERSIONING_TOKEN')
+    $process = [Diagnostics.Process]::Start($start)
+    $process.StandardInput.Close()
+    $errors = $process.StandardError.ReadToEndAsync()
+    $text = $process.StandardOutput.ReadToEnd() + $errors.Result
+    $process.WaitForExit()
     if (!$text.Contains('is not a malware')) { throw "eSigner did not clear $($file.Name) for signing: $($text.Trim())" }
   }
-  $text = Invoke-CodeSignTool 'batch_sign' @("-totp_secret=$env:ES_TOTP_SECRET", "-input_dir_path=$Directory", "-output_dir_path=$Output")
+  $text = Invoke-CodeSignTool 'batch_sign' @("-totp_secret=$env:ES_TOTP_SECRET", "-input_dir_path=$Directory", "-output_dir_path=$Output") $tool
   if (!$text.Contains('Batch sign command executed successfully')) { throw "eSigner did not sign the batch: $($text.Trim())" }
 }
 
@@ -198,10 +277,22 @@ $files = @(foreach ($item in $Path) {
 })
 $vendor = 0
 $ours = 0
-foreach ($file in $files | Where-Object Signed) {
-  if (Test-Ours $file.Path) { $ours++; continue }
-  if (!(Test-Vendor $file.Path)) { throw "A signature does not verify: $($file.Path) ($((Get-AuthenticodeSignature -LiteralPath $file.Path).StatusMessage))" }
-  $vendor++
+$verifyShared = @{Thumbprint = $thumbprint; TestMode = $test}
+$alreadySigned = @($files | Where-Object Signed)
+$initialChecks = Invoke-Parallel -Items $alreadySigned -Shared $verifyShared -MaxThreads 8 -ScriptBlock {
+  param($file, $cfg)
+  $ErrorActionPreference = 'Stop'
+  $sig = Get-AuthenticodeSignature -LiteralPath $file.Path
+  $trusted = $sig.Status -eq 'Valid' -or ($cfg.TestMode -and [string]$sig.Status -in @('UnknownError', 'NotTrusted'))
+  if ($trusted -and [string]$sig.SignatureType -eq 'Authenticode' -and $sig.SignerCertificate -and
+      $sig.SignerCertificate.Thumbprint -eq $cfg.Thumbprint -and $sig.TimeStamperCertificate) {
+    return 'ours'
+  }
+  if ($sig.Status -ne 'Valid') { throw "A signature does not verify: $($file.Path) ($($sig.StatusMessage))" }
+  return 'vendor'
+}
+foreach ($kind in $initialChecks) {
+  if ($kind -eq 'ours') { $ours++ } else { $vendor++ }
 }
 $unsigned = @($files | Where-Object { !$_.Signed })
 if ($VerifyOnly -and $unsigned.Count) { throw "Unsigned code: $(($unsigned | Select-Object -First 20 -ExpandProperty Path) -join ', ')" }
@@ -220,14 +311,43 @@ if ($unsigned.Count) {
   $work = Join-Path $temporary ('signing-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
   [IO.Directory]::CreateDirectory((Join-Path $work 'store')) | Out-Null
   try {
+    $fetchShared = @{
+      Cdn = $cdn
+      Agent = $agent
+      Lookup = $lookup
+      StoreDir = (Join-Path $work 'store')
+      Thumbprint = $thumbprint
+      TestMode = $test
+    }
+    $fetchResults = Invoke-Parallel -Items @($byName.Values) -Shared $fetchShared -MaxThreads 8 -ScriptBlock {
+      param($entry, $cfg)
+      $ErrorActionPreference = 'Stop'
+      $copy = Join-Path $cfg.StoreDir $entry.Name
+      $status = & curl.exe -s -L --retry 3 -A $cfg.Agent -o $copy -w '%{http_code}' "$($cfg.Cdn)/$($entry.Name)?lookup=$($cfg.Lookup)"
+      if ($LASTEXITCODE -eq 0 -and $status -eq '200') {
+        $sig = Get-AuthenticodeSignature -LiteralPath $copy
+        $trusted = $sig.Status -eq 'Valid' -or ($cfg.TestMode -and [string]$sig.Status -in @('UnknownError', 'NotTrusted'))
+        if (!($trusted -and [string]$sig.SignatureType -eq 'Authenticode' -and $sig.SignerCertificate -and
+            $sig.SignerCertificate.Thumbprint -eq $cfg.Thumbprint -and $sig.TimeStamperCertificate)) {
+          throw "The stored signed copy $($entry.Name) does not carry the expected signature."
+        }
+        return [pscustomobject]@{Entry = $entry; Copy = $copy; Hit = $true; Warning = ''}
+      }
+      if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy }
+      $warn = if ($LASTEXITCODE -ne 0 -or $status -ne '404') {
+        "The signed-file store did not answer for $($entry.Name) ($status); signing it."
+      } else { '' }
+      return [pscustomobject]@{Entry = $entry; Copy = ''; Hit = $false; Warning = $warn}
+    }
     $missing = [Collections.Generic.List[object]]::new()
-    foreach ($entry in $byName.Values) {
-      $copy = Join-Path $work "store\$($entry.Name)"
-      if (Receive-Stored $entry.Name $copy) {
-        if (!(Test-Ours $copy)) { throw "The stored signed copy $($entry.Name) does not carry the expected signature." }
-        foreach ($target in $entry.Paths) { Copy-Item -LiteralPath $copy -Destination $target -Force }
-        $reused += $entry.Paths.Count
-      } else { $missing.Add($entry) }
+    foreach ($res in $fetchResults) {
+      if ($res.Warning) { Write-Warning $res.Warning }
+      if ($res.Hit) {
+        foreach ($target in $res.Entry.Paths) { Copy-Item -LiteralPath $res.Copy -Destination $target -Force }
+        $reused += $res.Entry.Paths.Count
+      } else {
+        $missing.Add($res.Entry)
+      }
     }
     for ($first = 0; $first -lt $missing.Count; $first += 100) {
       $batch = @($missing | Select-Object -Skip $first -First 100)
@@ -245,15 +365,51 @@ if ($unsigned.Count) {
         Copy-Item -LiteralPath $batch[$index].Paths[0] -Destination (Join-Path $in $batch[$index].File)
       }
       Invoke-BatchSign $in $out
+      $toUpload = [Collections.Generic.List[object]]::new()
       foreach ($entry in $batch) {
         $result = Join-Path $out $entry.File
         if (!(Test-Path -LiteralPath $result -PathType Leaf)) { throw "eSigner returned no signed copy of $($entry.Paths[0])" }
         $copy = Join-Path $work "store\$($entry.Name)"
         Move-Item -LiteralPath $result -Destination $copy
-        if (!(Test-Ours $copy)) { throw "The signed copy of $($entry.Paths[0]) does not verify." }
-        foreach ($target in $entry.Paths) { Copy-Item -LiteralPath $copy -Destination $target -Force }
-        if ($env:APP_VERSIONING_TOKEN) { Send-Stored $entry.Name $copy }
-        $signed += $entry.Paths.Count
+        $toUpload.Add([pscustomobject]@{Entry = $entry; Copy = $copy})
+      }
+      $postShared = @{
+        Service = $service
+        Agent = $agent
+        Token = $env:APP_VERSIONING_TOKEN
+        Thumbprint = $thumbprint
+        TestMode = $test
+      }
+      $postWarnings = Invoke-Parallel -Items @($toUpload) -Shared $postShared -MaxThreads 8 -ScriptBlock {
+        param($item, $cfg)
+        $ErrorActionPreference = 'Stop'
+        $sig = Get-AuthenticodeSignature -LiteralPath $item.Copy
+        $trusted = $sig.Status -eq 'Valid' -or ($cfg.TestMode -and [string]$sig.Status -in @('UnknownError', 'NotTrusted'))
+        if (!($trusted -and [string]$sig.SignatureType -eq 'Authenticode' -and $sig.SignerCertificate -and
+            $sig.SignerCertificate.Thumbprint -eq $cfg.Thumbprint -and $sig.TimeStamperCertificate)) {
+          throw "The signed copy of $($item.Entry.Paths[0]) does not verify."
+        }
+        if ($cfg.Token) {
+          try {
+            $request = @{name = $item.Entry.Name; length = (Get-Item -LiteralPath $item.Copy).Length
+              sha256 = (Get-FileHash -LiteralPath $item.Copy -Algorithm SHA256).Hash.ToLowerInvariant()} | ConvertTo-Json -Compress
+            $upload = Invoke-RestMethod -Method Post -Uri "$($cfg.Service)/upload" -UserAgent $cfg.Agent -ContentType 'application/json' -Body $request `
+              -Headers @{Authorization = "Bearer $($cfg.Token)"}
+            if ($upload.status -eq 'ready' -and !$upload.replacing) {
+              $headers = @(foreach ($header in $upload.headers.PSObject.Properties) { '-H'; "$($header.Name): $($header.Value)" })
+              & curl.exe -s -f --retry 3 -A $cfg.Agent -X PUT --upload-file $item.Copy @headers $upload.upload_url
+              if ($LASTEXITCODE -ne 0) { throw "the upload failed ($LASTEXITCODE)" }
+            }
+          } catch {
+            return "The signed-file store did not keep $($item.Entry.Name); a later release signs it again: $_"
+          }
+        }
+        return ''
+      }
+      foreach ($warn in $postWarnings) { if ($warn) { Write-Warning $warn } }
+      foreach ($item in $toUpload) {
+        foreach ($target in $item.Entry.Paths) { Copy-Item -LiteralPath $item.Copy -Destination $target -Force }
+        $signed += $item.Entry.Paths.Count
         $signings++
       }
     }
@@ -261,8 +417,14 @@ if ($unsigned.Count) {
 }
 
 # The bytes that ship: every code file verifies.
-foreach ($file in $files) {
-  if (!(Test-Ours $file.Path) -and !(Test-Vendor $file.Path)) { throw "Not signed as a release requires: $($file.Path)" }
+$null = Invoke-Parallel -Items $files -Shared $verifyShared -MaxThreads 8 -ScriptBlock {
+  param($file, $cfg)
+  $ErrorActionPreference = 'Stop'
+  $sig = Get-AuthenticodeSignature -LiteralPath $file.Path
+  $trusted = $sig.Status -eq 'Valid' -or ($cfg.TestMode -and [string]$sig.Status -in @('UnknownError', 'NotTrusted'))
+  $isOurs = [bool]($trusted -and [string]$sig.SignatureType -eq 'Authenticode' -and $sig.SignerCertificate -and
+    $sig.SignerCertificate.Thumbprint -eq $cfg.Thumbprint -and $sig.TimeStamperCertificate)
+  if (!$isOurs -and $sig.Status -ne 'Valid') { throw "Not signed as a release requires: $($file.Path)" }
 }
 Write-Host ("$($files.Count) code files verify: $vendor keep their vendor's signature, $ours already carry WiCi AI's, " +
   "$reused take WiCi AI's from the signed-file store, $signed were signed now, by $signings signings$(if ($test) { ' (sandbox certificate)' }).")

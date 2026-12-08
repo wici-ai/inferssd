@@ -142,6 +142,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Configure compiler cache backend
+        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
+        shell: bash
+        env:
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+        run: |
+          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/cpu-smoke\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -169,6 +176,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Configure compiler cache backend
+        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
+        shell: bash
+        env:
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+        run: |
+          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/cpu-unit\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -176,6 +190,7 @@ jobs:
       - uses: ./.github/actions/native-build-directory
         with:
           preset: linux-cpu
+          configure-flags: -DGGML_NATIVE=OFF
       - name: Configure
         run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
       - name: Build
@@ -218,7 +233,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        # Keep hosted macOS fanout within the org's concurrent macOS runner cap.
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -227,6 +243,13 @@ jobs:
         run: |
           uname -m
           sysctl hw.logicalcpu hw.physicalcpu hw.memsize
+      - name: Configure compiler cache backend
+        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
+        shell: bash
+        env:
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+        run: |
+          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/macos/%s/metal-ci\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -234,6 +257,7 @@ jobs:
       - uses: ./.github/actions/native-build-directory
         with:
           preset: macos-metal
+          configure-flags: preset=macos-metal
       - name: Build Metal and the SSD executor tests
         run: |
           cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
@@ -283,9 +307,11 @@ jobs:
         uses: ./.github/actions/windows-compiler-cache
         with:
           backend: llvm-cpu
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
       - uses: ./.github/actions/native-build-directory
         with:
           preset: windows-llvm
+          configure-flags: -DGGML_NATIVE=OFF
       - name: Build the engine and the SSD executor tests
         # As the packages build it: LLVM clang with the Visual Studio C++ tools' 14.44 toolset. The
         # runner's newest toolset can be one whose standard library requires a newer clang than the

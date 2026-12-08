@@ -11,7 +11,10 @@ if ($manifest.schema -ne 'inferssd-package 1' -or $manifest.platform -ne 'window
     $manifest.size -ne (Get-Item -LiteralPath $archivePath).Length -or
     $manifest.sha256 -ne (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash) { throw 'Invalid package manifest or bytes.' }
 $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-$work = Join-Path $temporary ('iw-check-' + [Guid]::NewGuid().ToString('N').Substring(0,12))
+if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP.TrimEnd('\').Length -lt $temporary.Length) {
+  $temporary = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+}
+$work = Join-Path $temporary ('iw-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $previousPath = $env:PATH
 $names = 'INFERSSD_HOME', 'INFERSSD_BIN_DIR', 'INFERSSD_PACKAGES', 'INFERSSD_RESOURCES', 'INFERSSD_REF', 'INFERSSD_FROM_SOURCE', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'
@@ -29,7 +32,16 @@ try {
   $env:INFERSSD_BIN_DIR = Join-Path $work 'user bin'
   if ($Phase -in 'Full', 'Relocate') {
     $place = Join-Path $work ('unpacked here ' + [char]0x4F60 + [char]0x597D)
-    [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $place)
+    $sevenZip = $null
+    foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate; break }
+    }
+    if ($sevenZip) {
+      & $sevenZip x -y -bd -bso0 "-o$place" $archivePath
+      if ($LASTEXITCODE -ne 0) { throw "7z extract failed ($LASTEXITCODE)." }
+    } else {
+      [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $place)
+    }
     $package = Join-Path $place $manifest.name
     if (!(Test-Path -LiteralPath (Join-Path $package 'bin\inferssd.exe'))) { throw 'Package entry point is missing.' }
     $env:INFERSSD_RESOURCES = Join-Path $package 'engine-resources.json'
@@ -58,6 +70,6 @@ try {
   $env:PATH = $previousPath
   foreach ($key in $names) { [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process') }
   $absolute = [IO.Path]::GetFullPath($work)
-  if ([IO.Path]::GetDirectoryName($absolute) -ne $temporary -or ![IO.Path]::GetFileName($absolute).StartsWith('iw-check-')) { throw 'Refusing cleanup outside test staging directory.' }
+  if ([IO.Path]::GetDirectoryName($absolute) -ne $temporary -or ![IO.Path]::GetFileName($absolute).StartsWith('iw-')) { throw 'Refusing cleanup outside test staging directory.' }
   if (Test-Path -LiteralPath $absolute) { Remove-Item -LiteralPath $absolute -Recurse -Force }
 }

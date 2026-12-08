@@ -3,7 +3,31 @@
 
 import json
 from pathlib import Path
+import re
 import sys
+
+_CTEST_REGEX_META = re.compile(r"([.^$*+?{}\[\]\\|()])")
+_MAX_PATTERN_CHARS = 8000
+
+
+def _exact_patterns(names: list[str], max_chars: int = _MAX_PATTERN_CHARS) -> list[str]:
+    """Build CTest 3.28+ compatible anchored exact-match regex chunks."""
+    patterns: list[str] = []
+    chunk: list[str] = []
+    length = 4  # ^(...)$
+    for name in names:
+        escaped = _CTEST_REGEX_META.sub(r"\\\1", name)
+        added = len(escaped) + (1 if chunk else 0)
+        if chunk and length + added > max_chars:
+            patterns.append(f"^({'|'.join(chunk)})$")
+            chunk = [escaped]
+            length = 4 + len(escaped)
+        else:
+            chunk.append(escaped)
+            length += added
+    if chunk:
+        patterns.append(f"^({'|'.join(chunk)})$")
+    return patterns
 
 
 def estimate(name: str) -> int:
@@ -61,8 +85,12 @@ def main() -> None:
         labels = next((prop["value"] for prop in test["properties"] if prop["name"] == "LABELS"), [])
         (device if "device" in labels else portable).append(test["name"])
     for filename, names in (("portable", portable), ("device", device)):
-        # CTest treats --tests-from-file as exact names, with one name per line.
+        # Exact names and CTest 3.28+ compatible anchored -R regex chunks.
         (destination / filename).write_bytes("".join(f"{name}\n" for name in names).encode())
+        patterns = _exact_patterns(names)
+        (destination / f"{filename}.regex").write_bytes(
+            "".join(f"{pattern}\n" for pattern in patterns).encode()
+        )
     print(f"CTest shard {shard}/{count}: {len(portable)} portable and {len(device)} device tests of {len(tests)}")
 
 
