@@ -68,7 +68,7 @@ are absent.
 
 ### Learning shared prefixes on recurrent and hybrid models
 
-Start `inferssd serve -m model.gguf -- --enable-mamba-shared-prefix-checkpoint` to learn where
+Start `inferssd serve -m model.gguf --enable-mamba-shared-prefix-checkpoint` to learn where
 text requests diverge. Suppose three prompts start with the same 193 tokens and have different suffixes.
 The first request runs normally. While processing the second, the server can save the state after token
 193. The third request can then resume there. The native server accepts the same flag directly.

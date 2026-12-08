@@ -85,6 +85,11 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             metavar="KEY=VALUE",
             help="override one setting; repeat for more",
         )
+        parser.add_argument(
+            "--enable-mamba-shared-prefix-checkpoint",
+            action="store_true",
+            help="checkpoint observed shared text prefixes on recurrent and hybrid models",
+        )
         parser.add_argument("--machine", type=Path, help=argparse.SUPPRESS)
         parser.add_argument("--reprofile", action="store_true")
         parser.add_argument(
@@ -230,6 +235,8 @@ def run(args: argparse.Namespace) -> int:
     # serve and cli run for a person, for as long as they like: without the per-layer events.
     if not args.layer_events:
         command.append("--no-layer-events")
+    if args.enable_mamba_shared_prefix_checkpoint:
+        command.extend(["--", "--enable-mamba-shared-prefix-checkpoint"])
     launch = parser.parse_args(command)
     if args.command == "serve":
         print(f"Starting API at http://{connect_host(host)}:{args.port}/v1", file=sys.stderr)
