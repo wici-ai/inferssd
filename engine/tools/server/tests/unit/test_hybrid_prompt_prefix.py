@@ -4,6 +4,7 @@
 #   DEBUG_EXTERNAL=1 PORT=<port> pytest unit/test_hybrid_prompt_prefix.py
 # Without DEBUG_EXTERNAL the tests are skipped: there is no hybrid model among the test presets.
 
+import random
 import uuid
 
 import pytest
@@ -68,3 +69,23 @@ def test_next_turn_prefills_only_the_new_turn():
     # The checkpoint 4 tokens before the end of the first prompt, or the one after the shared prefix when the first
     # question is shorter than the 64 tokens checkpoints keep between them.
     assert timings["cache_n"] > first["timings"]["prompt_n"] - 64, timings
+
+
+@pytest.mark.skipif("TEST_SHARED_PREFIX_CHECKPOINT" not in os.environ,
+                    reason="requires --enable-mamba-shared-prefix-checkpoint --ctx-checkpoints 4")
+def test_observed_forks_one_token_apart():
+    # Use a fresh Qwen4 slot with -b 256 -ub 256 and no periodic checkpoints. Pin it so the
+    # cache counts measure its live recurrent state. All positions below are token counts.
+    prefix = random.Random(uuid.uuid4().int).choices(range(16, 128), k=193)
+    tails = [[95, 91, 76, 88], [95, 92, 78, 89], [98, 99] + [71] * 24,
+             [98, 97] + [72] * 24, [98, 96] + [73] * 24]
+    hits = []
+    for tail in tails:
+        res = server.make_request("POST", "/completion", data={
+            "id_slot": 0, "prompt": prefix + tail, "n_predict": 1, "cache_prompt": True, "temperature": 0,
+        })
+        assert res.status_code == 200, res.body
+        hits.append(res.body["timings"]["cache_n"])
+    # B learns 194 for the branch starting with 95. C replaces token 194 with 98.
+    # D must compute the new 194 state; E can then reuse it.
+    assert hits == [0, 193, 193, 193, 194]

@@ -302,6 +302,15 @@ struct server_prompt {
     };
     format_checks checked;
 
+    // For a text-only incoming prompt, find an actual fork with two different suffixes.
+    int64_t shared_prefix_junction(const server_tokens & incoming, const std::string & key) const {
+        if (adapter_key != key || !rows_in_place()) {
+            return 0;
+        }
+        const size_t common = incoming.get_common_prefix(tokens);
+        return common >= 64 && common < incoming.size() && common < tokens.size() ? common : 0;
+    }
+
     size_t size() const {
         size_t res = file.empty() ? data.size() : file_data_size;
 
@@ -360,10 +369,12 @@ struct server_prompt_points {
     std::vector<int64_t> branch;         // sorted, each inside the shared or the context prefix
     std::vector<int64_t> context_branch; // those of branch in the user's context (where its data, and the user's own data, starts), sorted
 
+    int64_t n_junction = 0; // observed token fork, independent of chat-template boundaries
+
     // every point, sorted
     std::vector<int64_t> all() const {
         std::vector<int64_t> out = branch;
-        for (const int64_t n : { n_shared, n_context }) {
+        for (const int64_t n : { n_shared, n_context, n_junction }) {
             if (n > 0) {
                 out.push_back(n);
             }
@@ -376,13 +387,13 @@ struct server_prompt_points {
     // whether n is a point, rounded down to a multiple of align (the positions a memory can save an earlier state at)
     bool has(int64_t n, int64_t align = 1) const {
         const auto at = [&](int64_t p) { return p > 0 && p - p % std::max<int64_t>(1, align) == n; };
-        return at(n_shared) || at(n_context) || std::any_of(branch.begin(), branch.end(), at);
+        return at(n_shared) || at(n_context) || at(n_junction) || std::any_of(branch.begin(), branch.end(), at);
     }
 
     // whether the state at n, rounded as above, goes to the prompt cache
     bool kept(int64_t n, int64_t align = 1) const {
         const auto at = [&](int64_t p) { return p > 0 && p - p % std::max<int64_t>(1, align) == n; };
-        return at(n_shared) || at(n_context);
+        return at(n_shared) || at(n_context) || at(n_junction);
     }
 
     // the last branch point in the user's context in (n0, n1), the tokens of a batch past its first: where a memory
@@ -411,6 +422,7 @@ struct server_prompt_points {
         };
         move(n_shared);
         move(n_context);
+        move(n_junction);
         for (auto * points : { &branch, &context_branch }) {
             for (int64_t & n : *points) {
                 move(n);
@@ -441,7 +453,8 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
                                       int64_t n_batch, bool at_branch = false, bool stop_at_end = true) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
-    return (stop_at_end && n_done == n_end && n_end >= 64) ||
+    return (n_done >= 64 && n_done == points.n_junction && n_done < n_prompt) ||
+           (stop_at_end && n_done == n_end && n_end >= 64) ||
            (n_done >= 64 && n_done < n_end && (at_branch ? points.has(n_done) : points.kept(n_done)));
 }
 
@@ -594,6 +607,9 @@ struct server_prompt_cache {
         server_tokens        tokens;
         std::vector<int64_t> checkpoints;
     };
+
+    // Longest observed token fork in the cache index. Only token metadata is consulted.
+    int64_t shared_prefix_junction(const server_tokens & tokens, const std::string & adapter_key);
 
     // Tokens of a validated published entry, or empty if absent for this model.
     server_tokens published_tokens(const std::string & digest);

@@ -301,6 +301,38 @@ static void test_batches_end_with_the_ubatch_of_a_point() {
     require(batches == std::vector<int64_t>({ 1024, 1024, 512, 242 }), "each batch ends with the ubatch of its first point");
 }
 
+static void test_observed_shared_prefix() {
+    server_prompt_cache cache(1, 0);
+    llama_tokens input(222, 7);
+    const server_tokens query(input, false);
+    const auto remember = [&](int fork, const std::string & key, int n_in_place = -1) {
+        auto tokens = input;
+        tokens[fork] = 8;
+        auto & entry = cache.states.emplace_back();
+        entry.tokens = server_tokens(tokens, false);
+        entry.adapter_key = key;
+        entry.n_in_place = n_in_place;
+    };
+    remember(63, "");
+    require(cache.shared_prefix_junction(query, "") == 0, "skip short forks");
+    remember(193, "");
+    remember(197, "other");
+    remember(207, "", 100);
+    remember(129, "");
+    cache.states.emplace_back().tokens = server_tokens(input, false);
+    cache.states.emplace_back().tokens = server_tokens(llama_tokens(212, 7), false);
+    require(cache.shared_prefix_junction(query, "") == 193, "choose the longest compatible divergent prefix");
+
+    server_prompt_points points;
+    points.n_junction = cache.shared_prefix_junction(query, "");
+    require(points.has(193) && points.kept(193), "retain the observed checkpoint under the normal point policy");
+    require(prompt_batches(0, 222, points, 256) == std::vector<int64_t>({193, 25, 4}),
+            "split at the observed fork without template branch points");
+    points.n_junction = 221;
+    require(prompt_batches(0, 222, points, 256) == std::vector<int64_t>({218, 3, 1}),
+            "a fork inside the last four tokens still leaves the final token to evaluate");
+}
+
 static void test_prompt_points() {
     const server_prompt_points points = shared_at(11000, 12500, { 6000, 7000, 12400 }, { 12400 });
     require(points.all() == std::vector<int64_t>({ 6000, 7000, 11000, 12400, 12500 }), "every point, sorted");
@@ -1549,6 +1581,7 @@ int main() {
     test_prompt_batches_stop_at_shared_prefix_and_end();
     test_prompt_batches_stop_at_kept_prefixes_only();
     test_prompt_points();
+    test_observed_shared_prefix();
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
     test_state_bytes_reuse_freed_blocks();

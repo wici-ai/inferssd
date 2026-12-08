@@ -1402,6 +1402,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY_NT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--enable-mamba-shared-prefix-checkpoint"},
+        {"--disable-mamba-shared-prefix-checkpoint"},
+        "save a checkpoint where cached text requests diverge on a recurrent or hybrid model "
+        "(default: disabled)",
+        [](common_params & params, bool value) {
+            params.shared_prefix_checkpoint = value;
+        }
+    ).set_env("LLAMA_ARG_MAMBA_SHARED_PREFIX_CHECKPOINT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--checkpoint-branch-points"},
         "also stop prompt batches where the prompts of other users or setups are likely to part from this one, such "
         "as where each group of tools ends, so that a model whose memory is checkpointed only between batches "

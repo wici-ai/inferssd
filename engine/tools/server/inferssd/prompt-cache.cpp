@@ -1490,6 +1490,15 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
     return it_best;
 }
 
+int64_t server_prompt_cache::shared_prefix_junction(const server_tokens & tokens, const std::string & adapter_key) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    int64_t longest = 0;
+    for (const auto & state : states) {
+        longest = std::max(longest, state.shared_prefix_junction(tokens, adapter_key));
+    }
+    return longest;
+}
+
 server_tokens server_prompt_cache::published_tokens(const std::string & digest) {
     return published_prefix(digest).tokens;
 }

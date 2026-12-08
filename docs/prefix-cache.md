@@ -66,6 +66,21 @@ are absent.
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and
 `.gguf`. The cache directory is `~/Library/Caches/inferssd` on macOS and `%LOCALAPPDATA%\inferssd` on Windows.
 
+### Learning shared prefixes on recurrent and hybrid models
+
+Start `inferssd serve -m model.gguf -- --enable-mamba-shared-prefix-checkpoint` to learn where
+text requests diverge. Suppose three prompts start with the same 193 tokens and have different suffixes.
+The first request runs normally. While processing the second, the server can save the state after token
+193. The third request can then resume there. The native server accepts the same flag directly.
+
+This option is off by default. It uses the longest observed fork of at least 64 tokens in a live slot or
+indexed prompt with the same adapter. It requires causal prompt reuse and a positive `--ctx-checkpoints`
+on a model whose state needs checkpoints for rollback, such as Qwen4. At most one learned point is
+requested per prompt. Capturing it may split a prefill batch and uses the existing checkpoint and
+prompt-cache memory or disk budgets. A different prefill batch shape can change numerical results and
+greedy output compared with a single unsplit prefill. Inspect `timings.cache_n` and `timings.prompt_n` in the native
+`/completion` response to see how much of the prompt was reused and evaluated.
+
 ## The list
 
 The published prefix caches are listed at `https://appapi.wici.ai/versioning/inferssd/config/prefix-cache.json`:
