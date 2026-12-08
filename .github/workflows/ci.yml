@@ -234,10 +234,15 @@ jobs:
           NATIVE_CHECKS: ${{ needs.cpu-unit-shard.result }}
         run: test "$BUILD_CHECK" = success && test "$NATIVE_CHECKS" = success
 
-  macos-build:
+  macos:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
-    runs-on: ${{ vars.INFERSSD_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER) || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER) || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Run all 5 macOS shards in one parallel wave at t=0 with sccache rather than serializing behind a separate build job.
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -271,47 +276,6 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops inferssd-ci-tests
-      - name: Package test binaries and manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
-            --build-dir "$INFERSSD_BUILD_DIR" \
-            --source-dir "$PWD" \
-            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
-          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/macos-ci-bundle.tar" -C "$INFERSSD_BUILD_DIR" -T "$INFERSSD_BUILD_DIR/ci-bundle-paths.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: macos-ci-bundle
-          path: ${{ runner.temp }}/macos-ci-bundle.tar
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
-  macos:
-    if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
-    needs: macos-build
-    runs-on: ${{ vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep macOS fanout to 3 shards so all shards launch immediately without queuing behind runner teardown.
-        shard: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: macos-ci-bundle
-          path: ${{ runner.temp }}/bundle
-      - name: Unpack test binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ci-build"
-          tar -xf "$RUNNER_TEMP/bundle/macos-ci-bundle.tar" -C "$RUNNER_TEMP/ci-build"
       - name: SSD executor and Muse rendering tests
         shell: bash
         env:
@@ -319,14 +283,18 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
-          # Parallelize pure-CPU portable tests; keep Metal and device fixtures serial.
+          python3 scripts/inferssd/run-ci-manifest.py export \
+            --build-dir "$INFERSSD_BUILD_DIR" \
+            --source-dir "$PWD" \
+            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
+          # Parallelize pure-CPU portable/scheduling tests; keep Metal, memory-envelope, and CPU-load fixtures serial.
           python3 scripts/inferssd/run-ci-manifest.py run \
-            --manifest "$RUNNER_TEMP/ci-build/ci-tests-manifest.json" \
-            --build-dir "$RUNNER_TEMP/ci-build" \
+            --manifest "$INFERSSD_BUILD_DIR/ci-tests-manifest.json" \
+            --build-dir "$INFERSSD_BUILD_DIR" \
             --source-dir "$PWD" \
             --shard "$SHARD" \
             --shards "$SHARDS" \
-            --jobs 4 \
+            --jobs 3 \
             --serial-gpu | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
@@ -334,15 +302,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          (cd engine && "$RUNNER_TEMP/ci-build/bin/test-chat" --template muse-spark)
-          "$RUNNER_TEMP/ci-build/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+          (cd engine && "$INFERSSD_BUILD_DIR/bin/test-chat" --template muse-spark)
+          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
       - name: Quantized CPU operator checks on Apple Silicon
         if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/ci-build/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
+          "$INFERSSD_BUILD_DIR/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
           grep -q '148/148 tests passed' mac-operators.log
 
   windows-build:

@@ -158,7 +158,16 @@ def export_manifest(build_dir: Path, source_dir: Path, output: Path) -> None:
     print(f"Exported {len(entries)} CI tests ({len(extra_files)} extra build files) to {output}")
 
 
-_PARALLEL_SCHEDULE_PREFIXES = (
+_PARALLEL_DEVICE_EXACT = frozenset(
+    {
+        "ssd_cpu_sink_swiglu",
+        "ssd_cpu_sink_swiglu_ordinary",
+        "ssd_cpu_sink_swiglu_q2",
+        "ssd_cpu_sink_swiglu_q2_ordinary",
+    }
+)
+
+_PARALLEL_DEVICE_PREFIXES = (
     "ssd_cpu_sink_activation_",
     "ssd_cpu_sink_early_t",
     "ssd_cpu_sink_poll_t",
@@ -174,11 +183,9 @@ def _needs_serial(entry: dict, serial_gpu: bool) -> bool:
     name = entry.get("name", "")
     if entry.get("run_serial"):
         return True
-    if ("cgroup" in labels or "envelope" in labels) and not name.startswith(
-        _PARALLEL_SCHEDULE_PREFIXES
+    if ("device" in labels or "cgroup" in labels or "envelope" in labels) and not (
+        name in _PARALLEL_DEVICE_EXACT or name.startswith(_PARALLEL_DEVICE_PREFIXES)
     ):
-        return True
-    if "device" in labels and name.startswith("ssd_cpu_sink_swiglu_workspace_"):
         return True
     if not serial_gpu:
         return False

@@ -32,11 +32,11 @@ def _exact_patterns(names: list[str], max_chars: int = _MAX_PATTERN_CHARS) -> li
 
 def estimate(name: str) -> int:
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
-        return 20
+        return 40
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
-        return 24
+        return 48
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 6
+        return 12
     if name.startswith("ssd_cpu_sink_swiglu_q2"):
         return 28
     if name.startswith("ssd_cpu_sink_swiglu"):

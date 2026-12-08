@@ -455,9 +455,9 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         Loader=yaml.BaseLoader,
     )
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
-    assert 1 <= len(shards) <= 3
+    assert 1 <= len(shards) <= 5
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
-    assert ci["jobs"]["macos"]["needs"] == "macos-build"
+    assert "needs" not in ci["jobs"]["macos"]
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
     assert ci["jobs"]["windows"]["needs"] == "windows-build"
     assert "ci-native-build.yml@" in ci["jobs"]["linux-build"]["uses"]
@@ -524,6 +524,7 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     assert mod._needs_serial(
         {"name": "ssd_cpu_sink_cache_t2_fixed0", "labels": ["ci", "device", "cgroup"]}, False
     )
+    assert mod._needs_serial({"name": "ssd_cpu_prefill", "labels": ["ci", "device"]}, False)
     assert mod._needs_serial(
         {"name": "ssd_cpu_sink_early_cache", "labels": ["ci", "device", "envelope"]}, False
     )
