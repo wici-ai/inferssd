@@ -155,7 +155,23 @@ int main(int argc, char ** argv) {
         require(first.build_prompt(pub, false, 8192, full_toks, full_pts, full_conv, &used_trimmed) && !used_trimmed,
                 "build pinned full codex prompt");
         require(full_pts.n_shared == int64_t(pub_cp_toks.size()), "anchored to </collaboration_mode> checkpoint");
-        require(full_pts.n_context > full_pts.n_shared, "context checkpoint placed after user extras");
+        require(full_pts.n_context > full_pts.n_shared, "context checkpoint placed after user extras and env");
+        require(full_pts.context_branch.size() == 1 && full_pts.branch == full_pts.context_branch &&
+                full_pts.context_branch[0] > full_pts.n_shared && full_pts.context_branch[0] < full_pts.n_context,
+                "full plan retains system/user context_branch between published base and env context_end");
+        const llama_tokens full_branch_slice(full_toks.get_tokens().begin(),
+                                             full_toks.get_tokens().begin() + full_pts.context_branch[0]);
+        const std::string full_branch_str = common_detokenize(vocab, full_branch_slice, true);
+        require(full_branch_str.find("private heavy skill") != std::string::npos &&
+                full_branch_str.find("<environment_context>") == std::string::npos,
+                "full context_branch ends after user extras and before <environment_context>: " + full_branch_str);
+        const llama_tokens full_ctx_slice(full_toks.get_tokens().begin(),
+                                          full_toks.get_tokens().begin() + full_pts.n_context);
+        const std::string full_ctx_str = common_detokenize(vocab, full_ctx_slice, true);
+        require(full_ctx_str.find("/tmp/real-project") != std::string::npos &&
+                full_ctx_str.find("2026-12-07") == std::string::npos &&
+                full_ctx_str.find("inspect README") == std::string::npos,
+                "full n_context covers reusable env before date and query: " + full_ctx_str);
         const std::string full_str = common_detokenize(vocab, full_toks.get_tokens(), true);
         require(full_str.find("pinned codex v0.172") != std::string::npos &&
                 full_str.find("drifted codex v0.174") == std::string::npos,
@@ -170,6 +186,17 @@ int main(int argc, char ** argv) {
         require(first.build_prompt(pub, true, 8192, trim_toks, trim_pts, trim_conv, &used_trimmed) && used_trimmed,
                 "build pinned trimmed codex prompt");
         require(trim_pts.n_shared == int64_t(pub_cp_toks.size()), "trimmed shares exact checkpoint");
+        require(trim_pts.n_context > trim_pts.n_shared && trim_pts.n_context < int64_t(trim_toks.size()),
+                "trimmed preserves n_context checkpoint for reusable env prefix");
+        require(trim_pts.branch.empty() && trim_pts.context_branch.empty(),
+                "trimmed has no extra context_branch when user extras were dropped");
+        const llama_tokens trim_ctx_slice(trim_toks.get_tokens().begin(),
+                                          trim_toks.get_tokens().begin() + trim_pts.n_context);
+        const std::string trim_ctx_str = common_detokenize(vocab, trim_ctx_slice, true);
+        require(trim_ctx_str.find("/tmp/real-project") != std::string::npos &&
+                trim_ctx_str.find("2026-12-07") == std::string::npos &&
+                trim_ctx_str.find("inspect README") == std::string::npos,
+                "trimmed n_context stops before date and query: " + trim_ctx_str);
         const std::string trim_str = common_detokenize(vocab, trim_toks.get_tokens(), true);
         require(trim_str.find("pinned codex v0.172") != std::string::npos &&
                 trim_str.find("private heavy skill") == std::string::npos &&
@@ -177,6 +204,124 @@ int main(int argc, char ** argv) {
                 trim_str.find("2026-12-07") != std::string::npos &&
                 trim_str.find("inspect README") != std::string::npos,
                 "trimmed drops user skill while keeping real cwd, date and query: " + trim_str);
+
+        // Recurrent cache reuse across fresh sessions (same day & next day, different user prompt):
+        // without trim_pts.n_context, only n_shared and n_end (= size - 4) exist, forcing full tail replay.
+        auto make_cached = [](const server_tokens & toks, std::initializer_list<int64_t> cps) {
+            server_prompt cached;
+            cached.tokens = toks.clone();
+            for (int64_t n : cps) {
+                server_prompt_checkpoint cp{};
+                cp.pos_min   = llama_pos(n - 1);
+                cp.pos_max   = llama_pos(n - 1);
+                cp.n_tokens  = n;
+                cp.file_size = 64;
+                cached.checkpoints.push_back(std::move(cp));
+            }
+            return cached;
+        };
+        const server_prompt cached_trim = make_cached(
+                trim_toks, { trim_pts.n_shared, trim_pts.n_context, int64_t(trim_toks.size()) - 4 });
+        const server_prompt cached_full = make_cached(
+                full_toks, { full_pts.n_shared, full_pts.context_branch[0], full_pts.n_context, int64_t(full_toks.size()) - 4 });
+
+        for (const std::string & next_date : { std::string("2026-12-07"), std::string("2026-12-08") }) {
+            const std::string env_next =
+                "<environment_context>\n  <cwd>/tmp/real-project</cwd>\n  <current_date>" + next_date + "</current_date>\n</environment_context>";
+            json body_next = body;
+            body_next["messages"][2]["content"] = env_next;
+            body_next["messages"][3]["content"] = "tell me a joke";
+            body_next[SERVER_FIRST_USER_CONTEXT_CHARS] = env_next.find("<current_date>");
+            const auto plan_next = server_client_prefix(req, parse_pinned(body_next, chat, true), vocab, sessions);
+            server_tokens next_trim, next_full;
+            server_prompt_points next_trim_pts, next_full_pts;
+            int64_t next_conv = 0;
+            require(plan_next.build_prompt(pub, true, 8192, next_trim, next_trim_pts, next_conv), "build next-session trimmed");
+            const server_prompt_checkpoint * hit = nullptr;
+            require(server_prompt_reuse_full(cached_trim, next_trim, &hit) == trim_pts.n_context &&
+                    hit != nullptr && hit->n_tokens == trim_pts.n_context,
+                    "new trimmed session on " + next_date + " reuses env n_context checkpoint");
+            require(plan_next.build_prompt(pub, false, 8192, next_full, next_full_pts, next_conv), "build next-session full");
+            require(server_prompt_reuse_full(cached_full, next_full, &hit) == full_pts.n_context &&
+                    hit != nullptr && hit->n_tokens == full_pts.n_context,
+                    "new full session on " + next_date + " reuses env n_context checkpoint");
+        }
+        {
+            const std::string env_other =
+                "<environment_context>\n  <cwd>/tmp/other-project</cwd>\n  <current_date>2026-12-07</current_date>\n</environment_context>";
+            json body_other = body;
+            body_other["messages"][2]["content"] = env_other;
+            body_other["messages"][3]["content"] = "inspect Cargo.toml";
+            body_other[SERVER_FIRST_USER_CONTEXT_CHARS] = env_other.find("<current_date>");
+            const auto plan_other = server_client_prefix(req, parse_pinned(body_other, chat, true), vocab, sessions);
+            server_tokens other_full;
+            server_prompt_points other_pts;
+            int64_t other_conv = 0;
+            require(plan_other.build_prompt(pub, false, 8192, other_full, other_pts, other_conv), "build other-cwd full");
+            const server_prompt_checkpoint * hit = nullptr;
+            require(server_prompt_reuse_full(cached_full, other_full, &hit) == full_pts.context_branch[0] &&
+                    hit != nullptr && hit->n_tokens == full_pts.context_branch[0],
+                    "different cwd falls back to user-extras context_branch checkpoint instead of published base");
+        }
+
+        // 2b. system_context without optional user extras still preserves env n_context checkpoint.
+        {
+            json stock_body = {
+                {"messages", json::array({
+                    {{"role", "system"}, {"content", "drifted codex v0.174 instructions"}},
+                    {{"role", "system"}, {"content", stock_dev}},
+                    {{"role", "user"},   {"content", env}},
+                    {{"role", "user"},   {"content", "inspect README"}},
+                })},
+                {SERVER_USER_CONTEXT_SYSTEM_MESSAGE, true},
+                {SERVER_USER_CONTEXT_DATA_CHARS,     0},
+                {SERVER_FIRST_USER_CONTEXT_CHARS,    env.find("<current_date>")},
+            };
+            const auto stock_plan = server_client_prefix(req, parse_pinned(stock_body, chat, true), vocab, sessions);
+            require(stock_plan.active() && !stock_plan.has_trimmed(), "stock system_context has no trimmed tail");
+            server_tokens stock_toks;
+            server_prompt_points stock_pts;
+            int64_t stock_conv = 0;
+            require(stock_plan.build_prompt(pub, false, 8192, stock_toks, stock_pts, stock_conv), "build stock system_context");
+            require(stock_pts.n_context > stock_pts.n_shared && stock_pts.context_branch.empty(),
+                    "stock system_context preserves env n_context checkpoint");
+        }
+
+        // 2c. Normalized Qwen4 reasoning-effort template emits a system block before the first user turn;
+        //     env n_context covers both the effort block and <environment_context> up to the moved date lines.
+        {
+            const server_chat_params qwen4_chat = make_chat_params(
+                "{%- set eff = namespace(done=false) -%}"
+                "{%- for message in messages -%}"
+                "{%- if message.role != 'system' and not eff.done -%}"
+                "<|im_start|>system\nReasoning effort is set to medium.<|im_end|>\n"
+                "{%- set eff.done = true -%}{%- endif -%}"
+                "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
+                "{%- endfor -%}"
+                "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}");
+            const std::string codex_env =
+                "<environment_context>\n  <cwd>/tmp/real-project</cwd>\n  <filesystem>ro:/etc</filesystem>\n"
+                "  <shell>powershell</shell>\n  <current_date>2026-12-07</current_date>\n</environment_context>";
+            const size_t before_shell = codex_env.find("  <shell>");
+            json q4_body = body;
+            q4_body["messages"][2]["content"] = codex_env;
+            q4_body["messages"].insert(q4_body["messages"].begin() + 3,
+                    json({{"role", "user"}, {"content", "<codex_apps_client_time_context>2026-12-07</codex_apps_client_time_context>"}}));
+            q4_body[SERVER_FIRST_USER_CONTEXT_CHARS] = before_shell;
+            const auto q4_plan = server_client_prefix(req, parse_pinned(q4_body, qwen4_chat, true), vocab, sessions);
+            server_tokens q4_trim;
+            server_prompt_points q4_pts;
+            int64_t q4_conv = 0;
+            require(q4_plan.build_prompt(pub, true, 8192, q4_trim, q4_pts, q4_conv), "build qwen4 trimmed prompt");
+            require(q4_pts.n_context > q4_pts.n_shared, "qwen4 trimmed preserves env n_context");
+            const llama_tokens q4_ctx(q4_trim.get_tokens().begin(), q4_trim.get_tokens().begin() + q4_pts.n_context);
+            const std::string q4_ctx_str = common_detokenize(vocab, q4_ctx, true);
+            require(q4_ctx_str.find("Reasoning effort is set to medium.") != std::string::npos &&
+                    q4_ctx_str.find("</filesystem>") != std::string::npos &&
+                    q4_ctx_str.find("<shell>") == std::string::npos &&
+                    q4_ctx_str.find("codex_apps_client_time_context") == std::string::npos,
+                    "qwen4 trimmed n_context lands after </filesystem> and before <shell>/date: " + q4_ctx_str);
+        }
 
         // Turn 2: stays full unless conversation was remembered as trimmed.
         body["messages"].push_back({{"role", "assistant"}, {"content", "Here is the summary."}});
@@ -281,6 +426,22 @@ int main(int argc, char ** argv) {
                 trim_str.find("BIG CLAUDE MD") == std::string::npos &&
                 trim_str.find("mcp__docs__search") == std::string::npos,
                 "claude trimmed drops skill, CLAUDE.md & user MCP while keeping cwd, date & query: " + trim_str);
+
+        // Pairing a user_context request with a system-only published cache keeps n_context on system_fallback.
+        const auto sys_pub_toks = common_tokenize(vocab, "<|im_start|>system\npinned claude 2.1.332<|im_end|>\n", false, true);
+        server_prompt_cache::published_entry sys_pub{server_tokens(sys_pub_toks, false), {}};
+        server_tokens fb_toks;
+        server_prompt_points fb_pts;
+        int64_t fb_conv = 0;
+        require(plan.build_prompt(sys_pub, false, 8192, fb_toks, fb_pts, fb_conv), "build claude system_fallback");
+        require(fb_pts.n_shared == int64_t(sys_pub_toks.size()) && fb_pts.n_context > fb_pts.n_shared,
+                "claude system_fallback preserves n_context for stock env and skills");
+        const llama_tokens claude_fb_slice(fb_toks.get_tokens().begin(), fb_toks.get_tokens().begin() + fb_pts.n_context);
+        const std::string claude_fb_str = common_detokenize(vocab, claude_fb_slice, true);
+        require(claude_fb_str.find("init:") != std::string::npos &&
+                claude_fb_str.find("custom-skill") == std::string::npos &&
+                claude_fb_str.find("2026-12-07") == std::string::npos,
+                "claude system_fallback n_context covers stock skills before custom-skill and date: " + claude_fb_str);
     }
 
     // 3b. Claude Desktop Code (reminders_of_its_own == true) keeps balanced <system-reminder> tags after trim.
@@ -354,26 +515,52 @@ int main(int argc, char ** argv) {
         bool used_trimmed = false;
         require(plan.build_prompt(pub, false, 4096, out, pts, conv, &used_trimmed) && used_trimmed,
                 "closed fallback checkpoint switches cleanly to trimmed tail and reports used_trimmed");
+        require(pts.n_context == 0, "no bogus n_context without reusable user env");
         const std::string s = common_detokenize(vocab, out.get_tokens(), true);
         require(s.find("old tail<|im_end|>\n<|im_start|>user\nreal question") != std::string::npos &&
                 s.find("extra mcp block") == std::string::npos,
                 "no duplicated <|im_end|> on closed fallback checkpoint: " + s);
+
+        const std::string fb_env = "<environment_context>\n  <cwd>/tmp/real</cwd>\n  <current_date>2026-12-07</current_date>\n</environment_context>";
+        json body_env = {
+            {"messages", json::array({
+                {{"role", "system"}, {"content", "new sys"}},
+                {{"role", "system"}, {"content", "completely rewritten tail\n\n" + extra}},
+                {{"role", "user"},   {"content", fb_env}},
+                {{"role", "user"},   {"content", "real question"}},
+            })},
+            {SERVER_USER_CONTEXT_SYSTEM_MESSAGE, true},
+            {SERVER_USER_CONTEXT_DATA_CHARS,     extra.size() + 2},
+            {SERVER_FIRST_USER_CONTEXT_CHARS,    fb_env.find("  <current_date>")},
+        };
+        const auto plan_env = server_client_prefix(req, parse_pinned(body_env, chat, true), vocab, sessions);
+        require(plan_env.build_prompt(pub, false, 4096, out, pts, conv, &used_trimmed) && used_trimmed,
+                "closed fallback with env switches to trimmed tail");
+        require(pts.n_context > pts.n_shared, "closed fallback preserves env n_context across framing overlap");
+        const llama_tokens fb_ctx_slice(out.get_tokens().begin(), out.get_tokens().begin() + pts.n_context);
+        const std::string fb_ctx_str = common_detokenize(vocab, fb_ctx_slice, true);
+        require(fb_ctx_str.find("/tmp/real") != std::string::npos &&
+                fb_ctx_str.find("2026-12-07") == std::string::npos,
+                "closed fallback n_context stops before date after overlap deduction: " + fb_ctx_str);
     }
 
     // 4. Context limit and framing overlap deduction.
     {
         server_prefix_tail tail;
-        tail.suffix  = { 10, 11, 11, 20 };
-        tail.framing = 2;
-        tail.opening = 3;
+        tail.suffix         = { 10, 11, 11, 20 };
+        tail.framing        = 2;
+        tail.opening        = 3;
+        tail.context_end    = 4;
+        tail.context_branch = 3;
         server_tokens published({ 7, 10, 11 }, false);
-        int64_t opening = 0, ctx_end = 0;
-        require(!server_adaptive_prefill::append_tail(published, tail, 5, opening, ctx_end) &&
-                published.size() == 3 && opening == 0,
+        int64_t opening = 0, ctx_end = 0, ctx_branch = 99;
+        require(!server_adaptive_prefill::append_tail(published, tail, 5, opening, ctx_end, &ctx_branch) &&
+                published.size() == 3 && opening == 0 && ctx_branch == 99,
                 "context limit leaves input intact");
-        require(server_adaptive_prefill::append_tail(published, tail, 6, opening, ctx_end) &&
-                published.get_tokens() == llama_tokens({ 7, 10, 11, 11, 20 }) && opening == 4,
-                "deduplicate framing overlap and offset conversation opening");
+        require(server_adaptive_prefill::append_tail(published, tail, 6, opening, ctx_end, &ctx_branch) &&
+                published.get_tokens() == llama_tokens({ 7, 10, 11, 11, 20 }) &&
+                opening == 4 && ctx_end == 5 && ctx_branch == 4,
+                "deduplicate framing overlap and offset conversation opening, context_end, and context_branch");
     }
 
     // 5. Layer-index parser accepts l_out-<il> and l_last-<il> within [0, n_layer).

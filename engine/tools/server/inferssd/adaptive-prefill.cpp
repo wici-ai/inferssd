@@ -39,7 +39,8 @@ server_prefix_tail tokenize_slice(const llama_vocab * vocab,
                                   size_t cut_chars,
                                   const std::vector<std::pair<size_t, size_t>> & remove_ranges,
                                   const llama_tokens & prepend,
-                                  size_t context_end_chars = 0) {
+                                  size_t context_end_chars = 0,
+                                  size_t context_branch_chars = 0) {
     const std::string & prompt = data.at("prompt").get_ref<const std::string &>();
     const json & spans         = data.at("chat_input_spans");
     if (cut_chars > prompt.size() || !spans.is_array()) {
@@ -109,9 +110,24 @@ server_prefix_tail tokenize_slice(const llama_vocab * vocab,
             tail["conversation_prefix_chars"] = map_pos(opening_end);
             result.opening = server_prompt_prefix_tokens(vocab, tail, body, "conversation_prefix_chars", false);
         }
-        if (context_end_chars > cut_chars && context_end_chars < prompt.size()) {
-            tail["context_end_chars"] = map_pos(context_end_chars);
-            result.context_end = server_prompt_prefix_tokens(vocab, tail, body, "context_end_chars", false);
+        const auto prefix_tokens_at = [&](size_t chars) -> int64_t {
+            if (chars <= cut_chars || chars >= prompt.size()) {
+                return 0;
+            }
+            const llama_tokens head = server_prompt_head_tokens(vocab, tail, map_pos(chars), false);
+            size_t n = 0;
+            while (n < head.size() && n < body.size() && head[n] == body[n]) {
+                ++n;
+            }
+            return n > 0 && n < body.size() ? int64_t(n) : 0;
+        };
+        const int64_t branch_toks = prefix_tokens_at(context_branch_chars);
+        const int64_t end_toks    = prefix_tokens_at(context_end_chars);
+        if (end_toks > branch_toks) {
+            result.context_end    = end_toks;
+            result.context_branch = branch_toks;
+        } else if (branch_toks > 0) {
+            result.context_end = branch_toks;
         }
         if (!prepend.empty()) {
             result.suffix.reserve(prepend.size() + body.size());
@@ -123,6 +139,9 @@ server_prefix_tail tokenize_slice(const llama_vocab * vocab,
             }
             if (result.context_end > 0) {
                 result.context_end += int64_t(prepend.size());
+            }
+            if (result.context_branch > 0) {
+                result.context_branch += int64_t(prepend.size());
             }
         } else {
             result.suffix = std::move(body);
@@ -203,7 +222,8 @@ bool server_adaptive_prefill::append_tail(server_tokens & prefix,
                                           const server_prefix_tail & tail,
                                           size_t context_limit,
                                           int64_t & out_conversation_prefix,
-                                          int64_t & out_context_prefix) {
+                                          int64_t & out_context_prefix,
+                                          int64_t * out_context_branch) {
     const auto & tokens = prefix.get_tokens();
     if (tokens.empty() || tail.suffix.empty()) {
         return false;
@@ -218,6 +238,9 @@ bool server_adaptive_prefill::append_tail(server_tokens & prefix,
     const int64_t base = int64_t(tokens.size() - overlap);
     out_conversation_prefix = tail.opening > int64_t(overlap) ? base + tail.opening : 0;
     out_context_prefix      = tail.context_end > int64_t(overlap) ? base + tail.context_end : 0;
+    if (out_context_branch != nullptr) {
+        *out_context_branch = tail.context_branch > int64_t(overlap) ? base + tail.context_branch : 0;
+    }
     for (size_t i = overlap; i < tail.suffix.size(); ++i) {
         prefix.push_back(tail.suffix[i]);
     }
@@ -306,13 +329,18 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     server_tokens prefix(llama_tokens(src.begin(), src.begin() + cut), false);
     int64_t conv_prefix = 0;
     int64_t ctx_prefix  = 0;
-    if (!append_tail(prefix, *tail, context_limit, conv_prefix, ctx_prefix)) {
+    int64_t ctx_branch  = 0;
+    if (!append_tail(prefix, *tail, context_limit, conv_prefix, ctx_prefix, &ctx_branch)) {
         return false;
     }
     out_tokens              = std::move(prefix);
     out_points              = {};
     out_points.n_shared     = int64_t(cut);
     out_points.n_context    = ctx_prefix > int64_t(cut) ? ctx_prefix : 0;
+    if (ctx_branch > int64_t(cut) && ctx_branch < out_points.n_context) {
+        out_points.branch.push_back(ctx_branch);
+        out_points.context_branch.push_back(ctx_branch);
+    }
     out_conversation_prefix = conv_prefix;
     if (out_used_trimmed != nullptr) {
         *out_used_trimmed = used_trimmed;
@@ -344,6 +372,7 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
     const std::string mode_str   = splice.value("mode", std::string());
     const size_t prefix_chars    = splice.value("prefix_chars", size_t(0));
     const size_t sys_end_chars   = splice.value("system_end_chars", size_t(0));
+    const size_t ctx_end_chars   = json_value(data, "context_prefix_chars", size_t(0));
     const std::string sys_close  = splice.value("system_close", std::string());
     const std::string user_open  = splice.value("user_open", std::string());
     const bool has_user_extras   = splice.value("has_user_extras", false);
@@ -367,15 +396,17 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
             plan.anchor.assign(head.end() - keep, head.end());
         }
         if (has_user_extras) {
-            plan.full    = tokenize_slice(vocab, data, prefix_chars, {}, {}, sys_end_chars);
-            plan.trimmed = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close);
+            const size_t full_ctx_end    = std::max(sys_end_chars, ctx_end_chars);
+            const size_t full_ctx_branch = ctx_end_chars > sys_end_chars ? sys_end_chars : 0;
+            plan.full    = tokenize_slice(vocab, data, prefix_chars, {}, {}, full_ctx_end, full_ctx_branch);
+            plan.trimmed = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
         } else {
-            plan.full = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close);
+            plan.full = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
         }
     } else if (mode_str == "user_context") {
         plan.mode            = server_adaptive_prefill::splice_mode::user_context;
-        plan.full            = tokenize_slice(vocab, data, prefix_chars, {}, {});
-        plan.system_fallback = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close);
+        plan.full            = tokenize_slice(vocab, data, prefix_chars, {}, {}, ctx_end_chars);
+        plan.system_fallback = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
         if (has_user_extras && splice.contains("trim_ranges") && splice.at("trim_ranges").is_array()) {
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto & item : splice.at("trim_ranges")) {
@@ -384,12 +415,12 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
                 }
             }
             if (!ranges.empty()) {
-                plan.trimmed = tokenize_slice(vocab, data, prefix_chars, ranges, {});
+                plan.trimmed = tokenize_slice(vocab, data, prefix_chars, ranges, {}, ctx_end_chars);
             }
         }
     } else if (mode_str == "system_only") {
         plan.mode = server_adaptive_prefill::splice_mode::system_only;
-        plan.full = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close);
+        plan.full = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
     } else {
         return {};
     }

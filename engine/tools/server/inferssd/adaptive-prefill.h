@@ -23,9 +23,10 @@ private:
 // A rendered suffix ready to attach onto a published prefix checkpoint.
 struct server_prefix_tail {
     llama_tokens suffix;
-    size_t       framing     = 0; // leading template delimiter tokens eligible for boundary overlap dedup
-    int64_t      opening     = 0; // suffix tokens through the opening user messages
-    int64_t      context_end = 0; // optional suffix checkpoint after user context (before runtime env)
+    size_t       framing        = 0; // leading template delimiter tokens eligible for boundary overlap dedup
+    int64_t      opening        = 0; // suffix tokens through the opening user messages
+    int64_t      context_end    = 0; // optional suffix checkpoint at the end of the reusable context prefix
+    int64_t      context_branch = 0; // optional branch point inside context_end (after user system context, before env)
 
     bool empty() const { return suffix.empty(); }
 };
@@ -80,7 +81,8 @@ struct server_adaptive_prefill {
                             const server_prefix_tail & tail,
                             size_t context_limit,
                             int64_t & out_conversation_prefix,
-                            int64_t & out_context_prefix);
+                            int64_t & out_context_prefix,
+                            int64_t * out_context_branch = nullptr);
 };
 
 // Returns the validated 64-char lowercase hex digest from X-WiCi-Prefill-Prefix, or empty.
