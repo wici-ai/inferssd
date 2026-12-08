@@ -4004,20 +4004,26 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph
         // has the same inputs as when run as part of the complete suite.
         if (!selected) { continue; }
         make_synthetic(f, 20261028);
-        tensors meta1(f, 1), meta2(f, 2);
-        const auto layer1 = reference_swiglu_graph(f, 1, x, ids1, w1, 1, 1);
-        require(same_bits(layer1, reference_swiglu_graph(f, 1, x, ids1, w1, 1, 4)),
-            std::string(s.name) + ": SwiGLU reference output depends on its thread count");
-        auto decoded = layer1;
-        for (auto & v : decoded) { v *= .5f; }
-        decoded = reference_swiglu_graph(f, 2, decoded, ids2, w2, 1, 1);
-        for (auto & b : batches) {
-            b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 1);
-            require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 4)),
-                std::string(s.name) + ": SwiGLU prefill reference output depends on its thread count");
-            std::vector<int32_t> distinct(b.ids);
-            std::sort(distinct.begin(), distinct.end());
-            b.experts = size_t(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+        const bool workspace_only = !workspace_shape.empty() && !graph_only && s.experts == 512;
+        std::unique_ptr<tensors> meta1;
+        tensors meta2(f, 2);
+        std::vector<float> layer1, decoded;
+        if (!workspace_only) {
+            meta1.reset(new tensors(f, 1));
+            layer1 = reference_swiglu_graph(f, 1, x, ids1, w1, 1, 1);
+            require(same_bits(layer1, reference_swiglu_graph(f, 1, x, ids1, w1, 1, 4)),
+                std::string(s.name) + ": SwiGLU reference output depends on its thread count");
+            decoded = layer1;
+            for (auto & v : decoded) { v *= .5f; }
+            decoded = reference_swiglu_graph(f, 2, decoded, ids2, w2, 1, 1);
+            for (auto & b : batches) {
+                b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 1);
+                require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 4)),
+                    std::string(s.name) + ": SwiGLU prefill reference output depends on its thread count");
+                std::vector<int32_t> distinct(b.ids);
+                std::sort(distinct.begin(), distinct.end());
+                b.experts = size_t(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+            }
         }
 
         char error[512] = {};
@@ -4028,10 +4034,10 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph
             ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
         require(bool(prefill), std::string("SwiGLU prefill create: ") + error);
 
-        // the coordinator alone, with the run's I/O counters
-        {
+        // the coordinator alone, with the run's I/O counters (covered by the graph suites; workspace cases skip it)
+        if (!workspace_only) {
             std::vector<float> exact;
-            print_sample((std::string(s.name) + "_swiglu_decode").c_str(), run_checked(inputs, s.name, f, sink.get(), meta1,
+            print_sample((std::string(s.name) + "_swiglu_decode").c_str(), run_checked(inputs, s.name, f, sink.get(), *meta1,
                 x, ids1, w1, layer1, 1, 25.0f, 0, -1, &exact, &swiglu));
             require(same_bits(exact, layer1), std::string(s.name) + ": SwiGLU decode differs from the graph");
             const auto & b = batches.back();
@@ -4080,7 +4086,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph
                 graph_layer layer;
                 layer.sink = sink.get(); layer.prefill = prefill.get(); layer.meta = &meta2;
                 layer.activation = &swiglu; layer.prefill_stats = &stats;
-                run_workspace_graph(layer, std::clamp(cpus, 1, 8), f.latent, nslots, ntokens, big, ids, weights);
+                run_workspace_graph(layer, std::clamp(cpus, 1, 16), f.latent, nslots, ntokens, big, ids, weights);
                 ran = layer.ok;
                 workspace_error = std::move(layer.error);
             }
@@ -4126,7 +4132,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph
             {
                 ggml_context * ctx = context(size_t(4) * f.latent);
                 graph_layer layers[2];
-                ggml_tensor * y = node(ctx, layers[0], meta1, tensor(ctx, GGML_TYPE_F32, f.latent, 1, x.data()),
+                ggml_tensor * y = node(ctx, layers[0], *meta1, tensor(ctx, GGML_TYPE_F32, f.latent, 1, x.data()),
                     tensor(ctx, GGML_TYPE_I32, nslots, 1, ids1.data()), tensor(ctx, GGML_TYPE_F32, nslots, 1, w1.data()));
                 y = ggml_scale(ctx, y, .5f);
                 y = node(ctx, layers[1], meta2, y, tensor(ctx, GGML_TYPE_I32, nslots, 1, ids2.data()),

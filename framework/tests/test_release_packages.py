@@ -452,3 +452,75 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
     )
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
     assert 1 <= len(shards) <= 4
+    assert ci["jobs"]["macos"]["needs"] == "macos-build"
+    assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert ci["jobs"]["windows"]["needs"] == "windows-build"
+
+
+def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
+    mod_spec = importlib.util.spec_from_file_location(
+        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+    )
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+
+    build_dir = tmp_path / "b"
+    src_dir = tmp_path / "s"
+    (build_dir / "bin").mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    ok_script = src_dir / "ok.py"
+    ok_script.write_text("import sys; print('ok', sys.argv[1])\n", encoding="utf-8")
+
+    rel_cmd = mod._relativize(
+        str(build_dir / "bin" / "test-a"),
+        mod._path_variants(build_dir),
+        mod._path_variants(src_dir),
+    )
+    assert rel_cmd == "@BUILD@/bin/test-a"
+
+    manifest = tmp_path / "ci-tests-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tests": [
+                    {
+                        "name": "portable_a",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "a"],
+                        "labels": ["ci"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                    {
+                        "name": "device_b",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "b"],
+                        "labels": ["ci", "device"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                ],
+                "extra_files": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = mod.run_manifest(manifest, build_dir, src_dir, 1, 1, 2, True)
+    assert rc == 0
+    assert mod._needs_serial({"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-dspark"]}, True)
+    assert mod._needs_serial(
+        {"labels": ["ci"], "run_serial": True, "command": ["@BUILD@/bin/test-graph-lane"]}, False
+    )
+    assert not mod._needs_serial(
+        {"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-tokenizer"]}, True
+    )
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["absent[.]gguf: "]}, 1, "absent.gguf: missing"
+    ) == (True, False)
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["ok"], "fail_regex": ["unexpected backend"]}, 0, "ok unexpected backend"
+    ) == (False, False)
+    assert mod._evaluate_outcome({"will_fail": True}, 1, "err") == (True, False)

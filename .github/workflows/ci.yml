@@ -164,14 +164,10 @@ jobs:
             ctest --test-dir build-linux-cpu --output-on-failure --no-tests=error -R '^ssd_cpu_sink_(schedule_invalid|trace_profile)$' | tee smoke-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' smoke-tests.log; then exit 1; fi
 
-  cpu-unit-shard:
+  linux-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (vars.INFERSSD_LINUX_CI_BUILD_RUNNER || vars.INFERSSD_LINUX_BUILD_RUNNER) || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -190,11 +186,51 @@ jobs:
       - uses: ./.github/actions/native-build-directory
         with:
           preset: linux-cpu
-          configure-flags: -DGGML_NATIVE=OFF
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
       - name: Configure
-        run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
       - name: Build
         run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
+      - name: Package test binaries and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/inferssd/run-ci-manifest.py export \
+            --build-dir "$INFERSSD_BUILD_DIR" \
+            --source-dir "$PWD" \
+            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
+          tar -cf "$RUNNER_TEMP/linux-ci-bundle.tar" -C "$INFERSSD_BUILD_DIR" -T "$INFERSSD_BUILD_DIR/ci-bundle-paths.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-ci-bundle
+          path: ${{ runner.temp }}/linux-ci-bundle.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  cpu-unit-shard:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: linux-build
+    runs-on: ${{ matrix.shard <= 4 && vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-ci-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Unpack test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-build"
+          tar -xf "$RUNNER_TEMP/bundle/linux-ci-bundle.tar" -C "$RUNNER_TEMP/ci-build"
       - name: Tests
         shell: bash
         env:
@@ -205,36 +241,39 @@ jobs:
           # The tests labelled ci (docs/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "$(nproc)" "$SHARD" "$SHARDS" | tee cpu-tests.log
+            python3 scripts/inferssd/run-ci-manifest.py run \
+              --manifest "$RUNNER_TEMP/ci-build/ci-tests-manifest.json" \
+              --build-dir "$RUNNER_TEMP/ci-build" \
+              --source-dir "$PWD" \
+              --shard "$SHARD" \
+              --shards "$SHARDS" \
+              --jobs "$(nproc)" | tee cpu-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' cpu-tests.log; then exit 1; fi
       - name: CPU probe smoke run
         if: matrix.shard == strategy.job-total
         shell: bash
         run: |
-          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+          LD_LIBRARY_PATH="$RUNNER_TEMP/ci-build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$RUNNER_TEMP/ci-build/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
 
   cpu-unit:
     # Retain the required check after every native Linux shard has finished.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    needs: cpu-unit-shard
+    needs: [linux-build, cpu-unit-shard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Check every Linux native test shard
         env:
+          BUILD_CHECK: ${{ needs.linux-build.result }}
           NATIVE_CHECKS: ${{ needs.cpu-unit-shard.result }}
-        run: test "$NATIVE_CHECKS" = success
+        run: test "$BUILD_CHECK" = success && test "$NATIVE_CHECKS" = success
 
-  macos:
+  macos-build:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
-    runs-on: ${{ github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.INFERSSD_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER) || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep hosted macOS fanout within the org's concurrent macOS runner cap.
-        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -257,11 +296,58 @@ jobs:
       - uses: ./.github/actions/native-build-directory
         with:
           preset: macos-metal
-          configure-flags: preset=macos-metal
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
       - name: Build Metal and the SSD executor tests
         run: |
-          cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH=@loader_path \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops inferssd-ci-tests
+      - name: Package test binaries and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/inferssd/run-ci-manifest.py export \
+            --build-dir "$INFERSSD_BUILD_DIR" \
+            --source-dir "$PWD" \
+            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/macos-ci-bundle.tar" -C "$INFERSSD_BUILD_DIR" -T "$INFERSSD_BUILD_DIR/ci-bundle-paths.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-ci-bundle
+          path: ${{ runner.temp }}/macos-ci-bundle.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
+    needs: macos-build
+    runs-on: ${{ vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep hosted macOS fanout within the org's concurrent macOS runner cap.
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-ci-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Unpack test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-build"
+          tar -xf "$RUNNER_TEMP/bundle/macos-ci-bundle.tar" -C "$RUNNER_TEMP/ci-build"
       - name: SSD executor and Muse rendering tests
         shell: bash
         env:
@@ -269,33 +355,36 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
-          # Even portable cases can use Metal. Use a separate runner per shard.
-          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" 1 "$SHARD" "$SHARDS" | tee mac-tests.log
+          # Parallelize pure-CPU portable tests; keep Metal and device fixtures serial.
+          python3 scripts/inferssd/run-ci-manifest.py run \
+            --manifest "$RUNNER_TEMP/ci-build/ci-tests-manifest.json" \
+            --build-dir "$RUNNER_TEMP/ci-build" \
+            --source-dir "$PWD" \
+            --shard "$SHARD" \
+            --shards "$SHARDS" \
+            --jobs "$(sysctl -n hw.logicalcpu)" \
+            --serial-gpu | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
         if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
-          (cd engine && "$INFERSSD_BUILD_DIR/bin/test-chat" --template muse-spark)
-          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+          (cd engine && "$RUNNER_TEMP/ci-build/bin/test-chat" --template muse-spark)
+          "$RUNNER_TEMP/ci-build/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
       - name: Quantized CPU operator checks on Apple Silicon
         if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
-          "$INFERSSD_BUILD_DIR/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
+          "$RUNNER_TEMP/ci-build/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
           grep -q '148/148 tests passed' mac-operators.log
 
-  windows:
+  windows-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || matrix.shard <= 4 && vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.INFERSSD_WINDOWS_CI_BUILD_RUNNER || 'release-packaging-runner-windows' }}
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -323,24 +412,101 @@ jobs:
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
           cmake --preset windows-llvm -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
           cmake --build "%INFERSSD_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
+      - name: Package test binaries and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildDir = $env:INFERSSD_BUILD_DIR
+          python scripts/inferssd/run-ci-manifest.py export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $env:RUNNER_TEMP 'windows-ci-bundle.zip'
+          $paths = Join-Path $buildDir 'ci-bundle-paths.txt'
+          $sevenZip = $null
+          foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate; break }
+          }
+          Push-Location $buildDir
+          try {
+            if ($sevenZip) {
+              & $sevenZip a -tzip -mx=1 -mmt=on -bd -bso0 $bundle "@$paths"
+              if ($LASTEXITCODE -ne 0) { throw "7z pack failed ($LASTEXITCODE)" }
+            } else {
+              $items = Get-Content -LiteralPath $paths | Where-Object { $_ }
+              Compress-Archive -Path $items -DestinationPath $bundle -CompressionLevel Fastest -Force
+            }
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-ci-bundle
+          path: ${{ runner.temp }}/windows-ci-bundle.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: windows-build
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || matrix.shard <= 8 && vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-ci-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Unpack test binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'ci-build'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'bundle\windows-ci-bundle.zip'
+          $sevenZip = $null
+          foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate; break }
+          }
+          if ($sevenZip) {
+            & $sevenZip x -y -bd -bso0 "-o$dest" $zip
+            if ($LASTEXITCODE -ne 0) { throw "7z extract failed ($LASTEXITCODE)" }
+          } else {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+          }
       - name: SSD executor tests
-        shell: bash
+        shell: pwsh
         env:
-          PYTHON: python
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
-          set -o pipefail
-          # The tests labelled ci (docs/testing.md).
-          bash scripts/inferssd/run-ci-tests.sh "$INFERSSD_BUILD_DIR" "${NUMBER_OF_PROCESSORS:-4}" "$SHARD" "$SHARDS" | tee windows-tests.log
-          if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' windows-tests.log; then exit 1; fi
+          $ErrorActionPreference = 'Stop'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'ci-build'
+          python scripts/inferssd/run-ci-manifest.py run `
+            --manifest (Join-Path $buildDir 'ci-tests-manifest.json') `
+            --build-dir $buildDir `
+            --source-dir $PWD `
+            --shard $env:SHARD `
+            --shards $env:SHARDS `
+            --jobs ([Environment]::ProcessorCount)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: CPU probe smoke run
         if: matrix.shard == strategy.job-total
-        shell: bash
+        shell: pwsh
         run: |
-          set -o pipefail
-          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+          $ErrorActionPreference = 'Stop'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'ci-build'
+          $env:PATH = "$(Join-Path $buildDir 'bin');$env:PATH"
+          & (Join-Path $buildDir 'bin\inferssd-cpuprobe.exe') --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 `
             | python -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-framework:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
