@@ -41,14 +41,27 @@ struct llm_spilled_kv_cpu_decode_costs {
 // on discrete GPUs (especially hybrid DeltaNet/attention models). Unpinned/pageable layers
 // (Tier-3 cached mmap, unregistered Tier-2) are excluded because copy_bounce amplifies DRAM traffic.
 struct llm_spilled_kv_pinned_tuner {
-    static constexpr int     k_warmup_base       = 3;
-    static constexpr int     k_warmup_alt        = 3;
-    static constexpr int     k_samples           = 5;
-    static constexpr int64_t k_min_win_gpu_pct   = 2;       // switching CPU->GPU needs > 2% win (frees CPU cores)
-    static constexpr int64_t k_min_win_cpu_pct   = 5;       // switching GPU->CPU needs > 5% win
-    static constexpr int64_t k_early_abort_pct   = 140;     // abort alt after 2 steps if both >= 1.40x base
-    static constexpr int64_t k_max_valid_step_us = 5000000; // ignore extreme >5s external stalls
-    static constexpr int     k_max_skipped_steps = 8;
+    static constexpr int     k_warmup_base              = 3;
+    static constexpr int     k_warmup_alt               = 3;
+    static constexpr int     k_samples                  = 7;
+    // Exact one-sided Mann-Whitney U critical values for alpha = 0.10 (scaled by 2 for half-ties):
+    //   - 7 vs 7: U <= 13 (u2 <= 26) is the largest integer with p < 0.10
+    //             (p = 283 / C(14,7) = 283/3432 = 8.25%; U = 14 is 10.43%).
+    //             Compared to 5-vs-5 (U <= 4, 39.9% power at d = 1.0 sigma), 7-vs-7 lifts
+    //             detection power under noisy page-cache decode jitter to 63.4% at d = 1.0 sigma
+    //             and 75.0% at d = 1.2 sigma, keeps harmful switch rate <= 0.1% at d = -1.0 sigma,
+    //             tolerates an extreme spike above all 7 baseline samples (U = 7 <= 13), and keeps
+    //             the two-window monitor false-positive rate at (283/3432)^2 = 0.68%.
+    //   - 2 vs 7 (after early_abort): U <= 1 (u2 <= 2) is the largest integer with p < 0.10
+    //             (p = 2 / C(9,2) = 2/36 = 5.56%; U = 2 is 11.11%).
+    static constexpr int     k_mw_u2_max                = 26;
+    static constexpr int     k_mw_early_u2_max          = 2;
+    static constexpr int64_t k_early_abort_pct          = 140;               // abort alt after 2 steps if both >= 1.40x base
+    static constexpr int     k_monitor_stride           = 16;                // idle steps between post-decision monitor checks
+    static constexpr int64_t k_reprobe_min_cooldown_us  = 10LL * 1000 * 1000; // 10s initial cooldown (laptop turbo window)
+    static constexpr int64_t k_reprobe_max_cooldown_us  = 60LL * 1000 * 1000; // 60s max backoff on confirmed same winner
+    static constexpr int64_t k_max_valid_step_us        = 5000000;           // ignore extreme >5s external stalls
+    static constexpr int     k_max_skipped_steps        = 8;
 
     enum class phase : uint8_t {
         idle = 0,
@@ -63,30 +76,53 @@ struct llm_spilled_kv_pinned_tuner {
         bool    override_changed = false;
         bool    decided          = false;
         bool    early_abort      = false;
+        bool    reprobe_started  = false;
+        bool    reprobe          = false;
         bool    base_is_cpu      = true;
         bool    winner_is_cpu    = true;
         int     pinned_layers    = 0;
         size_t  active_bytes     = 0;
         int64_t base_med_us      = 0;
         int64_t alt_med_us       = 0;
+        int     mw_u2            = -1; // 2 * U when Mann-Whitney U was evaluated, -1 otherwise
     };
 
-    phase   state          = phase::idle;
-    uint8_t cur_override   = LLM_SPILLED_KV_ROUTE_AUTO;
-    bool    base_is_cpu    = true;
-    int     key_layers     = 0;
-    size_t  key_bytes      = 0;
-    int     warmup_left    = 0;
-    int     n_base         = 0;
-    int     n_alt          = 0;
-    int     n_skipped      = 0;
-    int64_t base_us[k_samples] = {};
-    int64_t alt_us[k_samples]  = {};
-    int64_t base_med_us    = 0;
-    int64_t alt_med_us     = 0;
+    phase   state                = phase::idle;
+    uint8_t cur_override         = LLM_SPILLED_KV_ROUTE_AUTO;
+    bool    auto_is_cpu          = true;
+    bool    base_is_cpu          = true;
+    bool    winner_is_cpu        = true;
+    bool    reprobing            = false;
+    bool    can_reprobe          = false;
+    bool    mon_active           = false;
+    int     key_layers           = 0;
+    size_t  key_bytes            = 0;
+    int     warmup_left          = 0;
+    int     n_base               = 0;
+    int     n_alt                = 0;
+    int     n_loser              = 0;
+    int     n_mon                = 0;
+    int     mon_stride_left      = 0;
+    int     n_skipped            = 0;
+    int64_t base_us[k_samples]   = {};
+    int64_t alt_us[k_samples]    = {};
+    int64_t loser_us[k_samples]  = {};
+    int64_t mon_us[k_samples]    = {};
+    int64_t base_med_us          = 0;
+    int64_t alt_med_us           = 0;
+    int64_t loser_med_us         = 0;
+    int64_t reprobe_backoff_us   = k_reprobe_min_cooldown_us;
+    int64_t reprobe_after_us     = 0;
 
     uint8_t active_override() const noexcept {
         return cur_override;
+    }
+
+    uint8_t override_for_cpu(bool want_cpu) const noexcept {
+        if (want_cpu == auto_is_cpu) {
+            return LLM_SPILLED_KV_ROUTE_AUTO;
+        }
+        return want_cpu ? LLM_SPILLED_KV_ROUTE_FORCE_CPU : LLM_SPILLED_KV_ROUTE_FORCE_GPU;
     }
 
     bool in_alt_arm() const noexcept {
@@ -97,40 +133,86 @@ struct llm_spilled_kv_pinned_tuner {
         return state == phase::decided;
     }
 
+    // Returns true only when prepare_step() needs a monotonic timestamp to evaluate monitor cooldown.
+    bool needs_timestamp() const noexcept {
+        return state == phase::decided && can_reprobe && !mon_active && mon_stride_left == 0;
+    }
+
+    // Discard any partial monitor or pre-flip re-probe confirmation window (e.g. across prefill)
+    // and skip k_warmup_base decode tokens before sampling again.
+    void reset_monitor_window() noexcept {
+        if (state == phase::decided) {
+            mon_active      = false;
+            n_mon           = 0;
+            mon_stride_left = k_warmup_base;
+        } else if (reprobing && state == phase::base_sample) {
+            reprobing       = false;
+            n_base          = 0;
+            mon_active      = false;
+            n_mon           = 0;
+            mon_stride_left = k_warmup_base;
+            state           = phase::decided;
+        }
+    }
+
     // Reset all state back to AUTO (returns true if active override changed).
     bool invalidate() noexcept {
         const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
-        state        = phase::idle;
-        cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
-        base_is_cpu  = true;
-        key_layers   = 0;
-        key_bytes    = 0;
-        warmup_left  = 0;
-        n_base       = 0;
-        n_alt        = 0;
-        n_skipped    = 0;
-        base_med_us  = 0;
-        alt_med_us   = 0;
+        state              = phase::idle;
+        cur_override       = LLM_SPILLED_KV_ROUTE_AUTO;
+        auto_is_cpu        = true;
+        base_is_cpu        = true;
+        winner_is_cpu      = true;
+        reprobing          = false;
+        can_reprobe        = false;
+        mon_active         = false;
+        key_layers         = 0;
+        key_bytes          = 0;
+        warmup_left        = 0;
+        n_base             = 0;
+        n_alt              = 0;
+        n_loser            = 0;
+        n_mon              = 0;
+        mon_stride_left    = 0;
+        n_skipped          = 0;
+        base_med_us        = 0;
+        alt_med_us         = 0;
+        loser_med_us       = 0;
+        reprobe_backoff_us = k_reprobe_min_cooldown_us;
+        reprobe_after_us   = 0;
         return changed;
     }
 
     // Abort only an in-progress probe (preserve an already-decided winner across between-request
     // layer resets; prepare_step() still re-probes if pinned_layers or active_bytes shifts 2x).
     bool invalidate_if_probing() noexcept {
-        if (state == phase::decided || state == phase::idle) {
+        if (state == phase::idle) {
+            return false;
+        }
+        if (state == phase::decided || (reprobing && state == phase::base_sample)) {
+            reset_monitor_window();
             return false;
         }
         return invalidate();
     }
 
-    // Abort an in-progress alt probe (e.g. if reserving the alt graph triggered VRAM spill)
-    // and lock baseline AUTO for the current (pinned_layers, active_bytes) shape.
+    // Abort an in-progress alt probe (e.g. if allocating the alt graph failed or spilled VRAM)
+    // and permanently lock the baseline arm for the current (pinned_layers, active_bytes) shape.
     bool abort_alt_to_base() noexcept {
-        const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
-        cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
-        state        = (key_layers > 0 && key_bytes > 0) ? phase::decided : phase::idle;
-        warmup_left  = 0;
-        n_alt        = 0;
+        const uint8_t base_ov = (key_layers > 0 && key_bytes > 0)
+            ? override_for_cpu(base_is_cpu)
+            : uint8_t(LLM_SPILLED_KV_ROUTE_AUTO);
+        const bool changed = (cur_override != base_ov);
+        cur_override       = base_ov;
+        winner_is_cpu      = base_is_cpu;
+        reprobing          = false;
+        can_reprobe        = false;
+        mon_active         = false;
+        n_mon              = 0;
+        mon_stride_left    = 0;
+        state              = (key_layers > 0 && key_bytes > 0) ? phase::decided : phase::idle;
+        warmup_left        = 0;
+        n_alt              = 0;
         return changed;
     }
 
@@ -154,10 +236,106 @@ struct llm_spilled_kv_pinned_tuner {
         return n > 0 ? tmp[n / 2] : 0;
     }
 
+    // Returns 2 * U where U counts pairs (i, j) with a[i] > b[j] (ties count 0.5 -> +1).
+    // Small values indicate `a` is stochastically smaller (faster) than `b`.
+    static int mann_whitney_u2(const int64_t * a, int na, const int64_t * b, int nb) noexcept {
+        int u2 = 0;
+        for (int i = 0; i < na; ++i) {
+            for (int j = 0; j < nb; ++j) {
+                if (a[i] > b[j]) {
+                    u2 += 2;
+                } else if (a[i] == b[j]) {
+                    u2 += 1;
+                }
+            }
+        }
+        return u2;
+    }
+
+    // True when `samples[0..k_samples-1]` (current winner) has become statistically slower
+    // than the previously measured `loser_us[0..n_loser-1]` at exact one-sided alpha = 0.10.
+    bool is_inverted(const int64_t * samples, int64_t med_us, int * out_u2 = nullptr) const noexcept {
+        if (out_u2) {
+            *out_u2 = -1;
+        }
+        if (loser_med_us <= 0 || med_us <= loser_med_us) {
+            return false;
+        }
+        if (n_loser == k_samples) {
+            const int u2 = mann_whitney_u2(loser_us, k_samples, samples, k_samples);
+            if (out_u2) {
+                *out_u2 = u2;
+            }
+            return u2 <= k_mw_u2_max;
+        }
+        if (n_loser == 2) {
+            const int u2 = mann_whitney_u2(loser_us, 2, samples, k_samples);
+            if (out_u2) {
+                *out_u2 = u2;
+            }
+            return u2 <= k_mw_early_u2_max;
+        }
+        return false;
+    }
+
+    void finish_decision(bool alt_wins, bool early_abort, int u2, int64_t now_us, step_event & ev) noexcept {
+        const bool    was_reprobe        = reprobing;
+        const bool    next_winner_is_cpu = alt_wins ? !base_is_cpu : base_is_cpu;
+        const uint8_t next_ov            = override_for_cpu(next_winner_is_cpu);
+
+        ev.override_changed = (next_ov != cur_override);
+        cur_override        = next_ov;
+        winner_is_cpu       = next_winner_is_cpu;
+
+        if (alt_wins) {
+            for (int i = 0; i < k_samples; ++i) {
+                loser_us[i] = base_us[i];
+            }
+            n_loser      = k_samples;
+            loser_med_us = base_med_us;
+        } else if (early_abort) {
+            loser_us[0]  = alt_us[0];
+            loser_us[1]  = alt_us[1];
+            n_loser      = 2;
+            loser_med_us = alt_med_us;
+        } else {
+            for (int i = 0; i < k_samples; ++i) {
+                loser_us[i] = alt_us[i];
+            }
+            n_loser      = k_samples;
+            loser_med_us = alt_med_us;
+        }
+
+        if (was_reprobe && !alt_wins) {
+            reprobe_backoff_us = (reprobe_backoff_us <= k_reprobe_max_cooldown_us / 2)
+                ? (reprobe_backoff_us * 2)
+                : k_reprobe_max_cooldown_us;
+        } else {
+            reprobe_backoff_us = k_reprobe_min_cooldown_us;
+        }
+
+        can_reprobe      = (loser_med_us > 0);
+        reprobe_after_us = (now_us > 0) ? (now_us + reprobe_backoff_us) : 0;
+        mon_active       = false;
+        n_mon            = 0;
+        mon_stride_left  = k_monitor_stride;
+        reprobing        = false;
+        state            = phase::decided;
+
+        ev.decided       = true;
+        ev.early_abort   = early_abort;
+        ev.reprobe       = was_reprobe;
+        ev.winner_is_cpu = winner_is_cpu;
+        ev.base_med_us   = base_med_us;
+        ev.alt_med_us    = alt_med_us;
+        ev.mw_u2         = u2;
+    }
+
     // Inspect the upcoming 1-token decode graph. Returns true when this step should be timed.
     // Sets *out_override_changed if a shape shift reset an active non-AUTO override back to AUTO.
+    // Callers only need to pass a positive `now_us` when `needs_timestamp()` is true.
     bool prepare_step(int pinned_layers, size_t active_bytes, bool step_pinned_on_cpu,
-                      bool * out_override_changed = nullptr) noexcept {
+                      bool * out_override_changed = nullptr, int64_t now_us = 0) noexcept {
         if (out_override_changed) {
             *out_override_changed = false;
         }
@@ -177,27 +355,54 @@ struct llm_spilled_kv_pinned_tuner {
             }
         }
         if (state == phase::decided) {
+            if (!can_reprobe) {
+                return false;
+            }
+            if (mon_active) {
+                return true;
+            }
+            if (mon_stride_left > 0) {
+                --mon_stride_left;
+                return false;
+            }
+            if (now_us > 0) {
+                if (now_us >= reprobe_after_us) {
+                    mon_active = true;
+                    n_mon      = 0;
+                    return true;
+                }
+                mon_stride_left = k_monitor_stride;
+            }
             return false;
         }
         if (state == phase::idle) {
-            key_layers   = pinned_layers;
-            key_bytes    = active_bytes;
-            base_is_cpu  = step_pinned_on_cpu;
-            cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
-            warmup_left  = k_warmup_base;
-            n_base       = 0;
-            n_alt        = 0;
-            n_skipped    = 0;
-            base_med_us  = 0;
-            alt_med_us   = 0;
-            state        = phase::base_warmup;
+            key_layers         = pinned_layers;
+            key_bytes          = active_bytes;
+            auto_is_cpu        = step_pinned_on_cpu;
+            base_is_cpu        = step_pinned_on_cpu;
+            winner_is_cpu      = step_pinned_on_cpu;
+            cur_override       = LLM_SPILLED_KV_ROUTE_AUTO;
+            reprobing          = false;
+            can_reprobe        = false;
+            mon_active         = false;
+            warmup_left        = k_warmup_base;
+            n_base             = 0;
+            n_alt              = 0;
+            n_loser            = 0;
+            n_mon              = 0;
+            mon_stride_left    = 0;
+            n_skipped          = 0;
+            base_med_us        = 0;
+            alt_med_us         = 0;
+            loser_med_us       = 0;
+            reprobe_backoff_us = k_reprobe_min_cooldown_us;
+            reprobe_after_us   = 0;
+            state              = phase::base_warmup;
             return true;
         }
         if (in_alt_arm() && step_pinned_on_cpu == base_is_cpu) {
-            // Alt override did not move pinned layers (e.g. backend cannot run the op); lock AUTO.
-            const bool changed = (cur_override != LLM_SPILLED_KV_ROUTE_AUTO);
-            cur_override = LLM_SPILLED_KV_ROUTE_AUTO;
-            state        = phase::decided;
+            // Alt override did not move pinned layers (e.g. backend cannot run the op); lock baseline.
+            const bool changed = abort_alt_to_base();
             if (out_override_changed) {
                 *out_override_changed = changed;
             }
@@ -206,21 +411,54 @@ struct llm_spilled_kv_pinned_tuner {
         return true;
     }
 
-    step_event record_sample(int64_t step_us) noexcept {
+    step_event record_sample(int64_t step_us, int64_t now_us = 0) noexcept {
         step_event ev{};
         ev.base_is_cpu   = base_is_cpu;
-        ev.winner_is_cpu = base_is_cpu;
+        ev.winner_is_cpu = (state == phase::decided) ? winner_is_cpu : base_is_cpu;
         ev.pinned_layers = key_layers;
         ev.active_bytes  = key_bytes;
 
-        if (state == phase::idle || state == phase::decided) {
+        if (state == phase::idle) {
+            return ev;
+        }
+        if (state == phase::decided) {
+            if (!mon_active) {
+                return ev;
+            }
+            if (step_us <= 0 || step_us > k_max_valid_step_us) {
+                mon_active      = false;
+                n_mon           = 0;
+                mon_stride_left = k_monitor_stride;
+                return ev;
+            }
+            mon_us[n_mon++] = step_us;
+            if (n_mon >= k_samples) {
+                mon_active      = false;
+                n_mon           = 0;
+                mon_stride_left = k_monitor_stride;
+                const int64_t mon_med_us = median_of(mon_us, k_samples);
+                if (is_inverted(mon_us, mon_med_us)) {
+                    // Collect a second, fresh confirmation window on the active winner before
+                    // flipping arms so transient blips cause zero flips and base_us is unbiased.
+                    state       = phase::base_sample;
+                    reprobing   = true;
+                    base_is_cpu = winner_is_cpu;
+                    n_base      = 0;
+                    n_alt       = 0;
+                    n_skipped   = 0;
+                    base_med_us = 0;
+                    alt_med_us  = 0;
+                }
+            }
             return ev;
         }
         if (step_us <= 0 || step_us > k_max_valid_step_us) {
             if (++n_skipped > k_max_skipped_steps) {
+                const bool was_reprobe = reprobing;
                 ev.override_changed = abort_alt_to_base();
                 ev.decided          = true;
                 ev.early_abort      = true;
+                ev.reprobe          = was_reprobe;
             }
             return ev;
         }
@@ -236,16 +474,37 @@ struct llm_spilled_kv_pinned_tuner {
                 if (n_base >= k_samples) {
                     base_med_us = median_of(base_us, k_samples);
                     if (base_med_us <= 0) {
-                        state = phase::decided;
+                        reprobing   = false;
+                        can_reprobe = false;
+                        state       = phase::decided;
                         break;
                     }
-                    cur_override = base_is_cpu
-                        ? LLM_SPILLED_KV_ROUTE_FORCE_GPU
-                        : LLM_SPILLED_KV_ROUTE_FORCE_CPU;
-                    warmup_left         = k_warmup_alt;
-                    n_alt               = 0;
-                    state               = phase::alt_warmup;
-                    ev.override_changed = true;
+                    if (reprobing) {
+                        int inv_u2 = -1;
+                        if (!is_inverted(base_us, base_med_us, &inv_u2)) {
+                            // First window was a transient spike; keep decided winner without flipping.
+                            reprobing       = false;
+                            mon_active      = false;
+                            n_mon           = 0;
+                            mon_stride_left = k_monitor_stride;
+                            if (now_us > 0) {
+                                reprobe_after_us = now_us + reprobe_backoff_us;
+                            }
+                            state = phase::decided;
+                            break;
+                        }
+                        ev.reprobe_started = true;
+                        ev.reprobe         = true;
+                        ev.mw_u2           = inv_u2;
+                        ev.base_med_us     = base_med_us;
+                        ev.alt_med_us      = loser_med_us;
+                    }
+                    const uint8_t next_ov = override_for_cpu(!base_is_cpu);
+                    ev.override_changed   = (next_ov != cur_override);
+                    cur_override          = next_ov;
+                    warmup_left           = k_warmup_alt;
+                    n_alt                 = 0;
+                    state                 = phase::alt_warmup;
                 }
                 break;
             case phase::alt_warmup:
@@ -258,31 +517,17 @@ struct llm_spilled_kv_pinned_tuner {
                 if (n_alt == 2 &&
                         alt_us[0] * 100 >= base_med_us * k_early_abort_pct &&
                         alt_us[1] * 100 >= base_med_us * k_early_abort_pct) {
-                    alt_med_us          = (alt_us[0] + alt_us[1]) / 2;
-                    cur_override        = LLM_SPILLED_KV_ROUTE_AUTO;
-                    state               = phase::decided;
-                    ev.override_changed = true;
-                    ev.decided          = true;
-                    ev.early_abort      = true;
-                    ev.winner_is_cpu    = base_is_cpu;
-                    ev.base_med_us      = base_med_us;
-                    ev.alt_med_us       = alt_med_us;
+                    alt_med_us = (alt_us[0] + alt_us[1]) / 2;
+                    finish_decision(/*alt_wins=*/false, /*early_abort=*/true, /*u2=*/-1, now_us, ev);
                     break;
                 }
                 if (n_alt >= k_samples) {
-                    alt_med_us = median_of(alt_us, k_samples);
-                    const int64_t min_win_pct = base_is_cpu ? k_min_win_gpu_pct : k_min_win_cpu_pct;
+                    alt_med_us   = median_of(alt_us, k_samples);
+                    const int u2 = mann_whitney_u2(alt_us, k_samples, base_us, k_samples);
                     const bool alt_wins = (alt_med_us > 0) &&
-                        (alt_med_us * 100 < base_med_us * (100 - min_win_pct));
-                    if (!alt_wins) {
-                        cur_override        = LLM_SPILLED_KV_ROUTE_AUTO;
-                        ev.override_changed = true;
-                    }
-                    state            = phase::decided;
-                    ev.decided       = true;
-                    ev.winner_is_cpu = alt_wins ? !base_is_cpu : base_is_cpu;
-                    ev.base_med_us   = base_med_us;
-                    ev.alt_med_us    = alt_med_us;
+                        (alt_med_us < base_med_us) &&
+                        (u2 <= k_mw_u2_max);
+                    finish_decision(alt_wins, /*early_abort=*/false, u2, now_us, ev);
                 }
                 break;
             case phase::idle:

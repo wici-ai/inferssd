@@ -587,7 +587,7 @@ llama_context::llama_context(
                 kv_pinned_probe_armed = false;
                 if (!kv_pinned_tuner_reserving_alt) {
                     if (kv_pinned_tuner.invalidate_if_probing()) {
-                        kv_pinned_tuner_need_reserve = false;
+                        kv_pinned_tuner_flip_pending = false;
                     }
                 }
                 if (gf_res_prev) { gf_res_prev->reset(); }
@@ -2714,20 +2714,36 @@ void llama_context::synchronize() {
     if (kv_pinned_probe_armed) {
         kv_pinned_probe_armed = false;
         if (queued_tokens == 1) {
-            const int64_t step_us = ggml_time_us() - kv_pinned_probe_start_us;
-            const auto ev = kv_pinned_tuner.record_sample(step_us);
+            const int64_t now_us  = ggml_time_us();
+            const int64_t step_us = now_us - kv_pinned_probe_start_us;
+            const auto ev = kv_pinned_tuner.record_sample(step_us, now_us);
             if (ev.override_changed) {
-                kv_pinned_tuner_need_reserve = true;
+                kv_pinned_tuner_flip_pending = true;
+            }
+            if (ev.reprobe_started) {
+                LLAMA_LOG_INFO("[ssd_kv_tune] event=reprobe pinned_layers=%d active_mib=%.1f cur=%s cur_med_ms=%.2f loser_med_ms=%.2f u=%.1f\n",
+                    ev.pinned_layers,
+                    ev.active_bytes / 1048576.0,
+                    ev.base_is_cpu ? "cpu" : "gpu",
+                    ev.base_med_us / 1000.0,
+                    ev.alt_med_us / 1000.0,
+                    ev.mw_u2 >= 0 ? ev.mw_u2 * 0.5 : -1.0);
             }
             if (ev.decided) {
-                LLAMA_LOG_INFO("[ssd_kv_tune] pinned_layers=%d active_mib=%.1f base=%s base_med_ms=%.2f alt=%s alt_med_ms=%.2f winner=%s%s\n",
+                char u_buf[24] = "";
+                if (ev.mw_u2 >= 0) {
+                    std::snprintf(u_buf, sizeof(u_buf), " u=%.1f", ev.mw_u2 * 0.5);
+                }
+                LLAMA_LOG_INFO("[ssd_kv_tune] pinned_layers=%d active_mib=%.1f base=%s base_med_ms=%.2f alt=%s alt_med_ms=%.2f%s winner=%s%s%s\n",
                     ev.pinned_layers,
                     ev.active_bytes / 1048576.0,
                     ev.base_is_cpu ? "cpu" : "gpu",
                     ev.base_med_us / 1000.0,
                     ev.base_is_cpu ? "gpu" : "cpu",
                     ev.alt_med_us / 1000.0,
+                    u_buf,
                     ev.winner_is_cpu ? "cpu" : "gpu",
+                    ev.reprobe ? " reprobe=1" : "",
                     ev.early_abort ? " early_abort=1" : "");
             }
         }
@@ -2872,7 +2888,7 @@ void llama_context::apply_ssd_kv_page_cache_mode(
     if (prev != allow) {
         kv_pinned_probe_armed = false;
         (void) kv_pinned_tuner.invalidate();
-        kv_pinned_tuner_need_reserve = false;
+        kv_pinned_tuner_flip_pending = false;
         if (gf_res_prev) { gf_res_prev->reset(); }
         clear_gf_cache();
         clear_decode_gpu_nodes();
@@ -4911,15 +4927,26 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // Evaluate adaptive Tier-3 SSD KV OS page-cache vs Direct I/O gating before reserve_with_tier
     // so any DIRECT <-> CACHED transition updates sched_need_reserve prior to graph reservation.
     update_ssd_kv_page_cache_policy(/*force=*/cells_grow || (!prefill_phase_active && batch_inp.n_tokens > 1));
-    const bool tuner_alt_reserve = kv_pinned_tuner_need_reserve && kv_pinned_tuner.in_alt_arm();
+    const bool had_tuner_flip = kv_pinned_tuner_flip_pending;
     const uint32_t pre_tuner_spilled = kv_spilled_layers;
-    if (kv_pinned_tuner_need_reserve) {
-        kv_pinned_tuner_need_reserve = false;
+    if (kv_pinned_tuner_flip_pending) {
+        kv_pinned_tuner_flip_pending = false;
+        if (sched && kv_pass_in_flight.load(std::memory_order_acquire)) {
+            ggml_backend_sched_synchronize(sched.get());
+            kv_pass_in_flight.store(false, std::memory_order_release);
+            finish_ssd_kv_pass(/*allow_defer=*/false);
+        }
         if (gf_res_prev) { gf_res_prev->reset(); }
         clear_gf_cache();
-        decode_gpu_nodes.clear();
-        sched_need_reserve = true;
+        clear_decode_gpu_nodes();
+        // Rebuild the 1-token graph in place inside process_ubatch() without tearing down
+        // sched/kv_stream/tier phases; fall back to reserve_with_tier() only on ALLOC_FAILED.
     }
+    const bool tuner_alt_reserve = had_tuner_flip && sched_need_reserve && kv_pinned_tuner.in_alt_arm();
+    bool tuner_flip_active  = had_tuner_flip && !sched_need_reserve && sched != nullptr &&
+        !cells_grow && !prefill_phase_active && batch_inp.n_tokens == 1;
+    bool tuner_alt_flip     = tuner_flip_active && kv_pinned_tuner.in_alt_arm();
+    bool tuner_flip_retried = false;
     // A decode step that outgrows the reserve takes the larger buffers the way a prefill does:
     // the VRAM tier yields blocks on demand while they are allocated and grows back afterwards.
     const bool reserve_grow_phase = (reserve_grown || sched_need_reserve) && cpu_sink_cache_batch_decode && cpu_sink_runtime &&
@@ -4941,7 +4968,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 kv_pinned_tuner.key_layers, kv_pinned_tuner.base_is_cpu ? "cpu" : "gpu");
             if (gf_res_prev) { gf_res_prev->reset(); }
             clear_gf_cache();
-            decode_gpu_nodes.clear();
+            clear_decode_gpu_nodes();
             sched_need_reserve = true;
             if (!reserve_with_tier(cpu_sink_non_decode_phase, false, 0)) {
                 LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after KV tuner rollback\n", __func__);
@@ -5080,10 +5107,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 scoped_active_ubatch(uint32_t & t, uint32_t n) : target(t) { target = n; }
                 ~scoped_active_ubatch() { target = 0; }
             } active_ubatch_guard(cur_ubatch_tokens, ubatch.n_tokens);
+            const bool step_tuner_flip = tuner_flip_active && !prefill_phase_active && ubatch.n_tokens == 1;
+            const bool step_tuner_alt  = step_tuner_flip && tuner_alt_flip;
+            const uint32_t step_pre_spilled   = kv_spilled_layers;
+            const uint64_t step_pre_homes_gen = expert_homes_generation();
             try {
                 if (abort_callback && abort_callback(abort_callback_data)) {
                     status = GGML_STATUS_ABORTED;
                 } else {
+                    scoped_tuner_alt_flag ubatch_alt_guard(kv_pinned_tuner_reserving_alt, step_tuner_alt);
                     res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
                 }
             } catch (const std::exception & error) {
@@ -5141,6 +5173,36 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     }
                 }
 
+                if (status == GGML_STATUS_ALLOC_FAILED && restored && n_tokens_prev == 0 &&
+                        step_tuner_flip && !tuner_flip_retried) {
+                    tuner_flip_retried = true;
+                    tuner_flip_active  = false;
+                    tuner_alt_flip     = false;
+                    if (step_tuner_alt && kv_pinned_tuner.abort_alt_to_base()) {
+                        LLAMA_LOG_INFO("[ssd_kv_tune] pinned_layers=%d rollback=alloc_failed winner=%s\n",
+                            kv_pinned_tuner.key_layers, kv_pinned_tuner.base_is_cpu ? "cpu" : "gpu");
+                    }
+                    mctx.reset();
+                    if (gf_res_prev) { gf_res_prev->reset(); }
+                    clear_gf_cache();
+                    clear_decode_gpu_nodes();
+                    sched_need_reserve = true;
+                    const bool grow_phase = cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+                        cpu_sink_runtime->has_cache();
+                    const int     saved_queued = n_queued_tokens;
+                    const int64_t saved_start  = t_compute_start_us;
+                    n_queued_tokens = 0;
+                    const bool ok_res = reserve_with_tier(cpu_sink_non_decode_phase || grow_phase, grow_phase, 0);
+                    n_queued_tokens    = saved_queued;
+                    t_compute_start_us = saved_start;
+                    if (!ok_res) {
+                        LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after KV tuner fallback reserve\n", __func__);
+                        return -1;
+                    }
+                    refit = true;
+                    break;
+                }
+
                 // a prompt whose own graph does not fit: the batch split again with a smaller ubatch. Before submit
                 // every memory type restores its metadata exactly, so this holds on every model; the removal above
                 // runs only after a submit (or a failed restore), when the states may already be written.
@@ -5154,6 +5216,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     case GGML_STATUS_ALLOC_FAILED: return -2;
                     case GGML_STATUS_FAILED:       return -3;
                     case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+                }
+            }
+
+            if (step_tuner_flip) {
+                tuner_flip_active = false;
+                tuner_alt_flip    = false;
+                if (step_tuner_alt &&
+                        (kv_spilled_layers > step_pre_spilled || expert_homes_generation() != step_pre_homes_gen)) {
+                    kv_pinned_probe_armed = false;
+                    if (kv_pinned_tuner.abort_alt_to_base()) {
+                        kv_pinned_tuner_flip_pending = true;
+                        LLAMA_LOG_INFO("[ssd_kv_tune] pinned_layers=%d rollback=vram_spill winner=%s\n",
+                            kv_pinned_tuner.key_layers, kv_pinned_tuner.base_is_cpu ? "cpu" : "gpu");
+                    }
                 }
             }
 
@@ -5813,7 +5889,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (admitted) { admitted(); }
         return ggml_backend_sched_reserve(sched.get(), graph);
     }
-    const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens);
+    const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens) ||
+        kv_pinned_tuner_reserving_alt;
     struct reserve_guard {
         bool & active;
         bool & refit_protect;
@@ -6809,23 +6886,27 @@ ggml_status llama_context::graph_compute(
     const bool graph_profile = ssd_runtime && ssd_runtime->diagnostics.profile_enabled();
     const int64_t t_submit_start_us = graph_profile ? ggml_time_us() : 0;
     kv_pinned_probe_armed = false;
-    if (kv_spilled_layers > 0 && !batched && !mtp_draft && !prefill_phase_active &&
+    if (batched || prefill_phase_active || cur_ubatch_tokens > 1) {
+        kv_pinned_tuner.reset_monitor_window();
+    } else if (kv_spilled_layers > 0 && !mtp_draft &&
             cur_ubatch_tokens == 1 && gf_res_prev && gf_res_prev->get_gf() == gf) {
         if (gf_res_prev->n_ssd_stream_fa > 0) {
             // Keep pinned layers off kv_stream while NVMe Direct I/O saturates the stream worker.
             if (kv_pinned_tuner.invalidate()) {
-                kv_pinned_tuner_need_reserve = true;
+                kv_pinned_tuner_flip_pending = true;
             }
         } else if (gf_res_prev->n_pinned_fa > 0) {
             const bool step_pinned_on_cpu = (gf_res_prev->n_pinned_cpu_fa * 2 >= gf_res_prev->n_pinned_fa);
+            const int64_t now_us = kv_pinned_tuner.needs_timestamp() ? ggml_time_us() : 0;
             bool reset_override = false;
             if (kv_pinned_tuner.prepare_step(
-                    gf_res_prev->n_pinned_fa, gf_res_prev->pinned_fa_bytes, step_pinned_on_cpu, &reset_override)) {
+                    gf_res_prev->n_pinned_fa, gf_res_prev->pinned_fa_bytes, step_pinned_on_cpu,
+                    &reset_override, now_us)) {
                 kv_pinned_probe_armed    = true;
-                kv_pinned_probe_start_us = ggml_time_us();
+                kv_pinned_probe_start_us = (now_us > 0) ? now_us : ggml_time_us();
             }
             if (reset_override) {
-                kv_pinned_tuner_need_reserve = true;
+                kv_pinned_tuner_flip_pending = true;
             }
         }
     }

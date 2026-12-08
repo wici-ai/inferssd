@@ -558,7 +558,7 @@ private:
     llm_spilled_kv_pinned_tuner kv_pinned_tuner;
     bool    kv_pinned_probe_armed         = false;
     int64_t kv_pinned_probe_start_us      = 0;
-    bool    kv_pinned_tuner_need_reserve  = false;
+    bool    kv_pinned_tuner_flip_pending  = false;
     bool    kv_pinned_tuner_reserving_alt = false;
 
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
