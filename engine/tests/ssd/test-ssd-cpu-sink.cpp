@@ -10,6 +10,7 @@
 #include <array>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cerrno>
@@ -27,6 +28,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -221,6 +223,17 @@ static void make_synthetic(fixture & f, uint32_t seed = 20260908) {
     f.path = test_resources::temp_file("ssd-cpu-sink-test"); f.remove_on_destroy = true;
     std::mt19937 rng(seed);
     std::normal_distribution<float> sample(0.0f, 0.06f);
+    struct quant_spec {
+        std::string name;
+        int expert;
+        ggml_type type;
+        int rows;
+        int cols;
+        size_t bytes;
+        size_t read_bytes;
+    };
+    std::vector<quant_spec> specs;
+    std::set<ggml_type> types;
     // Keep the full on-disk GGMLMOEPACKv1 layout, including index and padding.
     for (int layer : f.layer_ids) {
         for (int role = 0; role < 3; ++role) {
@@ -228,20 +241,54 @@ static void make_synthetic(fixture & f, uint32_t seed = 20260908) {
             const int rows = role == 2 ? f.latent : f.hidden;
             const ggml_type type = f.role_type(layer, role);
             const size_t bytes = ggml_row_size(type, cols) * rows;
-            const std::vector<float> importance(
-                ggml_quantize_requires_imatrix(type) ? size_t(cols) : 0, 1.0f);
             for (int e = 0; e < f.experts; ++e) {
                 if (!f.stored.empty() && std::find(f.stored.begin(), f.stored.end(), e) == f.stored.end()) { continue; }
-                entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes);
                 if (!f.index_only) {
-                    std::vector<float> values(size_t(cols) * rows);
-                    for (auto & v : values) { v = sample(rng); }
-                    item.data.resize(bytes);
-                    require(ggml_quantize_chunk(type, values.data(), item.data.data(), 0, rows, cols,
-                            importance.empty() ? nullptr : importance.data()) == bytes,
-                            "fixture quantization bytes mismatch");
+                    types.insert(type);
+                    specs.push_back({ tensor_name(layer, role), e, type, rows, cols, bytes, aligned(bytes) });
+                } else {
+                    entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes);
+                    f.entries[{ tensor_name(layer, role), e }] = std::move(item);
                 }
-                f.entries[{ tensor_name(layer, role), e }] = std::move(item);
+            }
+        }
+    }
+    if (!specs.empty()) {
+        for (ggml_type t : types) { ggml_quantize_init(t); }
+        const size_t nthreads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), 16);
+        for (size_t base = 0; base < specs.size(); base += nthreads) {
+            const size_t batch = std::min(nthreads, specs.size() - base);
+            std::vector<std::vector<float>> inputs(batch);
+            std::vector<entry> outputs(batch);
+            for (size_t i = 0; i < batch; ++i) {
+                const auto & s = specs[base + i];
+                inputs[i].resize(size_t(s.cols) * s.rows);
+                for (auto & v : inputs[i]) { v = sample(rng); }
+                outputs[i].raw_bytes = s.bytes;
+                outputs[i].read_bytes = s.read_bytes;
+                outputs[i].data.resize(s.bytes);
+            }
+            std::atomic<bool> failed(false);
+            auto work = [&](size_t i) {
+                const auto & s = specs[base + i];
+                const std::vector<float> importance(
+                    ggml_quantize_requires_imatrix(s.type) ? size_t(s.cols) : 0, 1.0f);
+                if (ggml_quantize_chunk(s.type, inputs[i].data(), outputs[i].data.data(), 0, s.rows, s.cols,
+                        importance.empty() ? nullptr : importance.data()) != s.bytes) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            if (batch == 1) {
+                work(0);
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(batch);
+                for (size_t i = 0; i < batch; ++i) { pool.emplace_back(work, i); }
+                for (auto & th : pool) { th.join(); }
+            }
+            require(!failed.load(std::memory_order_relaxed), "fixture quantization bytes mismatch");
+            for (size_t i = 0; i < batch; ++i) {
+                f.entries[{ std::move(specs[base + i].name), specs[base + i].expert }] = std::move(outputs[i]);
             }
         }
     }

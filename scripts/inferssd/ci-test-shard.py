@@ -32,17 +32,17 @@ def _exact_patterns(names: list[str], max_chars: int = _MAX_PATTERN_CHARS) -> li
 
 def estimate(name: str) -> int:
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
-        return 48
+        return 18
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
-        return 48
+        return 18
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 12
-    if name.startswith("ssd_cpu_sink_swiglu_q2"):
-        return 72
-    if name.startswith("ssd_cpu_sink_swiglu"):
-        return 42
-    if name.startswith("ssd_cpu_sink_activation_"):
         return 10
+    if name.startswith("ssd_cpu_sink_swiglu_q2"):
+        return 26
+    if name.startswith("ssd_cpu_sink_swiglu"):
+        return 22
+    if name.startswith("ssd_cpu_sink_activation_"):
+        return 8
     return {
         "test-kv-cache-grow-deepseek41": 100,
         "test-dsv41-engram-layouts": 55,

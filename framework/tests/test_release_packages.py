@@ -442,6 +442,10 @@ def test_native_build_directory_hashes_cmakelists_and_configure_flags():
     assert "engine/**/CMakeLists.txt" in text
     assert "configure-flags:" in text
     assert "$CONFIGURE_FLAGS" in text
+    win_cache = (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "SCCACHE_SERVER_PORT=" in win_cache
 
 
 def test_ci_macos_shards_stay_within_org_concurrency_budget():
