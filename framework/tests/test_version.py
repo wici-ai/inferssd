@@ -90,4 +90,5 @@ def test_vision_prompt_cache_capability_comes_from_descriptor_regardless_of_bran
     assert report({"INFERSSD_RESOURCES": str(path)})["capabilities"]["vision_prompt_cache"] is False
     for bad in ({}, {"vision_prompt_cache": "yes"}, {"vision_prompt_cache": 1}):
         path.write_text(json.dumps({"capabilities": bad}))
-        assert "vision_prompt_cache" not in report({"INFERSSD_RESOURCES": str(path)})["capabilities"]
+        caps = report({"INFERSSD_RESOURCES": str(path)})["capabilities"]
+        assert "vision_prompt_cache" not in caps
