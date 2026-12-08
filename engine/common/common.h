@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 
@@ -66,6 +67,7 @@ struct common_cpu_params {
     uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
 };
 
+int32_t common_cpu_count_apple_perf_cores(const std::vector<std::pair<std::string, int32_t>> & levels);
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
 

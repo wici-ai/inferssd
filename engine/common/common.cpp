@@ -10,11 +10,13 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -70,6 +72,32 @@ common_time_meas::~common_time_meas() {
 // CPU utils
 //
 
+int32_t common_cpu_count_apple_perf_cores(const std::vector<std::pair<std::string, int32_t>> & levels) {
+    if (levels.empty()) {
+        return 0;
+    }
+    int64_t total = 0;
+    for (const auto & level : levels) {
+        bool has_non_space = false;
+        std::string lower;
+        lower.reserve(level.first.size());
+        for (unsigned char c : level.first) {
+            if (!std::isspace(c)) {
+                has_non_space = true;
+            }
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+        if (!has_non_space || level.second < 0) {
+            return 0;
+        }
+        if (lower.find("efficiency") != std::string::npos) {
+            continue;
+        }
+        total += level.second;
+    }
+    return total > 0 && total <= INT32_MAX ? static_cast<int32_t>(total) : 0;
+}
+
 int32_t common_cpu_get_num_physical_cores() {
 #ifdef __linux__
     // enumerate the set of thread siblings, num entries is num cores
@@ -89,15 +117,57 @@ int32_t common_cpu_get_num_physical_cores() {
         return static_cast<int32_t>(siblings.size());
     }
 #elif defined(__APPLE__) && defined(__MACH__)
-    int32_t num_physical_cores;
-    size_t len = sizeof(num_physical_cores);
+    int32_t total_physical_cores = 0;
+    size_t total_len = sizeof(total_physical_cores);
+    const bool has_total =
+        sysctlbyname("hw.physicalcpu", &total_physical_cores, &total_len, NULL, 0) == 0 &&
+        total_len == sizeof(total_physical_cores) && total_physical_cores > 0;
+
+    int32_t nperflevels = 0;
+    size_t len = sizeof(nperflevels);
+    if (sysctlbyname("hw.nperflevels", &nperflevels, &len, NULL, 0) == 0 &&
+            len == sizeof(nperflevels) && nperflevels > 0 && nperflevels <= 64) {
+        std::vector<std::pair<std::string, int32_t>> levels;
+        levels.reserve(static_cast<size_t>(nperflevels));
+        int64_t seen = 0;
+        bool complete = true;
+        for (int32_t i = 0; i < nperflevels; ++i) {
+            char key[64];
+            char name[64] = {};
+            size_t name_len = sizeof(name) - 1;
+            std::snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
+            if (sysctlbyname(key, name, &name_len, NULL, 0) != 0 || name_len == 0) {
+                complete = false;
+                break;
+            }
+            name[sizeof(name) - 1] = '\0';
+
+            int32_t n = 0;
+            size_t n_len = sizeof(n);
+            std::snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
+            if (sysctlbyname(key, &n, &n_len, NULL, 0) != 0 || n_len != sizeof(n) || n < 0) {
+                complete = false;
+                break;
+            }
+            seen += n;
+            levels.emplace_back(name, n);
+        }
+        if (complete && (!has_total || seen == total_physical_cores)) {
+            const int32_t n_cores = common_cpu_count_apple_perf_cores(levels);
+            if (n_cores > 0) {
+                return n_cores;
+            }
+        }
+    }
+
+    int32_t num_physical_cores = 0;
+    len = sizeof(num_physical_cores);
     int result = sysctlbyname("hw.perflevel0.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
+    if (result == 0 && len == sizeof(num_physical_cores) && num_physical_cores > 0) {
         return num_physical_cores;
     }
-    result = sysctlbyname("hw.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
-        return num_physical_cores;
+    if (has_total) {
+        return total_physical_cores;
     }
 #elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
