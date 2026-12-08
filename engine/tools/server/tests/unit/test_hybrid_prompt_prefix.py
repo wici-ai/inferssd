@@ -72,7 +72,7 @@ def test_next_turn_prefills_only_the_new_turn():
 
 
 @pytest.mark.skipif("TEST_SHARED_PREFIX_CHECKPOINT" not in os.environ,
-                    reason="requires --enable-mamba-shared-prefix-checkpoint --ctx-checkpoints 4")
+                    reason="requires a recurrent checkpoint model and --ctx-checkpoints 4")
 def test_observed_forks_one_token_apart():
     # Use a fresh Qwen4 slot with -b 256 -ub 256 and no periodic checkpoints. Pin it so the
     # cache counts measure its live recurrent state. All positions below are token counts.

@@ -68,14 +68,14 @@ are absent.
 
 ### Learning shared prefixes on recurrent and hybrid models
 
-Start `inferssd serve -m model.gguf --enable-mamba-shared-prefix-checkpoint` to learn where
-text requests diverge. Suppose three prompts start with the same 193 tokens and have different suffixes.
+When you start `inferssd serve -m model.gguf`, the server automatically learns where cached text
+requests diverge on recurrent and hybrid models that require checkpoints for rollback, such as Qwen4. Suppose three prompts start with the same 193 tokens and have different suffixes.
 The first request runs normally. While processing the second, the server can save the state after token
-193. The third request can then resume there. The native server accepts the same flag directly.
+193. The third request can then resume there. Use `--disable-mamba-shared-prefix-checkpoint` with
+`inferssd serve`, `inferssd cli`, or the native server to turn this off.
 
-This option is off by default. It uses the longest observed fork of at least 64 tokens in a live slot or
-indexed prompt with the same adapter. It requires causal prompt reuse and a positive `--ctx-checkpoints`
-on a model whose state needs checkpoints for rollback, such as Qwen4. At most one learned point is
+The server uses the longest observed fork of at least 64 tokens in a live slot or indexed prompt with
+the same adapter. It requires causal prompt reuse and a positive `--ctx-checkpoints`. At most one learned point is
 requested per prompt. Capturing it may split a prefill batch and uses the existing checkpoint and
 prompt-cache memory or disk budgets. A different prefill batch shape can change numerical results and
 greedy output compared with a single unsplit prefill. Inspect `timings.cache_n` and `timings.prompt_n` in the native

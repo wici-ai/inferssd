@@ -1405,7 +1405,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--enable-mamba-shared-prefix-checkpoint"},
         {"--disable-mamba-shared-prefix-checkpoint"},
         "save a checkpoint where cached text requests diverge on a recurrent or hybrid model "
-        "(default: disabled)",
+        "that requires checkpoints for rollback (default: enabled)",
         [](common_params & params, bool value) {
             params.shared_prefix_checkpoint = value;
         }

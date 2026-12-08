@@ -153,7 +153,15 @@ def ready_app(tmp_path, monkeypatch):
     return model
 
 
-def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):
+@pytest.mark.parametrize(
+    "checkpoint_flags",
+    [
+        (),
+        ("--enable-mamba-shared-prefix-checkpoint",),
+        ("--disable-mamba-shared-prefix-checkpoint",),
+    ],
+)
+def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch, checkpoint_flags):
     launch = Mock(return_value=0)
     monkeypatch.setattr(command.typed_command, "run", launch)
     assert (
@@ -164,7 +172,7 @@ def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):
                 str(ready_app),
                 "--port",
                 "8181",
-                "--enable-mamba-shared-prefix-checkpoint",
+                *checkpoint_flags,
                 "--split-mode",
                 "layer",
                 "--tensor-split",
@@ -174,7 +182,7 @@ def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):
         == 0
     )
     args = launch.call_args.args[0]
-    assert command.typed_command.inputs(args).extra == ("--enable-mamba-shared-prefix-checkpoint",)
+    assert command.typed_command.inputs(args).extra == checkpoint_flags
     assert args.execute and args.model == ready_app
     assert args.port == 8181 and args.host == "127.0.0.1"
     assert args.split_mode == "layer" and args.tensor_split == "1,2"
