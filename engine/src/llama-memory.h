@@ -168,6 +168,83 @@ inline llama_ssd_kv_page_cache_decision llama_ssd_kv_eval_page_cache_policy(
     return { false, "headroom" };
 }
 
+// Inputs for refreshing llama_kv_spill_budget::host_limit at request boundaries.
+struct llama_ssd_kv_host_limit_input {
+    size_t   current_limit     = 0;
+    size_t   initial_limit     = 0;
+    size_t   host_used         = 0;
+    uint64_t surplus_bytes     = 0;
+    uint64_t available_bytes   = 0;
+    uint64_t floor_bytes       = 0;
+    uint64_t page_cache_held   = 0; // combined Step-0 page-cache holds (PLE + adaptive SSD KV)
+    uint64_t reclaimable_file  = 0;
+    bool     room_fits         = false;
+    bool     is_discrete_host  = true;
+    bool     weights_streaming = false;
+    bool     in_cooldown       = false;
+};
+
+// Pure dynamic Tier-2 host-RAM KV limit evaluator.
+// Expands host_limit above startup initial_limit only when host memory has abundant surplus
+// (leaving a conservative non-reclaimable margin and refusing while weights stream from SSD
+// or in post-reclaim cooldown), clamps previously expanded headroom back toward initial_limit
+// as surplus narrows, and caps at host_used immediately when host memory no longer fits.
+inline size_t llama_ssd_kv_eval_host_limit(const llama_ssd_kv_host_limit_input & in) noexcept {
+    if (in.current_limit == SIZE_MAX) {
+        return SIZE_MAX;
+    }
+    auto sat_add_sz = [](size_t a, uint64_t b) noexcept -> size_t {
+        if (b >= uint64_t(SIZE_MAX - a)) {
+            return SIZE_MAX - 1; // avoid colliding with the unlimited SIZE_MAX sentinel
+        }
+        return a + size_t(b);
+    };
+
+    constexpr uint64_t k_promote_margin_min = 1024ull << 20; // 1 GiB reserve for non-reclaimable pinned KV
+    constexpr uint64_t k_shrink_margin_min  = 512ull << 20;  // 512 MiB reserve before clamping prior growth
+    constexpr uint64_t k_min_avail_promote  = 2048ull << 20; // 2 GiB raw available floor for expansion
+    constexpr uint64_t k_min_delta          = 32ull << 20;   // 32 MiB deadband against noisy churn
+
+    if (!in.room_fits) {
+        return std::min(in.current_limit, in.host_used);
+    }
+    const uint64_t counted_pc  = std::min(in.page_cache_held, in.reclaimable_file);
+    const uint64_t net_surplus = in.surplus_bytes > counted_pc ? (in.surplus_bytes - counted_pc) : 0;
+    if (in.available_bytes < k_shrink_margin_min || net_surplus == 0) {
+        return std::min(in.current_limit, in.host_used);
+    }
+
+    const uint64_t promote_margin = in.is_discrete_host
+        ? k_promote_margin_min
+        : std::max<uint64_t>(k_promote_margin_min, in.floor_bytes);
+    const uint64_t shrink_margin = in.is_discrete_host
+        ? k_shrink_margin_min
+        : std::max<uint64_t>(k_shrink_margin_min, in.floor_bytes);
+
+    if (!in.weights_streaming && !in.in_cooldown &&
+            in.available_bytes > k_min_avail_promote && net_surplus > promote_margin) {
+        const uint64_t extra     = std::min(in.available_bytes - k_min_avail_promote, net_surplus - promote_margin);
+        const size_t   candidate = sat_add_sz(in.host_used, extra);
+        if (candidate > in.current_limit && (candidate - in.current_limit) >= k_min_delta) {
+            return candidate;
+        }
+    }
+
+    if (in.current_limit > in.initial_limit) {
+        size_t ceiling = std::max(in.initial_limit, in.host_used);
+        if (!in.weights_streaming && in.available_bytes > k_min_avail_promote && net_surplus > shrink_margin) {
+            const uint64_t extra = std::min(in.available_bytes - k_shrink_margin_min, net_surplus - shrink_margin);
+            ceiling = std::max(in.initial_limit, sat_add_sz(in.host_used, extra));
+        }
+        if (ceiling < in.current_limit &&
+                ((in.current_limit - ceiling) >= k_min_delta || ceiling == in.initial_limit)) {
+            return ceiling;
+        }
+    }
+
+    return in.current_limit;
+}
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;

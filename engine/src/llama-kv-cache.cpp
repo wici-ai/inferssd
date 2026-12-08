@@ -817,10 +817,12 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
-    if (get_n_layers_quantized() > 0) {
+    if (get_n_layers_quantized() > 0 || get_n_layers_in_tier(kv_tier::SSD) > 0) {
         cells_emptied = true;
-        restore_dynamic_q8_layers(data);
-        if (get_n_layers_quantized() == 0) {
+        if (get_n_layers_quantized() > 0) {
+            restore_dynamic_q8_layers(data);
+        }
+        if (get_n_layers_quantized() == 0 && get_n_layers_in_tier(kv_tier::SSD) == 0) {
             cells_emptied = false;
         }
     }
@@ -1301,10 +1303,41 @@ void llama_kv_cache::read_ssd_to_store(
     if (copy_cells > 0) {
         const size_t src_row = ggml_row_size(ssd_store.type, ssd_store.ne0);
         const size_t total_bytes = src_row * copy_cells;
-        // Flush once per layer store so multi-chunk reads avoid repeated Windows FlushFileBuffers / msync.
-        const bool flushed = spill->flush_for_direct_read(ssd_offset, total_bytes);
         const bool dst_is_host = ggml_backend_buft_is_host(ggml_backend_buffer_get_type(dst_store.buf.get())) &&
                                  dst_store.t && dst_store.t->data != nullptr;
+        if (spill->is_page_cache_allowed() && ssd_store.t && ssd_store.t->data != nullptr) {
+            // In adaptive CACHED mode the coherent mapped view holds the latest rows in OS RAM;
+            // copy directly without forcing FlushFileBuffers/msync or NVMe direct reads.
+            const auto * src_ptr = static_cast<const char *>(ssd_store.t->data);
+            if (quantize) {
+                const size_t dst_row = ggml_row_size(dst_store.type, dst_store.ne0);
+                if (dst_is_host) {
+                    convert_f16_to_hadamard_q8(reinterpret_cast<const ggml_fp16_t *>(src_ptr),
+                            dst_store.t->data, copy_cells, ssd_store.ne0, nrot);
+                } else {
+                    const uint32_t max_rows = aligned_chunk_rows(copy_cells, dst_row, align, k_chunk_target);
+                    std::vector<uint8_t> tmp_q8(size_t(max_rows) * dst_row);
+                    uint32_t done_rows = 0;
+                    while (done_rows < copy_cells) {
+                        const uint32_t rows_now = std::min(max_rows, copy_cells - done_rows);
+                        convert_f16_to_hadamard_q8(
+                                reinterpret_cast<const ggml_fp16_t *>(src_ptr + size_t(done_rows) * src_row),
+                                tmp_q8.data(), rows_now, ssd_store.ne0, nrot);
+                        ggml_backend_tensor_set(dst_store.t, tmp_q8.data(),
+                                size_t(done_rows) * dst_row, size_t(rows_now) * dst_row);
+                        done_rows += rows_now;
+                    }
+                }
+            } else if (dst_is_host) {
+                std::memcpy(dst_store.t->data, src_ptr, total_bytes);
+            } else {
+                ggml_backend_tensor_set(dst_store.t, src_ptr, 0, total_bytes);
+            }
+            spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
+            return;
+        }
+        // Flush once per layer store so multi-chunk reads avoid repeated Windows FlushFileBuffers / msync.
+        const bool flushed = spill->flush_for_direct_read(ssd_offset, total_bytes);
         if (quantize) {
             const size_t dst_row = ggml_row_size(dst_store.type, dst_store.ne0);
             const uint32_t max_rows = aligned_chunk_rows(copy_cells, src_row, align, k_chunk_target);
@@ -2740,8 +2773,14 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     return;
                 }
                 const size_t dst_row = ggml_row_size(next.type, next.ne0);
+                uint32_t copied = copy_cells;
                 if (old_tier == kv_tier::SSD && spill) {
-                    read_ssd_to_store(store, ssd_offset, ssd_slot_bytes, next, copy_cells, entry.quantize, nrot);
+                    if (!restoring && cells_emptied && max_stream_used() == 0) {
+                        copied = 0;
+                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
+                    } else {
+                        read_ssd_to_store(store, ssd_offset, ssd_slot_bytes, next, copy_cells, entry.quantize, nrot);
+                    }
                 } else if (entry.quantize) {
                     if (copy_cells > 0) {
                         std::vector<ggml_fp16_t> tmp_f16(size_t(store.ne0) * copy_cells);
@@ -2752,8 +2791,8 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     const size_t row = ggml_row_size(store.type, store.ne0);
                     ggml_backend_tensor_get(store.t, next.t->data, 0, row * copy_cells);
                 }
-                if (n_target > copy_cells) {
-                    ggml_backend_tensor_memset(next.t, 0, dst_row * copy_cells, dst_row * (n_target - copy_cells));
+                if (n_target > copied) {
+                    ggml_backend_tensor_memset(next.t, 0, dst_row * copied, dst_row * (n_target - copied));
                 }
                 store = std::move(next);
             };
@@ -2775,13 +2814,19 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     return;
                 }
                 const size_t row = ggml_row_size(store.type, store.ne0);
+                uint32_t copied = copy_cells;
                 if (old_tier == kv_tier::SSD && spill) {
-                    read_ssd_to_store(store, ssd_offset, ssd_slot_bytes, next, copy_cells, /*quantize=*/false, 0);
+                    if (!restoring && cells_emptied && max_stream_used() == 0) {
+                        copied = 0;
+                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
+                    } else {
+                        read_ssd_to_store(store, ssd_offset, ssd_slot_bytes, next, copy_cells, /*quantize=*/false, 0);
+                    }
                 } else {
                     ggml_backend_tensor_set(next.t, store.t->data, 0, row * copy_cells);
                 }
-                if (n_target > copy_cells) {
-                    ggml_backend_tensor_memset(next.t, 0, row * copy_cells, row * (n_target - copy_cells));
+                if (n_target > copied) {
+                    ggml_backend_tensor_memset(next.t, 0, row * copied, row * (n_target - copied));
                 }
                 store = std::move(next);
             };
@@ -3581,12 +3626,13 @@ void llama_kv_cache::trim_cells(uint32_t n) {
     if (n >= n_old) {
         if (cells_emptied && max_stream_used() == 0 && get_n_layers_quantized() > 0) {
             restore_dynamic_q8_layers(/*zero_data=*/true);
-            if (get_n_layers_quantized() == 0) {
-                cells_emptied = false;
-            }
         }
         if (spill_budget) {
             promote_layers(n_old);
+        }
+        if (cells_emptied && max_stream_used() == 0 &&
+                get_n_layers_quantized() == 0 && get_n_layers_in_tier(kv_tier::SSD) == 0) {
+            cells_emptied = false;
         }
         return;
     }
@@ -3647,15 +3693,16 @@ void llama_kv_cache::trim_cells(uint32_t n) {
 
     if (cells_emptied && max_stream_used() == 0 && get_n_layers_quantized() > 0) {
         restore_dynamic_q8_layers(/*zero_data=*/true);
-        if (get_n_layers_quantized() == 0) {
-            cells_emptied = false;
-        }
     }
 
     if (spill_budget) {
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
         spill_budget->active_cells = logical_n;
         promote_layers(n);
+    }
+    if (cells_emptied && max_stream_used() == 0 &&
+            get_n_layers_quantized() == 0 && get_n_layers_in_tier(kv_tier::SSD) == 0) {
+        cells_emptied = false;
     }
 }
 

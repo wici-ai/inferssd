@@ -3340,6 +3340,206 @@ bool test_adaptive_kv_page_cache_policy() {
     return ok;
 }
 
+bool test_dynamic_kv_host_limit_policy_and_fast_promote(
+        ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr uint64_t MiB = 1024ull << 10;
+    constexpr uint64_t GiB = 1024ull << 20;
+
+    // Part 1: Pure policy evaluator invariants.
+    llama_ssd_kv_host_limit_input base{};
+    base.current_limit     = size_t(100 * MiB);
+    base.initial_limit     = size_t(100 * MiB);
+    base.host_used         = 0;
+    base.room_fits         = true;
+    base.is_discrete_host  = true;
+    base.weights_streaming = false;
+    base.in_cooldown       = false;
+    base.surplus_bytes     = 8 * GiB;
+    base.available_bytes   = 10 * GiB;
+    base.floor_bytes       = 1536 * MiB;
+    base.page_cache_held   = 0;
+    base.reclaimable_file  = UINT64_MAX;
+
+    // Unlimited sentinel stays unchanged.
+    auto in = base; in.current_limit = SIZE_MAX;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == SIZE_MAX, "host_limit: SIZE_MAX untouched") && ok;
+
+    // Abundant surplus expands to host_used + min(avail - 2 GiB, net_surplus - 1 GiB) = 7 GiB.
+    in = base;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == size_t(7 * GiB),
+                 "host_limit: abundant surplus expands leaving 1 GiB reserve") && ok;
+
+    // Blocked during active SSD weight streaming, cooldown, or low raw available (< 2 GiB).
+    in = base; in.weights_streaming = true;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == base.current_limit,
+                 "host_limit: no expansion while weights stream") && ok;
+    in = base; in.in_cooldown = true;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == base.current_limit,
+                 "host_limit: no expansion during cooldown") && ok;
+    in = base; in.available_bytes = 1800 * MiB;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == base.current_limit,
+                 "host_limit: no expansion below 2 GiB available") && ok;
+
+    // Deducts self-accounted page cache held clamped to reclaimable_file.
+    in = base; in.page_cache_held = 3 * GiB; in.reclaimable_file = 2 * GiB;
+    // net_surplus = 6 GiB -> 6 - 1 = 5 GiB (< avail - 2 = 8 GiB).
+    ok = require(llama_ssd_kv_eval_host_limit(in) == size_t(5 * GiB),
+                 "host_limit: deducts min(page_cache_held, reclaimable_file)") && ok;
+
+    // Preserves startup initial_limit on tight-but-fitting Tier-2 baseline (e.g. 700 MiB).
+    in = base;
+    in.current_limit = size_t(700 * MiB);
+    in.initial_limit = size_t(700 * MiB);
+    in.surplus_bytes = 773 * MiB;
+    in.available_bytes = 1285 * MiB;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == size_t(700 * MiB),
+                 "host_limit: preserves startup Tier-2 initial_limit") && ok;
+
+    // Previously expanded limit clamps smoothly back toward initial_limit when surplus narrows.
+    in = base;
+    in.current_limit = size_t(7 * GiB);
+    in.initial_limit = size_t(100 * MiB);
+    in.host_used     = size_t(256 * MiB);
+    in.available_bytes = 1700 * MiB;
+    in.surplus_bytes   = 200 * MiB;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == size_t(256 * MiB),
+                 "host_limit: clamps expanded limit to max(initial, host_used) when avail <= 2 GiB") && ok;
+
+    // Over-envelope (!room_fits) immediately caps at host_used even below initial_limit.
+    in = base;
+    in.current_limit = size_t(700 * MiB);
+    in.initial_limit = size_t(700 * MiB);
+    in.host_used     = size_t(128 * MiB);
+    in.room_fits     = false;
+    ok = require(llama_ssd_kv_eval_host_limit(in) == size_t(128 * MiB),
+                 "host_limit: !room_fits caps immediately at host_used") && ok;
+
+    // 32 MiB deadband suppresses tiny updates.
+    in = base;
+    in.current_limit = size_t(7 * GiB - 16 * MiB);
+    ok = require(llama_ssd_kv_eval_host_limit(in) == in.current_limit,
+                 "host_limit: 32 MiB deadband suppresses churn") && ok;
+
+    // Part 2 (Test 14i): SSD -> HOST promotion fast paths (CACHED live memcpy & emptied zero-copy).
+    const uint32_t n_layer = 2;
+    const uint32_t grow    = 16;
+    const uint32_t size    = 32;
+    const uint32_t head_d  = 64;
+    const uint32_t n_hkv   = 2;
+    const size_t   row_f   = head_d * n_hkv;
+    const size_t   layer_b = row_f * sizeof(float) * 2 * size; // K+V at 32 cells
+
+    auto make_model = [&]() {
+        auto m = std::make_unique<llama_model>(llama_model_default_params());
+        m->hparams = {};
+        m->arch = LLM_ARCH_LLAMA;
+        m->hparams.n_layer = n_layer;
+        m->hparams.n_embd_head_k_full = head_d;
+        m->hparams.n_embd_head_v_full = head_d;
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            m->hparams.n_head_kv_arr[i] = n_hkv;
+        }
+        return m;
+    };
+
+    // 14i-a: CACHED mode live SSD -> HOST promotion skips flush/read_direct and preserves data bit-exact.
+    {
+        auto model = make_model();
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8                 = false;
+        budget->resident_cells             = 0;
+        budget->device_limit[&gpu.device]  = 0;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0; // force all layers to SSD first
+        kv.set_kv_spill(budget);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+        ok = require(kv.grow_cells(size) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == n_layer,
+                     "14i-a: spilled both layers to SSD") && ok;
+        ok = require(llama_kv_cache::set_ssd_page_cache_allowed_for_budget(budget.get(), true, false),
+                     "14i-a: enabled CACHED mode") && ok;
+        write_cells(ctx, kv, n_layer, 0, size);
+
+        const auto st_before = kv.ssd_backing_stats();
+        // Raise host_limit enough for 1 layer (keep backing alive so we can read stats after promotion!).
+        budget->host_limit = layer_b + layer_b / 2;
+        kv.trim_cells(size);
+        const auto st_after = kv.ssd_backing_stats();
+        ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 1 &&
+                     kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD)  == 1,
+                     "14i-a: promoted 1 SSD layer to HOST at same cell count") && ok;
+        ok = require(st_after.flush_batches == st_before.flush_batches &&
+                     st_after.flush_ranges  == st_before.flush_ranges &&
+                     st_after.file_syncs    == st_before.file_syncs &&
+                     st_after.async_reads   == st_before.async_reads &&
+                     st_after.ring_sync_reads == st_before.ring_sync_reads &&
+                     st_after.fallback_reads  == st_before.fallback_reads,
+                     "14i-a: CACHED promotion used memcpy with 0 flushes/syncs/direct reads") && ok;
+        ok = check_values(ctx, kv, n_layer, size, "14i-a: live rows bit-exact after CACHED SSD->HOST") && ok;
+
+        // Promote remaining layer and verify backing is released.
+        budget->host_limit = 4 * layer_b;
+        kv.trim_cells(size);
+        ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == n_layer && !kv.has_ssd_backing(),
+                     "14i-a: promoted all SSD layers and released backing") && ok;
+        ok = check_values(ctx, kv, n_layer, size, "14i-a: all rows bit-exact after full release") && ok;
+        ggml_free(ctx);
+    }
+
+    // 14i-b: Emptied cache (clear(false)) in DIRECT mode skips direct reads and zeroes promoted HOST layer.
+    {
+        auto model = make_model();
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8                 = false;
+        budget->resident_cells             = 0;
+        budget->device_limit[&gpu.device]  = 0;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        kv.set_kv_spill(budget);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+        ok = require(kv.grow_cells(size) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == n_layer,
+                     "14i-b: spilled both layers to SSD in DIRECT mode") && ok;
+        write_cells(ctx, kv, n_layer, 0, size);
+        kv.clear(/*data=*/false); // marks cache emptied without rewriting SSD
+
+        const auto st_before = kv.ssd_backing_stats();
+        budget->host_limit = layer_b + layer_b / 2;
+        kv.trim_cells(size);
+        const auto st_after = kv.ssd_backing_stats();
+        ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 1 &&
+                     kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD)  == 1,
+                     "14i-b: promoted 1 emptied SSD layer to HOST") && ok;
+        ok = require(st_after.flush_batches == st_before.flush_batches &&
+                     st_after.flush_ranges  == st_before.flush_ranges &&
+                     st_after.file_syncs    == st_before.file_syncs &&
+                     st_after.async_reads   == st_before.async_reads &&
+                     st_after.ring_sync_reads == st_before.ring_sync_reads &&
+                     st_after.fallback_reads  == st_before.fallback_reads,
+                     "14i-b: emptied DIRECT promotion performed 0 flushes/syncs/direct reads") && ok;
+        ggml_tensor * tk0 = view(ctx, kv, 0, 0, size);
+        std::vector<float> buf(size * row_f, 1.0f);
+        ggml_backend_tensor_get(tk0, buf.data(), 0, buf.size() * sizeof(float));
+        bool all_zero = true;
+        for (float v : buf) { if (v != 0.0f) { all_zero = false; break; } }
+        ok = require(all_zero, "14i-b: promoted emptied HOST layer is zero-initialized") && ok;
+        ggml_free(ctx);
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3372,6 +3572,7 @@ int main() {
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
         ok = test_adaptive_kv_page_cache_policy() && ok;
+        ok = test_dynamic_kv_host_limit_policy_and_fast_promote(cpu, gpu, directory) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/false) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/true) && ok;
 #if defined(__linux__)

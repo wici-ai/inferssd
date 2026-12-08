@@ -415,6 +415,7 @@ private:
                                       uint64_t ssd_bytes, uint64_t surplus,
                                       uint64_t avail, uint64_t floor);
     void update_ssd_kv_page_cache_policy(bool force);
+    void refresh_kv_host_limit();
     void finish_ssd_kv_pass(bool allow_defer);
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
@@ -549,6 +550,10 @@ private:
     bool kv_page_cache_active      = false;
     bool kv_page_cache_is_discrete = false;
     bool kv_page_cache_policy_init = false;
+#if !defined(_WIN32)
+    size_t kv_host_limit_initial   = 0;
+    bool   kv_host_limit_init_set  = false;
+#endif
     uint64_t kv_page_cache_last_ssd_bytes = 0;
     int64_t  kv_page_cache_last_probe_us  = 0;
     std::atomic<int64_t> kv_page_cache_cooldown_until_us { 0 };

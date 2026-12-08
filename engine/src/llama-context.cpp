@@ -819,6 +819,10 @@ llama_context::llama_context(
                     ? kv_spill_budget->host_limit - host_comp_overhead
                     : 0;
             }
+#if !defined(_WIN32)
+            kv_host_limit_initial  = kv_spill_budget->host_limit;
+            kv_host_limit_init_set = true;
+#endif
         }
 
         // the layers the GPU holds, once the graph is reserved and before the expert caches take their storage
@@ -2971,6 +2975,64 @@ void llama_context::update_ssd_kv_page_cache_policy(bool force) {
     }
 }
 
+void llama_context::refresh_kv_host_limit() {
+#if defined(_WIN32)
+    // On Windows WDDM, expanding host_limit across requests triggers bursts of
+    // VirtualAlloc + cudaHostRegister (ExistingSysMem) while VRAM is saturated and
+    // the scheduler is live, causing reproducible dxgmms2.sys kernel crashes on
+    // discrete GPUs. Keep host_limit fixed at its startup budget on Windows until
+    // Tier-2 host promotion uses driver-owned pinned allocations (CUDA_Host/ROCm_Host);
+    // CACHED memcpy and emptied-cache promotion fast paths stay enabled on all platforms.
+    return;
+#else
+    if (!kv_spill_budget || !kv_spill_budget->host_spill ||
+            kv_spill_budget->host_limit == SIZE_MAX ||
+            !ssd_runtime || !ssd_runtime->host) {
+        return;
+    }
+    if (!kv_host_limit_init_set) {
+        kv_host_limit_initial  = kv_spill_budget->host_limit;
+        kv_host_limit_init_set = true;
+    }
+    const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
+    if (!measured) {
+        return;
+    }
+    uint64_t pc_held = 0;
+    {
+        std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
+        pc_held = ple_page_cache_held + kv_page_cache_held;
+    }
+    const int64_t now_us = ggml_time_us();
+    llama_ssd_kv_host_limit_input in{};
+    in.current_limit     = kv_spill_budget->host_limit;
+    in.initial_limit     = kv_host_limit_initial;
+    in.host_used         = kv_spill_budget->host_used;
+    in.room_fits         = measured.value.fits();
+    in.surplus_bytes     = measured.value.surplus();
+    in.available_bytes   = measured.value.available;
+    in.floor_bytes       = measured.value.floor;
+    in.page_cache_held   = pc_held;
+    in.reclaimable_file  = measured.value.reclaimable_file;
+    in.is_discrete_host  = kv_page_cache_is_discrete;
+    in.weights_streaming = ssd_weights_streaming_active();
+    in.in_cooldown       = now_us < kv_page_cache_cooldown_until_us.load(std::memory_order_acquire);
+
+    const size_t next_limit = llama_ssd_kv_eval_host_limit(in);
+    if (next_limit != kv_spill_budget->host_limit) {
+        const size_t prev_limit = kv_spill_budget->host_limit;
+        kv_spill_budget->host_limit = next_limit;
+        update_kv_q8_limits(/*log_quota=*/false);
+        LLAMA_LOG_INFO("[ssd_kv_host] host_limit_mib=%.1f->%.1f used_mib=%.1f surplus_mib=%.1f avail_mib=%.1f\n",
+                prev_limit / 1048576.0,
+                next_limit / 1048576.0,
+                in.host_used / 1048576.0,
+                in.surplus_bytes / 1048576.0,
+                in.available_bytes / 1048576.0);
+    }
+#endif
+}
+
 void llama_context::finish_ssd_kv_pass(bool allow_defer) {
     if (kv_spilled_layers == 0 || !kv_spill_budget ||
             !llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
@@ -3065,10 +3127,12 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     // request starts a shorter conversation), go back to the expert caches.
     if (active && memory) {
         if (sched) { synchronize(); }
+        refresh_kv_host_limit();
         const uint32_t generation = memory->get_generation();
         const bool fitted = memory->fit_cells(prefill_tokens);
         if (memory->get_generation() != generation) {
             host_note_memory_change();
+            update_ssd_kv_page_cache_policy(/*force=*/true);
             if (gf_res_prev) { gf_res_prev->reset(); }
             clear_gf_cache();
         }
@@ -4926,6 +4990,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
     // Evaluate adaptive Tier-3 SSD KV OS page-cache vs Direct I/O gating before reserve_with_tier
     // so any DIRECT <-> CACHED transition updates sched_need_reserve prior to graph reservation.
+    if (cells_grow && !prefill_phase_active && batch_inp.n_tokens > 1) {
+        refresh_kv_host_limit();
+    }
     update_ssd_kv_page_cache_policy(/*force=*/cells_grow || (!prefill_phase_active && batch_inp.n_tokens > 1));
     const bool had_tuner_flip = kv_pinned_tuner_flip_pending;
     const uint32_t pre_tuner_spilled = kv_spilled_layers;
