@@ -1040,6 +1040,73 @@ public:
     server_chat_params chat_params;
     server_adaptive_sessions adaptive_sessions;
 
+    struct server_decode_cancel {
+        server_queue *             queue = nullptr;
+        std::vector<server_slot *> batch_slots;
+        std::vector<int>           batch_task_ids;
+        std::atomic<uint64_t>      seen_seq  { UINT64_MAX };
+        std::atomic<bool>          active    { false };
+        std::atomic<bool>          triggered { false };
+
+        void begin(server_queue & q, std::vector<server_slot> & all_slots, const llama_batch & bv) {
+            queue = &q;
+            batch_slots.clear();
+            batch_task_ids.clear();
+            triggered.store(false, std::memory_order_relaxed);
+            seen_seq.store(UINT64_MAX, std::memory_order_relaxed);
+            llama_seq_id last_sid = -1;
+            for (int32_t k = 0; k < bv.n_tokens; ++k) {
+                for (int32_t s = 0; s < bv.n_seq_id[k]; ++s) {
+                    const llama_seq_id sid = bv.seq_id[k][s];
+                    if (sid == last_sid) {
+                        continue;
+                    }
+                    last_sid = sid;
+                    for (server_slot & slot : all_slots) {
+                        if (slot.id == sid && slot.is_processing() && slot.task) {
+                            if (std::find(batch_slots.begin(), batch_slots.end(), &slot) == batch_slots.end()) {
+                                batch_slots.push_back(&slot);
+                                batch_task_ids.push_back(slot.task->id);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            active.store(!batch_task_ids.empty(), std::memory_order_release);
+        }
+
+        void end() {
+            active.store(false, std::memory_order_release);
+        }
+
+        bool check() {
+            if (!active.load(std::memory_order_acquire) || !queue) {
+                return false;
+            }
+            if (triggered.load(std::memory_order_acquire)) {
+                return true;
+            }
+            if (!queue->has_cancel_or_terminate()) {
+                return false;
+            }
+            const uint64_t cur = queue->cancel_sequence();
+            if (seen_seq.load(std::memory_order_relaxed) == cur) {
+                return false;
+            }
+            if (queue->should_abort_tasks(batch_task_ids)) {
+                triggered.store(true, std::memory_order_release);
+                return true;
+            }
+            seen_seq.store(cur, std::memory_order_relaxed);
+            return false;
+        }
+
+        static bool abort_callback(void * data) {
+            return data != nullptr && static_cast<server_decode_cancel *>(data)->check();
+        }
+    } decode_cancel;
+
     // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
 
@@ -1197,6 +1264,8 @@ private:
         }
         output_dev_exact_gpu_argmax = false;
         if (ctx) {
+            decode_cancel.end();
+            llama_set_abort_callback(ctx, nullptr, nullptr);
             release_state_spares();
         }
 
@@ -1574,6 +1643,7 @@ private:
         const auto ctx_seq_rm_type = common_context_can_seq_rm(ctx);
         // the load's passes are done: the SSD expert caches take their experts before any request
         server_ssd_preload(ctx);
+        llama_set_abort_callback(ctx, server_decode_cancel::abort_callback, &decode_cancel);
         if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -1867,8 +1937,10 @@ private:
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
     // instead of parting from it inside the reply and prefilling the reply again.
     void reuse_cached_text(const server_slot & slot, server_task & task) {
-        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.tokens.has_mtmd ||
-                slot.prompt.tokens.has_mtmd || slot.prompt.tokens.empty() || !llama_get_causal_attn(ctx) ||
+        const llama_tokens * task_tokens = task.tokens.get_tokens_if_text_only();
+        const llama_tokens * slot_tokens = slot.prompt.tokens.get_tokens_if_text_only();
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || !task_tokens ||
+                !slot_tokens || slot_tokens->empty() || !llama_get_causal_attn(ctx) ||
                 !slot.prompt.rows_in_place()) {
             return;
         }
@@ -1876,9 +1948,9 @@ private:
         if (n_before == slot.prompt.tokens.size()) {
             return;
         }
-        llama_tokens tokens = task.tokens.get_tokens();
+        llama_tokens tokens = *task_tokens;
         // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
-        const size_t n_after = server_tokens_reuse_text(slot.prompt.tokens.get_tokens(), tokens, [&](llama_token t) {
+        const size_t n_after = server_tokens_reuse_text(*slot_tokens, tokens, [&](llama_token t) {
             const auto attr = llama_vocab_get_attr(vocab, t);
             const bool text = (attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) &&
                 !(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN |
@@ -2913,7 +2985,7 @@ private:
 
     void stage_slot_prompt(server_slot & slot) {
         if (!prompt_cache || !prompt_cache->on_disk() || slot.is_processing() ||
-                slot.prompt.n_tokens() == 0 || slot.prompt.tokens.has_mtmd ||
+                slot.prompt.n_tokens() == 0 || !slot.prompt.tokens.get_tokens_if_text_only() ||
                 !slot.prompt.rows_in_place() || !slot.prompt.adapter_key) {
             return;
         }
@@ -2969,7 +3041,7 @@ private:
             if (!prompt_cache->on_disk()) {
                 bool saved_any = false;
                 for (auto & slot : slots) {
-                    if (slot.prompt.n_tokens() == 0 || slot.prompt.tokens.has_mtmd || !slot.prompt.rows_in_place()) {
+                    if (slot.prompt.n_tokens() == 0 || !slot.prompt.tokens.get_tokens_if_text_only() || !slot.prompt.rows_in_place()) {
                         continue;
                     }
                     if (slot.task_prev && slot.task_prev->type != SERVER_TASK_TYPE_COMPLETION) {
@@ -3241,8 +3313,10 @@ private:
             return get_available_slot(task, lora);
         }
         const auto try_admit = [&](bool trimmed_final, const char * label) -> server_slot * {
+            const llama_tokens * cand_tokens = task.adaptive_prompt->tokens.get_tokens_if_text_only();
+            const llama_tokens * orig_tokens = task.tokens.get_tokens_if_text_only();
             const bool identical = !task.adaptive_prompt->params &&
-                task.adaptive_prompt->tokens.get_tokens() == task.tokens.get_tokens();
+                cand_tokens != nullptr && orig_tokens != nullptr && *cand_tokens == *orig_tokens;
             if (!identical) {
                 task.swap_prompt(*task.adaptive_prompt);
             }
@@ -4357,7 +4431,7 @@ private:
                     const int64_t n_shared = slot.task->points.n_shared;
                     const int64_t persist_at = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
-                        !input_tokens.has_mtmd && n_shared >= 64 && slot.n_prompt_tokens_cache < n_shared &&
+                        input_tokens.get_tokens_if_text_only() != nullptr && n_shared >= 64 && slot.n_prompt_tokens_cache < n_shared &&
                         slot.prompt.adapter_key && slot.prompt.adapter_key->empty() ? n_shared : 0;
 
                     // If using an alora, there may be uncached tokens that come
@@ -4430,7 +4504,9 @@ private:
                     const int64_t n_end        = n_prompt - std::min<int64_t>(n_batch, 4);
                     const int64_t n_slot_start = slot.prompt.n_tokens();
                     const bool    want_keep_end =
-                        do_checkpoint && !has_mtmd && !input_tokens.has_mtmd && !slot.prompt.tokens.has_mtmd &&
+                        do_checkpoint && !has_mtmd &&
+                        input_tokens.get_tokens_if_text_only() != nullptr &&
+                        slot.prompt.tokens.get_tokens_if_text_only() != nullptr &&
                         n_tokens_prev == 0 && n_end >= 64 && n_end > n_slot_start &&
                         llama_state_seq_can_keep_at(ctx);
 
@@ -4728,10 +4804,19 @@ private:
                 }
             }
 
+            struct scoped_decode_cancel {
+                server_decode_cancel & state;
+                ~scoped_decode_cancel() { state.end(); }
+            } cancel_guard{ decode_cancel };
+            llama_batch remaining_batch = batch_view;
+            remaining_batch.n_tokens    = batch.n_tokens - i;
+            decode_cancel.begin(queue_tasks, slots, remaining_batch);
+
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
-            const int ret = llama_decode(ctx, batch_view);
+            const int ret = decode_cancel.check() ? 2 : llama_decode(ctx, batch_view);
+            decode_cancel.end();
             if (eval_guard.active) {
                 llama_set_eval_callback(ctx, eval_guard.prev_cb, eval_guard.prev_data);
                 eval_guard.active = false;
@@ -4742,6 +4827,23 @@ private:
                     llama_ssd_backend_graph_captures(ctx) != captures_before);
 
             metrics.on_decoded(slots);
+
+            if (ret == 2 && decode_cancel.triggered.load(std::memory_order_acquire)) {
+                for (server_slot * s : decode_cancel.batch_slots) {
+                    if (s->is_processing()) {
+                        SLT_INF(*s, "%s", "aborted in-flight decode after client cancellation\n");
+                        // The final prompt batch sets SLOT_STATE_DONE_PROMPT before llama_decode();
+                        // revert it here because the prompt did not finish and t_prompt_processing /
+                        // t_token_generation still hold the previous task's values.
+                        if (s->state == SLOT_STATE_DONE_PROMPT) {
+                            s->state = SLOT_STATE_PROCESSING_PROMPT;
+                        }
+                        s->release();
+                        s->prompt_clear(false);
+                    }
+                }
+                break;
+            }
 
             if (ret == 2 && monitor_slot && prefill_monitor.triggered) {
                 SLT_INF(*monitor_slot,
@@ -5390,7 +5492,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         server_prompt_points points;
         int64_t n_conversation_prefix = 0;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        const bool has_media_marker = prompt.is_string() &&
+                prompt.get_ref<const std::string &>().find(get_media_marker()) != std::string::npos;
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && (!files.empty() || has_media_marker)) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             std::vector<llama_tokenize_input_span> spans;
             if (data.contains("chat_input_spans")) {
@@ -5437,7 +5541,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
 
-            if (files.empty() && inputs.size() == 1 && !task.tokens.has_mtmd &&
+            const bool task_text_only = task.tokens.get_tokens_if_text_only() != nullptr;
+            if (files.empty() && inputs.size() == 1 && task_text_only &&
                     task.params.cache_prompt && task.params.n_cmpl == 1 && !params.prefix_cache.empty() &&
                     data.contains("prefix_splice")) {
                 task.adaptive = server_client_prefix(req, data, ctx_server.vocab, ctx_server.adaptive_sessions);
@@ -5480,7 +5585,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     SRV_INF("task %d | pinned prefix skipped: %s (digest=%.12s)\n",
                             task.id,
                             !data.contains("prefix_splice") ? "missing prefix_splice" :
-                            (!files.empty() || task.tokens.has_mtmd) ? "multimodal input" :
+                            (!files.empty() || !task_text_only) ? "multimodal input" :
                             !task.params.cache_prompt ? "cache_prompt disabled" : "ineligible request",
                             pinned.c_str());
                 }
@@ -5514,6 +5619,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // non-stream, wait for the results
         auto all_results = rd.wait_for_all(req.should_stop);
         if (all_results.is_terminated) {
+            rd.stop();
             return res; // connection is closed
         } else if (all_results.error) {
             set_outcome(SERVER_USAGE_FAILED);
@@ -5549,6 +5655,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         auto first_result = rd.next(req.should_stop);
         if (first_result == nullptr) {
             GGML_ASSERT(req.should_stop());
+            rd.stop();
             return res; // connection is closed
         }
 
@@ -5589,6 +5696,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             try {
                 if (req.should_stop()) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                    res_this->rd.stop();
                     return false; // should_stop condition met
                 }
 
@@ -5643,6 +5751,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (result == nullptr) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(req.should_stop());
+                    rd.stop();
                     return false; // should_stop condition met
                 }
 
@@ -6200,8 +6309,32 @@ void server_routes::init_routes() {
         auto res = create_response();
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
+        const json raw_body = json::parse(req.body);
+        if (auto fast = server_anthropic_fast_title(raw_body, meta->model_name)) {
+            res->usage = usage;
+            if (usage) {
+                usage->set_outcome(SERVER_USAGE_COMPLETED);
+            }
+            if (fast->stream) {
+                res->status       = 200;
+                res->content_type = "text/event-stream";
+                res->data         = format_anthropic_sse(fast->payload);
+                res->next         = [res_this = res.get()](std::string & output) -> bool {
+                    if (!res_this->data.empty()) {
+                        output = std::move(res_this->data);
+                        res_this->data.clear();
+                    }
+                    return false;
+                };
+            } else {
+                res->ok(fast->payload);
+            }
+            SRV_INF("fast title response synthesized (api = anthropic, stream = %d, title_bytes = %zu)\n",
+                    fast->stream ? 1 : 0, fast->title.size());
+            return std::move(res);
+        }
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
+        json body = server_chat_convert_anthropic_to_oai(raw_body, user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
@@ -6496,6 +6629,7 @@ void server_routes::init_routes() {
 
         // collect results
         if (all_results.is_terminated) {
+            rd.stop();
             return res; // connection is closed
         } else if (all_results.error) {
             res->error(all_results.error->to_json());

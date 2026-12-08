@@ -908,6 +908,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    ggml_abort_callback abort_callback;
+    void * abort_callback_data;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -5524,6 +5527,37 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
     } kv_guard{sched, kv_pass_active, has_ssd_reader, false};
 
+    struct stream_release_guard {
+        ggml_backend_sched_t sched;
+        std::vector<ggml_backend_t> copied;
+        explicit stream_release_guard(ggml_backend_sched_t s) : sched(s) {
+            if (s->stream_placed && s->n_stream > 0) {
+                copied.assign((size_t) s->n_stream, NULL);
+            }
+        }
+        void mark_copied(int k, ggml_backend_t backend) {
+            if (k >= 0 && (size_t) k < copied.size()) {
+                copied[(size_t) k] = backend;
+            }
+        }
+        void release(int k, ggml_backend_t backend) {
+            sched->ssd_hooks->stream_release(sched->ssd_userdata, backend, k);
+            if (k >= 0 && (size_t) k < copied.size()) {
+                copied[(size_t) k] = NULL;
+            }
+        }
+        ~stream_release_guard() {
+            if (!sched->stream_placed || !sched->ssd_hooks) {
+                return;
+            }
+            for (size_t k = 0; k < copied.size(); ++k) {
+                if (copied[k] != NULL) {
+                    sched->ssd_hooks->stream_release(sched->ssd_userdata, copied[k], (int) k);
+                }
+            }
+        }
+    } stream_guard(sched);
+
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
@@ -5531,6 +5565,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        if (sched->abort_callback && sched->abort_callback(sched->abort_callback_data)) {
+            return GGML_STATUS_ABORTED;
+        }
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -5604,6 +5641,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     if (!sched->ssd_hooks->stream_copy(sched->ssd_userdata, split_backend, stream_item)) {
                         return GGML_STATUS_FAILED;
                     }
+                    stream_guard.mark_copied(stream_item, split_backend);
                     continue;
                 }
 
@@ -5868,7 +5906,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (sched->stream_placed) {
                     for (int k = 0; k < sched->n_stream; k++) {
                         if (sched->stream_last_split[k] == split_id + 1) {
-                            sched->ssd_hooks->stream_release(sched->ssd_userdata, next_backend, k);
+                            stream_guard.release(k, next_backend);
                         }
                     }
                 }
@@ -5894,7 +5932,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (sched->stream_placed) {
                     for (int k = 0; k < sched->n_stream; k++) {
                         if (sched->stream_last_split[k] == split_id) {
-                            sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
+                            stream_guard.release(k, split_backend);
                         }
                     }
                 }
@@ -5947,13 +5985,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     ggml_backend_synchronize(split_backend);
 
                     if (!sched->callback_eval(t, false, sched->callback_eval_user_data)) {
-                        if (sched->stream_placed) {
-                            for (int k = 0; k < sched->n_stream; k++) {
-                                if (sched->stream_last_split[k] == split_id) {
-                                    sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
-                                }
-                            }
-                        }
                         return GGML_STATUS_ABORTED;
                     }
                 }
@@ -5973,7 +6004,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->stream_placed) {
             for (int k = 0; k < sched->n_stream; k++) {
                 if (sched->stream_last_split[k] == split_id) {
-                    sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
+                    stream_guard.release(k, split_backend);
                 }
             }
         }
@@ -6390,6 +6421,12 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_abort_callback(ggml_backend_sched_t sched, ggml_abort_callback abort_callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->abort_callback = abort_callback;
+    sched->abort_callback_data = user_data;
 }
 
 void ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable) {

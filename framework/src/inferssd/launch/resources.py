@@ -156,6 +156,9 @@ def read_resources(path: Path) -> EngineResources:
         or len(set(backends)) != len(backends)
     ):
         raise ValueError("engine gpu_backends must list distinct " + ", ".join(GPU_BACKENDS))
+    vision_cache = capabilities.get("vision_prompt_cache")
+    if vision_cache is not None and not isinstance(vision_cache, bool):
+        raise ValueError("engine vision_prompt_cache must be a boolean")
 
     def filename(value: object) -> str:
         if not isinstance(value, str) or not value or "\0" in value:

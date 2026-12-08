@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "inferssd/adaptive-prefill.h"
 #include "server-chat.h"
+#include "server-context.h"
 #include "server-http.h"
 #include "server-queue.h"
 #include "gguf.h"
 #include "llama-ssd.h"
+#include "mtmd.h"
 #include "../src/llama-ext.h"
 
 #include <algorithm>
@@ -911,6 +913,307 @@ int main(int argc, char ** argv) {
                 text.find("newer desktop v0.174 instructions") == std::string::npos &&
                 text.find("hello desktop") != std::string::npos,
                 "pinned base replaces drifted desktop prompt while keeping user turn: " + text);
+    }
+
+    // 11. Vision projector (mmproj) loaded: pure-text requests must not be misclassified as multimodal input,
+    //     so process_mtmd_prompt() clears has_mtmd when no media chunks exist, build_prompt() accepts text-only
+    //     published tokens even with has_mtmd=true (while rejecting media placeholders), and /v1/messages with
+    //     X-WiCi-Prefill-Prefix reuses the published prefix cache on a live vision-capable slot.
+    {
+        namespace fs = std::filesystem;
+        const auto pid_tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const fs::path work = fs::temp_directory_path() / ("inferssd-mmproj-text-prefix-" + pid_tag);
+        const fs::path pfx_dir = work / "prefix-cache";
+        fs::create_directories(pfx_dir);
+        struct cleanup_guard {
+            fs::path dir;
+            ~cleanup_guard() {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        } cleanup{work};
+
+        const fs::path text_path   = work / "tiny-text.gguf";
+        const fs::path mmproj_path = work / "tiny-mmproj.gguf";
+
+        // Tiny llama GGUF with n_embd=32 and byte vocab + chatml special tokens.
+        {
+            constexpr int n_embd = 32;
+            std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+            for (unsigned i = 0; i < 256; ++i) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "<0x%02X>", i);
+                words.emplace_back(buf);
+            }
+            words.emplace_back("<|im_start|>");
+            words.emplace_back("<|im_end|>");
+            const int n_vocab = (int) words.size();
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({4u << 20, nullptr, false}), ggml_free);
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), gguf_free);
+            require(weights && g, "vision prefix test: alloc text gguf");
+            gguf_set_val_str(g.get(), "general.architecture", "llama");
+            gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+            gguf_set_val_u32(g.get(), "llama.context_length", 1024);
+            gguf_set_val_u32(g.get(), "llama.embedding_length", n_embd);
+            gguf_set_val_u32(g.get(), "llama.block_count", 1);
+            gguf_set_val_u32(g.get(), "llama.feed_forward_length", n_embd);
+            gguf_set_val_u32(g.get(), "llama.attention.head_count", 1);
+            gguf_set_val_f32(g.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_u32(g.get(), "tokenizer.ggml.unknown_token_id", 0);
+            gguf_set_val_u32(g.get(), "tokenizer.ggml.bos_token_id", 1);
+            gguf_set_val_u32(g.get(), "tokenizer.ggml.eos_token_id", 2);
+            gguf_set_val_bool(g.get(), "tokenizer.ggml.add_bos_token", false);
+            std::vector<const char *> ptrs;
+            ptrs.reserve(n_vocab);
+            for (const auto & w : words) { ptrs.push_back(w.c_str()); }
+            std::vector<int32_t> types(n_vocab, 6);
+            types[0] = 2;
+            types[1] = types[2] = 3;
+            types[n_vocab - 2] = types[n_vocab - 1] = 3;
+            std::vector<float> scores(n_vocab, 0.0f);
+            gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+            gguf_set_arr_data(g.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+            gguf_set_arr_data(g.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+            const auto add = [&](const char * name, int rows) {
+                auto * t = rows ? ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n_embd, rows)
+                                : ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n_embd);
+                ggml_set_name(t, name);
+                auto * p = static_cast<float *>(t->data);
+                std::fill(p, p + ggml_nelements(t), rows ? 0.01f : 1.0f);
+                gguf_add_tensor(g.get(), t);
+            };
+            add("token_embd.weight", n_vocab);
+            add("output_norm.weight", 0);
+            add("output.weight", n_vocab);
+            add("blk.0.attn_norm.weight", 0);
+            add("blk.0.attn_q.weight", n_embd);
+            add("blk.0.attn_k.weight", n_embd);
+            add("blk.0.attn_v.weight", n_embd);
+            add("blk.0.attn_output.weight", n_embd);
+            add("blk.0.ffn_norm.weight", 0);
+            add("blk.0.ffn_gate.weight", n_embd);
+            add("blk.0.ffn_down.weight", n_embd);
+            add("blk.0.ffn_up.weight", n_embd);
+            require(gguf_write_to_file(g.get(), text_path.string().c_str(), false), "vision prefix test: write text gguf");
+        }
+
+        // Tiny CLIP MLP vision projector matching n_embd=32.
+        {
+            constexpr int n_embd = 8, proj_dim = 32, image_size = 4, patch_size = 2;
+            constexpr int n_patches = (image_size / patch_size) * (image_size / patch_size);
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), gguf_free);
+            require(weights && g, "vision prefix test: alloc mmproj gguf");
+            gguf_set_val_str(g.get(), "general.architecture", "clip");
+            gguf_set_val_str(g.get(), "general.name", "tiny-mmproj");
+            gguf_set_val_bool(g.get(), "clip.has_vision_encoder", true);
+            gguf_set_val_str(g.get(), "clip.projector_type", "mlp");
+            gguf_set_val_u32(g.get(), "clip.vision.embedding_length", n_embd);
+            gguf_set_val_u32(g.get(), "clip.vision.feed_forward_length", n_embd);
+            gguf_set_val_u32(g.get(), "clip.vision.block_count", 0);
+            gguf_set_val_u32(g.get(), "clip.vision.projection_dim", proj_dim);
+            gguf_set_val_u32(g.get(), "clip.vision.attention.head_count", 1);
+            gguf_set_val_f32(g.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+            gguf_set_val_u32(g.get(), "clip.vision.image_size", image_size);
+            gguf_set_val_u32(g.get(), "clip.vision.patch_size", patch_size);
+            const float mean[3] = { 0.0f, 0.0f, 0.0f };
+            const float stdv[3] = { 1.0f, 1.0f, 1.0f };
+            gguf_set_arr_data(g.get(), "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean, 3);
+            gguf_set_arr_data(g.get(), "clip.vision.image_std", GGUF_TYPE_FLOAT32, stdv, 3);
+            const auto zero_fill = [](ggml_tensor * t, const char * name) {
+                ggml_set_name(t, name);
+                std::memset(t->data, 0, ggml_nbytes(t));
+                return t;
+            };
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_4d(weights.get(), GGML_TYPE_F32, patch_size, patch_size, 3, n_embd), "v.patch_embd.weight"));
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n_embd, n_patches), "v.position_embd.weight"));
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n_embd, proj_dim), "mm.0.weight"));
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, proj_dim), "mm.0.bias"));
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, proj_dim, proj_dim), "mm.2.weight"));
+            gguf_add_tensor(g.get(), zero_fill(ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, proj_dim), "mm.2.bias"));
+            require(gguf_write_to_file(g.get(), mmproj_path.string().c_str(), false), "vision prefix test: write mmproj gguf");
+        }
+
+        const std::string pub_sys =
+            "<|im_start|>system\npinned published claude base prompt with enough bytes to exceed sixty four tokens easily 0123456789abcdef<|im_end|>\n";
+        const std::string pub_digest = "f375a5e20f79fcec26713cd96c85c721fee128f7ed7daff97e4e81b3b305627e";
+        size_t expected_cached = 0;
+
+        // 11a. Direct process_mtmd_prompt() with empty files clears has_mtmd on pure-text output.
+        {
+            llama_model_params mp = llama_model_default_params();
+            mp.n_gpu_layers = 0;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> m(
+                llama_model_load_from_file(text_path.string().c_str(), mp), llama_model_free);
+            require(m != nullptr, "vision prefix test: load tiny model");
+            mtmd_context_params mtp = mtmd_context_params_default();
+            mtp.use_gpu = false;
+            mtp.warmup  = false;
+            std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mc(
+                mtmd_init_from_file(mmproj_path.string().c_str(), m.get(), mtp), mtmd_free);
+            require(mc != nullptr, "vision prefix test: load tiny mmproj");
+            server_tokens pure = process_mtmd_prompt(mc.get(), "hello pure text", {});
+            require(!pure.has_mtmd && pure.get_tokens_if_text_only() != nullptr && !pure.empty(),
+                    "process_mtmd_prompt with no media must return text-only server_tokens (has_mtmd=false)");
+        }
+
+        // 11b. build_prompt() accepts a text-only published entry even when has_mtmd=true, and rejects real media.
+        {
+            const auto pub_toks = common_tokenize(vocab, "<|im_start|>system\npinned vision base<|im_end|>\n", false, true);
+            server_prompt_cache::published_entry pub_text;
+            pub_text.tokens = server_tokens(pub_toks, /*has_mtmd=*/true);
+            pub_text.checkpoints = { int64_t(pub_toks.size()) };
+
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "system"}, {"content", "drifted vision system prompt"}},
+                    {{"role", "user"}, {"content", "ping"}},
+                })},
+            };
+            const json data = parse_pinned(body, chat, true);
+            req.headers["X-WiCi-Prefill-Prefix"] = pub_digest;
+            const auto plan = server_client_prefix(req, data, vocab, sessions);
+            require(plan.active(), "vision build_prompt test: active plan");
+            server_tokens out;
+            server_prompt_points pts;
+            int64_t conv = 0;
+            require(plan.build_prompt(pub_text, false, 4096, out, pts, conv),
+                    "build_prompt must accept text-only published_entry even when has_mtmd=true");
+
+            llama_tokens media_toks = pub_toks;
+            media_toks.push_back(LLAMA_TOKEN_NULL);
+            server_prompt_cache::published_entry pub_media;
+            pub_media.tokens = server_tokens(media_toks, /*has_mtmd=*/true);
+            require(!plan.build_prompt(pub_media, false, 4096, out, pts, conv),
+                    "build_prompt must reject published_entry containing LLAMA_TOKEN_NULL media token");
+        }
+
+        // 11c. Full server_context + server_routes with mmproj loaded: /v1/messages reuses published .prompt prefix!
+        {
+            common_params sp;
+            sp.model.path        = text_path.string();
+            sp.mmproj.path       = mmproj_path.string();
+            sp.mmproj_use_gpu    = false;
+            sp.n_gpu_layers      = 0;
+            sp.devices           = { nullptr };
+            sp.cpuparams.n_threads       = 1;
+            sp.cpuparams_batch.n_threads = 1;
+            sp.n_ctx             = 512;
+            sp.n_batch           = 512;
+            sp.n_ubatch          = 512;
+            sp.n_parallel        = 1;
+            sp.warmup            = false;
+            sp.fit_params        = false;
+            sp.use_jinja         = true;
+            sp.chat_template     = "chatml";
+            sp.cache_ram_mib     = 16;
+            sp.n_ctx_checkpoints = 4;
+
+            // Populate <pub_digest>.prompt via a real server_context prewarm with mmproj loaded so the file
+            // carries the genuine server model/format fingerprint and also covers vision-slot disk persistence.
+            {
+                common_params bp = sp;
+                bp.cache_disk     = pfx_dir.string();
+                bp.cache_disk_mib = 16;
+                server_context builder;
+                require(builder.load_model(bp), "vision prefix test: load builder server");
+                auto * bctx   = builder.get_llama_context();
+                auto * bvocab = llama_model_get_vocab(llama_get_model(bctx));
+                const llama_tokens ptoks = common_tokenize(bvocab, pub_sys, false, true);
+                expected_cached = ptoks.size();
+                require(expected_cached >= 64, "vision prefix test: published prefix >= 64 tokens");
+
+                std::thread bloop([&]() { builder.start_loop(); });
+                struct bloop_guard {
+                    server_context & s;
+                    std::thread & t;
+                    ~bloop_guard() { s.terminate(); if (t.joinable()) { t.join(); } }
+                } blg{builder, bloop};
+
+                const auto run_prewarm = [&]() {
+                    auto reader = builder.get_response_reader();
+                    server_task task(SERVER_TASK_TYPE_COMPLETION);
+                    task.id      = reader.get_new_id();
+                    task.prewarm = true;
+                    task.tokens  = server_tokens(ptoks, false);
+                    reader.post_task(std::move(task));
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                    auto res = reader.next([&]() { return std::chrono::steady_clock::now() >= deadline; });
+                    require(res && !res->is_error(), "vision prefix test: prewarm task succeeded");
+                };
+                run_prewarm();
+            }
+            {
+                fs::path saved_file;
+                for (const auto & item : fs::directory_iterator(pfx_dir)) {
+                    if (item.path().extension() == ".prompt") {
+                        saved_file = item.path();
+                        break;
+                    }
+                }
+                require(!saved_file.empty(), "vision prefix test: prompt file written");
+                fs::rename(saved_file, pfx_dir / (pub_digest + ".prompt"));
+            }
+
+            sp.prefix_cache = pfx_dir.string();
+            server_context srv;
+            require(srv.load_model(sp), "vision prefix test: load serving server with mmproj");
+            require(srv.get_meta().has_mtmd, "vision prefix test: mmproj must actually be loaded");
+            server_routes routes(sp, srv);
+            routes.update_meta(srv);
+            std::thread loop([&]() { srv.start_loop(); });
+            struct loop_guard {
+                server_context & s;
+                std::thread & t;
+                ~loop_guard() { s.terminate(); if (t.joinable()) { t.join(); } }
+            } lg{srv, loop};
+
+            const std::function<bool()> never_stop = []() { return false; };
+            const auto send_msg = [&](const std::string & user_text) {
+                const std::string req_body = json({
+                    {"model", "test"},
+                    {"max_tokens", 2},
+                    {"temperature", 0},
+                    {"stream", false},
+                    {"system", "completely drifted claude system prompt that would miss exact match"},
+                    {"messages", json::array({
+                        {{"role", "user"}, {"content", user_text}},
+                    })},
+                }).dump();
+                server_http_req hreq{
+                    {},
+                    {{"X-WiCi-Prefill-Prefix", pub_digest}},
+                    "/v1/messages",
+                    "",
+                    req_body,
+                    {},
+                    never_stop,
+                };
+                auto resp = routes.post_anthropic_messages(hreq);
+                require(resp != nullptr && resp->status == 200,
+                        "vision /v1/messages expected HTTP 200, got " + std::to_string(resp ? resp->status : -1));
+                std::string body = resp->data;
+                if (resp->is_stream()) {
+                    std::string chunk;
+                    while (resp->next(chunk)) { body += chunk; }
+                }
+                return json::parse(body);
+            };
+
+            const json r1 = send_msg("hello with mmproj loaded");
+            const int cached1 = r1.at("usage").value("cache_read_input_tokens", 0);
+            require(cached1 == (int) expected_cached,
+                    "pure-text /v1/messages with mmproj loaded must reuse published prefix (got " +
+                    std::to_string(cached1) + ", expected " + std::to_string(expected_cached) + ")");
+
+            // Follow-up pure-text turn on the same vision-capable slot must stay clean and keep reusing cache.
+            const json r2 = send_msg("hello with mmproj loaded");
+            const int cached2 = r2.at("usage").value("cache_read_input_tokens", 0);
+            require(cached2 >= (int) expected_cached,
+                    "second pure-text turn on vision slot must keep reusing cache (got " + std::to_string(cached2) + ")");
+        }
     }
 
     return 0;

@@ -24,7 +24,8 @@ int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
     // if this is cancel task make sure to clean up pending tasks
-    if (task.type == SERVER_TASK_TYPE_CANCEL) {
+    const bool is_cancel = task.type == SERVER_TASK_TYPE_CANCEL;
+    if (is_cancel) {
         cleanup_pending_task(task.id_target);
     }
     const int task_id = task.id;
@@ -33,6 +34,10 @@ int server_queue::post(server_task && task, bool front) {
         queue_tasks.push_front(std::move(task));
     } else {
         queue_tasks.push_back(std::move(task));
+    }
+    if (is_cancel) {
+        pending_cancel_count.fetch_add(1, std::memory_order_release);
+        cancel_seq.fetch_add(1, std::memory_order_release);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -46,7 +51,8 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             task.id = id++;
         }
         // if this is cancel task make sure to clean up pending tasks
-        if (task.type == SERVER_TASK_TYPE_CANCEL) {
+        const bool is_cancel = task.type == SERVER_TASK_TYPE_CANCEL;
+        if (is_cancel) {
             cleanup_pending_task(task.id_target);
         }
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
@@ -54,6 +60,10 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             queue_tasks.push_front(std::move(task));
         } else {
             queue_tasks.push_back(std::move(task));
+        }
+        if (is_cancel) {
+            pending_cancel_count.fetch_add(1, std::memory_order_release);
+            cancel_seq.fetch_add(1, std::memory_order_release);
         }
     }
     time_last_task = ggml_time_ms();
@@ -120,12 +130,18 @@ void server_queue::wait_until_no_sleep() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    terminating.store(true, std::memory_order_release);
+    cancel_seq.fetch_add(1, std::memory_order_release);
     condition_tasks.notify_all();
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        running = true;
+        terminating.store(false, std::memory_order_release);
+        time_last_task = ggml_time_ms();
+    }
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
@@ -152,6 +168,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             }
             server_task task = std::move(queue_tasks.front());
             queue_tasks.pop_front();
+            if (task.type == SERVER_TASK_TYPE_CANCEL) {
+                pending_cancel_count.fetch_sub(1, std::memory_order_release);
+            }
             lock.unlock();
 
             QUE_DBG("processing task, id = %d\n", task.id);
@@ -230,10 +249,30 @@ bool server_queue::has_pending_foreground_task() {
            std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), is_foreground);
 }
 
+bool server_queue::should_abort_tasks(const std::vector<int> & task_ids) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (terminating.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (task_ids.empty()) {
+        return false;
+    }
+    for (int id_target : task_ids) {
+        const bool cancelled = std::any_of(queue_tasks.begin(), queue_tasks.end(),
+            [id_target](const server_task & task) {
+                return task.type == SERVER_TASK_TYPE_CANCEL && task.id_target == id_target;
+            });
+        if (!cancelled) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
     auto rm_func = [id_target](const server_task & task) {
-        return task.id == id_target;
+        return task.type != SERVER_TASK_TYPE_CANCEL && task.id == id_target;
     };
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),          queue_tasks.end(),          rm_func),

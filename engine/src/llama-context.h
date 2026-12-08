@@ -481,6 +481,7 @@ private:
     bool in_prefill_refit_probe = false;
     bool cpu_prefill_trimmed_this_request = false;
     bool cpu_prefill_used_memo = false;
+    bool last_reserve_refused_cpu_fallback = false;
     struct prefill_refit_failure {
         bool               valid             = false;
         uint32_t           failed_ubatch     = 0;
@@ -512,6 +513,10 @@ private:
     // The names of the decode graph's nodes the scheduler runs on a GPU, and nowhere else: a prompt's graph has to run
     // them on the GPU as well (reserve_compute_graph).
     std::unordered_set<std::string> decode_gpu_nodes;
+    bool decode_gpu_nodes_valid = false;
+    void clear_decode_gpu_nodes();
+    void record_decode_gpu_nodes(ggml_cgraph * graph);
+    void refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory_context_i * mctx);
     // A prefill phase's graph not yet reserved: its first ubatch reserves it (process_ubatch), over this horizon, for
     // a prompt of this many tokens.
     bool cpu_prefill_reserve_pending = false;

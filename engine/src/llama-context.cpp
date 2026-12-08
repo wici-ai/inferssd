@@ -590,7 +590,7 @@ llama_context::llama_context(
                 // Where decode runs each node was recorded for the cache's old storage: a spilled layer is written on
                 // the CPU and read through staging, a restored one on its device again. A prompt graph is compared with
                 // the decode graph of the same storage, recorded again when the decode graph is next reserved.
-                decode_gpu_nodes.clear();
+                clear_decode_gpu_nodes();
                 GGML_ASSERT(spilled_delta >= 0 || kv_spilled_layers >= uint32_t(-spilled_delta));
                 kv_spilled_layers = uint32_t(int64_t(kv_spilled_layers) + spilled_delta);
                 cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
@@ -1656,7 +1656,7 @@ void llama_context::hold_dense_layers() {
     // the graph reserved before read the matrices in host memory and placed their copies in the ring just freed
     if (gf_res_prev) { gf_res_prev->reset(); }
     clear_gf_cache();
-    decode_gpu_nodes.clear();
+    clear_decode_gpu_nodes();
     sched_need_reserve = true;
     sched_reserve();
 }
@@ -1685,7 +1685,7 @@ bool llama_context::give_dense_layers(size_t bytes) {
     // the graphs split before read the given-back matrices in the device
     if (gf_res_prev) { gf_res_prev->reset(); }
     clear_gf_cache();
-    decode_gpu_nodes.clear();
+    clear_decode_gpu_nodes();
     sched_need_reserve = true;
     return true;
 }
@@ -2211,7 +2211,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
             gf_res_prev->reset();
         }
         clear_gf_cache();
-        decode_gpu_nodes.clear();
+        clear_decode_gpu_nodes();
         sched_need_reserve = true;
         if (reserve_after) {
             sched_reserve();
@@ -2242,7 +2242,7 @@ bool llama_context::give_expert_layers(ggml_backend_dev_t dev, size_t bytes, boo
     // the host arbiter's homes_reclaimer while cpu_sink_runtime->mutex is already held by take_room().
     // Layer priority is synchronized outside that lock right before sink initialization.
     clear_gf_cache();
-    decode_gpu_nodes.clear();
+    clear_decode_gpu_nodes();
     sched_need_reserve = true;
     return true;
 }
@@ -2525,6 +2525,7 @@ void llama_context::sched_reserve() {
             ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
         }
         ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
+        ggml_backend_sched_set_abort_callback(sched.get(), abort_callback, abort_callback_data);
     };
 
     auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes) -> ggml_cgraph * {
@@ -2533,6 +2534,12 @@ void llama_context::sched_reserve() {
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
+            if (last_reserve_refused_cpu_fallback) {
+                // Placement fallback (decode-GPU op pushed to CPU at this ubatch) cannot be cured by
+                // quantizing/spilling KV or evicting weights, and recovery clears decode_gpu_nodes.
+                // Let prefill_refit() shrink the ubatch instead.
+                break;
+            }
             if (kv_stage_cache) {
                 ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
             }
@@ -2609,7 +2616,7 @@ void llama_context::sched_reserve() {
     // Skipping the redundant tg + second pp graph build/reserve cuts probe cost by 3x.
     const bool skip_tg_and_re_pp =
         in_prefill_refit_probe && n_tokens > n_seqs && !model.hparams.no_alloc &&
-        (!cpu_sink_runtime || !decode_gpu_nodes.empty());
+        (!cpu_sink_runtime || decode_gpu_nodes_valid);
     if (skip_tg_and_re_pp) {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
@@ -2838,7 +2845,7 @@ void llama_context::apply_ssd_kv_page_cache_mode(
     if (prev != allow) {
         if (gf_res_prev) { gf_res_prev->reset(); }
         clear_gf_cache();
-        decode_gpu_nodes.clear();
+        clear_decode_gpu_nodes();
         sched_need_reserve = true;
         LLAMA_LOG_INFO("[ssd_kv_io] mode=%s reason=%s ssd_mib=%.1f surplus_mib=%.1f avail_mib=%.1f floor_mib=%.1f\n",
                 allow ? "cached" : "direct",
@@ -3334,6 +3341,7 @@ void llama_context::make_scheduler(size_t max_nodes) {
         ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
     }
     ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
+    ggml_backend_sched_set_abort_callback(sched.get(), abort_callback, abort_callback_data);
     sched_max_nodes = max_nodes;
 }
 
@@ -3925,6 +3933,10 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
     this->abort_callback      = abort_callback;
     this->abort_callback_data = abort_callback_data;
 
+    if (sched) {
+        ggml_backend_sched_set_abort_callback(sched.get(), this->abort_callback, this->abort_callback_data);
+    }
+
     for (auto & backend : backends) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
         if (reg) {
@@ -4241,6 +4253,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             bool inputs_prefetched = false;
             for (;;) {
                 const uint64_t homes_gen = expert_homes_generation();
+                if (prompt_pass && cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft && memory) {
+                    if (auto reserve_mctx = memory_init_reserve()) {
+                        refresh_decode_gpu_nodes(cparams.n_seq_max, reserve_mctx.get());
+                        ggml_backend_sched_ssd_set_dense_decode(
+                            sched.get(),
+                            !dense_gpu_phase_gate_enabled ||
+                                (!dense_gpu_prefill_phase_active && ubatch.n_seq_tokens == 1));
+                    }
+                }
                 const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
                 res->reset();
@@ -5000,7 +5021,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 ~scoped_active_ubatch() { target = 0; }
             } active_ubatch_guard(cur_ubatch_tokens, ubatch.n_tokens);
             try {
-                res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
+                if (abort_callback && abort_callback(abort_callback_data)) {
+                    status = GGML_STATUS_ABORTED;
+                } else {
+                    res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
+                }
             } catch (const std::exception & error) {
                 LLAMA_LOG_ERROR("%s: ubatch graph/runtime error: %s\n", __func__, error.what());
                 status = GGML_STATUS_FAILED;
@@ -5657,8 +5682,73 @@ static bool llama_is_spilled_kv_gather(const ggml_tensor * node) {
         ggml_nbytes(base) < ggml_nbytes(base->src[0]);
 }
 
+void llama_context::clear_decode_gpu_nodes() {
+    decode_gpu_nodes.clear();
+    decode_gpu_nodes_valid = false;
+}
+
+void llama_context::record_decode_gpu_nodes(ggml_cgraph * graph) {
+    if (decode_gpu_nodes_valid || mtp_draft || !graph || !sched) {
+        return;
+    }
+    std::unordered_set<std::string> gpu, host;
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (llama_node_name_is_given(node->name)) {
+            (llama_sched_runs_on_host(sched.get(), node) ? host : gpu).insert(node->name);
+        }
+    }
+    for (const auto & name : host) {
+        gpu.erase(name);
+    }
+    decode_gpu_nodes = std::move(gpu);
+    decode_gpu_nodes_valid = true;
+}
+
+void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory_context_i * mctx) {
+    if (!cpu_sink_runtime || decode_gpu_nodes_valid || mtp_draft || !sched || n_seqs == 0) {
+        return;
+    }
+    struct restore_outputs {
+        uint32_t & target;
+        const uint32_t previous;
+        ~restore_outputs() { target = previous; }
+    } restore { this->n_outputs, this->n_outputs };
+    this->n_outputs = n_seqs;
+
+    ggml_backend_sched_ssd_set_dense_decode(
+        sched.get(),
+        !dense_gpu_phase_gate_enabled || !dense_gpu_prefill_phase_active);
+    ggml_backend_sched_reset(sched.get());
+
+    llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+    llama_ubatch ubatch_tg = balloc.ubatch_reserve(1, n_seqs);
+    std::vector<llama_seq_id> seq_ids(n_seqs);
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        seq_ids[i] = i;
+        ubatch_tg.n_seq_id[i] = 1;
+        ubatch_tg.seq_id[i] = &seq_ids[i];
+        ubatch_tg.output[i] = true;
+    }
+
+    auto * res = gf_res_reserve.get();
+    const auto gparams = graph_params(res, ubatch_tg, mctx, LLM_GRAPH_TYPE_DEFAULT);
+    res->reset();
+    ggml_cgraph * gf_tg = model.build_graph(gparams);
+    if (gf_tg) {
+        std::vector<size_t> required(backend_ptrs.size(), 0);
+        if (ggml_backend_sched_prepare_graph(sched.get(), gf_tg, required.data())) {
+            record_decode_gpu_nodes(gf_tg);
+        }
+        ggml_backend_sched_reset(sched.get());
+    }
+    res->reset();
+}
+
 bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted,
         uint32_t pass_tokens, const llm_graph_result * pass_graph) {
+    last_reserve_refused_cpu_fallback = false;
     if (!cpu_sink_runtime) {
         if (admitted) { admitted(); }
         return ggml_backend_sched_reserve(sched.get(), graph);
@@ -5690,19 +5780,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // stay where decode runs them. A node is the same op in both graphs by the name the model gave it; ggml's names
     // for unnamed nodes are their positions, which in the other graph are other ops.
     if (!prefill) {
-        if (decode_gpu_nodes.empty() && !mtp_draft) {
-            std::unordered_set<std::string> gpu, host;
-            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-                ggml_tensor * node = ggml_graph_node(graph, i);
-                if (llama_node_name_is_given(node->name)) {
-                    (llama_sched_runs_on_host(sched.get(), node) ? host : gpu).insert(node->name);
-                }
-            }
-            for (const auto & name : host) {
-                gpu.erase(name);
-            }
-            decode_gpu_nodes = std::move(gpu);
-        }
+        record_decode_gpu_nodes(graph);
     } else if (!decode_gpu_nodes.empty()) {
         int moved = 0;
         const char * first = nullptr;
@@ -5717,6 +5795,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (moved) {
             LLAMA_LOG_WARN("%s: the prompt graph would run %d nodes on the CPU that decode runs on the GPU, the first %s\n",
                 __func__, moved, first);
+            last_reserve_refused_cpu_fallback = true;
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -6033,6 +6112,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    last_reserve_refused_cpu_fallback = false;
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -6080,6 +6160,15 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_cgraph * gf = nullptr;
     for (;;) {
         const uint64_t homes_gen = expert_homes_generation();
+        if (!split_only && n_tokens > n_seqs && !cpu_sink_decode_active &&
+                cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft) {
+            refresh_decode_gpu_nodes(n_seqs, mctx);
+            ggml_backend_sched_ssd_set_dense_decode(
+                sched.get(),
+                !dense_gpu_phase_gate_enabled ||
+                    (!dense_gpu_prefill_phase_active && reserve_tg));
+            ggml_backend_sched_reset(sched.get());
+        }
         const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
 
         res->reset();

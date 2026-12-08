@@ -2343,6 +2343,9 @@ struct ggml_backend_vk_context {
     std::unique_ptr<vk_perf_logger> perf_logger;
     vk::QueryPool query_pool;
     std::vector<const char *> query_fusion_names;
+
+    ggml_abort_callback abort_callback {};
+    void * abort_callback_data {};
     std::vector<int> query_fusion_node_count;
     std::vector<ggml_tensor *> query_nodes;
     std::vector<int> query_node_idx;
@@ -16466,6 +16469,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
+        return GGML_STATUS_ABORTED;
+    }
+
     {
         std::lock_guard<std::mutex> lock(ctx->keep_awake_mutex);
         ctx->last_graph = std::chrono::steady_clock::now();
@@ -16574,6 +16581,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     const uint64_t max_flops_per_submit = ctx->device->max_flops_per_submit;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
+            if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
+                ggml_vk_synchronize(ctx);
+                ggml_vk_graph_cleanup(ctx);
+                ctx->num_additional_fused_ops = 0;
+                ctx->fused_ops_write_mask = 0;
+                return GGML_STATUS_ABORTED;
+            }
             submit_node_idx = i;
         }
 
@@ -19451,8 +19465,17 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_vk_kv_stream_v1(void
     return &api;
 }
 
+static void ggml_backend_vk_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    ctx->abort_callback = abort_callback;
+    ctx->abort_callback_data = abort_callback_data;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
+        return (void *) ggml_backend_vk_set_abort_callback;
+    }
     if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_kv_stream_v1;
     }

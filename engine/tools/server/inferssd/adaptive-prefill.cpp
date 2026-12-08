@@ -231,13 +231,14 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
                                            server_prompt_points & out_points,
                                            int64_t & out_conversation_prefix,
                                            bool * out_used_trimmed) const {
-    if (!active() || published.tokens.empty() || published.tokens.has_mtmd) {
+    const llama_tokens * src_ptr = published.tokens.get_tokens_if_text_only();
+    if (!active() || !src_ptr || src_ptr->empty()) {
         return false;
     }
     if (use_trimmed && !has_trimmed()) {
         return false;
     }
-    const llama_tokens & src = published.tokens.get_tokens();
+    const llama_tokens & src = *src_ptr;
     const auto checkpoint_before = [&](size_t limit) -> size_t {
         for (auto it = published.checkpoints.rbegin(); it != published.checkpoints.rend(); ++it) {
             if (size_t(*it) <= limit) {

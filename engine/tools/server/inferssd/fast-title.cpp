@@ -247,6 +247,228 @@ bool extract_user_message_text(const json & item, std::string & out) {
     return !out.empty();
 }
 
+bool fast_title_disabled() {
+    const char * disable = std::getenv("INFERSSD_DISABLE_FAST_TITLE");
+    return disable != nullptr && disable[0] != '\0' && std::string_view(disable) != "0";
+}
+
+std::string_view trim_ascii_ws(std::string_view s) {
+    while (!s.empty() && (unsigned char) s.front() <= 0x20) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (unsigned char) s.back() <= 0x20) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+bool is_system_reminder_block(std::string_view s) {
+    const std::string_view t = trim_ascii_ws(s);
+    static constexpr std::string_view open_tag  = "<system-reminder>";
+    static constexpr std::string_view close_tag = "</system-reminder>";
+    return t.size() >= open_tag.size() + close_tag.size() &&
+           t.substr(0, open_tag.size()) == open_tag &&
+           t.substr(t.size() - close_tag.size()) == close_tag;
+}
+
+bool is_claude_boilerplate_system_block(std::string_view s) {
+    const std::string_view t = trim_ascii_ws(s);
+    static constexpr std::string_view billing = "x-anthropic-billing-header:";
+    static constexpr std::string_view sdk     = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+    return t.empty() ||
+           (t.size() >= billing.size() && t.substr(0, billing.size()) == billing) ||
+           t == sdk;
+}
+
+bool extract_anthropic_system_text(const json & body, std::string & out) {
+    out.clear();
+    if (!body.contains("system")) {
+        return false;
+    }
+    const json & sys = body.at("system");
+    auto append_block = [&](std::string_view text) {
+        const std::string_view trimmed = trim_ascii_ws(text);
+        if (is_claude_boilerplate_system_block(trimmed)) {
+            return;
+        }
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out.append(trimmed.data(), trimmed.size());
+    };
+    if (sys.is_string()) {
+        append_block(sys.get_ref<const std::string &>());
+        return !out.empty();
+    }
+    if (!sys.is_array()) {
+        return false;
+    }
+    for (const auto & part : sys) {
+        if (!part.is_object()) {
+            return false;
+        }
+        if (part.contains("type")) {
+            if (!part.at("type").is_string() || part.at("type").get_ref<const std::string &>() != "text") {
+                return false;
+            }
+        }
+        if (!part.contains("text") || !part.at("text").is_string()) {
+            return false;
+        }
+        append_block(part.at("text").get_ref<const std::string &>());
+    }
+    return !out.empty();
+}
+
+bool extract_anthropic_user_text(const json & item, std::string & out) {
+    out.clear();
+    if (!item.is_object() || !item.contains("content")) {
+        return false;
+    }
+    const json & content = item.at("content");
+    if (content.is_string()) {
+        out = content.get<std::string>();
+        return !out.empty();
+    }
+    if (!content.is_array()) {
+        return false;
+    }
+    for (const auto & part : content) {
+        if (!part.is_object()) {
+            return false;
+        }
+        if (part.contains("type")) {
+            if (!part.at("type").is_string() || part.at("type").get_ref<const std::string &>() != "text") {
+                return false;
+            }
+        }
+        if (!part.contains("text") || !part.at("text").is_string()) {
+            return false;
+        }
+        const std::string & text = part.at("text").get_ref<const std::string &>();
+        if (is_system_reminder_block(text)) {
+            continue;
+        }
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out += text;
+    }
+    return !out.empty();
+}
+
+bool parse_title_only_json_schema(const json & format, size_t & title_max_units) {
+    if (!format.is_object() ||
+        !format.contains("type") || !format.at("type").is_string() ||
+        format.at("type").get_ref<const std::string &>() != "json_schema") {
+        return false;
+    }
+    if (!format.contains("schema") || !format.at("schema").is_object()) {
+        return false;
+    }
+    const json & schema = format.at("schema");
+    if (!schema.contains("type") || !schema.at("type").is_string() ||
+        schema.at("type").get_ref<const std::string &>() != "object") {
+        return false;
+    }
+    if (!schema.contains("properties") || !schema.at("properties").is_object() || schema.at("properties").size() != 1 ||
+        !schema.at("properties").contains("title")) {
+        return false;
+    }
+    const json & prop = schema.at("properties").at("title");
+    if (!prop.is_object() || !prop.contains("type") || !prop.at("type").is_string() ||
+        prop.at("type").get_ref<const std::string &>() != "string") {
+        return false;
+    }
+    if (prop.contains("maxLength") && prop.at("maxLength").is_number_integer()) {
+        const int64_t v = prop.at("maxLength").get<int64_t>();
+        if (v > 0) {
+            title_max_units = (size_t) v;
+        }
+    }
+    if (!schema.contains("required") || !schema.at("required").is_array() || schema.at("required").size() != 1 ||
+        !schema.at("required").at(0).is_string() ||
+        schema.at("required").at(0).get_ref<const std::string &>() != "title") {
+        return false;
+    }
+    return true;
+}
+
+// Strip literal <title>, </title>, <branch>, </branch> tags (case-insensitive) so Claude Desktop's
+// /<title>(.*?)<\/title>/s regex never truncates on user text containing those tags.
+std::string strip_title_branch_tags(std::string_view s) {
+    static constexpr std::string_view tags[] = { "<title>", "</title>", "<branch>", "</branch>" };
+    std::string out(s);
+    for (;;) {
+        const std::string lower = ascii_lower(out);
+        size_t            best_pos = std::string::npos;
+        size_t            best_len = 0;
+        for (std::string_view tag : tags) {
+            const size_t pos = lower.find(tag);
+            if (pos != std::string::npos && pos < best_pos) {
+                best_pos = pos;
+                best_len = tag.size();
+            }
+        }
+        if (best_pos == std::string::npos) {
+            break;
+        }
+        out.replace(best_pos, best_len, " ");
+    }
+    return normalize_single_line(out);
+}
+
+// Build a lowercase ASCII branch name matching /^claude\/[a-z0-9]+(?:-[a-z0-9]+)*$/ and <= 60 chars.
+std::string slugify_claude_branch(std::string_view preferred, std::string_view fallback) {
+    auto is_ascii_alnum = [](unsigned char c) -> bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    auto from_text = [&](std::string_view text) -> std::string {
+        std::string slug;
+        size_t      words = 0;
+        size_t      i     = 0;
+        while (i < text.size() && words < 4) {
+            while (i < text.size() && !is_ascii_alnum((unsigned char) text[i])) {
+                ++i;
+            }
+            if (i >= text.size()) {
+                break;
+            }
+            const size_t start = i;
+            while (i < text.size() && is_ascii_alnum((unsigned char) text[i])) {
+                ++i;
+            }
+            std::string word;
+            word.reserve(i - start);
+            for (size_t k = start; k < i; ++k) {
+                const unsigned char c = (unsigned char) text[k];
+                word.push_back((char) (c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+            }
+            const size_t need = (slug.empty() ? 0 : 1) + word.size();
+            if (slug.size() + need > 50) {
+                if (slug.empty()) {
+                    slug = word.substr(0, 50);
+                }
+                break;
+            }
+            if (!slug.empty()) {
+                slug.push_back('-');
+            }
+            slug += word;
+            ++words;
+        }
+        return slug;
+    };
+    std::string slug = from_text(preferred);
+    if (slug.empty()) {
+        slug = from_text(fallback);
+    }
+    if (slug.empty()) {
+        slug = "session";
+    }
+    return "claude/" + slug;
+}
+
 } // namespace
 
 std::optional<server_fast_title_result> server_responses_fast_title(
@@ -264,8 +486,7 @@ std::optional<server_fast_title_result> server_responses_fast_title(
         return std::nullopt;
     }
 
-    const char * disable = std::getenv("INFERSSD_DISABLE_FAST_TITLE");
-    if (disable != nullptr && disable[0] != '\0' && std::string_view(disable) != "0") {
+    if (fast_title_disabled()) {
         return std::nullopt;
     }
 
@@ -552,6 +773,226 @@ std::optional<server_fast_title_result> server_responses_fast_title(
                     {"usage",      usage_json},
                 }},
             }},
+        },
+    });
+    return res;
+}
+
+std::optional<server_fast_title_result> server_anthropic_fast_title(
+        const json &        body,
+        const std::string & default_model) {
+    if (!body.is_object() || fast_title_disabled()) {
+        return std::nullopt;
+    }
+
+    if (body.contains("tools") && !body.at("tools").is_null()) {
+        if (!body.at("tools").is_array() || !body.at("tools").empty()) {
+            return std::nullopt;
+        }
+    }
+
+    const json * out_fmt = nullptr;
+    if (body.contains("output_config") && !body.at("output_config").is_null()) {
+        if (!body.at("output_config").is_object()) {
+            return std::nullopt;
+        }
+        const json & oc = body.at("output_config");
+        if (oc.contains("format") && !oc.at("format").is_null()) {
+            out_fmt = &oc.at("format");
+        }
+    }
+    if (body.contains("output_format") && !body.at("output_format").is_null()) {
+        if (out_fmt != nullptr) {
+            return std::nullopt;
+        }
+        out_fmt = &body.at("output_format");
+    }
+
+    std::string sys_text;
+    if (!extract_anthropic_system_text(body, sys_text)) {
+        return std::nullopt;
+    }
+
+    if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").size() != 1) {
+        return std::nullopt;
+    }
+    const json & first_msg = body.at("messages").at(0);
+    if (!first_msg.is_object() || !first_msg.contains("role") || !first_msg.at("role").is_string() ||
+        first_msg.at("role").get_ref<const std::string &>() != "user") {
+        return std::nullopt;
+    }
+    std::string user_text;
+    if (!extract_anthropic_user_text(first_msg, user_text)) {
+        return std::nullopt;
+    }
+
+    std::string title;
+    std::string content_text;
+
+    const std::string lower_sys = ascii_lower(sys_text);
+    static constexpr std::string_view desktop_sys =
+        "You write short session titles. Reply with only the tagged fields the prompt asks for.";
+
+    if (sys_text == desktop_sys) {
+        // Claude Desktop GENERIC_SESSION_TITLE_PROMPT / CODING_SESSION_TITLE_PROMPT
+        if (out_fmt != nullptr) {
+            return std::nullopt;
+        }
+        static constexpr std::string_view desc_open  = "<description>";
+        static constexpr std::string_view desc_close = "</description>";
+        const size_t open_pos  = user_text.find(desc_open);
+        const size_t close_pos = user_text.rfind(desc_close);
+        if (open_pos == std::string::npos || open_pos > 8192 ||
+            close_pos == std::string::npos || close_pos < open_pos + desc_open.size()) {
+            return std::nullopt;
+        }
+        const std::string lower_header = ascii_lower(std::string_view(user_text).substr(0, open_pos));
+        if (!contains_icase(lower_header, "wrap the title in <title> tags")) {
+            return std::nullopt;
+        }
+        const bool want_branch = contains_icase(lower_header, "wrap it in <branch> tags");
+        const std::string_view raw_prompt =
+            std::string_view(user_text).substr(open_pos + desc_open.size(), close_pos - (open_pos + desc_open.size()));
+        title = truncate_utf8(strip_title_branch_tags(pick_title_source(raw_prompt)), 60);
+        if (title.empty()) {
+            title = "New chat";
+        }
+        if (want_branch) {
+            content_text = "<title>" + title + "</title>\n<branch>" +
+                           slugify_claude_branch(title, raw_prompt) + "</branch>";
+        } else {
+            content_text = "<title>" + title + "</title>";
+        }
+    } else if (contains_icase(lower_sys, "you are naming a coding session") &&
+               contains_icase(lower_sys, "<session>") &&
+               contains_icase(lower_sys, "return json with a single \"title\" field")) {
+        // Claude Code CLI generate_session_title
+        size_t title_max_units = 60;
+        if (out_fmt != nullptr && !parse_title_only_json_schema(*out_fmt, title_max_units)) {
+            return std::nullopt;
+        }
+        static constexpr std::string_view sess_open  = "<session>";
+        static constexpr std::string_view sess_close = "</session>";
+        const std::string_view trimmed_user = trim_ascii_ws(user_text);
+        if (trimmed_user.size() < sess_open.size() + sess_close.size() ||
+            trimmed_user.substr(0, sess_open.size()) != sess_open) {
+            return std::nullopt;
+        }
+        const size_t close_pos = trimmed_user.rfind(sess_close);
+        if (close_pos == std::string_view::npos || close_pos < sess_open.size()) {
+            return std::nullopt;
+        }
+        const std::string_view trailing = trim_ascii_ws(trimmed_user.substr(close_pos + sess_close.size()));
+        if (!trailing.empty() && !contains_icase(ascii_lower(trailing), "write the title in ")) {
+            return std::nullopt;
+        }
+        const std::string_view raw_prompt =
+            trimmed_user.substr(sess_open.size(), close_pos - sess_open.size());
+        title = truncate_utf8(pick_title_source(raw_prompt), title_max_units);
+        if (title.empty()) {
+            title = truncate_utf8("New chat", title_max_units);
+        }
+        content_text = json({ { "title", title } }).dump();
+    } else {
+        return std::nullopt;
+    }
+
+    const bool  stream = body.contains("stream") && body.at("stream").is_boolean() && body.at("stream").get<bool>();
+    std::string model  = body.contains("model") && body.at("model").is_string() ?
+                             body.at("model").get<std::string>() : std::string();
+    if (model.empty()) {
+        model = default_model;
+    }
+    const std::string msg_id = "msg_" + random_string();
+
+    const json usage_json = {
+        { "cache_read_input_tokens", 0 },
+        { "input_tokens",            0 },
+        { "output_tokens",           0 },
+    };
+
+    server_fast_title_result res;
+    res.stream = stream;
+    res.title  = std::move(title);
+
+    if (!stream) {
+        res.payload = {
+            { "id",            msg_id },
+            { "type",          "message" },
+            { "role",          "assistant" },
+            { "content",       json::array({ json { { "type", "text" }, { "text", content_text } } }) },
+            { "model",         model },
+            { "stop_reason",   "end_turn" },
+            { "stop_sequence", nullptr },
+            { "usage",         usage_json },
+        };
+        return res;
+    }
+
+    res.payload = json::array({
+        json {
+            { "event", "message_start" },
+            { "data", json {
+                { "type", "message_start" },
+                { "message", json {
+                    { "id",            msg_id },
+                    { "type",          "message" },
+                    { "role",          "assistant" },
+                    { "content",       json::array() },
+                    { "model",         model },
+                    { "stop_reason",   nullptr },
+                    { "stop_sequence", nullptr },
+                    { "usage",         usage_json },
+                } },
+            } },
+        },
+        json {
+            { "event", "content_block_start" },
+            { "data", json {
+                { "type",  "content_block_start" },
+                { "index", 0 },
+                { "content_block", json {
+                    { "type", "text" },
+                    { "text", "" },
+                } },
+            } },
+        },
+        json {
+            { "event", "content_block_delta" },
+            { "data", json {
+                { "type",  "content_block_delta" },
+                { "index", 0 },
+                { "delta", json {
+                    { "type", "text_delta" },
+                    { "text", content_text },
+                } },
+            } },
+        },
+        json {
+            { "event", "content_block_stop" },
+            { "data", json {
+                { "type",  "content_block_stop" },
+                { "index", 0 },
+            } },
+        },
+        json {
+            { "event", "message_delta" },
+            { "data", json {
+                { "type", "message_delta" },
+                { "delta", json {
+                    { "stop_reason",   "end_turn" },
+                    { "stop_sequence", nullptr },
+                } },
+                { "usage", json {
+                    { "output_tokens", 0 },
+                } },
+            } },
+        },
+        json {
+            { "event", "message_stop" },
+            { "data", json {
+                { "type", "message_stop" },
+            } },
         },
     });
     return res;

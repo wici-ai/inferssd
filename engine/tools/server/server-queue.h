@@ -2,7 +2,9 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -24,6 +26,10 @@ private:
 
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
+
+    std::atomic<uint32_t> pending_cancel_count { 0 };
+    std::atomic<uint64_t> cancel_seq           { 0 };
+    std::atomic<bool>     terminating          { false };
 
     // callback functions
     std::function<void(server_task &&)> callback_new_task;
@@ -84,6 +90,20 @@ public:
 
     // Returns true if any non-prewarm inference task is waiting in either queue.
     bool has_pending_foreground_task();
+
+    // Lock-free fast check for in-flight llama_decode abort callbacks.
+    bool has_cancel_or_terminate() const {
+        return pending_cancel_count.load(std::memory_order_acquire) != 0 ||
+               terminating.load(std::memory_order_acquire);
+    }
+
+    uint64_t cancel_sequence() const {
+        return cancel_seq.load(std::memory_order_acquire);
+    }
+
+    // Returns true if the server loop is shutting down or every task id in `task_ids`
+    // has a pending SERVER_TASK_TYPE_CANCEL queued (empty `task_ids` returns false unless terminating).
+    bool should_abort_tasks(const std::vector<int> & task_ids);
 
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called

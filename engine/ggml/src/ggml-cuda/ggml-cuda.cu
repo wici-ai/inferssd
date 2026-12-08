@@ -5282,7 +5282,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(
+static bool ggml_cuda_graph_evaluate_and_capture(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph * cgraph,
         const bool use_cuda_graph,
@@ -5402,6 +5402,10 @@ static void ggml_cuda_graph_evaluate_and_capture(
             }
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
+                if (!use_cuda_graph && !is_concurrent_event_active &&
+                        cuda_ctx->abort_callback && cuda_ctx->abort_callback(cuda_ctx->abort_callback_data)) {
+                    return false;
+                }
                 ggml_tensor * node = cgraph->nodes[i];
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
@@ -6000,8 +6004,7 @@ static void ggml_cuda_graph_evaluate_and_capture(
             GGML_LOG_WARN("%s: CUDA graph %s ran out of device memory (fallback %llu); running this step without "
                 "the graph, capture again in %u calls\n", __func__, oom_stage,
                 (unsigned long long) cuda_ctx->graph_oom_fallbacks, graph->oom_skip_calls);
-            ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
-            return;
+            return ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
         }
         graph->oom_backoff = 0;
         if (!cuda_graph_update_required) {
@@ -6014,6 +6017,7 @@ static void ggml_cuda_graph_evaluate_and_capture(
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -6039,6 +6043,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    if (cuda_ctx->abort_callback && cuda_ctx->abort_callback(cuda_ctx->abort_callback_data)) {
+        return GGML_STATUS_ABORTED;
+    }
 
     cuda_ctx->graph_compute_calls++;
     bool use_cuda_graph             = false;
@@ -6134,8 +6142,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->pool().reset_peak();
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
-
+    if (!ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key)) {
+        return GGML_STATUS_ABORTED;
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -8229,8 +8238,17 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_cuda_kv_stream_v1(vo
     return &api;
 }
 
+static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->abort_callback      = abort_callback;
+    cuda_ctx->abort_callback_data = abort_callback_data;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
+        return (void *)ggml_backend_cuda_set_abort_callback;
+    }
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;
     }

@@ -894,7 +894,14 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
-    auto result = server_tokens(chunks, true);
+    bool has_media = false;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            has_media = true;
+            break;
+        }
+    }
+    auto result = server_tokens(chunks, has_media);
     return result;
 }
 

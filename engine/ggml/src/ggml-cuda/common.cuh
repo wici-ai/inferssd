@@ -1426,6 +1426,9 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
     bool stream_capturing = false;
 
+    ggml_abort_callback abort_callback      = nullptr;
+    void *              abort_callback_data = nullptr;
+
     // Lazy event-fenced pinned host ring for small eager-staged async H2D copies
     // ordered on the context's compute stream (avoids per-tensor cudaStreamSynchronize).
     static constexpr uint32_t kH2dStageChunks     = 4;
