@@ -1630,6 +1630,200 @@ static void ple_warmer_discrete_margin_and_atomic_watermarks() {
     }
 }
 
+// Unified Linux file_reserve: bounded by the tightest finite envelope (MemTotal / cgroup memory.max) and
+// decayed halfway toward max(file_baseline, live_file) per 30 s quiet interval with no new refaults.
+static void file_reserve_cap_and_decay() {
+    auto cap_for = [](uint64_t mem_total, uint64_t parent_max, uint64_t child_max) {
+        ssd_host_ledger l;
+        l.unified = true;
+        l.read = [=](const std::string & path, std::string & text) {
+            if (path == "/proc/self/cgroup") { text = "0::/parent/child\n"; return true; }
+            if (path == "/proc/meminfo") {
+                if (!mem_total) { return false; }
+                text = "MemTotal: " + std::to_string(mem_total / 1024) + " kB\nMemAvailable: " +
+                       std::to_string(mem_total / 2048) + " kB\n";
+                return true;
+            }
+            if (path == "/sys/fs/cgroup/parent/memory.max") {
+                text = parent_max ? std::to_string(parent_max) + "\n" : "max\n";
+                return true;
+            }
+            if (path == "/sys/fs/cgroup/parent/child/memory.max") {
+                text = child_max ? std::to_string(child_max) + "\n" : "max\n";
+                return true;
+            }
+            return false;
+        };
+        l.locate();
+        return l.file_reserve_cap();
+    };
+    require(cap_for(4 * GiB, 0, 0) == 256 * MiB, "file_reserve_cap: 4 GiB host");
+    require(cap_for(8 * GiB, 0, 0) == 512 * MiB, "file_reserve_cap: 8 GiB host");
+    require(cap_for(16 * GiB, 0, 0) == 512 * MiB, "file_reserve_cap: 16 GiB host");
+    require(cap_for(32 * GiB, 0, 0) == 512 * MiB, "file_reserve_cap: 32 GiB host");
+    require(cap_for(64 * GiB, 0, 0) == 1024 * MiB, "file_reserve_cap: 64 GiB host");
+    require(cap_for(128 * GiB, 0, 0) == 1024 * MiB, "file_reserve_cap: 128 GiB host");
+    require(cap_for(128 * GiB, 32 * GiB, 0) == 512 * MiB, "file_reserve_cap: tightest parent cgroup binds");
+    require(cap_for(128 * GiB, 64 * GiB, 4 * GiB) == 256 * MiB, "file_reserve_cap: tightest child cgroup binds");
+    require(cap_for(0, 0, 0) == 512 * MiB, "file_reserve_cap: unreadable envelope fallback");
+
+    // 32 GiB UMA host -> 512 MiB cap. Verify clamping, active refault growth, timer reset, and quiet halving.
+    uint64_t mem_total = 32 * GiB;
+    uint64_t cg_max = 0;
+    uint64_t file_bytes = 64 * MiB;
+    uint64_t refault = 0;
+    uint64_t clock = 1000ull * 1000000000ull;
+    const uint64_t sec = 1000000000ull;
+
+    ssd_host_ledger l;
+    l.unified = true;
+    l.now_ns = [&] { return clock; };
+    l.read = [&](const std::string & path, std::string & text) {
+        if (path == "/proc/self/cgroup") { text = "0::/test\n"; return true; }
+        if (path == "/proc/meminfo") {
+            text = "MemTotal: " + std::to_string(mem_total / 1024) + " kB\nMemAvailable: " +
+                   std::to_string((16 * GiB) / 1024) + " kB\n";
+            return true;
+        }
+        if (path == "/sys/fs/cgroup/test/memory.max") {
+            text = cg_max ? std::to_string(cg_max) + "\n" : "max\n";
+            return true;
+        }
+        if (path == "/sys/fs/cgroup/test/memory.stat") {
+            text = "file " + std::to_string(file_bytes) + "\nworkingset_refault_file " +
+                   std::to_string(refault) + "\n";
+            return true;
+        }
+        return false;
+    };
+    l.locate();
+    require(l.update_file_reserve() && l.file_reserve == 64 * MiB && l.file_baseline == 64 * MiB,
+        "file_reserve: initial baseline");
+
+    // Massive refault burst clamps at 512 MiB cap (does not grow to ~1.6 GiB+).
+    refault += (2 * GiB) / l.page_size;
+    clock += 5 * sec;
+    require(l.update_file_reserve() && l.file_reserve == 512 * MiB, "file_reserve: burst did not clamp to 512 MiB");
+
+    // Further refaults while already at cap reset the quiet timer without emitting a redundant update.
+    clock += 20 * sec;
+    refault += 10;
+    require(!l.update_file_reserve() && l.file_reserve == 512 * MiB, "file_reserve: redundant update at cap");
+
+    // 29 s after the last refault: still inside the quiet window, no decay.
+    clock += 29 * sec;
+    require(!l.update_file_reserve() && l.file_reserve == 512 * MiB, "file_reserve: decayed before 30 s quiet window");
+
+    // 30 s after the last refault: excess (512 - 64 = 448 MiB) halves to 224 MiB -> 288 MiB.
+    clock += 1 * sec;
+    require(l.update_file_reserve() && l.file_reserve == 288 * MiB, "file_reserve: first 30 s halving mismatch");
+
+    // Immediate watcher tick (100 ms later) must not decay again.
+    clock += 100 * 1000000ull;
+    require(!l.update_file_reserve() && l.file_reserve == 288 * MiB, "file_reserve: decayed twice in one interval");
+
+    // Two quiet intervals with live file_bytes = 200 MiB (> 64 MiB baseline): decays toward 200 MiB.
+    file_bytes = 200 * MiB;
+    clock += 60 * sec;
+    require(l.update_file_reserve() && l.file_reserve == 200 * MiB + ((288 * MiB - 200 * MiB) >> 2),
+        "file_reserve: two-interval halving toward live file pages mismatch");
+
+    // When live file_bytes rises above file_reserve, the quiet timer resets so eviction gets a full 30 s grace.
+    file_bytes = 300 * MiB;
+    clock += 90 * sec;
+    require(!l.update_file_reserve() && l.file_reserve == 222 * MiB, "file_reserve: changed while live file > reserve");
+    file_bytes = 32 * MiB; // drops below baseline (64 MiB); target is baseline (64 MiB)
+    clock += 15 * sec;
+    require(!l.update_file_reserve() && l.file_reserve == 222 * MiB, "file_reserve: decayed immediately after file drop");
+    clock += 15 * sec;
+    require(l.update_file_reserve() && l.file_reserve == 64 * MiB + ((222 * MiB - 64 * MiB) >> 1),
+        "file_reserve: did not decay halfway toward baseline after 30 s grace");
+
+    // Long quiet period snaps cleanly down to baseline (never below baseline).
+    clock += 30 * 30 * sec;
+    require(l.update_file_reserve() && l.file_reserve == 64 * MiB, "file_reserve: did not snap to baseline");
+    clock += 60 * sec;
+    require(!l.update_file_reserve() && l.file_reserve == 64 * MiB, "file_reserve: dropped below baseline");
+
+    // Tightening cgroup memory.max clamps an already-high initial file_reserve immediately.
+    ssd_host_ledger hi;
+    hi.unified = true;
+    hi.now_ns = [&] { return clock; };
+    file_bytes = 900 * MiB;
+    hi.read = l.read;
+    hi.locate();
+    require(hi.update_file_reserve() && hi.file_reserve == 512 * MiB && hi.file_baseline == 512 * MiB,
+        "file_reserve: initial file > cap was not clamped");
+    cg_max = 4 * GiB; // cap shrinks from 512 MiB to 256 MiB
+    require(hi.update_file_reserve() && hi.file_reserve == 256 * MiB,
+        "file_reserve: tightened cgroup cap did not clamp file_reserve");
+}
+
+// Unified RAM cache paired with a GPU tier (tier_caches == true):
+//  1. geometry() clamps auto staging budget to live surplus.
+//  2. prefill_headroom drop resets stale geometry and suppresses !arena pending_bytes() to 0 until decode.
+//  3. regrow() drops empty auto_budget geometry so decode re-learns it once room returns.
+static void tier_cache_budget_cap_and_prefill_headroom() {
+    files f;
+    f.limit = 32 * GiB;
+    f.current = 1 * GiB;
+    f.available = 512 * MiB + 16 * MiB; // floor = 512 MiB -> surplus = 16 MiB
+    auto owner = std::make_shared<process_arbiter>(f.reader());
+    auto client = checked(owner->make_client());
+    expert_cache_options options;
+    options.host = client.get();
+    options.budget = config(true);
+    options.gpu_tier = true;
+    options.cache_policy = "lru";
+    options.cache_allocation = "uniform";
+    options.cache_keep = true;
+    options.cache_partial_reclaim = true;
+    expert_cache cache(options);
+    require(cache.tier_caches && !cache.room_sized(), "tier_cache fixture must set tier_caches && !room_sized");
+
+    const int32_t layers[2] = { 0, 1 };
+    const uint64_t read[3] = { 128 * 1024, 128 * 1024, 128 * 1024 }; // 384 KiB per slot
+    cache.staging_per_layer = 64; // wants 48 MiB staging across 2 layers
+    cache.configure(expert_cache::auto_budget, layers, 2, 128, read, 128);
+
+    // 1. Live surplus is 16 MiB (< 48 MiB staging budget): geometry() must clamp to <= 16 MiB.
+    double us = 0;
+    const size_t loaded = cache.reserve_at_load(4, 1, us);
+    require(loaded > 0 && cache.arena != nullptr, "tier_cache: reserve_at_load failed under 16 MiB surplus");
+    require(cache.stats.capacity_bytes <= 16 * MiB, "tier_cache: geometry did not cap staging budget to live surplus");
+    const uint64_t before_drop_cap = cache.stats.capacity_bytes;
+
+    // 2. Pressure below floor during prefill_headroom check releases arena, drops stale geometry,
+    //    and suppresses pending_bytes() to 0 across repeated prefill phase begins.
+    f.available = 256 * MiB; // below 512 MiB floor -> room_pressure
+    cache.begin(1, 0, false);
+    require(cache.arena == nullptr && cache.entries.empty() && cache.stride == 0,
+        "tier_cache: prefill_headroom drop did not clear arena and stale geometry");
+    require(cache.stats.capacity_bytes == 0 && cache.stats.enabled_bytes == 0,
+        "tier_cache: prefill_headroom drop left stale capacity/enabled bytes");
+    require(cache.pending_bytes() == 0,
+        "tier_cache: pending_bytes stayed non-zero after prefill_headroom drop");
+    cache.begin(1, 0, false); // second prefill chunk keeps demand suppressed
+    require(cache.pending_bytes() == 0,
+        "tier_cache: second prefill begin cleared demand suppression");
+
+    // 3. Returning to decode clears demand suppression and re-exposes staging demand.
+    f.available = 512 * MiB + 64 * MiB;
+    cache.begin(1, 1, true);
+    require(!cache.demand_suppressed && cache.pending_bytes() > before_drop_cap,
+        "tier_cache: decode begin did not restore staging demand");
+
+    // 4. Empty geometry learned when surplus < 1 slot is dropped by regrow() once room returns.
+    f.available = 512 * MiB + 128 * 1024; // room_ok, smaller than one 384 KiB slot
+    require(cache.geometry(4) && cache.stride > 0 && cache.entries.empty(),
+        "tier_cache: expected empty geometry when surplus < 1 slot");
+    f.available = 512 * MiB + 64 * MiB;
+    cache.regrow("prefill");
+    require(cache.stride == 0, "tier_cache: regrow did not drop empty auto_budget geometry");
+    require(cache.geometry(4) && cache.stats.capacity_bytes > before_drop_cap,
+        "tier_cache: geometry did not re-size after regrow dropped empty geometry");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -1640,6 +1834,7 @@ int main() {
         envelope_surplus_terms(); page_cache_reclaimer_step0_and_lifecycle(); page_cache_proactive_trim();
         ple_warmer_self_accounting_reclaim_and_stop(); reclaimable_file_accounting_and_ple_warmer();
         ple_warmer_discrete_margin_and_atomic_watermarks();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, and reclaimable_file accounting passed\n";
+        file_reserve_cap_and_decay(); tier_cache_budget_cap_and_prefill_headroom();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, and tier_cache headroom passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

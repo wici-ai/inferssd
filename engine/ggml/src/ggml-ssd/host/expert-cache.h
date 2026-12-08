@@ -176,6 +176,8 @@ struct expert_cache {
         room_unreadable = ssd::host::room_unreadable;
     bool decode_projection = false;
     bool keep_across_requests = false;
+    // Suppresses uncommitted (!arena) staging demand after a prefill_headroom drop until decode or a new arena.
+    bool demand_suppressed = false;
     // The arena was made outside a decode token (at load, reserve_at_load, or by a grouped prefill's read-ahead,
     // take_fresh): the first decode keeps it, whatever its epoch.
     bool adopt = false;
@@ -442,7 +444,7 @@ struct expert_cache {
         std::vector<entry>().swap(entries);
         stats = {}; stats.budget_bytes = budget;
         drop_geometry(); layer_experts = experts;
-        quota = per_layer; active = has_token = paused = elastic_prefill = false;
+        quota = per_layer; active = has_token = paused = elastic_prefill = demand_suppressed = false;
         if (ledger.state().reclaimable_file) {
             GGML_LOG_INFO("[ssd_cpu_sink_cache] reclaimable_file=1 active_file_counts_as_headroom=1 inactive_file_counts_as_headroom=1\n");
         }
@@ -484,6 +486,12 @@ struct expert_cache {
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                     release();
+                    demand_suppressed = true;
+                    if (stats.budget_bytes == auto_budget && !room_sized()) {
+                        std::vector<entry>().swap(entries);
+                        drop_geometry();
+                        stats.capacity_bytes = stats.enabled_bytes = 0;
+                    }
                 }
             } else if (keep_across_requests && arena &&
                     (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0))) {
@@ -493,16 +501,26 @@ struct expert_cache {
                 }
                 for (auto & l : layers) { l.seen = false; }
             } else {
-                if (keep_across_requests && arena) {
+                const bool pressure_drop = keep_across_requests && arena;
+                if (pressure_drop) {
                     ++stats.pressure_stops; count_rejection();
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                 }
                 release();
+                if (pressure_drop) {
+                    demand_suppressed = true;
+                    if (stats.budget_bytes == auto_budget && !room_sized()) {
+                        std::vector<entry>().swap(entries);
+                        drop_geometry();
+                        stats.capacity_bytes = stats.enabled_bytes = 0;
+                    }
+                }
             }
             active = has_token = paused = false;
             return;
         }
+        demand_suppressed = false;
         return_borrowed(-1); // decode's layers keep their own slots
         // A retained mapping is bound to the model/context epoch even after
         // prefill cleared has_token. Per-entry file identity keys also reject fd reuse.
@@ -1061,9 +1079,8 @@ struct expert_cache {
             for (size_t i = 0; i < strides.size(); ++i) {
                 if (!layers[i].homed) { staging = add(staging, strides[i]); }
             }
-            budget = tier_caches
-                    ? multiply(uint64_t(std::max(1, staging_per_layer)), staging)
-                    : (state == room_ok ? surplus : 0);
+            const uint64_t staging_budget = multiply(uint64_t(std::max(1, staging_per_layer)), staging);
+            budget = state == room_ok ? (tier_caches ? std::min(staging_budget, surplus) : surplus) : 0;
             const auto & r = last_room;
             // binding: the term that sizes the cache, or the short one when the room is already taken
             GGML_LOG_INFO("[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu smallest_slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
@@ -1377,7 +1394,9 @@ struct expert_cache {
         void * memory = ssd::platform::arena_reserve(size_t(bytes), offsets.data(), gives_room_back() ? entries.size() : 0);
         if (!memory) { return "mmap_failed"; }
         arena = static_cast<char *>(memory); stats.mapped_bytes = bytes;
-        return ssd::platform::arena_no_hugepage(arena, stats.mapped_bytes) ? nullptr : "nohugepage_failed";
+        if (!ssd::platform::arena_no_hugepage(arena, stats.mapped_bytes)) { return "nohugepage_failed"; }
+        demand_suppressed = false;
+        return nullptr;
     }
     // Commits the pages of slots [first, first + count) before their first touch, and again after a discard: Windows
     // charges commit here; Linux and macOS charge at the touch. Pages a neighbouring slot shares stay as they are.
@@ -1536,7 +1555,7 @@ struct expert_cache {
     void regrow(const char * after, bool quiet = false) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
-        if (sized && entries.empty()) { drop_geometry(); return; }
+        if (stats.budget_bytes == auto_budget && entries.empty()) { drop_geometry(); return; }
         if (!arena && !sized) { return; }
         const size_t before = enabled_slots();
         const size_t cap = active_slot_limit();
@@ -1594,7 +1613,7 @@ struct expert_cache {
             const uint64_t usable = elastic ? stats.capacity_bytes : stats.enabled_bytes;
             return usable > stats.committed_bytes ? usable - stats.committed_bytes : 0;
         }
-        if (layers.empty()) { return 0; }
+        if (demand_suppressed || layers.empty()) { return 0; }
         size_t largest = 0, smallest = 0;
         const auto strides = layer_strides(largest, smallest);
         const auto bytes_of = [](size_t b) { return uint64_t(b); };

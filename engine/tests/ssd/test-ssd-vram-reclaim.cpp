@@ -349,6 +349,80 @@ int main() {
                 "an unarmed tier did not give a block back on unified memory");
         modeled = nullptr;
     }
+    // host_demand is published only while the unified elastic tier holds reclaimable blocks: deferred init,
+    // reclaiming the last block, or poisoning drops the dynamic reserve back to host_floor, and destruction clears it.
+    {
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 1);
+            int slot = -1;
+            t.begin(63, 10, true); lifecycle_prepare(t, &k, 1, &slot);
+            require(t.init_deferred && t.blocks.empty() && published == floor,
+                    "deferred init (insufficient_free) with zero blocks must publish only host_floor");
+            t.finish(out.data(), 256);
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a deferred unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + low + 5 * stride + stride / 2; published = 0;
+            t.fail_malloc_at = 1;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 1);
+            int slot = -1;
+            t.begin(63, 10, true); lifecycle_prepare(t, &k, 1, &slot);
+            require(t.init_deferred && t.blocks.empty() && published == floor,
+                    "deferred init (base_alloc_oom) with zero blocks must publish only host_floor");
+            t.finish(out.data(), 256);
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a base-oom deferred unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + low + 5 * stride + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 2);
+            int slot = -1;
+            t.begin(63, 11, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 1 && published == floor + demand,
+                    "active unified tier block did not publish floor + demand");
+            size_t freed = 0;
+            require(t.reclaim_one(4096, &freed) == 1 && t.blocks.empty() && published == floor,
+                    "draining the last unified block did not drop host_demand from ggml's reserve");
+            policy_set_host_demand(&t, demand * 2);
+            require(published == floor, "raising host_demand with zero blocks re-added demand to ggml's reserve");
+            const size_t raised_floor = floor + (size_t(64) << 20);
+            policy_set_host_floor(&t, raised_floor);
+            require(published == raised_floor, "raising host_floor with zero blocks did not publish the new floor");
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying an empty unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + safety + 20 * stride + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 3);
+            int slot = -1;
+            t.begin(63, 12, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            t.begin(63, 13, true);
+            require(t.blocks.size() == 2 && published == floor + demand,
+                    "poison reserve fixture did not allocate two unified blocks");
+            t.fail_free_at = t.free_calls + 1;
+            bool threw = false;
+            size_t freed = 0;
+            try { (void) t.reclaim_one(4096, &freed); } catch (const std::exception &) { threw = true; }
+            require(threw && t.poisoned && !t.blocks.empty() && published == floor,
+                    "poisoning a unified tier did not drop host_demand from ggml's reserve");
+            t.fail_free_at = 0;
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a poisoned unified tier did not clear ggml's reserve");
+    }
     // A reserve on a discrete card is kept against what this process holds: other processes cannot take the tier's
     // memory, and what they release beyond the reserve is grown into.
     {

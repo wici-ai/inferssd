@@ -1185,7 +1185,12 @@ struct ssd_cpu_sink {
         out.collect_deferred = [this] { quiescent([this] { vram.collect_deferred(cache, SSD_VRAM_COLLECT_IF_IDLE); return true; }); };
         out.reclaim_tier = [this](uint64_t bytes) { return quiescent([&] { return vram.reclaim_host(bytes); }); };
         out.reclaim_cache = [this](uint64_t bytes) {
-            return quiescent([&] { return cache.arena && cache.reclaim_for_guard(bytes, "host_room", true); });
+            return quiescent([&] {
+                if (!cache.arena) { return false; }
+                const bool ok = cache.reclaim_for_guard(bytes, "host_room", true);
+                vram.set_host_demand(host_demand());
+                return ok;
+            });
         };
         return out;
     }
@@ -1672,6 +1677,7 @@ struct ssd_cpu_sink {
                 if (run.owns_lock()) {
                     try {
                         refresh_floor("watch");
+                        vram.set_host_demand(host_demand());
                         uint64_t available = 0, headroom = 0;
                         if (cache.ledger.memory_available_at_full_boost(available, headroom) && available < sink_add(cache.ledger.floor(),
                                 host_demand()) + (uint64_t(64) << 20)) {
@@ -4845,6 +4851,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->refresh_floor("prefill");
         sink->vram.begin(0, 0, false, sink->cache);
         sink->cache.begin(0, 0, false);
+        sink->vram.set_host_demand(sink->host_demand());
         if (!ids || !consumer || nexperts < 0 || nexperts > 1024 || !batch ||
                 !batch->f32_input || !batch->output ||
                 (batch->nslots && (!batch->route_request_index || !batch->weights)) || batch->nslots < 0 || batch->nslots > 16 ||
@@ -5211,6 +5218,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->lookahead_quiesce();
         sink->cache.release_prefill_leases(sink->requests);
         sink->cache.release();
+        sink->vram.set_host_demand(sink->host_demand());
         if (sink->timeline_active) { sink->timeline_call[5] = ggml_time_us(); }
         sink->current.total_us = elapsed_us(start);
         {
@@ -5385,6 +5393,7 @@ extern "C" void ssd_cpu_sink_cache_reset(struct ssd_cpu_sink * sink) {
     sink->vram.cancel();
     sink->cache.release();
     sink->cache.active = sink->cache.has_token = sink->cache.paused = false;
+    sink->vram.set_host_demand(sink->host_demand());
 }
 
 extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_t budget,
@@ -5401,6 +5410,7 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
             }
             sink->vram.set_homed_layers(sink->cache, priority, size_t(n));
             sink->cache.set_homed_layers(priority, size_t(n));
+            sink->vram.set_host_demand(sink->host_demand());
             return true;
         }
         for (int i = 0; i < n; ++i) {
@@ -5418,6 +5428,7 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
                     reads.begin() + std::ptrdiff_t(size_t(i) * SSD_EXPERT_ROLES));
         }
         sink->cache.configure(budget, priority, n, quota, reads.data(), sink->layout.experts, true);
+        sink->vram.set_host_demand(sink->host_demand());
         return true;
     }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
@@ -5445,9 +5456,11 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         sink->file_identities.clear();
         sink->vram.begin(epoch, token, decode, sink->cache, request);
         sink->cache.begin(epoch, token, decode);
+        sink->vram.set_host_demand(sink->host_demand());
         sink->begin_margin_interval(decode);
     } catch (const std::exception & e) {
         sink->vram.cancel(); sink->cache.release();
+        sink->vram.set_host_demand(sink->host_demand());
         sink_error(error, error_size, e.what()); return false;
     }
     if (!decode) { sink->mrc.report("request"); }
@@ -5886,6 +5899,7 @@ static bool sink_run_decode(
         sink->cancel_and_wait();
         sink->prefetch_drain();
         sink->cache.release();
+        sink->vram.set_host_demand(sink->host_demand());
         if (sink->timeline_active) { sink->timeline_call[5] = ggml_time_us(); }
         sink->current.total_us = elapsed_us(start);
         sink->current.read_completions = sink->ring.completed() - completed_before;

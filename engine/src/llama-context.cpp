@@ -5473,22 +5473,6 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             pass_reserved = false;
         }
     };
-    if (want_pass) {
-        if (backend_cpu) {
-            sync_cpu_sink_layer_priority();
-            cpu_sink_runtime->prepare_graph(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)));
-        }
-        if (!cpu_sink_runtime->reserve_pass(pass_tokens)) {
-            ggml_backend_sched_reset(sched.get());
-            return false;
-        }
-        pass_reserved = true;
-        if (expert_homes_generation() != homes_gen_before) {
-            rollback_pass();
-            ggml_backend_sched_reset(sched.get());
-            return false;
-        }
-    }
     uint64_t host_bytes = 0, device_bytes = 0;
     bool any_existing_realloc = false;
     std::map<ggml_backend_dev_t, uint64_t> shared_bytes; // the growth on each device that shares the host's memory
@@ -5549,6 +5533,27 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         rollback_pass();
         ggml_backend_sched_reset(sched.get());
         return false;
+    }
+    // Reserve the GPU tier's prompt-pass working memory after take_room() has reclaimed caches for the graph
+    // and while room_ticket is still pending, so the arbiter prices graph and pass buffers together and
+    // ubatch > 1 is not rejected ahead of cache reclaim (falling back straight to ubatch = 1).
+    if (want_pass) {
+        if (backend_cpu) {
+            sync_cpu_sink_layer_priority();
+            cpu_sink_runtime->prepare_graph(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)));
+        }
+        if (!cpu_sink_runtime->reserve_pass(pass_tokens)) {
+            room_ticket.cancel();
+            ggml_backend_sched_reset(sched.get());
+            return false;
+        }
+        pass_reserved = true;
+        if (expert_homes_generation() != homes_gen_before) {
+            room_ticket.cancel();
+            rollback_pass();
+            ggml_backend_sched_reset(sched.get());
+            return false;
+        }
     }
     // A device that shares the host's memory has a limit of its own beside the host's: Metal keeps at most its
     // recommended working set resident, and past it a command buffer fails when it runs, though the allocation went

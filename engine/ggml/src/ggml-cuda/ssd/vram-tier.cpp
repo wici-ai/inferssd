@@ -288,6 +288,10 @@ struct tier {
             // aborts those unpublished table reservations, then frees blocks;
             // freeing blocks directly would reject the still-uploading tail.
             release();
+            if(unified && device>=0){
+                const auto & q=ggml_memory_query::instance();
+                if(q.set_reserve)q.set_reserve(device,0);
+            }
             memory_token_report();
             {std::lock_guard<std::mutex> lock(mutex);stopping=true;}cv.notify_all();upload_cv.notify_all();
             if(worker.joinable())worker.join();
@@ -345,7 +349,7 @@ struct tier {
     void mem_info(size_t * free_bytes,size_t * total){
         const auto & q=ggml_memory_query::instance();
         if(q.get)q.get(device,free_bytes,total);else cuda_check(cudaMemGetInfo(free_bytes,total));
-        const size_t keep=host_floor+host_demand;
+        const size_t keep=sat_add(host_floor,host_demand);
         if(unified)*free_bytes=*free_bytes>keep?*free_bytes-keep:0;
         if(unified && host_client){
             const auto r=host_client->measure(0);
@@ -385,9 +389,16 @@ struct tier {
     void publish_storage(uint64_t adding=0){
         if(unified && host_client)(void)host_client->set_device_held(storage_bytes()+adding);
     }
+    static size_t sat_add(size_t a,size_t b) noexcept{return b>SIZE_MAX-a?SIZE_MAX:a+b;}
+    // host_demand is optional uncommitted RAM-cache appetite so the elastic tier yields before compute crowds out
+    // the RAM cache. Once the tier has no elastic blocks left to yield (or is poisoned), keep only host_floor so
+    // optional cache demand cannot block mandatory compute allocations.
+    size_t published_reserve_bytes() const noexcept{
+        return (elastic_active && !poisoned && !blocks.empty())?sat_add(host_floor,host_demand):host_floor;
+    }
     void publish_reserve(){
         const auto & q=ggml_memory_query::instance();
-        if(unified && q.set_reserve)q.set_reserve(device,host_floor+host_demand);
+        if(unified && device>=0 && q.set_reserve)q.set_reserve(device,published_reserve_bytes());
     }
     // Room on unified memory for `bytes` of host memory about to be allocated outside the tier (the host-memory
     // ledger asks; 0 at a decode token boundary restores the tier's own margin after the floor or the demand grew).
@@ -586,6 +597,7 @@ struct tier {
         capacity_bytes=0;growth_deferred=settled=false;settle_free=SIZE_MAX;adopt_next_decode=false;
         init_deferred=false;
         publish_storage();
+        publish_reserve();
         rebuild_active_priority();
         homed_dirty=false;
     }
@@ -870,6 +882,7 @@ struct tier {
         for(size_t i=0,at=0;i<count;++i){slot_locations.push_back(data+at);at+=slot_bytes(first+i);}
         capacity_bytes+=bytes;
         if(table && table->slots.size()<slot_locations.size())table->resize_global(slot_locations.size());
+        publish_reserve();
         return true;
     }
     // `who`: the tier's own growth (gpu_tier), or a prompt pass's engine (pass), which the RAM cache gives room for
@@ -968,13 +981,13 @@ struct tier {
             const auto block=blocks.back();
             ++free_calls;
             if(fail_free_at && free_calls==fail_free_at){
-                sync_partial_on_error();poisoned=true;
+                sync_partial_on_error();poisoned=true;publish_reserve();
                 throw std::runtime_error("injected elastic cudaFree failure");
             }
             const cudaError_t rc=free_dram(block.data,block.bytes);
             if(rc!=cudaSuccess){
                 (void)cudaGetLastError();
-                sync_partial_on_error();poisoned=true;
+                sync_partial_on_error();poisoned=true;publish_reserve();
                 throw std::runtime_error(std::string("elastic cudaFree failed: ")+cudaGetErrorString(rc));
             }
             blocks.pop_back();capacity_bytes-=block.bytes;
@@ -984,7 +997,7 @@ struct tier {
             else if(!std::strcmp(reason,"prefill"))++proactive_blocks;
         }
         if(table)table->resize_global(keep_slot);
-        slot_locations.resize(keep_slot);publish_storage();
+        slot_locations.resize(keep_slot);publish_storage();publish_reserve();
         std::fprintf(stderr,"[ssd_vram_elastic] event=shrink status=pass reason=%s generation=%llu class=%s freed_slots=%zu freed_bytes=%zu moved=%zu slots=%zu blocks=%zu freed_blocks=%zu\n",
             reason,(unsigned long long)phase_generation,touched_base?"base":"elastic",freed_slots,
             freed_bytes,moved,slot_locations.size(),blocks.size(),freed_count);
@@ -1469,6 +1482,7 @@ struct tier {
             if(homed_dirty){rebuild_active_priority();homed_dirty=false;}
             growth_deferred=settled=false;settle_free=SIZE_MAX;
             init_deferred=false;
+            publish_reserve();
         }
         if(arena){cuda_check(cudaSetDevice(device));cuda_check(free_dram(arena,capacity_bytes));arena=nullptr;}
         if(prefill_transient_arena){
@@ -2143,6 +2157,7 @@ struct tier {
                 capacity_bytes=0;
                 growth_deferred=false;
                 publish_storage();
+                publish_reserve();
                 init_deferred=true;
                 ++init_deferred_events;
                 std::fprintf(stderr,

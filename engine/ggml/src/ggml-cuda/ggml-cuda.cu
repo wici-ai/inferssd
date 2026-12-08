@@ -172,10 +172,12 @@ static size_t ggml_cuda_free_under_reserve(int device, size_t free) {
 // give memory back at its next quiescent point lets the allocation into the reserve until then, never past the free
 // memory.
 static cudaError_t ggml_cuda_reserve_memory(int device, size_t size) {
-    const size_t reserve = std::max(g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed),
-                                    g_cuda_context_reserves.maximum(device));
     ggml_cuda_set_device(device);
     for (;;) {
+        // Reload on every iteration so a dynamic reserve drop published by the OOM reclaimer
+        // (for instance when the last elastic tier block is freed) takes effect immediately.
+        const size_t reserve = std::max(g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed),
+                                        g_cuda_context_reserves.maximum(device));
         size_t free = 0, total = 0;
         const cudaError_t status = ggml_cuda_memory_info(device, &free, &total);
         if (status != cudaSuccess) { return status; }

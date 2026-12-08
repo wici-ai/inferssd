@@ -12,7 +12,8 @@
 //  - file reserve (unified memory only): MemAvailable counts the server's own page cache as available, but the
 //    kernel evicts it before it can touch the tier's pinned blocks. Keep the file pages the server holds when the
 //    ledger first measures them, plus one page for every page the kernel read back after evicting it (a refault
-//    means the file working set did not fit). It only grows.
+//    means the file working set did not fit), bounded by the envelope-derived cap and decayed back toward the
+//    measured baseline/live file pages over quiet intervals with no new refaults.
 //  - margin: headroom for growth nobody accounts, at least the reserve and host.headroom_mib; the arbiter learns it.
 //    The envelope keeps its own reserve: a memory.max already leaves the deployment's headroom out, and growth
 //    outside the cgroup (CUDA graphs and pools on unified memory) does not count against it.
@@ -40,6 +41,7 @@
 #include "room.h"
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <map>
 #include <memory>
@@ -88,6 +90,20 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     uint64_t device_held = 0;
     uint64_t page_size = 4096;
     bool file_measured = false;
+    uint64_t file_baseline = 0;
+    uint64_t file_last_refault_ns = 0;
+    // Tests inject a monotonic clock (nanoseconds).
+    std::function<uint64_t()> now_ns;
+    static constexpr uint64_t file_decay_interval_ns = 30ull * 1000000000ull;
+    static constexpr uint64_t file_reserve_floor_cap = uint64_t(512) << 20;
+    static constexpr uint64_t file_reserve_max_cap = uint64_t(1024) << 20;
+
+    static uint64_t monotonic_ns() noexcept {
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0) { return 0; }
+        return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+    }
+    uint64_t clock_ns() const { return now_ns ? now_ns() : monotonic_ns(); }
 
     static bool decimal(const std::string & text, uint64_t & value) {
         if (text.empty()) { return false; }
@@ -267,15 +283,68 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         }
         return false;
     }
-    // Unified memory: measures the file reserve the first time, then adds the refaults since. True when it grew.
+    // Tightest finite memory envelope (MemTotal and finite cgroup memory.max ancestors) used to bound file_reserve.
+    uint64_t file_reserve_cap() const {
+        uint64_t envelope = UINT64_MAX;
+        std::string text;
+        uint64_t mem_total = 0;
+        if (get("/proc/meminfo", text) && field(text, "MemTotal", mem_total)) {
+            envelope = std::min(envelope, mem_total);
+        }
+        if (!cgroup.empty()) {
+            const size_t root = std::strlen("/sys/fs/cgroup");
+            std::string path = cgroup;
+            while (path.size() >= root) {
+                const std::string maximum = get(path + "/memory.max", text) ? first_token(text) : "";
+                uint64_t limit = 0;
+                if (!maximum.empty() && maximum != "max" && decimal(maximum, limit)) {
+                    envelope = std::min(envelope, limit);
+                }
+                const size_t slash = path.find_last_of('/');
+                if (slash == std::string::npos) { break; }
+                path.resize(slash);
+            }
+        }
+        if (envelope == UINT64_MAX) { return file_reserve_floor_cap; }
+        const uint64_t small_host_cap = std::min(file_reserve_floor_cap, envelope / 16);
+        return std::min(file_reserve_max_cap, std::max(small_host_cap, envelope / 64));
+    }
+    // Unified memory: measures the file reserve the first time (clamped to file_reserve_cap), adds refaults since
+    // up to the cap, and halves excess above max(file_baseline, file) per 30 s quiet interval without new refaults.
+    // True when file_reserve changed.
     bool update_file_reserve() {
         if (!unified) { return false; }
         uint64_t file = 0, refault = 0;
         if (!file_working_set(file, refault)) { return false; }
-        uint64_t next = file_reserve;
-        if (!file_measured) { next = std::max(next, file); file_measured = true; }
-        else if (refault > refaults) {
-            next = ssd::host::add(next, (refault - refaults) > UINT64_MAX / page_size ? UINT64_MAX : (refault - refaults) * page_size);
+        const uint64_t cap = file_reserve_cap();
+        const uint64_t now = clock_ns();
+        uint64_t next = std::min(file_reserve, cap);
+        if (!file_measured) {
+            file_baseline = std::min(file, cap);
+            next = std::max(next, file_baseline);
+            file_last_refault_ns = now;
+            file_measured = true;
+        } else if (refault > refaults) {
+            const uint64_t delta = (refault - refaults) > UINT64_MAX / page_size
+                ? UINT64_MAX : (refault - refaults) * page_size;
+            next = std::min(ssd::host::add(next, delta), cap);
+            file_last_refault_ns = now;
+        } else {
+            const uint64_t target = std::min(std::max(file_baseline, file), cap);
+            if (next <= target) {
+                file_last_refault_ns = now;
+            } else if (now >= file_last_refault_ns && now - file_last_refault_ns >= file_decay_interval_ns) {
+                const uint64_t intervals = (now - file_last_refault_ns) / file_decay_interval_ns;
+                uint64_t excess = next - target;
+                if (intervals >= 64) {
+                    excess = 0;
+                } else {
+                    excess >>= intervals;
+                    if (excess < page_size) { excess = 0; }
+                }
+                next = target + excess;
+                file_last_refault_ns += intervals * file_decay_interval_ns;
+            }
         }
         refaults = refault;
         if (next == file_reserve) { return false; }
