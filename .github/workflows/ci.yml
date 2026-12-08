@@ -296,8 +296,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep macOS fanout to 4 shards so all shards launch immediately while macos-build tears down within the 5-runner cap.
-        shard: [1, 2, 3, 4]
+        # Keep macOS fanout to 3 shards so all shards launch immediately without queuing behind runner teardown.
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -326,7 +326,7 @@ jobs:
             --source-dir "$PWD" \
             --shard "$SHARD" \
             --shards "$SHARDS" \
-            --jobs 3 \
+            --jobs 4 \
             --serial-gpu | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
