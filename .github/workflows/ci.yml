@@ -296,8 +296,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep hosted macOS fanout within the org's 5-runner concurrent macOS cap so all shards run in one wave.
-        shard: [1, 2, 3, 4, 5]
+        # Keep macOS fanout to 4 shards so all shards launch immediately while macos-build tears down within the 5-runner cap.
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -326,7 +326,7 @@ jobs:
             --source-dir "$PWD" \
             --shard "$SHARD" \
             --shards "$SHARDS" \
-            --jobs 2 \
+            --jobs 3 \
             --serial-gpu | tee mac-tests.log
           if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' mac-tests.log; then exit 1; fi
       - name: Muse rendering and CPU probe smoke run
@@ -356,7 +356,7 @@ jobs:
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: windows-build
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || matrix.shard <= 8 && vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false

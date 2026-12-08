@@ -159,7 +159,13 @@ def export_manifest(build_dir: Path, source_dir: Path, output: Path) -> None:
 
 
 def _needs_serial(entry: dict, serial_gpu: bool) -> bool:
-    if "device" in entry.get("labels", []) or entry.get("run_serial"):
+    labels = set(entry.get("labels", []))
+    name = entry.get("name", "")
+    if entry.get("run_serial"):
+        return True
+    if "cgroup" in labels or "envelope" in labels:
+        return True
+    if "device" in labels and name.startswith("ssd_cpu_sink_swiglu_workspace_"):
         return True
     if not serial_gpu:
         return False

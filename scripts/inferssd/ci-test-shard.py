@@ -32,37 +32,38 @@ def _exact_patterns(names: list[str], max_chars: int = _MAX_PATTERN_CHARS) -> li
 
 def estimate(name: str) -> int:
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
-        return 18
+        return 12
     if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
-        return 18
+        return 24
     if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
-        return 10
+        return 6
     if name.startswith("ssd_cpu_sink_swiglu_q2"):
-        return 26
+        return 28
     if name.startswith("ssd_cpu_sink_swiglu"):
-        return 22
+        return 20
     if name.startswith("ssd_cpu_sink_activation_"):
-        return 8
+        return 5
     return {
         "test-kv-cache-grow-deepseek41": 100,
         "test-dsv41-engram-layouts": 55,
-        "qwen4_dspark": 35,
-        "qwen4_tokenizer": 24,
-        "sched_cpu_overlap": 28,
-        "gallocr_moe_fusion": 20,
-        "sched_uma_zero_copy": 38,
-        "ssd_spilled_kv_cpu_attn": 26,
-        "ssd_kv_spill": 22,
-        "ssd_kv_dynamic_q8": 20,
+        "qwen4_dspark": 12,
+        "qwen4_tokenizer": 22,
+        "sched_cpu_overlap": 12,
+        "gallocr_moe_fusion": 8,
+        "sched_uma_zero_copy": 18,
+        "ssd_spilled_kv_cpu_attn": 17,
+        "ssd_kv_spill": 16,
+        "ssd_kv_dynamic_q8": 17,
         "ssd_kv_tensor_limit": 18,
-        "ssd_cpu_growable": 14,
-        "fa_sparse_idx": 18,
-        "kv_cache_iswa_state_at": 18,
+        "ssd_cpu_growable": 22,
+        "fa_sparse_idx": 16,
+        "kv_cache_iswa_state_at": 16,
         "kv_range_mask": 16,
-        "test-cpu-softplus": 25,
-        "test-llama-archs-nextn": 28,
-        "test-llama-archs-keep-at": 22,
-        "test-server-adaptive-prefill": 14,
+        "test-cpu-softplus": 15,
+        "test-gemma4-shared-kv": 14,
+        "test-llama-archs-nextn": 24,
+        "test-llama-archs-keep-at": 19,
+        "test-server-adaptive-prefill": 17,
     }.get(name, 2)
 
 

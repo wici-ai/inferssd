@@ -455,7 +455,7 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         Loader=yaml.BaseLoader,
     )
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
-    assert 1 <= len(shards) <= 5
+    assert 1 <= len(shards) <= 4
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
     assert ci["jobs"]["macos"]["needs"] == "macos-build"
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
@@ -503,7 +503,7 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
                     {
                         "name": "device_b",
                         "command": ["@PYTHON@", "@SRC@/ok.py", "b"],
-                        "labels": ["ci", "device"],
+                        "labels": ["ci", "device", "envelope"],
                         "working_directory": "@BUILD@/engine/tests",
                         "environment": [],
                         "timeout": 30,
@@ -520,6 +520,19 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     assert mod._needs_serial({"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-dspark"]}, True)
     assert mod._needs_serial(
         {"labels": ["ci"], "run_serial": True, "command": ["@BUILD@/bin/test-graph-lane"]}, False
+    )
+    assert mod._needs_serial(
+        {"name": "ssd_cpu_sink_cache_t2_fixed0", "labels": ["ci", "device", "cgroup"]}, False
+    )
+    assert mod._needs_serial(
+        {
+            "name": "ssd_cpu_sink_swiglu_workspace_q8_0_model_ready",
+            "labels": ["ci", "device"],
+        },
+        False,
+    )
+    assert not mod._needs_serial(
+        {"name": "ssd_cpu_sink_swiglu_q2", "labels": ["ci", "device"]}, True
     )
     assert not mod._needs_serial(
         {"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-tokenizer"]}, True
