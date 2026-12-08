@@ -115,7 +115,10 @@ def export_manifest(build_dir: Path, source_dir: Path, output: Path) -> None:
     entries = []
     extra_files: set[str] = set()
     for test in data["tests"]:
-        command = [_relativize(arg, build_variants, source_variants) for arg in test["command"]]
+        command = [
+            _relativize(arg, build_variants, source_variants)
+            for arg in (test.get("command") or [])
+        ]
         if command and not command[0].startswith(("@BUILD@", "@SRC@")):
             base = os.path.basename(command[0].replace("\\", "/"))
             if _PYTHON_BASENAME.match(base):
@@ -212,7 +215,9 @@ def _evaluate_outcome(entry: dict, returncode: int, output: str) -> tuple[bool, 
 
 
 def _run_one(entry: dict, build_dir: Path, source_dir: Path, base_env: dict[str, str]) -> tuple[str, bool, bool, float, str]:
-    cmd = [_materialize(arg, build_dir, source_dir) for arg in entry["command"]]
+    cmd = [_materialize(arg, build_dir, source_dir) for arg in (entry.get("command") or [])]
+    if not cmd:
+        return entry["name"], False, False, 0.0, "Missing test command (target was not built)"
     cwd = Path(_materialize(entry["working_directory"], build_dir, source_dir))
     cwd.mkdir(parents=True, exist_ok=True)
     env = dict(base_env)
@@ -328,9 +333,26 @@ def shard_targets(build_dir: Path, shard: int, shards: int) -> list[str]:
     return _targets_for_tests(build_dir, tests, shard, shards)
 
 
+def _ctest_testfile_tokens(build_dir: Path) -> dict[str, list[str]]:
+    by_name: dict[str, list[str]] = {}
+    for path in sorted(build_dir.rglob("CTestTestfile.cmake")):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\s*add_test\((.+)\)\s*$", line)
+            if not m:
+                continue
+            tokens = [
+                t[0] or t[1] or t[2]
+                for t in re.findall(r'\[=\[(.*?)\]=\]|"((?:[^"\\]|\\.)*)"|([^\s"]+)', m.group(1))
+            ]
+            if len(tokens) >= 2:
+                by_name[tokens[0]] = tokens[1:]
+    return by_name
+
+
 def _targets_for_tests(build_dir: Path, tests: list[dict], shard: int, shards: int) -> list[str]:
     sharding = _load_sharding()
     selected = sharding.partition(tests, shard, shards)
+    testfile_tokens = _ctest_testfile_tokens(build_dir)
     ninja = build_dir / "build.ninja"
     valid = (
         set(
@@ -341,22 +363,24 @@ def _targets_for_tests(build_dir: Path, tests: list[dict], shard: int, shards: i
         if ninja.is_file()
         else None
     )
-    build_prefix = build_dir.as_posix().rstrip("/") + "/"
+    build_prefixes = [v.rstrip("/") + "/" for v in _path_variants(build_dir)]
     found: set[str] = set()
     for test in selected:
         props = {p["name"]: p["value"] for p in test.get("properties", [])}
-        tokens = list(test.get("command", []))
+        tokens = list(test.get("command") or testfile_tokens.get(test["name"], []))
         for item in props.get("ENVIRONMENT", []) or []:
             if "=" in item:
                 tokens.append(item.split("=", 1)[1])
         for token in tokens:
             norm = token.replace("\\", "/")
-            if norm.startswith(build_prefix):
-                rel = norm[len(build_prefix) :]
-                if rel.startswith("bin/"):
-                    stem = Path(rel).stem
-                    if valid is None or stem in valid:
-                        found.add(stem)
+            for prefix in build_prefixes:
+                if norm.startswith(prefix):
+                    rel = norm[len(prefix) :]
+                    if rel.startswith("bin/"):
+                        stem = Path(rel).stem
+                        if valid is None or stem in valid:
+                            found.add(stem)
+                    break
         if "server" in test["name"].lower() and (valid is None or "inferssd-server" in valid):
             found.add("inferssd-server")
     return sorted(found)
