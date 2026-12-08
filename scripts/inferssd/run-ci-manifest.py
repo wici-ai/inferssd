@@ -318,6 +318,50 @@ def run_manifest(
     return 0
 
 
+def shard_targets(build_dir: Path, shard: int, shards: int) -> list[str]:
+    build_dir = build_dir.resolve()
+    raw = subprocess.check_output(
+        ["ctest", "--test-dir", str(build_dir), "--show-only=json-v1", "-L", "^ci$"],
+        text=True,
+    )
+    tests = json.loads(raw)["tests"]
+    return _targets_for_tests(build_dir, tests, shard, shards)
+
+
+def _targets_for_tests(build_dir: Path, tests: list[dict], shard: int, shards: int) -> list[str]:
+    sharding = _load_sharding()
+    selected = sharding.partition(tests, shard, shards)
+    ninja = build_dir / "build.ninja"
+    valid = (
+        set(
+            re.findall(
+                r"^build ([A-Za-z0-9_.+-]+): phony\b", ninja.read_text(encoding="utf-8"), re.M
+            )
+        )
+        if ninja.is_file()
+        else None
+    )
+    build_prefix = build_dir.as_posix().rstrip("/") + "/"
+    found: set[str] = set()
+    for test in selected:
+        props = {p["name"]: p["value"] for p in test.get("properties", [])}
+        tokens = list(test.get("command", []))
+        for item in props.get("ENVIRONMENT", []) or []:
+            if "=" in item:
+                tokens.append(item.split("=", 1)[1])
+        for token in tokens:
+            norm = token.replace("\\", "/")
+            if norm.startswith(build_prefix):
+                rel = norm[len(build_prefix) :]
+                if rel.startswith("bin/"):
+                    stem = Path(rel).stem
+                    if valid is None or stem in valid:
+                        found.add(stem)
+        if "server" in test["name"].lower() and (valid is None or "inferssd-server" in valid):
+            found.add("inferssd-server")
+    return sorted(found)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -326,6 +370,11 @@ def main() -> int:
     p_exp.add_argument("--build-dir", type=Path, required=True)
     p_exp.add_argument("--source-dir", type=Path, required=True)
     p_exp.add_argument("--output", type=Path, required=True)
+
+    p_tgt = sub.add_parser("targets")
+    p_tgt.add_argument("--build-dir", type=Path, required=True)
+    p_tgt.add_argument("--shard", type=int, required=True)
+    p_tgt.add_argument("--shards", type=int, required=True)
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--manifest", type=Path, required=True)
@@ -339,6 +388,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "export":
         export_manifest(args.build_dir, args.source_dir, args.output)
+        return 0
+    if args.cmd == "targets":
+        for name in shard_targets(args.build_dir, args.shard, args.shards):
+            print(name)
         return 0
     return run_manifest(
         args.manifest,

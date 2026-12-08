@@ -552,3 +552,13 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
         {"pass_regex": ["ok"], "fail_regex": ["unexpected backend"]}, 0, "ok unexpected backend"
     ) == (False, False)
     assert mod._evaluate_outcome({"will_fail": True}, 1, "err") == (True, False)
+    (build_dir / "build.ninja").write_text(
+        "build test-alpha: phony bin/test-alpha\n"
+        "build inferssd-server: phony bin/inferssd-server\n",
+        encoding="utf-8",
+    )
+    tgt_tests = [
+        {"name": "alpha", "command": [f"{build_dir.as_posix()}/bin/test-alpha"], "properties": []},
+        {"name": "server_x", "command": ["python3", "x.py"], "properties": []},
+    ]
+    assert mod._targets_for_tests(build_dir, tgt_tests, 1, 1) == ["inferssd-server", "test-alpha"]

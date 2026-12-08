@@ -180,7 +180,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -278,9 +278,12 @@ jobs:
             -DCMAKE_INSTALL_RPATH=@loader_path \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          targets=(inferssd-server inferssd-ci-tests)
+          targets=()
+          while IFS= read -r target; do
+            [ -n "$target" ] && targets+=("$target")
+          done < <(python3 scripts/inferssd/run-ci-manifest.py targets --build-dir "$INFERSSD_BUILD_DIR" --shard "$SHARD" --shards "$SHARDS")
           if [ "$SHARD" = "$SHARDS" ]; then
-            targets+=(llama-cli inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops)
+            targets+=(llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops)
           fi
           cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target "${targets[@]}"
       - name: SSD executor and Muse rendering tests
