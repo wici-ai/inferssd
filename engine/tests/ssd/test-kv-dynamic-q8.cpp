@@ -228,16 +228,34 @@ struct fake_gpu_growable {
     static ggml_backend_buffer_type_t s_cpu_growable;
     static bool (*s_cpu_set_committed)(ggml_backend_buffer_t, size_t);
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
+    static void (*s_cpu_get_memory)(ggml_backend_dev_t, size_t *, size_t *);
+    static bool   s_fail_commit;
+    static int    s_commit_calls;
+    static bool   s_use_mock_mem;
+    static size_t s_mock_free;
+    static size_t s_mock_total;
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return s_buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeDynQ8GPU"; }
+    static void dev_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+        if (s_use_mock_mem) {
+            *free  = s_mock_free;
+            *total = s_mock_total;
+            return;
+        }
+        s_cpu_get_memory(dev, free, total);
+    }
     static bool supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t b) {
         return b == s_buft || b == s_growable_buft;
     }
     static ggml_backend_buffer_type_t get_growable(ggml_backend_dev_t) { return s_growable_buft; }
     static bool set_committed(ggml_backend_buffer_t buf, size_t bytes) {
+        ++s_commit_calls;
+        if (s_fail_commit && bytes > 0) {
+            return false;
+        }
         return s_cpu_set_committed(buf, bytes);
     }
     static size_t get_committed(ggml_backend_buffer_t buf) {
@@ -277,9 +295,11 @@ struct fake_gpu_growable {
         reg.iface.get_proc_address = get_proc_address;
 
         device = *cpu_dev;
+        s_cpu_get_memory = cpu_dev->iface.get_memory;
         device.reg = &reg;
         device.iface.get_name = dev_name;
         device.iface.get_type = dev_type;
+        device.iface.get_memory = dev_get_memory;
         device.iface.get_buffer_type = get_buft;
         device.iface.supports_buft = supports_buft;
 
@@ -296,6 +316,12 @@ ggml_backend_buffer_type * fake_gpu_growable::s_growable_buft = nullptr;
 ggml_backend_buffer_type_t fake_gpu_growable::s_cpu_growable = nullptr;
 bool (*fake_gpu_growable::s_cpu_set_committed)(ggml_backend_buffer_t, size_t) = nullptr;
 size_t (*fake_gpu_growable::s_cpu_get_committed)(ggml_backend_buffer_t) = nullptr;
+void (*fake_gpu_growable::s_cpu_get_memory)(ggml_backend_dev_t, size_t *, size_t *) = nullptr;
+bool   fake_gpu_growable::s_fail_commit  = false;
+int    fake_gpu_growable::s_commit_calls = 0;
+bool   fake_gpu_growable::s_use_mock_mem = false;
+size_t fake_gpu_growable::s_mock_free    = 0;
+size_t fake_gpu_growable::s_mock_total   = 0;
 
 // Fake unified GPU device for end-to-end llama_context::fit_context dynamic Q8_0 tests.
 struct fake_fit_gpu {
@@ -1908,6 +1934,174 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & direct
     return ok;
 }
 
+// 9: restore_dynamic_q8_layers() guards against destructive device/host rollback failure when live
+// memory tightens right after releasing old Q8_0 buffers (e.g. Vulkan WDDM memory budget dips).
+bool test_q8_restore_rollback_fallback(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    struct reset_hooks {
+        ~reset_hooks() {
+            fake_gpu_growable::s_fail_commit  = false;
+            fake_gpu_growable::s_commit_calls = 0;
+            fake_gpu_growable::s_use_mock_mem = false;
+            fake_gpu_growable::s_mock_free    = 0;
+            fake_gpu_growable::s_mock_total   = 0;
+        }
+    } guard;
+
+    constexpr uint32_t n_layer  = 1;
+    constexpr uint32_t n_head   = 2;
+    constexpr uint32_t head_dim = 64;
+    constexpr int64_t  row      = int64_t(n_head) * int64_t(head_dim);
+    constexpr uint32_t grow     = 16;
+    constexpr uint32_t kv_size  = 64;
+    const size_t q8_row  = 2 * ggml_row_size(GGML_TYPE_Q8_0, row);
+    const size_t f16_row = 2 * ggml_row_size(GGML_TYPE_F16, row);
+    using T = llama_kv_cache::kv_tier;
+
+    auto make_resident_q8_case = [&](std::unique_ptr<llama_model> & model,
+                                     std::unique_ptr<llama_kv_cache> & kv,
+                                     std::shared_ptr<llama_kv_spill_budget> & budget,
+                                     int32_t & spilled_count,
+                                     ggml_backend_buffer_type_t host_buft,
+                                     size_t init_dev_limit,
+                                     size_t init_host_limit) -> bool {
+        kv.reset();
+        model.reset();
+        spilled_count = 0;
+        model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_vocab vocab;
+        kv.reset(new llama_kv_cache(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false,
+                /*offload*/ false, /*unified*/ true, kv_size, /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device));
+        budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = host_buft;
+        budget->dynamic_q8                 = true;
+        budget->device_limit[&gpu.device]  = init_dev_limit;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = init_host_limit;
+        budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
+        return kv->set_kv_spill(budget) &&
+               apply_tokens(*kv, vocab, uint32_t(row), 0, int32_t(grow)) &&
+               kv->grow_cells(2 * grow);
+    };
+
+    const uint32_t cells = 2 * grow;
+    const size_t q8_only_limit = q8_row * cells + 64;
+    const size_t ample_limit   = f16_row * kv_size * 4;
+    ggml_backend_buffer_type_t cpu_growable = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+
+    // 9a: Live device memory pre-check keeps RESIDENT Q8_0 in place without touching set_committed.
+    {
+        std::unique_ptr<llama_model> model;
+        std::unique_ptr<llama_kv_cache> kv;
+        std::shared_ptr<llama_kv_spill_budget> budget;
+        int32_t spilled = 0;
+        ok = require(make_resident_q8_case(model, kv, budget, spilled, cpu_growable, q8_only_limit, ample_limit),
+                     "9a: setup resident Q8_0") && ok;
+        ok = require(kv->get_n_layers_in_tier(T::RESIDENT) == 1 && kv->get_n_layers_quantized() == 1,
+                     "9a: layer compressed to RESIDENT Q8_0") && ok;
+        budget->device_limit[&gpu.device] = ample_limit;
+        fake_gpu_growable::s_use_mock_mem = true;
+        fake_gpu_growable::s_mock_total   = ample_limit;
+        fake_gpu_growable::s_mock_free    = 0; // old_dev (q8) + 0 < new_dev (f16)
+        fake_gpu_growable::s_commit_calls = 0;
+        kv->clear(true);
+        ok = require(kv->get_n_layers_in_tier(T::RESIDENT) == 1 && kv->get_n_layers_quantized() == 1 &&
+                     fake_gpu_growable::s_commit_calls == 0 && spilled == 0,
+                     "9a: tight live device memory kept RESIDENT Q8_0 without freeing/reallocating") && ok;
+        fake_gpu_growable::s_use_mock_mem = false;
+    }
+
+    // 9b: Failed RESIDENT F16 upgrade + failed RESIDENT Q8_0 rollback demotes cleanly to HOST Q8_0.
+    {
+        std::unique_ptr<llama_model> model;
+        std::unique_ptr<llama_kv_cache> kv;
+        std::shared_ptr<llama_kv_spill_budget> budget;
+        int32_t spilled = 0;
+        ok = require(make_resident_q8_case(model, kv, budget, spilled, cpu_growable, q8_only_limit, ample_limit),
+                     "9b: setup resident Q8_0") && ok;
+        budget->device_limit[&gpu.device] = ample_limit;
+        fake_gpu_growable::s_fail_commit  = true;
+        kv->clear(true);
+        fake_gpu_growable::s_fail_commit  = false;
+        ok = require(kv->get_n_layers_in_tier(T::HOST) == 1 && kv->get_n_layers_quantized() == 1 &&
+                     spilled == 1 && budget->device_used[&gpu.device] == 0 &&
+                     budget->host_used == q8_row * cells,
+                     "9b: RESIDENT Q8 rollback failure demoted cleanly to HOST Q8_0 with exact accounting") && ok;
+        llama_vocab vocab;
+        ok = require(apply_tokens(*kv, vocab, uint32_t(row), 0, 4),
+                     "9b: cache remained usable after demotion to HOST Q8_0") && ok;
+    }
+
+    // 9c: Same RESIDENT rollback failure with host_limit = 0 demotes straight to SSD Q8_0.
+    {
+        std::unique_ptr<llama_model> model;
+        std::unique_ptr<llama_kv_cache> kv;
+        std::shared_ptr<llama_kv_spill_budget> budget;
+        int32_t spilled = 0;
+        ok = require(make_resident_q8_case(model, kv, budget, spilled, cpu_growable, q8_only_limit, 0),
+                     "9c: setup resident Q8_0 with host_limit=0") && ok;
+        budget->device_limit[&gpu.device] = ample_limit;
+        fake_gpu_growable::s_fail_commit  = true;
+        kv->clear(true);
+        fake_gpu_growable::s_fail_commit  = false;
+        ok = require(kv->get_n_layers_in_tier(T::SSD) == 1 && kv->get_n_layers_quantized() == 1 &&
+                     spilled == 1 && budget->device_used[&gpu.device] == 0 &&
+                     budget->host_used == 0 && kv->has_ssd_backing(),
+                     "9c: RESIDENT Q8 rollback failure with host_limit=0 demoted cleanly to SSD Q8_0") && ok;
+    }
+
+    // 9d: Failed HOST F16 upgrade + failed HOST Q8_0 rollback demotes cleanly to SSD Q8_0.
+    {
+        static bool s_fail_host_commit = false;
+        static bool (*s_real_set_committed)(ggml_backend_buffer_t, size_t) = fake_gpu_growable::s_cpu_set_committed;
+        static size_t (*s_real_get_committed)(ggml_backend_buffer_t)       = fake_gpu_growable::s_cpu_get_committed;
+        s_fail_host_commit = false;
+        ggml_backend_reg host_reg = *ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
+        host_reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_buffer_set_committed") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_buffer_t buf, size_t bytes) -> bool {
+                    return (s_fail_host_commit && bytes > 0) ? false : s_real_set_committed(buf, bytes);
+                });
+            }
+            if (std::strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
+                return reinterpret_cast<void *>(s_real_get_committed);
+            }
+            return nullptr;
+        };
+        ggml_backend_device host_dev = *ggml_backend_get_device(cpu);
+        host_dev.reg = &host_reg;
+        ggml_backend_buffer_type host_buft = *cpu_growable;
+        host_buft.device = &host_dev;
+
+        std::unique_ptr<llama_model> model;
+        std::unique_ptr<llama_kv_cache> kv;
+        std::shared_ptr<llama_kv_spill_budget> budget;
+        int32_t spilled = 0;
+        ok = require(make_resident_q8_case(model, kv, budget, spilled, &host_buft, 0, ample_limit),
+                     "9d: setup HOST Q8_0") && ok;
+        // Compress on device first if HOST layer started unquantized by shrinking device_limit from q8_only -> 0.
+        if (kv->get_n_layers_quantized() == 0) {
+            ok = require(make_resident_q8_case(model, kv, budget, spilled, &host_buft, q8_only_limit, ample_limit),
+                         "9d: setup resident Q8_0 before moving to HOST") && ok;
+            budget->device_limit[&gpu.device] = 0;
+            ok = require(kv->grow_cells(2 * grow + grow), "9d: spilled Q8_0 layer to HOST") && ok;
+        }
+        ok = require(kv->get_n_layers_in_tier(T::HOST) == 1 && kv->get_n_layers_quantized() == 1 && spilled == 1,
+                     "9d: layer placed in HOST Q8_0") && ok;
+        s_fail_host_commit = true;
+        kv->clear(true);
+        s_fail_host_commit = false;
+        ok = require(kv->get_n_layers_in_tier(T::SSD) == 1 && kv->get_n_layers_quantized() == 1 &&
+                     spilled == 1 && budget->host_used == 0 && kv->has_ssd_backing(),
+                     "9d: HOST Q8 rollback failure demoted cleanly to SSD Q8_0 without changing spilled delta") && ok;
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1936,6 +2130,7 @@ int main() {
         ok = test_quota_coordination_and_proactive_q8(cpu, gpu, directory) && ok;
         ok = test_ssd_q8_retention_and_recovery(cpu, gpu, directory) && ok;
         ok = test_cpu_fallback_guard_survives_kv_q8(directory) && ok;
+        ok = test_q8_restore_rollback_fallback(cpu, gpu, directory) && ok;
     }
 
     std::filesystem::remove_all(directory, error);
