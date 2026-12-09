@@ -51,9 +51,8 @@ concurrency:
 
 jobs:
   accelerator:
-    # This commit is also allowed in the dedicated runner group. Update the
-    # allowlist before changing the pin and keep the policy commit reachable.
-    uses: wici-ai/inferssd/.github/workflows/accelerator-build.yml@f77a11ea4ab39ef3ed1024c18378d63cf1bc8073
+    # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
+    uses: wici-ai/inferssd/.github/workflows/accelerator-build.yml@main
     with:
       prewarm-only: ${{ inputs.prewarm-only || false }}
       large-windows: ${{ inputs.large-windows || false }}

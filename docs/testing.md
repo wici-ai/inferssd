@@ -7,10 +7,9 @@ limit they need. A test joins by calling `inferssd_ci_test(<executable target> <
 `add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
 
-The `cpu-smoke` job compiles only `test-ssd-cpu-sink` and runs two existing checks for early feedback.
-On Linux and Windows, a pinned reusable build workflow (`ci-native-build.yml`) compiles `inferssd-ci-tests`
+On Linux and Windows, the reusable build workflow (`ci-native-build.yml` on `main`) compiles `inferssd-ci-tests`
 once, exports a portable manifest (`scripts/inferssd/run-ci-manifest.py`), and distributes the binaries across
-16 independent test shards. On macOS, 4 parallel shards each build only the CMake test targets assigned to
+8 independent test shards. On macOS, 4 parallel shards each build only the CMake test targets assigned to
 that shard (plus CLI/smoke targets on the final shard). Within each shard, portable tests and the allowlisted
 pure-compute CPU sink cases run in parallel, while `RUN_SERIAL`, memory-envelope/`device` cases, and (on
 macOS) GPU-initializing binaries run serially. The required `cpu-unit` check aggregates `linux-build` and all

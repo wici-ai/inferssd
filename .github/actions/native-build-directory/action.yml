@@ -65,7 +65,18 @@ runs:
             # The shader generator creates a nested CMake try_compile tree.
             # Keep it within Windows path limits on the dedicated runner.
             build_dir="$cache_root/iv-${fingerprint:0:16}"
+            prune_parent="$cache_root"
+            prune_glob="iv-*"
+          else
+            prune_parent=$(dirname "$build_dir")
+            prune_glob="$PRESET-*"
           fi
+          mkdir -p "$build_dir"
+          touch "$build_dir"
+          # Reclaim stale build directories from older CMakeLists.txt keys without touching active slots.
+          while IFS= read -r stale; do
+            [[ -n "$stale" && "$stale" != "$build_dir" ]] && rm -rf "$stale" 2>/dev/null || true
+          done < <(find "$prune_parent" -maxdepth 1 -mindepth 1 -type d -name "$prune_glob" -mtime +7 2>/dev/null || true)
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")

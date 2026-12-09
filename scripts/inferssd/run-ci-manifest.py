@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -48,13 +47,68 @@ GPU_TEST_BINARIES = frozenset({
 _PYTHON_BASENAME = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
 
 
-def _load_sharding():
-    path = Path(__file__).with_name("ci-test-shard.py")
-    spec = importlib.util.spec_from_file_location("ci_test_shard", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+def estimate(name: str) -> int:
+    if name.startswith("ssd_cpu_sink_swiglu_workspace_iq3_"):
+        return 30
+    if name.startswith("ssd_cpu_sink_swiglu_workspace_iq1_"):
+        return 32
+    if name.startswith("ssd_cpu_sink_swiglu_workspace_"):
+        return 10
+    if name.startswith("ssd_cpu_sink_swiglu_q2"):
+        return 32
+    if name.startswith("ssd_cpu_sink_swiglu"):
+        return 36
+    if name.startswith("ssd_cpu_sink_activation_"):
+        return 5
+    return {
+        "test-kv-cache-grow-deepseek41": 80,
+        "test-kv-cache-grow-qwen35moe": 36,
+        "test-kv-cache-grow-llama": 24,
+        "test-kv-cache-grow-qwen4exp": 24,
+        "test-dsv41-engram-layouts": 4,
+        "qwen4_dspark": 12,
+        "qwen4_tokenizer": 18,
+        "sched_cpu_overlap": 12,
+        "gallocr_moe_fusion": 8,
+        "sched_uma_zero_copy": 18,
+        "ssd_spilled_kv_cpu_attn": 20,
+        "ssd_kv_spill": 18,
+        "ssd_kv_dynamic_q8": 18,
+        "ssd_kv_tensor_limit": 20,
+        "ssd_cpu_growable": 18,
+        "fa_sparse_idx": 18,
+        "kv_cache_iswa_state_at": 20,
+        "kv_range_mask": 18,
+        "test-cpu-softplus": 15,
+        "test-gemma4-shared-kv": 14,
+        "test-llama-archs-nextn": 28,
+        "test-llama-archs-keep-at": 20,
+        "test-server-adaptive-prefill": 17,
+    }.get(name, 2)
+
+
+def partition(tests: list[dict], shard: int, count: int) -> list[dict]:
+    if not 1 <= shard <= count:
+        raise SystemExit(f"Invalid CTest shard {shard}/{count}")
+    if len({test["name"] for test in tests}) != len(tests):
+        raise SystemExit("CTest CI inventory contains duplicate names")
+    groups: list[list[dict]] = [[] for _ in range(count)]
+    duration = [0] * count
+    ordered = sorted(tests, key=lambda test: (-estimate(test["name"]), test["name"]))
+    # Give outlier fixtures (>=70s weight) their own shard on 8+-shard matrices.
+    isolated = [test for test in ordered if estimate(test["name"]) >= 70][: max(1, count // 4)]
+    if count < 8:
+        isolated = []
+    for index, test in enumerate(isolated):
+        groups[index].append(test)
+    for test in ordered[len(isolated) :]:
+        index = min(range(len(isolated), count), key=duration.__getitem__)
+        groups[index].append(test)
+        duration[index] += estimate(test["name"])
+    selected = groups[shard - 1]
+    if not selected:
+        raise SystemExit(f"CTest shard {shard}/{count} has no tests")
+    return selected
 
 
 def _path_variants(root: Path) -> list[str]:
@@ -264,8 +318,7 @@ def run_manifest(
     serial_gpu: bool,
 ) -> int:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    sharding = _load_sharding()
-    selected = sharding.partition(data["tests"], shard, shards)
+    selected = partition(data["tests"], shard, shards)
     portable = [entry for entry in selected if not _needs_serial(entry, serial_gpu)]
     serial = [entry for entry in selected if _needs_serial(entry, serial_gpu)]
     print(
@@ -350,8 +403,7 @@ def _ctest_testfile_tokens(build_dir: Path) -> dict[str, list[str]]:
 
 
 def _targets_for_tests(build_dir: Path, tests: list[dict], shard: int, shards: int) -> list[str]:
-    sharding = _load_sharding()
-    selected = sharding.partition(tests, shard, shards)
+    selected = partition(tests, shard, shards)
     testfile_tokens = _ctest_testfile_tokens(build_dir)
     ninja = build_dir / "build.ninja"
     valid = (

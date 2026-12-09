@@ -134,41 +134,10 @@ jobs:
           PYTHON_CHECKS: ${{ needs.python-check.result }}
         run: test "$PYTHON_CHECKS" = success
 
-  cpu-smoke:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Configure compiler cache backend
-        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
-        shell: bash
-        env:
-          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
-        run: |
-          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/cpu-smoke\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.21.0
-      - name: Build SSD smoke tests
-        run: |
-          cmake --preset linux-cpu -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build-linux-cpu --parallel "$(nproc)" --target test-ssd-cpu-sink
-      - name: Exercise scheduling validation and the trace profile
-        run: |
-          set -o pipefail
-          sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            ctest --test-dir build-linux-cpu --output-on-failure --no-tests=error -R '^ssd_cpu_sink_(schedule_invalid|trace_profile)$' | tee smoke-tests.log
-          if grep -E '\bSKIP\b|\*\*\*Not Run|\*\*\*Skipped' smoke-tests.log; then exit 1; fi
-
   linux-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # This commit is also allowed in the dedicated runner group. Update the
-    # allowlist before changing the pin and keep the policy commit reachable.
-    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@08ded3d9d0cba7e46dbec8b0d4ce98271176b402
+    # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
+    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@main
     with:
       platform: linux
 
@@ -180,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -325,9 +294,8 @@ jobs:
 
   windows-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # This commit is also allowed in the dedicated runner group. Update the
-    # allowlist before changing the pin and keep the policy commit reachable.
-    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@08ded3d9d0cba7e46dbec8b0d4ce98271176b402
+    # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
+    uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@main
     with:
       platform: windows
 
@@ -339,7 +307,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -398,7 +366,7 @@ jobs:
 
   windows-framework:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

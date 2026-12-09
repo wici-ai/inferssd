@@ -392,28 +392,26 @@ def test_every_published_package_is_a_release_of_main():
         assert "inputs" not in (package_workflow["on"]["workflow_dispatch"] or {})
 
 
-def test_ctest_shard_emits_exact_anchored_regexes_for_ctest_328():
-    shard_spec = importlib.util.spec_from_file_location(
-        "ci_test_shard", ROOT / "scripts/inferssd/ci-test-shard.py"
+def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
+    mod_spec = importlib.util.spec_from_file_location(
+        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
     )
-    shard_mod = importlib.util.module_from_spec(shard_spec)
-    shard_spec.loader.exec_module(shard_mod)
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
 
-    names = ["qwen4_tokenizer", "ssd.cpu+sink(a)", "qwen4_tokenizer_extra"]
-    patterns = shard_mod._exact_patterns(names[:2], max_chars=200)
-    assert len(patterns) == 1
-    regex = re.compile(patterns[0])
-    assert regex.search("qwen4_tokenizer")
-    assert regex.search("ssd.cpu+sink(a)")
-    assert not regex.search("qwen4_tokenizer_extra")
-    assert not regex.search("ssdXcpu+sink(a)")
-
-    chunked = shard_mod._exact_patterns(["test_alpha", "test_beta", "test_gamma"], max_chars=24)
-    assert len(chunked) >= 2
-    matched = {
-        n for p in chunked for n in ["test_alpha", "test_beta", "test_gamma"] if re.search(p, n)
-    }
-    assert matched == {"test_alpha", "test_beta", "test_gamma"}
+    tests = [
+        {"name": "test-kv-cache-grow-deepseek41"},
+        {"name": "test-kv-cache-grow-qwen35moe"},
+        {"name": "test-dsv41-engram-layouts"},
+        *({"name": f"case_{i}"} for i in range(12)),
+    ]
+    shards = [mod.partition(tests, s, 8) for s in range(1, 9)]
+    assert [t["name"] for t in shards[0]] == ["test-kv-cache-grow-deepseek41"]
+    seen = [t["name"] for group in shards for t in group]
+    assert len(seen) == len(tests) and set(seen) == {t["name"] for t in tests}
+    assert mod.estimate("test-dsv41-engram-layouts") < mod.estimate("test-kv-cache-grow-qwen35moe")
+    with pytest.raises(SystemExit):
+        mod.partition([{"name": "dup"}, {"name": "dup"}], 1, 1)
 
 
 def test_native_build_directory_hashes_cmakelists_and_configure_flags():
@@ -441,9 +439,27 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
     assert "needs" not in ci["jobs"]["macos"]
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
     assert ci["jobs"]["windows"]["needs"] == "windows-build"
-    assert "ci-native-build.yml@" in ci["jobs"]["linux-build"]["uses"]
-    assert "ci-native-build.yml@" in ci["jobs"]["windows-build"]["uses"]
+    assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
+    assert "cpu-smoke" not in ci["jobs"]
+    assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
+    assert ci["jobs"]["linux-build"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
+        "main",
+    ]
+    assert ci["jobs"]["windows-build"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
+        "main",
+    ]
+    cuda = yaml.load(
+        (ROOT / ".github/workflows/cuda.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert cuda["jobs"]["accelerator"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/accelerator-build.yml",
+        "main",
+    ]
 
 
 def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
