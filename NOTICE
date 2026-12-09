@@ -72,6 +72,12 @@ source tree.
    engine/models/templates/README.md lists each one's source, revision and
    license. The other templates there come with llama.cpp (entry 1).
 
+7. SandAI MAGI-2 Preview
+   https://github.com/SandAI-org/MAGI-2-preview
+   The integration patch in engine/examples/magi2/ targets revision
+   f68a0f9bbccbea56e0177a9bd912abc3b18ffe61.
+   Copyright (c) 2026 SandAI. Licensed under the Apache License, Version 2.0.
+
 MIT permission notice for entries 1-5 and the MIT templates of entry 6
 ----------------------------------------------------------------------
 
