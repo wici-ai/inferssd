@@ -155,6 +155,9 @@ class context_client {
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
     [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;
     [[nodiscard]] result<room> project_decode_capacity(uint64_t extra = 0, bool full_boost = false) const noexcept;
+    // Windows discrete GPUs: tightest remaining WDDM non-local (shared GPU memory) budget across the GPUs registered
+    // via use_gpu(); returns UINT64_MAX when no discrete adapter matches or on non-Windows platforms.
+    [[nodiscard]] result<uint64_t> non_local_available() const noexcept;
     // The reclaimer every admission of this context runs before it refuses. One
     // per context, registered by the executor that owns the caches once it can
     // run it; clearing waits for the reclaims running on other threads, so the

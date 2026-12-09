@@ -435,6 +435,27 @@ result<room> context_client::project_decode_capacity(uint64_t extra, bool full_b
         std::lock_guard<std::mutex> lock(owner.mutex); return passed(owner.measure(extra, full_boost, state_->id));
     });
 }
+result<uint64_t> context_client::non_local_available() const noexcept {
+    return guarded<uint64_t>([&]() -> result<uint64_t> {
+        auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_, false);
+        if (operation.error) { return failed<uint64_t>(status::invalid, operation.error); }
+        gpu_set gpus;
+        {
+            std::lock_guard<std::mutex> lock(owner.mutex);
+            gpus = owner.budget.gpus;
+        }
+#if defined(_WIN32)
+        uint64_t bytes = UINT64_MAX;
+        if (!native::device_non_local_available(bytes, gpus)) {
+            return failed<uint64_t>(status::io, "non-local video memory query failed");
+        }
+        return passed(bytes);
+#else
+        (void) gpus;
+        return passed(UINT64_MAX);
+#endif
+    });
+}
 result<void> context_client::set_reclaimer(const actions & callbacks) noexcept {
     return guarded<void>([&]() -> result<void> {
         auto & owner = *owner_->impl_;

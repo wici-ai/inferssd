@@ -601,6 +601,23 @@ llama_context::llama_context(
                 kv_spilled_layers = uint32_t(int64_t(kv_spilled_layers) + spilled_delta);
                 cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
             };
+#if defined(_WIN32)
+            spill_budget->driver_host_headroom = [this](uint64_t & avail, uint64_t & reserve) -> bool {
+                if (!ssd_runtime || !ssd_runtime->host) {
+                    avail   = UINT64_MAX;
+                    reserve = 0;
+                    return true;
+                }
+                const auto nl = ssd_runtime->host->non_local_available();
+                const auto st = ssd_runtime->host->state();
+                if (!nl || !st) {
+                    return false;
+                }
+                avail   = nl.value;
+                reserve = st.value.reserve;
+                return true;
+            };
+#endif
             if (!memory || !memory->set_kv_spill(spill_budget)) {
                 if (!spill_directory.empty()) {
                     throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
@@ -2980,10 +2997,9 @@ void llama_context::refresh_kv_host_limit() {
         return;
     }
 #if defined(_WIN32)
-    // On Windows WDDM, only refresh host_limit across requests when every discrete GPU in the
-    // spill budget uses driver-owned CUDA_Host allocations (avoiding ExistingSysMem
-    // VirtualAlloc + cudaHostRegister bursts that trigger dxgmms2.sys crashes). Windows Vulkan
-    // and ROCm devices remain anchored at their startup budget until verified on driver-owned pools.
+    // On Windows WDDM, refresh host_limit across requests when every discrete GPU in the spill
+    // budget resolves a driver-owned pinned host buffer type (CUDA_Host, ROCm_Host, or Vulkan_Host),
+    // avoiding ExistingSysMem (VirtualAlloc + host-pointer registration) churn.
     bool has_discrete = false;
     for (const auto & [dev, shared] : kv_spill_budget->device_shared) {
         if (!dev || shared || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -3031,12 +3047,24 @@ void llama_context::refresh_kv_host_limit() {
         const size_t prev_limit = kv_spill_budget->host_limit;
         kv_spill_budget->host_limit = next_limit;
         update_kv_q8_limits(/*log_quota=*/false);
+#if defined(_WIN32)
+        const auto nl = ssd_runtime->host->non_local_available();
+        const double nl_mib = (nl && nl.value != UINT64_MAX) ? (nl.value / 1048576.0) : -1.0;
+        LLAMA_LOG_INFO("[ssd_kv_host] host_limit_mib=%.1f->%.1f used_mib=%.1f surplus_mib=%.1f avail_mib=%.1f non_local_mib=%.1f\n",
+                prev_limit / 1048576.0,
+                next_limit / 1048576.0,
+                in.host_used / 1048576.0,
+                in.surplus_bytes / 1048576.0,
+                in.available_bytes / 1048576.0,
+                nl_mib);
+#else
         LLAMA_LOG_INFO("[ssd_kv_host] host_limit_mib=%.1f->%.1f used_mib=%.1f surplus_mib=%.1f avail_mib=%.1f\n",
                 prev_limit / 1048576.0,
                 next_limit / 1048576.0,
                 in.host_used / 1048576.0,
                 in.surplus_bytes / 1048576.0,
                 in.available_bytes / 1048576.0);
+#endif
     }
 }
 

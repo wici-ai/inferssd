@@ -3669,6 +3669,103 @@ bool test_driver_pinned_host_store_lifecycle(ggml_backend_t cpu, fake_gpu_growab
         ggml_free(ctx);
     }
 
+    // 14j-c: driver_host_headroom proactively guards WDDM non-local shared GPU memory:
+    // tight or unreadable headroom skips the driver allocator entirely and falls back to unpinned
+    // growable host RAM; trim_cells shrink ignores the growth reserve as long as the smaller
+    // replacement itself fits, and retains the existing pinned store when even the replacement does not.
+    {
+        static int alloc_calls = 0;
+        alloc_calls = 0;
+        ggml_backend_buffer_type fake_counted_buft = *ggml_backend_cpu_buffer_type();
+        fake_counted_buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "FakeCountedPinned"; };
+        fake_counted_buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t buft, size_t nbytes) {
+            ++alloc_calls;
+            ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nbytes);
+            if (b) {
+                b->buft = buft;
+            }
+            return b;
+        };
+        const uint64_t tensor_16_b = uint64_t(row_f) * sizeof(float) * 16;
+        const uint64_t reserve_b   = tensor_16_b * 4;
+        bool     hr_ok      = true;
+        uint64_t hr_avail   = reserve_b + tensor_16_b - 1;
+        uint64_t hr_reserve = reserve_b;
+
+        auto make_budget = [&]() {
+            auto budget = std::make_shared<llama_kv_spill_budget>();
+            budget->spill_directory            = directory.u8string();
+            budget->host_spill                 = true;
+            budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+            budget->driver_host_buft           = &fake_counted_buft;
+            budget->driver_host_headroom       = [&](uint64_t & avail, uint64_t & reserve) {
+                avail   = hr_avail;
+                reserve = hr_reserve;
+                return hr_ok;
+            };
+            budget->dynamic_q8                 = false;
+            budget->resident_cells             = 0;
+            budget->device_limit[&gpu.device]  = 0;
+            budget->device_shared[&gpu.device] = false;
+            budget->host_limit                 = 4 * layer_b;
+            return budget;
+        };
+
+        // 1) Insufficient headroom (avail - reserve == tensor_16_b - 1): skip driver allocator completely.
+        {
+            auto model = make_model();
+            llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+                size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+            kv.set_kv_spill(make_budget());
+            ok = require(kv.grow_cells(16) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == n_layer,
+                         "14j-c: tight non-local headroom fell back to HOST tier") && ok;
+            ok = require(alloc_calls == 0 && kv.get_k_storage(0)->ne[1] == size &&
+                         !kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                         "14j-c: tight non-local headroom skipped driver allocator and stayed unpinned growable") && ok;
+        }
+
+        // 2) Unreadable headroom (callback returns false): skip driver allocator completely.
+        {
+            hr_ok = false;
+            auto model = make_model();
+            llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+                size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+            kv.set_kv_spill(make_budget());
+            ok = require(kv.grow_cells(16) && alloc_calls == 0 && !kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                         "14j-c: unreadable non-local headroom skipped driver allocator safely") && ok;
+        }
+
+        // 3) Sufficient headroom to allocate at 32 cells; shrink to 16 cells allowed with avail < reserve
+        //    (as long as avail >= tensor_16_b); shrink to 8 cells rejected without losing pinned 16-cell store.
+        {
+            hr_ok    = true;
+            hr_avail = reserve_b + 4 * layer_b;
+            auto model = make_model();
+            llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+                size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+            kv.set_kv_spill(make_budget());
+            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+            ok = require(kv.grow_cells(32) && alloc_calls > 0 && kv.get_k_storage(0)->ne[1] == 32 &&
+                         kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                         "14j-c: ample non-local headroom allocated compact 32-cell driver-pinned store") && ok;
+            write_cells(ctx, kv, n_layer, 0, 16);
+
+            hr_avail = tensor_16_b; // below reserve_b, enough for temporary replacement
+            kv.trim_cells(16);
+            ok = require(kv.get_k_storage(0)->ne[1] == 16 && kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                         "14j-c: trim_cells shrank 32 -> 16 when replacement fit even below reserve") && ok;
+            ok = check_values(ctx, kv, n_layer, 16, "14j-c: rows [0, 16) preserved across guarded shrink") && ok;
+
+            const int calls_before_blocked_trim = alloc_calls;
+            hr_avail = 1;
+            kv.trim_cells(8);
+            ok = require(alloc_calls == calls_before_blocked_trim && kv.get_k_storage(0)->ne[1] == 16 &&
+                         kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                         "14j-c: trim_cells kept existing 16-cell pinned store when replacement exceeded non-local avail") && ok;
+            ggml_free(ctx);
+        }
+    }
+
     return ok;
 }
 

@@ -198,6 +198,20 @@ static void host_use_and_commit() {
     const uint64_t commit_room = status.ullAvailPageFile > claimable ? status.ullAvailPageFile - claimable : 0;
     require(room <= status.ullAvailPhys + 64 * MiB && room + 64 * MiB >= std::min<uint64_t>(status.ullAvailPhys,
             commit_room), "the system term is physical memory, bounded by growable commit less claimable video memory");
+    uint64_t non_local = 0;
+    require(native::device_non_local_available(non_local), "non-local video memory budget read");
+    std::printf("non_local %llu MiB (unbounded=%d)\n",
+            non_local == UINT64_MAX ? 0ull : mib(non_local), non_local == UINT64_MAX ? 1 : 0);
+    require(non_local == UINT64_MAX || non_local <= status.ullTotalPhys,
+            "non-local shared GPU memory budget fits within installed physical memory");
+    auto owner = std::make_shared<process_arbiter>();
+    auto c = client(owner, client_config{});
+    require(bool(c->use_gpu(nullptr)), "use_gpu(nullptr)");
+    const auto client_nl = c->non_local_available();
+    require(bool(client_nl) && (client_nl.value == UINT64_MAX) == (non_local == UINT64_MAX),
+            "context_client::non_local_available matches native discrete adapter presence");
+    require(client_nl.value == UINT64_MAX || client_nl.value <= status.ullTotalPhys,
+            "context_client::non_local_available fits within physical memory");
 }
 
 // A job memory limit on commit (the job's and the process's), set the way a deployment would.

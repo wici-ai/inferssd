@@ -936,8 +936,33 @@ bool llama_kv_cache::alloc_host_store(
 
     ggml_backend_buffer_type_t pinned_buft = driver_pinned_host_buft(layer);
     if (pinned_buft != nullptr) {
-        const uint32_t n_alloc = std::max<uint32_t>(cells, 1u);
-        if (alloc_tensor(dst, pinned_buft, n_alloc)) {
+        const uint32_t n_alloc     = std::max<uint32_t>(cells, 1u);
+        const size_t   alloc_bytes = ggml_row_size(type, ne0) * size_t(n_alloc) * size_t(n_stream);
+        const size_t   max_bytes   = ggml_backend_buft_get_max_size(pinned_buft);
+        // Reserve 32 bytes for backend host buffer wrappers that append CPU-style padding (e.g. Vulkan_Host).
+        bool can_try_pinned = max_bytes > 32 ? alloc_bytes <= max_bytes - 32 : alloc_bytes <= max_bytes;
+        if (can_try_pinned && !hparams.no_alloc && spill_budget && spill_budget->driver_host_headroom) {
+            uint64_t nl_avail   = UINT64_MAX;
+            uint64_t nl_reserve = 0;
+            if (!spill_budget->driver_host_headroom(nl_avail, nl_reserve)) {
+                can_try_pinned = false;
+                LLAMA_LOG_INFO("[ssd_kv_host] %s: non-local shared GPU budget unreadable; using unpinned host buffer\n",
+                        name.c_str());
+            } else if (nl_avail != UINT64_MAX) {
+                // Shrink replacements (!allow_growable_fallback, i.e. trim_cells) release a larger pinned
+                // buffer immediately after swap, so only the temporary replacement itself must fit.
+                const uint64_t guard = allow_growable_fallback ? nl_reserve : 0;
+                if (nl_avail < guard || uint64_t(alloc_bytes) > nl_avail - guard) {
+                    can_try_pinned = false;
+                    LLAMA_LOG_INFO("[ssd_kv_host] %s: need_mib=%.1f exceeds non_local_avail_mib=%.1f - reserve_mib=%.1f; using unpinned host buffer\n",
+                            name.c_str(),
+                            alloc_bytes / 1048576.0,
+                            nl_avail / 1048576.0,
+                            guard / 1048576.0);
+                }
+            }
+        }
+        if (can_try_pinned && alloc_tensor(dst, pinned_buft, n_alloc)) {
             if (ggml_backend_buffer_get_type(dst.buf.get()) == pinned_buft) {
                 dst.driver_pinned = true;
                 dst.alloc_cells   = n_alloc;
@@ -945,12 +970,12 @@ bool llama_kv_cache::alloc_host_store(
                 if (cells == 0) {
                     ggml_backend_tensor_memset(dst.t, 0, 0, ggml_nbytes(dst.t));
                 } else if (zero_init) {
-                    ggml_backend_tensor_memset(dst.t, 0, 0, ggml_row_size(type, ne0) * size_t(cells) * size_t(n_stream));
+                    ggml_backend_tensor_memset(dst.t, 0, 0, alloc_bytes);
                 }
                 return true;
             }
-            // CUDA_Host silently falls back to the generic pageable CPU buffer type on OOM or
-            // GGML_CUDA_NO_PINNED; discard it so we route through the growable host fallback instead.
+            // Driver host buffer types silently fall back to the generic pageable CPU buffer type on OOM
+            // or GGML_CUDA_NO_PINNED; discard it so we route through the growable host fallback instead.
             init_meta();
         }
         if (!allow_growable_fallback) {

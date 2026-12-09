@@ -184,6 +184,24 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
     return discrete_memory(gpus, used, bytes);
 }
 
+bool device_non_local_available(uint64_t & bytes, const gpu_set & gpus) {
+    const discrete_adapters & adapters = discrete();
+    bytes = UINT64_MAX;
+    if (gpus.empty()) { return true; }
+    for (size_t i = 0; i < adapters.handles.size(); ++i) {
+        if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
+        kmt_video_memory_info non_local{};
+        non_local.adapter = adapters.handles[i];
+        non_local.group = kmt_non_local;
+        if (adapters.query(&non_local) != 0) { return false; }
+        const uint64_t avail = non_local.budget > non_local.current_usage
+            ? non_local.budget - non_local.current_usage
+            : 0;
+        bytes = std::min(bytes, avail);
+    }
+    return true;
+}
+
 bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     uint64_t commit = 0, device = 0;
     if (!commit_use(commit) || !device_commit(device, gpus)) { return false; }
