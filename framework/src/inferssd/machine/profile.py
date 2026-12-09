@@ -708,6 +708,16 @@ def profile(
         cpu, memory, compute = base["cpu"], base["memory"].copy(), base["compute"]
     if base is None or "gpus" in refresh:
         gpus, sections["gpus"] = measure_gpus(identity, probes, clock, progress, gpu_failure)
+        if (
+            previous is not None
+            and any(row.get("decode_compute") for row in previous["gpus"])
+            and not any(row.get("decode_compute") for row in gpus)
+        ):
+            reason = dict(refresh.sections).get("gpus", "GPU section refreshed")
+            progress(
+                f"cleared saved GPU decode_compute ({reason}); "
+                "run 'inferssd profile --estimate-compute' to measure it again"
+            )
     else:
         gpus = base["gpus"]
     storage: list[Storage] = []

@@ -219,7 +219,7 @@ def plan_refresh(
         if before != after:
             mark(names, f"probe schema {before or 'none'} -> {after or 'none'}")
             stale = stale or probe == "ssd"
-    # Outside Linux no probe measures GPUs, so a partial gpus section stays partial.
+    # Without a GPU memory probe (e.g. macOS or Vulkan-only), a partial gpus section stays partial.
     unmeasured = () if "memory" in new["probe_versions"] else ("gpus",)
     for name in BASE_SECTIONS:
         section = saved["sections"].get(name)

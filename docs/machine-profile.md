@@ -10,9 +10,10 @@ You do not need to run anything for this: the first `inferssd serve` or `cli` on
 a machine measures it, and later launches reuse the file (see
 [launches](#launches)). `inferssd profile` measures or shows it on its own.
 
-Linux, macOS and Windows are supported. On Windows nothing measures the GPUs
-yet: the file records the NVIDIA GPUs `nvidia-smi` lists, with a partial `gpus`
-section, and the other display adapters a Vulkan build can use.
+Linux, macOS and Windows are supported. On Linux and Windows the GPU transfer
+probe measures CUDA and ROCm GPUs; Vulkan-only display adapters are recorded
+from the OS without transfer measurements, and on macOS the GPU shares system
+memory and is not measured separately.
 
 ## Usage
 

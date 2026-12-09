@@ -730,3 +730,19 @@ def test_a_failed_pinned_run_is_noted_and_left_out(tmp_path):
     detail = value["sections"]["compute"]["detail"]
     assert detail.startswith("skipped MXFP4 (no CPU kernel); pinned to CPUs 0,1,2,3: ")
     assert value["sections"]["compute"]["status"] == "ok"
+
+
+def test_driver_change_reports_cleared_decode_compute(tmp_path):
+    host, files = linux_machine(tmp_path)
+    saved = json.loads(json.dumps(run(host, files, FakeRunner(replies()))[0]))
+    saved["identity"]["soft"]["gpu_driver"] = "570.00.00"
+    saved["gpus"][0]["decode_compute"] = copy.deepcopy(CPU_REPORT["compute"])
+    runner = FakeRunner(replies())
+    value, lines = run(host, files, runner, previous=saved)
+    assert executables(runner) == ["inferssd-memprobe"]
+    assert "decode_compute" not in value["gpus"][0]
+    assert (
+        "cleared saved GPU decode_compute (GPU driver changed); "
+        "run 'inferssd profile --estimate-compute' to measure it again"
+    ) in lines
+    validate(value)

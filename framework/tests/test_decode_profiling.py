@@ -320,6 +320,96 @@ def test_busy_gpu_is_not_profiled():
         measure_decode_compute(c, Probes(()), rt, lambda _: None)
 
 
+def _util_host(stdout: str, returncode: int = 0, has_smi: bool = True):
+    from inferssd.machine.identity import Command
+
+    class UtilHost:
+        def which(self, name: str) -> bool:
+            return has_smi and name == "nvidia-smi"
+
+        def command(self, argv):
+            assert "--query-gpu=uuid,utilization.gpu" in argv
+            return Command(returncode, stdout, "")
+
+    return UtilHost()
+
+
+def test_windows_wddm_idle_check_uses_gpu_utilization(tmp_path):
+    c, rt = setup()
+    c["identity"]["hard"]["platform"] = "windows"
+    del c["gpus"][0]["decode_compute"]
+    uuid = rt.gpus[0].uuid
+    rt = replace(rt, gpus=(replace(rt.gpus[0], processes=4),))
+
+    def runner(argv, timeout_s, env):
+        payload = dict(
+            schema="inferssd-cpuprobe/2",
+            backend="CUDA0",
+            ggml_features=[],
+            dram=[],
+            compute=[synthetic_row()],
+        )
+        return Completed(0, json.dumps(payload))
+
+    binary = tmp_path / "synthetic-probe.exe"
+    binary.write_bytes(b"probe-win")
+    probes = Probes((("cpu", str(binary)),), runner)
+
+    # Idle WDDM desktop contexts (0% and 10% boundary) are permitted with a progress note.
+    for pct in (0, 10):
+        notes: list[str] = []
+        measured = measure_decode_compute(
+            c, probes, rt, notes.append, host=_util_host(f"{uuid}, {pct}\n")
+        )
+        assert measured["gpus"][0]["decode_compute_measurement"]["status"] == "ok"
+        assert any("WDDM" in note and f"{pct}%" in note for note in notes)
+
+    # Active GPU utilization (> 10%) is still rejected with utilization details.
+    with pytest.raises(ProbeError, match=r"45% utilization with 4 process\(es\)"):
+        measure_decode_compute(c, probes, rt, lambda _: None, host=_util_host(f"{uuid}, 45\n"))
+
+    # Unreadable utilization or missing host fails closed and explains Windows desktop apps.
+    for bad_host in (None, _util_host(f"{uuid}, [N/A]\n"), _util_host("", returncode=1)):
+        with pytest.raises(ProbeError, match="desktop apps"):
+            measure_decode_compute(c, probes, rt, lambda _: None, host=bad_host)
+
+    # Linux stays strict even if nvidia-smi reports 0% utilization.
+    c["identity"]["hard"]["platform"] = "linux"
+    with pytest.raises(ProbeError, match=r"4 active compute process\(es\)"):
+        measure_decode_compute(c, probes, rt, lambda _: None, host=_util_host(f"{uuid}, 0\n"))
+
+
+def test_cpu_fallback_assumption_names_specific_reason():
+    c, rt = setup()
+    key = c["storage"][0]["drive_key"]
+
+    # Missing decode_compute points directly to the profiling command.
+    no_rows = copy.deepcopy(c)
+    del no_rows["gpus"][0]["decode_compute"]
+    est_missing = decode_estimate(no_rows, MODEL.facts, 2 * GIB, rt, "windows", key)
+    assert any(
+        "GPU decode_compute is missing (run 'inferssd profile --estimate-compute')" in note
+        for note in est_missing.assumptions
+    )
+
+    # Missing free VRAM for dense weights is distinguished from missing decode_compute.
+    tight_rt = replace(rt, gpus=(replace(rt.gpus[0], free_bytes=GIB),))
+    est_vram = decode_estimate(c, MODEL.facts, 8 * GIB, tight_rt, "windows", key)
+    assert any(
+        note == "CPU fallback estimate: free VRAM is below dense placement capacity."
+        for note in est_vram.assumptions
+    )
+
+    # Partial decode_compute names the missing format(s).
+    partial = copy.deepcopy(c)
+    partial["gpus"][0]["decode_compute"] = [synthetic_row("MXFP4")]
+    est_fmt = decode_estimate(partial, MODEL.facts, 2 * GIB, rt, "windows", key)
+    assert any(
+        "GPU decode_compute lacks format(s): Q8_0" in note and "--estimate-compute" in note
+        for note in est_fmt.assumptions
+    )
+
+
 def test_cpu_decode_does_not_need_prefill_measurements_and_prices_mixed_types():
     from inferssd.strategy.estimate import cpu_decode_seconds
 

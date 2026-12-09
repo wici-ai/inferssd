@@ -632,10 +632,15 @@ def run(
             progress=progress,
             surveyed=surveyed,
         )
-        if args.estimate_compute:
-            value = measure_decode_compute(value, probes, runtime(), progress, args.reprofile)
         if value is not previous:
             save(value, path)
+        if args.estimate_compute:
+            updated = measure_decode_compute(
+                value, probes, runtime(), progress, args.reprofile, host=host
+            )
+            if updated is not value:
+                value = updated
+                save(value, path)
     output(value, models_drive(surveyed.drives))
     changed = _changed(value, previous)
     partial = [name for name, rec in changed.items() if rec["status"] == "partial"]

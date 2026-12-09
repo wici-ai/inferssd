@@ -223,6 +223,10 @@ def parse(name: str, stdout: str) -> Any:
     return value
 
 
+# Windows NTSTATUS for a missing DLL dependency (unsigned and signed representations).
+WINDOWS_DLL_NOT_FOUND = (0xC0000135, -1073741515)
+
+
 @dataclass(frozen=True)
 class Probes:
     """Probe executables by name ("ssd", "cpu", "memory"), their runner and environment."""
@@ -242,9 +246,17 @@ class Probes:
         result = self.runner([path, *arguments], TIMEOUT_S[name], env)
         if result.returncode:
             lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            if lines:
+                detail = lines[-1]
+            elif result.returncode in WINDOWS_DLL_NOT_FOUND:
+                detail = (
+                    "0xC0000135 (STATUS_DLL_NOT_FOUND): a required DLL "
+                    "(such as the CUDA runtime) was not found on PATH"
+                )
+            else:
+                detail = "no reason given"
             raise ProbeError(
-                f"{EXECUTABLES[name]} exited with status {result.returncode}: "
-                + (lines[-1] if lines else "no reason given"),
+                f"{EXECUTABLES[name]} exited with status {result.returncode}: {detail}",
                 status=result.returncode,
                 reason=lines[-1] if lines else "",
             )

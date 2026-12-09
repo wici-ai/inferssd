@@ -10,9 +10,10 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from inferssd.machine.characteristics import Characteristics
-from inferssd.machine.identity import TIER_BACKENDS
+from inferssd.machine.identity import TIER_BACKENDS, Host
 from inferssd.machine.probes import ProbeError, Probes, compute_rows
 from inferssd.strategy.inputs import RuntimeFacts
 
@@ -20,6 +21,29 @@ from inferssd.strategy.inputs import RuntimeFacts
 # then names it device 0 of the backend.
 VISIBLE = {"CUDA": "CUDA_VISIBLE_DEVICES", "ROCm": "ROCR_VISIBLE_DEVICES"}
 FORMATS = "Q8_0,Q4_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16,BF16"
+# Under Windows WDDM, idle desktop apps (Explorer, Edge WebView, OneDrive) can appear in
+# nvidia-smi's compute-apps list with 0% utilization; treat <= 10% utilization as idle there.
+WINDOWS_IDLE_MAX_UTIL_PCT = 10
+
+
+def _nvidia_utilization(host: Optional[Host], uuid: str) -> Optional[int]:
+    if host is None or not host.which("nvidia-smi"):
+        return None
+    result = host.command(
+        [
+            "nvidia-smi",
+            "--query-gpu=uuid,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ]
+    )
+    if result.returncode:
+        return None
+    want = uuid.strip().lower()
+    for line in result.stdout.splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) == 2 and fields[0].lower() == want and fields[1].isdigit():
+            return int(fields[1])
+    return None
 
 
 def measure_decode_compute(
@@ -28,6 +52,8 @@ def measure_decode_compute(
     runtime: RuntimeFacts,
     progress: Callable[[str], None],
     force: bool = False,
+    *,
+    host: Optional[Host] = None,
 ) -> Characteristics:
     result = copy.copy(value)
     result["gpus"] = copy.deepcopy(value["gpus"])
@@ -40,6 +66,7 @@ def measure_decode_compute(
     }
     binary = Path(dict(probes.paths).get("cpu", ""))
     digest = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else "unknown"
+    platform = value["identity"]["hard"]["platform"]
     for gpu in result["gpus"]:
         backend = backends.get(gpu["uuid"])
         if backend is None:
@@ -58,8 +85,33 @@ def measure_decode_compute(
         if cached and not force:
             continue
         state = states.get(gpu["uuid"])
-        if state is None or state.processes:
+        if state is None:
             raise ProbeError(f"synthetic {backend} profiling requires an idle, visible GPU")
+        if state.processes:
+            if platform == "windows" and backend == "CUDA":
+                util = _nvidia_utilization(host, gpu["uuid"])
+                if util is not None and util <= WINDOWS_IDLE_MAX_UTIL_PCT:
+                    progress(
+                        f"{gpu['name']} lists {state.processes} GPU process(es) at {util}% "
+                        "utilization under WDDM; continuing"
+                    )
+                elif util is not None:
+                    raise ProbeError(
+                        f"synthetic {backend} profiling requires an idle, visible GPU "
+                        f"({gpu['name']} is at {util}% utilization with "
+                        f"{state.processes} process(es))"
+                    )
+                else:
+                    raise ProbeError(
+                        f"synthetic {backend} profiling requires an idle, visible GPU "
+                        f"({gpu['name']} reports {state.processes} process(es) and utilization "
+                        "could not be read; on Windows desktop apps may appear in nvidia-smi)"
+                    )
+            else:
+                raise ProbeError(
+                    f"synthetic {backend} profiling requires an idle, visible GPU "
+                    f"({gpu['name']} reports {state.processes} active compute process(es))"
+                )
         if state.free_bytes is None or state.free_bytes < 1 << 30:
             raise ProbeError(f"synthetic {backend} profiling requires at least 1 GiB free VRAM")
         progress(f"measuring synthetic decode matrices on {gpu['name']} (no model inference)")

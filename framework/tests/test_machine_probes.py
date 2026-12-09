@@ -254,6 +254,11 @@ def test_run_failures_are_probe_errors():
     )
     with pytest.raises(ProbeError, match="timed out"):
         Probes(PATHS, timeout).run("memory", [])
+    for code in (0xC0000135, -1073741515):
+        missing_dll = FakeRunner(replies(**{"inferssd-cpuprobe": Completed(code, "", "")}))
+        with pytest.raises(ProbeError, match="STATUS_DLL_NOT_FOUND") as raised:
+            Probes(PATHS, missing_dll).run("cpu", [])
+        assert raised.value.status == code and raised.value.reason == ""
 
 
 def test_run_process_captures_output_and_times_out():

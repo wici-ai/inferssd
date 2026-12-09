@@ -454,9 +454,22 @@ def decode_estimate(
         if note:
             assumptions.append(note)
     if gpu and not use_gpu:
-        assumptions.append(
-            "CPU fallback estimate: GPU matvec data or dense placement capacity is missing."
-        )
+        reasons: list[str] = []
+        if not gpu_rows:
+            reasons.append(
+                "GPU decode_compute is missing (run 'inferssd profile --estimate-compute')"
+            )
+        elif not dense_rate or missing:
+            missing_names = sorted(
+                {*(name.upper() for name in missing), *(() if dense_rate else ("Q8_0",))}
+            )
+            reasons.append(
+                f"GPU decode_compute lacks format(s): {', '.join(missing_names)} "
+                "(run 'inferssd profile --estimate-compute')"
+            )
+        if gpu_room < placement_bytes:
+            reasons.append("free VRAM is below dense placement capacity")
+        assumptions.append("CPU fallback estimate: " + "; ".join(reasons) + ".")
     if use_gpu:
         resident = dense_read_bytes
         cache = room  # dense weights are in VRAM, not subtracted again from RAM

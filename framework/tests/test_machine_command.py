@@ -24,7 +24,7 @@ from inferssd.app import catalog
 from inferssd.cli import main
 from inferssd.launch.resources import installed_resources
 from inferssd.machine import command
-from inferssd.machine.probes import Completed
+from inferssd.machine.probes import Completed, ProbeError
 from inferssd.machine.store import exclusive, save
 from inferssd.platform.windows.system import Volume, Win32
 from inferssd.strategy.inputs import RuntimeFacts, facts_from_engine
@@ -947,3 +947,27 @@ def test_show_rejects_unavailable_profile_or_options_before_engine(tmp_path, ext
             tmp_path,
         )
     assert not runner.calls
+
+
+def test_estimate_compute_failure_keeps_refreshed_base_profile(tmp_path):
+    host, files, build = machine(tmp_path)
+    output = tmp_path / "machine.json"
+    with pytest.raises(ProbeError, match="idle, visible GPU"):
+        execute(
+            [
+                "--model",
+                files[0],
+                "--build",
+                str(build),
+                "--output",
+                str(output),
+                "--estimate-compute",
+            ],
+            host,
+            FakeRunner(replies()),
+            tmp_path,
+            runtime=RUNTIME,
+        )
+    saved = json.loads(output.read_text())
+    assert saved["schema"] == "inferssd-machine/1"
+    assert all(section["status"] == "ok" for section in saved["sections"].values())
