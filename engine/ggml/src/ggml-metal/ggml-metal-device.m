@@ -990,8 +990,10 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
-        *total = dev->mtl_device.recommendedMaxWorkingSetSize;
-        *free  = *total - dev->mtl_device.currentAllocatedSize;
+        const size_t limit = dev->mtl_device.recommendedMaxWorkingSetSize;
+        const size_t used  = dev->mtl_device.currentAllocatedSize;
+        *total = limit;
+        *free  = used < limit ? limit - used : 0;
     } else {
         *free = 0;
         *total = 0;
@@ -1036,6 +1038,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
+
+    // A compute shader binds each tensor through a single MTLBuffer, bounded by maxBufferLength.
+    if (!ggml_op_is_empty(op->op) && dev->props.max_buffer_size > 0) {
+        const size_t max_size = dev->props.max_buffer_size;
+        if (ggml_nbytes(op) > max_size) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != NULL && ggml_nbytes(op->src[i]) > max_size) {
+                return false;
+            }
+        }
+    }
 
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {
@@ -1168,6 +1183,33 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROW_MASK:
             return op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
                 (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+        case GGML_OP_TOP_K_MASK:
+            if (op->type == GGML_TYPE_I32) {
+                return op->src[0]->type == GGML_TYPE_I32 &&
+                    op->nb[0] == sizeof(int32_t) &&
+                    (op->src[1] == NULL ||
+                     ((op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32) &&
+                      op->src[1]->nb[0] == ggml_type_size(op->src[1]->type)));
+            }
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                op->src[0]->type == op->type &&
+                op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                op->nb[0] == ggml_type_size(op->type);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return has_simdgroup_reduction &&
+                op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 &&
+                op->src[3]->type == GGML_TYPE_F16 &&
+                (op->src[1]->type == GGML_TYPE_F32 ||
+                 op->src[1]->type == GGML_TYPE_F16 ||
+                 op->src[1]->type == GGML_TYPE_BF16 ||
+                 op->src[1]->type == GGML_TYPE_Q8_0) &&
+                op->nb[0] == ggml_type_size(op->type) &&
+                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+                op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
+                op->src[2]->nb[0] == ggml_type_size(op->src[2]->type) &&
+                op->src[3]->nb[0] == ggml_type_size(op->src[3]->type);
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1227,6 +1269,35 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 512 &&
                 op->src[0]->ne[0] != 576) {
                 return false;
+            }
+            if (op->src[3]) {
+                const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(op);
+                if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
+                    if (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] != 2 || op->src[3]->ne[2] != 1) {
+                        return false;
+                    }
+                } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+                    if (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] < 1 || op->src[3]->ne[2] != 1) {
+                        return false;
+                    }
+                    // sparse_idx has no dense fallback: require vec-compatible head dims (covers all 32..576 % 32 == 0)
+                    if (op->src[0]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0 || op->src[1]->ne[0] < op->src[2]->ne[0]) {
+                        return false;
+                    }
+                    int32_t sp_max = ggml_get_op_params_i32(op, 4);
+                    if (sp_max <= 0 || sp_max > op->src[3]->ne[0]) {
+                        sp_max = (int32_t) op->src[3]->ne[0];
+                    }
+                    const int64_t sp_stride = GGML_PAD((int64_t) sp_max + 4, 4);
+                    const bool can_chunk = op->src[0]->ne[3] == 1 && op->ne[3] == 1 && op->src[3]->ne[2] == 1 && op->src[3]->ne[3] == 1;
+                    const int64_t sp_rows = can_chunk ? 32 : op->src[0]->ne[1];
+                    const uint64_t sp_bytes = (uint64_t) sp_rows * (uint64_t) op->src[3]->ne[3] * (uint64_t) sp_stride * sizeof(int32_t);
+                    if (sp_bytes > 256ULL * 1024 * 1024) {
+                        return false;
+                    }
+                } else if (op->src[3]->type != GGML_TYPE_F16) {
+                    return false;
+                }
             }
             if (op->src[1]->type != op->src[2]->type) {
                 return false;
@@ -1320,7 +1391,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 };
             }
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_NVFP4 && op->src[0]->type != GGML_TYPE_MXFP8;
+            return op->src[0]->type == GGML_TYPE_I32 || ggml_metal_mul_mat_type_supported(op->src[0]->type);
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type != GGML_TYPE_F32) {

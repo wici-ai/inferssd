@@ -278,7 +278,8 @@ def test_probe_uses_uuid_and_synthetic_input_and_profile_roundtrips(tmp_path):
     def runner(argv, timeout, env):
         calls.append((argv, env))
         assert "--backend" in argv and "CUDA0" in argv
-        assert "Q4_0" in argv[argv.index("--formats") + 1].split(",")
+        formats = argv[argv.index("--formats") + 1].split(",")
+        assert "Q4_0" in formats and "BF16" in formats
         assert "--model" not in argv
         assert env["CUDA_VISIBLE_DEVICES"] == rt.gpus[0].uuid
         payload = dict(

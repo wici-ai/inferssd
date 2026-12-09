@@ -1,15 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU estimates follow the native CUDA/ROCm expert executor's per-layer formats."""
 
+import copy
 import re
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
-from test_decode_profiling import setup
+from test_decode_profiling import setup, synthetic_row
 from test_strategy_inputs import ENGINE_FIXTURE, Q4_K, Q8_0, TYPES, engine_facts, moe
 
-from inferssd.strategy.estimate import decode_estimate
-from inferssd.strategy.inputs import facts_from_engine, model_facts_from, model_facts_json
+from inferssd.app import catalog
+from inferssd.machine.store import load
+from inferssd.strategy.estimate import decode_estimate, dense_decode_estimate
+from inferssd.strategy.inputs import (
+    GPUState,
+    RuntimeFacts,
+    facts_from_engine,
+    model_facts_from,
+    model_facts_json,
+)
 from inferssd.strategy.kernels import GPU_EXPERT_TYPES
 
 Q2_K, IQ2_XXS, TQ2_0 = 10, 16, 35
@@ -179,3 +189,64 @@ def test_one_possible_missing_kernel_signature_needs_no_additional_record_field(
     assert estimate(c, rt, model_facts_from(recorded)).detail == (
         "GPU expert layer: no CUDA matrix-vector kernel for q8_0/q8_0/tq2_0 experts"
     )
+
+
+def test_unified_gpu_elastic_homing_prices_full_fit_on_gpu_and_spilled_on_host():
+    gib = 1 << 30
+    gb10 = load(Path(__file__).parent / "fixtures/machine/linux-arm-gb10.json")
+    gb10["gpus"][0]["decode_compute"] = [
+        synthetic_row("Q8_0", rate=240e9),
+        synthetic_row("Q4_K", rate=240e9),
+        synthetic_row("MXFP4", rate=240e9),
+    ]
+    qwen4 = next(m for m in catalog.MODELS if "Qwen4-35B-A3B" in m.repo)
+    drive = gb10["storage"][0]["drive_key"]
+    cpus = tuple(row["id"] for row in gb10["cpu"]["logical"])
+    uuid = gb10["gpus"][0]["uuid"]
+
+    # Full-fit on unified GPU (110 GiB available > ~21.2 GiB dense_read + routed):
+    # elastic GPU homing prices both dense and all routed experts natively on GPU.
+    full_rt = RuntimeFacts(cpus, (GPUState(uuid, 110 * gib, 0),), 110 * gib)
+    homed = decode_estimate(gb10, qwen4.facts, qwen4.dense_read_bytes, full_rt, "linux", drive)
+    assert homed.tokens_per_second is not None and homed.tokens_per_second > 50
+    assert homed.components["gpu_hit_fraction"] == 1.0
+    assert homed.components["gpu_execution_fraction"] == 1.0
+    assert homed.components["cpu_experts_ms"] == 0.0
+    assert homed.components["h2d_ms"] == 0.0
+    assert homed.components["storage_ms"] == 0.0
+    assert homed.components["gpu_experts_ms"] > 0.0
+    assert homed.components["gpu_cache_capacity_bytes"] == 0.0
+    assert homed.components["dense_ms"] == pytest.approx(1e3 * qwen4.dense_read_bytes / 240e9)
+    assert any("elastic GPU homing" in note for note in homed.assumptions)
+
+    # Full-fit unified homing needs neither CPU compute nor drive measurements.
+    gpu_only = copy.deepcopy(gb10)
+    gpu_only["compute"]["cpu"] = []
+    gpu_only["memory"]["dram_read_Bps"] = []
+    gpu_only["storage"] = []
+    assert (
+        decode_estimate(
+            gpu_only, qwen4.facts, qwen4.dense_read_bytes, full_rt, "linux", None
+        ).tokens_per_second
+        == homed.tokens_per_second
+    )
+
+    # Spilled unified budget (20 GiB available < ~21.2 GiB + 4 GiB headroom):
+    # 0 layers homed on SSD-spilled UMA, falling back to host/SSD streaming.
+    spilled_rt = RuntimeFacts(cpus, (GPUState(uuid, 20 * gib, 0),), 20 * gib)
+    spilled = decode_estimate(gb10, qwen4.facts, qwen4.dense_read_bytes, spilled_rt, "linux", drive)
+    assert spilled.tokens_per_second is not None
+    assert spilled.tokens_per_second < homed.tokens_per_second
+    assert spilled.components["gpu_hit_fraction"] == 0.0
+    assert spilled.components["gpu_experts_ms"] == 0.0
+    assert spilled.components["cpu_experts_ms"] > 0.0
+    assert spilled.components["storage_ms"] > 0.0
+    assert spilled.components["gpu_cache_capacity_bytes"] == 0.0
+
+    # Dense models that fit in unified GPU memory also use measured unified GPU matvec rates.
+    gemma = next(m for m in catalog.MODELS if m.facts.experts is None)
+    dense_gpu = dense_decode_estimate(gb10, gemma.dense_read_bytes, full_rt, model=gemma.facts)
+    assert dense_gpu.reference_scenario == "dense_pipeline"
+    assert dense_gpu.components["h2d_ms"] == 0.0
+    assert dense_gpu.components["dense_drive_bytes"] == 0.0
+    assert dense_gpu.tokens_per_second == pytest.approx(240e9 / gemma.dense_read_bytes)

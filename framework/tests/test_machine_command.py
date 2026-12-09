@@ -925,3 +925,25 @@ def test_a_running_profile_holds_the_lock(tmp_path, monkeypatch, capsys):
     finally:
         os.close(holder)
     assert error.value.code == 2 and "another inferssd profile holds" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ([], "no machine profile"),
+        (["--reprofile"], "--show measures nothing"),
+        (["--estimate-compute"], "--show measures nothing"),
+    ],
+)
+def test_show_rejects_unavailable_profile_or_options_before_engine(tmp_path, extra, message):
+    host, files, build = machine(tmp_path)
+    (build / "bin/inferssd-server").write_text("")
+    runner = FakeRunner({"inferssd-server": Completed(1, "", "unexpected engine call")})
+    with pytest.raises(ValueError, match=message):
+        execute(
+            ["--show", "--estimate-gguf", files[0], "--build", str(build), *extra],
+            host,
+            runner,
+            tmp_path,
+        )
+    assert not runner.calls

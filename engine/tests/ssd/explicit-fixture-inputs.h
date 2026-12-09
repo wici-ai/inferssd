@@ -107,7 +107,8 @@ struct fixture_inputs {
             "cache_policy", "cache_allocation", "cache_keep", "cache_prefill_read",
             "cache_elastic", "cache_partial_reclaim", "cache_reclaimable_file", "cache_reserve_bytes",
             "cache_prefill_slots", "cache_layer_quotas", "vram_budget", "vram_async",
-            "vram_deferred", "vram_prefill", "place_costs", "trace", "timeline", "profile",
+            "vram_deferred", "vram_prefill", "decode_import_window_bytes", "decode_import_cap_bytes",
+            "decode_import_probe_min_bytes", "place_costs", "trace", "timeline", "profile",
             "mrc", "ledger"
         };
         if (std::none_of(std::begin(recognized), std::end(recognized), [&](const char * item) { return key == item; })) {
@@ -205,6 +206,8 @@ struct fixture_inputs {
         FIXTURE_INT(prefetch_depth); FIXTURE_INT(prefetch_fail_every); FIXTURE_INT(prefetch_throw_drain);
         FIXTURE_INT(prefetch_throw_schedule); FIXTURE_INT(cache_reserve_bytes); FIXTURE_INT(cache_prefill_slots);
         FIXTURE_INT(vram_budget); FIXTURE_INT(lookahead_fail_every);
+        FIXTURE_INT(decode_import_window_bytes); FIXTURE_INT(decode_import_cap_bytes);
+        FIXTURE_INT(decode_import_probe_min_bytes);
 #undef FIXTURE_BOOL
 #undef FIXTURE_INT
         if (const char * value = get("cache_policy")) { out.cache_policy = value; }

@@ -71,3 +71,24 @@ def test_without_a_recorded_version_the_framework_version_stands(tmp_path):
     path.write_text(json.dumps({"version": None, "build": 266}))
     assert report({"INFERSSD_RESOURCES": str(path)})["version"] == __version__
     assert report({"INFERSSD_RESOURCES": str(tmp_path / "missing.json")})["tag"] is None
+
+
+def test_vision_prompt_cache_capability_comes_from_descriptor_regardless_of_branch(tmp_path):
+    path = tmp_path / "resources.json"
+    path.write_text(
+        json.dumps(
+            {
+                "build": None,
+                "branch": "feat/preview",
+                "tag": None,
+                "capabilities": {"vision_prompt_cache": True},
+            }
+        )
+    )
+    assert report({"INFERSSD_RESOURCES": str(path)})["capabilities"]["vision_prompt_cache"] is True
+    path.write_text(json.dumps({"capabilities": {"vision_prompt_cache": False}}))
+    assert report({"INFERSSD_RESOURCES": str(path)})["capabilities"]["vision_prompt_cache"] is False
+    for bad in ({}, {"vision_prompt_cache": "yes"}, {"vision_prompt_cache": 1}):
+        path.write_text(json.dumps({"capabilities": bad}))
+        caps = report({"INFERSSD_RESOURCES": str(path)})["capabilities"]
+        assert "vision_prompt_cache" not in caps

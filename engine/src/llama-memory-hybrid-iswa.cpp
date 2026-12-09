@@ -183,6 +183,27 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_breakdown_dynamic_q8() const {
+    std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown_dynamic_q8();
+    if (mb.empty()) {
+        return {};
+    }
+    for (const auto & buft_size : mem_recr->memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    return mb;
+}
+
+void llama_memory_hybrid_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    mem_attn->state_admit(rows, dest);
+    mem_recr->state_admit(rows, dest);
+}
+
+void llama_memory_hybrid_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    mem_attn->state_check(io, flags);
+    mem_recr->state_check(io, flags);
+}
+
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);
@@ -278,6 +299,10 @@ bool llama_memory_hybrid_iswa_context::apply() {
 
 llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
     return status;
+}
+
+bool llama_memory_hybrid_iswa_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return ctx_attn != nullptr && ctx_attn->is_kv_tensor_host_pinned(t);
 }
 
 const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {

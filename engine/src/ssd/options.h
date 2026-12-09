@@ -20,6 +20,8 @@ struct llama_ssd_options {
     // The executors' events for each layer and each prompt graph go to the telemetry file. Without them the file
     // holds the settings and the contract line alone.
     bool layer_events = true;
+    // Decode-probe mode: disables the dynamic per-expert VRAM tier while permitting full-fit GPU expert homing.
+    bool probe_mode = false;
 };
 
 struct llama_ssd_source_delete {
@@ -33,6 +35,7 @@ struct llama_ssd_source_delete {
 struct llama_ssd_context {
     const ssd::settings::snapshot settings;
     const ssd::telemetry::debug_channels debug;
+    const bool probe_mode = false;
     std::shared_ptr<ssd::host::process_arbiter> host_owner;
     std::unique_ptr<ssd::host::context_client> host;
     std::unique_ptr<void, llama_ssd_source_delete> source_owner;

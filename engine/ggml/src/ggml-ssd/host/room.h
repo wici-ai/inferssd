@@ -30,6 +30,9 @@ struct room {
     bool system = false; // the available memory was read
     // available: what a new allocation may take, less boost_headroom when measured at the full watermark boost
     uint64_t available = 0, floor = 0, system_shortage = 0, system_surplus = 0, boost_headroom = 0;
+    // File-cache bytes currently counted inside `available` (macOS: max(0, file - filecache_min) * page_size;
+    // Linux: Active(file) + Inactive(file) from /proc/meminfo; Windows: UINT64_MAX for standby list).
+    uint64_t reclaimable_file = 0;
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.
@@ -39,6 +42,14 @@ struct room {
         if (cgroup != room_unreadable) { value = std::min(value, cgroup_surplus); }
         if (system) { value = std::min(value, system_surplus); }
         return value;
+    }
+    // What this process's own envelope leaves (keeping the reserve free), ignoring transient system-wide
+    // memory pressure above the floor. On an unbounded host with no finite envelope (Linux without a cgroup
+    // memory.max), falls back to available memory; when the envelope is unreadable, falls back to surplus().
+    [[nodiscard]] uint64_t envelope_surplus() const noexcept {
+        if (cgroup != room_unreadable) { return cgroup_surplus; }
+        if (limits == room_ok && system) { return available; }
+        return surplus();
     }
     // The limits themselves: room_ok when every finite limit holds `extra` (also when none applies), room_pressure
     // with what the tightest one lacks, room_unreadable when a limit that applies cannot be read.

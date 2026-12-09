@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 class llama_dense_homes;
+class llama_expert_homes;
 
 // available models
 enum llm_type {
@@ -224,6 +225,10 @@ struct llama_layer {
     ggml_tensor * index_q_norm = nullptr;
     ggml_tensor * index_k_norm = nullptr;
 
+    ggml_tensor * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_down_inject = nullptr;
+    ggml_tensor * wqkv_z = nullptr;
+    ggml_tensor * ssm_beta_alpha_cat = nullptr;
     ggml_tensor * hc_attn_down = nullptr;
     ggml_tensor * hc_attn_inject = nullptr;
     ggml_tensor * hc_attn_norm = nullptr;
@@ -562,6 +567,17 @@ struct llama_layer {
     // gemma4 layer output scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // DFlash2 local block convolutions and per-layer context mixing
+    struct ggml_tensor * dflash_attn_conv_base  = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj  = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base   = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj   = nullptr;
+    struct ggml_tensor * dflash_ctx_mix         = nullptr;
+    struct ggml_tensor * dflash_ctx_norm        = nullptr;
+    struct ggml_tensor * dflash_wk_ctx          = nullptr;
+    struct ggml_tensor * dflash_wv_ctx          = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -583,6 +599,23 @@ struct llama_meta_device_get_split_state_userdata {
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
+
+struct llama_ple_region {
+    std::string path;
+    size_t file_idx = 0;
+    size_t offs     = 0;
+    size_t bytes    = 0;
+    const void * data = nullptr;
+};
+
+// Hash one token `tok` and its oldest-first predecessors into `hp.ple_n_heads` PLE table row indices.
+// An EOS or negative entry in the predecessor window resets all earlier positions to EOS; `tok` itself does not.
+void llama_hash_ple_ngram_rows(
+        const llama_hparams & hp,
+        llama_token           tok,
+        const llama_token   * prev_oldest_first,
+        size_t                n_prev_avail,
+        int32_t             * out_rows);
 
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
@@ -614,12 +647,22 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
-    // DFlash/DSpark feature fusion and semi-autoregressive heads.
-    struct ggml_tensor * fc                 = nullptr;
-    struct ggml_tensor * dspark_markov_w1   = nullptr;
-    struct ggml_tensor * dspark_markov_w2   = nullptr;
-    struct ggml_tensor * dspark_conf_proj   = nullptr;
-    struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    // DFlash/DFlash2/DSpark feature fusion, selector, and semi-autoregressive heads.
+    struct ggml_tensor * fc                      = nullptr;
+    struct ggml_tensor * d2t                     = nullptr;
+    struct ggml_tensor * dflash_selector_prev    = nullptr;
+    struct ggml_tensor * dflash_selector_next    = nullptr;
+    struct ggml_tensor * dflash_selector_hidden  = nullptr;
+    struct ggml_tensor * dspark_markov_w1        = nullptr;
+    struct ggml_tensor * dspark_markov_w2        = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b      = nullptr;
+    struct ggml_tensor * dspark_conf_proj        = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b      = nullptr;
+    struct ggml_tensor * dspark_mask_embd        = nullptr;
+    struct ggml_tensor * dspark_joint_proj       = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b     = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix   = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
 
     // Target-model hidden-state indices consumed by a paired draft model.
     std::vector<int32_t> target_layer_ids;
@@ -712,6 +755,22 @@ struct llama_model {
 
     // the layers' matrices an SSD context homes (llama_model_params::ssd_homes), nullptr when there are none
     llama_dense_homes * dense_homes() const;
+    // deferred routed-expert layers an SSD context can elastically home on the GPU, nullptr when there are none
+    llama_expert_homes * expert_homes() const;
+
+    // lazily mapped per-layer embedding tables eligible for elastic background warming
+    const std::vector<llama_ple_region> & ple_regions() const;
+    bool drop_ple_pages(size_t region_idx, size_t rel_offs, size_t len) const;
+    uint64_t ple_warmed_bytes(size_t region_idx) const;
+    void set_ple_warmed_bytes(size_t region_idx, uint64_t bytes) const;
+    size_t ple_rows_per_token() const noexcept;
+    size_t compute_ple_rows_for_tokens(
+            const llama_token * prev_tokens,
+            size_t              n_prev,
+            const llama_token * next_tokens,
+            size_t              n_next,
+            int32_t           * out_rows,
+            size_t              out_cap) const;
 
     std::string arch_name() const;
     std::string type_name() const;

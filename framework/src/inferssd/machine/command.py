@@ -310,11 +310,13 @@ def estimates(
     weights: Optional[DenseWeights] = None,
     target_refusal: Optional[str] = None,
     dense_ms: Callable[[ModelFacts], Optional[float]] = lambda facts: None,
+    measured_step: Optional[Callable[[ModelFacts], Optional[tuple[float, bool]]]] = None,
 ) -> list[tuple[catalog.Model, Estimate]]:
     """Each supported model's decode speed estimate with its shards on DRIVE_KEY.
 
     DENSE_MS is a model's measured dense time of a one-row decode step, where the engine
-    measured one on this machine; it replaces the time a routed model's estimate prices."""
+    measured one on this machine; MEASURED_STEP optionally returns ``(dense_ms, includes_experts)``
+    so GPU-homed probe measurements (``sink_ms == 0``) do not double-count routed experts."""
     if target and target_refusal:
         return [(target, Estimate(None, target_refusal))]
     reason = "pass --model with the directory that holds the models"
@@ -325,10 +327,18 @@ def estimates(
         except UnsupportedPlatform as error:
             reason = str(error)
         else:
-            return [
-                (
-                    model,
-                    decode_estimate(
+
+            def _measured(model_facts: ModelFacts) -> tuple[Optional[float], bool]:
+                if measured_step is not None:
+                    found = measured_step(model_facts)
+                    return (None, False) if found is None else found
+                return dense_ms(model_facts), False
+
+            rows_out: list[tuple[catalog.Model, Estimate]] = []
+            for model in models:
+                if model.facts.experts is not None:
+                    step_ms, includes_experts = _measured(model.facts)
+                    est = decode_estimate(
                         value,
                         model.facts,
                         model.dense_read_bytes,
@@ -338,10 +348,11 @@ def estimates(
                         host_work_bytes=host_work_bytes,
                         gpu_work_bytes=gpu_work_bytes,
                         graph_weights=weights if weights and weights.graph_store_bytes else None,
-                        measured_dense_ms=dense_ms(model.facts),
+                        measured_dense_ms=step_ms,
+                        measured_includes_experts=includes_experts,
                     )
-                    if model.facts.experts is not None
-                    else dense_decode_estimate(
+                else:
+                    est = dense_decode_estimate(
                         value,
                         model.dense_read_bytes,
                         facts,
@@ -351,10 +362,9 @@ def estimates(
                         drive_key=drive_key,
                         host_work_bytes=host_work_bytes,
                         gpu_work_bytes=gpu_work_bytes,
-                    ),
-                )
-                for model in models
-            ]
+                    )
+                rows_out.append((model, est))
+            return rows_out
     return [(model, Estimate(None, reason)) for model in models]
 
 
@@ -465,12 +475,29 @@ def run(
         number = getattr(args, name)
         if number is not None and (not math.isfinite(number) or number < 0):
             raise ValueError(f"--{name.replace('_', '-')} must be finite and nonnegative")
+    has_estimate = bool(args.model or args.estimate_gguf or args.estimate_facts)
+    if args.show and (
+        args.reprofile
+        or args.estimate_compute
+        or ((args.resources or args.build) and not has_estimate)
+    ):
+        raise ValueError(
+            "--show measures nothing; omit --reprofile and --estimate-compute, "
+            "and use --resources or --build only with an estimate target"
+        )
     host = host or NativeHost()
     path = args.output or default_path(host.platform(), environ, home)
+
+    def require_saved() -> Characteristics:
+        value = load_current(path)
+        if value is None:
+            raise ValueError(f"no machine profile at {path}; run inferssd profile first")
+        return value
+
+    saved = require_saved() if args.show and args.estimate_gguf is not None else None
     paths = [str(model) for model in args.model]
     resources = args.resources
     needs_engine = not args.show or args.estimate_gguf is not None
-    has_estimate = bool(paths or args.estimate_gguf or args.estimate_facts)
     if resources is None and args.build is None and (needs_engine or has_estimate):
         installed = installed_resources(environ, home)
         if installed.is_file():
@@ -551,10 +578,10 @@ def run(
             )
             machine = hashlib.sha256(dumps(value).encode()).hexdigest()
 
-            def dense_ms(facts: ModelFacts) -> Optional[float]:
+            def measured_step(facts: ModelFacts) -> Optional[tuple[float, bool]]:
                 if server is None:
                     return None
-                return decode_steps.dense_ms(kept, server, machine, facts.paths)
+                return decode_steps.step_measurement(kept, server, machine, facts.paths)
 
             rows = estimates(
                 value,
@@ -566,7 +593,7 @@ def run(
                 target=target,
                 weights=weights,
                 target_refusal=target_refusal,
-                dense_ms=dense_ms,
+                measured_step=measured_step,
             )
             if args.json:
                 emit(json.dumps(report(value, path, drive_key, rows), separators=(",", ":")))
@@ -578,19 +605,10 @@ def run(
             emit(line)
 
     if args.show:
-        if (
-            args.reprofile
-            or args.estimate_compute
-            or ((args.resources or args.build) and not has_estimate)
-        ):
-            raise ValueError(
-                "--show measures nothing; omit --reprofile and --estimate-compute, "
-                "and use --resources or --build only with an estimate target"
-            )
-        saved = load_current(path)
-        if saved is None:
-            raise ValueError(f"no machine profile at {path}; run inferssd profile first")
-        output(saved, models_drive(model_drives(host, paths)) if paths else None)
+        output(
+            saved if saved is not None else require_saved(),
+            models_drive(model_drives(host, paths)) if paths else None,
+        )
         return 0
     suffix = ".exe" if host.platform() == "windows" else ""
     probes = Probes(

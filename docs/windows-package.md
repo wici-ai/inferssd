@@ -51,7 +51,8 @@ the macOS package. Published bytes are immutable.
 ## Build and verify
 
 Every published package is a release's. **Actions > Release**, run by hand on `main`, takes
-main's head's version, `<yymmdd>.<build>`, and calls the reusable Windows and macOS package
+the version of main's head (or of the earlier commit its `revision` input names),
+`<yymmdd>.<build>`, and calls the reusable Windows and macOS package
 workflows at that commit with the release's tag, which is the version (see
 [the macOS package](macos-package.md#releases)). It calls this workflow once per backend
 (`backends`), so each Windows package is built, signed, checked and published on its own: the

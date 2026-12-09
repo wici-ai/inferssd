@@ -5,8 +5,14 @@
 # scripts/install.sh installs it from its package list, after which the engine answers and
 # measures this machine.
 #
-# Usage: scripts/check-package-macos.sh PACKAGE.tar.gz   (its .json beside it)
+# Usage: scripts/check-package-macos.sh [--skip-profile] PACKAGE.tar.gz   (its .json beside it)
 set -euo pipefail
+
+skip_profile=${INFERSSD_CHECK_SKIP_PROFILE:-0}
+if [ "${1:-}" = "--skip-profile" ]; then
+    skip_profile=1
+    shift
+fi
 
 archive=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 listing=${archive%.tar.gz}.json
@@ -75,11 +81,15 @@ echo "$installed"
 [ "$(printf '%s' "$installed" | /usr/bin/plutil -extract label raw -o - -)" = "$(field label)" ] ||
     fail 'the installed engine does not report the package label'
 
-echo "== Profile"
-"$INFERSSD_BIN_DIR/inferssd" profile --json >"$work/profile.json" 2>"$work/profile.log" ||
-    { tail -20 "$work/profile.log"; fail 'profile failed'; }
-/usr/bin/plutil -extract machine.cpu raw -o - "$work/profile.json"
-/usr/bin/plutil -extract machine.gpus.0.name raw -o - "$work/profile.json" 2>/dev/null || true
+if [ "$skip_profile" = 1 ]; then
+    echo "== Profile (skipped for fast check)"
+else
+    echo "== Profile"
+    "$INFERSSD_BIN_DIR/inferssd" profile --json >"$work/profile.json" 2>"$work/profile.log" ||
+        { tail -20 "$work/profile.log"; fail 'profile failed'; }
+    /usr/bin/plutil -extract machine.cpu raw -o - "$work/profile.json"
+    /usr/bin/plutil -extract machine.gpus.0.name raw -o - "$work/profile.json" 2>/dev/null || true
+fi
 
 if [ -s "$work/called" ]; then
     sort "$work/called" | uniq -c

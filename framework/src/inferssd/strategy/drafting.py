@@ -40,11 +40,27 @@ class Drafting:
         best = min(range(len(self.costs_ms)), key=lambda index: self.costs_ms[index])
         return best + 1 if self.costs_ms[best] < self.plain_ms else None
 
+    def breakeven_acceptance(self, n: Optional[int] = None) -> Optional[float]:
+        """Minimum mean draft acceptance fraction (accepted / n) at which drafting N tokens
+        beats PLAIN_MS, or None when unavailable. Defaults to the best draft length.
+
+        A verification round of n drafted tokens always pays its full step wall time
+        ``(n + 1) * costs_ms[n - 1]`` and emits ``k + 1`` tokens when ``k`` drafts are accepted,
+        so it beats ``plain_ms`` once ``k > (n + 1) * costs_ms[n - 1] / plain_ms - 1``.
+        Values below 1.0 indicate drafting can beat plain decoding; values >= 1.0 cannot.
+        """
+        chosen = self.length if n is None else n
+        if chosen is None or chosen < 1 or chosen > len(self.costs_ms) or self.plain_ms <= 0:
+            return None
+        step_ms = (chosen + 1) * self.costs_ms[chosen - 1]
+        return max(0.0, (step_ms / self.plain_ms - 1.0) / chosen)
+
 
 def routed_ms(estimate: Estimate) -> Optional[float]:
     """A token's routed experts in a decode estimate: their CPU and GPU work, their copies to the
-    GPU and their reads from the drive; None when the estimate has no rate."""
-    if estimate.tokens_per_second is None:
+    GPU and their reads from the drive; None when the estimate has no rate or when a GPU-homed
+    step measurement already folded routed experts into dense_ms."""
+    if estimate.tokens_per_second is None or estimate.components.get("measured_includes_experts"):
         return None
     parts = estimate.components
     return parts["cpu_experts_ms"] + parts["gpu_experts_ms"] + parts["h2d_ms"] + parts["storage_ms"]
@@ -57,13 +73,16 @@ def drafting(
     head_experts_ms: Optional[float],
     routed_layers: int,
     draft_layers: int,
+    *,
+    parallel: bool = False,
 ) -> Drafting:
     """The costs of the module docstring.
 
     DENSE_MS are D(1), D(2), ...; DRAFT_MS is Dd; PLAIN_EXPERTS_MS and HEAD_EXPERTS_MS are Ep and
     Eh, None where they cannot be estimated: then neither side counts routed experts, and the
     comparison is of the dense work alone. ROUTED_LAYERS are the routed layers with the head,
-    DRAFT_LAYERS of them the head's.
+    DRAFT_LAYERS of them the head's. When PARALLEL is true (DFlash / DFlash2 / DSpark), a whole
+    draft block pays one DRAFT_MS pass rather than n sequential steps.
     """
     if plain_experts_ms is None or head_experts_ms is None:
         plain_experts_ms = head_experts_ms = 0.0
@@ -72,9 +91,9 @@ def drafting(
     costs = tuple(
         (
             dense_ms[n]
-            + n * draft_ms
+            + (draft_ms if parallel else n * draft_ms)
             + (n + 1) * model_layers * layer_ms
-            + n * draft_layers * layer_ms
+            + (0.0 if parallel else n * draft_layers * layer_ms)
         )
         / (n + 1)
         for n in range(1, len(dense_ms))

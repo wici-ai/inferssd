@@ -12,17 +12,23 @@
 //  - file reserve (unified memory only): MemAvailable counts the server's own page cache as available, but the
 //    kernel evicts it before it can touch the tier's pinned blocks. Keep the file pages the server holds when the
 //    ledger first measures them, plus one page for every page the kernel read back after evicting it (a refault
-//    means the file working set did not fit). It only grows.
+//    means the file working set did not fit), bounded by the envelope-derived cap and decayed back toward the
+//    measured baseline/live file pages over quiet intervals with no new refaults.
 //  - margin: headroom for growth nobody accounts, at least the reserve and host.headroom_mib; the arbiter learns it.
 //    The envelope keeps its own reserve: a memory.max already leaves the deployment's headroom out, and growth
 //    outside the cgroup (CUDA graphs and pools on unified memory) does not count against it.
 //  - explicit reserve: vram.reserve_mib on unified memory, which reserves the same DRAM.
 // The GPU tier of a unified device receives the floor and keeps it, with the RAM cache's uncommitted slots, free.
 //
-// On unified memory MemAvailable also moves with nothing allocated: it keeps back the zones' low watermarks, and the
-// kernel boosts them after fragmenting allocations by up to 1.5 times the high watermark (budget-linux.h).
-// Whoever takes memory up to the floor (the tier's growth, an allocation outside the caches) counts MemAvailable as
-// it reads at the full boost, so that the boost coming back cannot take MemAvailable under the floor.
+// MemAvailable also overstates memory safely allocatable before global OOM in two Linux kernel ways (budget-linux.h):
+//  - CmaFree is counted inside NR_FREE_PAGES (and thus MemAvailable), yet unmovable allocations (page tables, vmalloc,
+//    GPU VM/HMM driver structures) cannot allocate from CMA.
+//  - Watermark boosts raise every zone's min/low/high watermarks by up to 1.5 times its unboosted high watermark after
+//    fragmenting allocations: this reduces MemAvailable's reclaimable terms and pushes min_wmark_pages above the
+//    unboosted high watermark that totalreserve_pages deducted.
+// Whoever takes memory up to the floor (the RAM cache's sizing/load/regrow/admissions, the GPU tier's growth, an
+// allocation outside the caches) counts MemAvailable less CmaFree and at the full watermark boost, on both unified
+// and discrete Linux hosts (whenever the system term binds, e.g. MemoryMax == MemTotal).
 //
 // A prefill reads rows of weights by index straight from the model's file mapping (token embeddings, DeepSeek-V4.1's
 // Engram tables): their pages come into the page cache while it runs, charged to the cgroup, and they must stay there
@@ -35,6 +41,7 @@
 #include "room.h"
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <map>
 #include <memory>
@@ -83,6 +90,20 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     uint64_t device_held = 0;
     uint64_t page_size = 4096;
     bool file_measured = false;
+    uint64_t file_baseline = 0;
+    uint64_t file_last_refault_ns = 0;
+    // Tests inject a monotonic clock (nanoseconds).
+    std::function<uint64_t()> now_ns;
+    static constexpr uint64_t file_decay_interval_ns = 30ull * 1000000000ull;
+    static constexpr uint64_t file_reserve_floor_cap = uint64_t(512) << 20;
+    static constexpr uint64_t file_reserve_max_cap = uint64_t(1024) << 20;
+
+    static uint64_t monotonic_ns() noexcept {
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0) { return 0; }
+        return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+    }
+    uint64_t clock_ns() const { return now_ns ? now_ns() : monotonic_ns(); }
 
     static bool decimal(const std::string & text, uint64_t & value) {
         if (text.empty()) { return false; }
@@ -149,20 +170,41 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return true;
     }
 
-    // MemAvailable from /proc/meminfo.
-    bool memory_available(uint64_t & bytes) const {
-        std::string text;
-        return get("/proc/meminfo", text) && field(text, "MemAvailable", bytes);
+    // MemAvailable less CmaFree from /proc/meminfo text.
+    static bool usable_memory_available(const std::string & text, uint64_t & bytes) {
+        if (!field(text, "MemAvailable", bytes)) { return false; }
+        const uint64_t cma = ssd_memory_boost::cma_free(text);
+        bytes -= std::min(bytes, cma);
+        return true;
     }
-    // Unified memory: MemAvailable as it reads at every zone's largest watermark boost, from the same /proc/meminfo,
-    // and what that keeps back (headroom); elsewhere MemAvailable. An unreadable /proc/zoneinfo or boost factor keeps
-    // nothing back.
-    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom) const {
+    // File-cache bytes counted in MemAvailable (Active(file) + Inactive(file)). Falls back to
+    // UINT64_MAX conservatively if those lines are absent from /proc/meminfo.
+    static uint64_t meminfo_reclaimable_file(const std::string & text) {
+        uint64_t active = 0, inactive = 0;
+        if (field(text, "Active(file)", active) && field(text, "Inactive(file)", inactive)) {
+            return ssd::host::add(active, inactive);
+        }
+        return UINT64_MAX;
+    }
+    // MemAvailable less CmaFree from /proc/meminfo.
+    bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
+        std::string text;
+        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
+        return true;
+    }
+    // MemAvailable less CmaFree as it reads at every zone's largest watermark boost (including boosted min-watermark
+    // excess above unboosted WMARK_HIGH), from the same /proc/meminfo, and what that keeps back (headroom). Applies
+    // on both unified and discrete Linux hosts. An unreadable /proc/zoneinfo or boost factor keeps nothing extra back.
+    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
         std::string text, zones, factor;
         headroom = 0;
-        if (!get("/proc/meminfo", text) || !field(text, "MemAvailable", bytes)) { return false; }
-        if (unified && get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
-            headroom = std::min(bytes, ssd_memory_boost::headroom(text, zones, factor, page_size));
+        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
+        if (get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
+            const uint64_t drop = ssd_memory_boost::headroom(text, zones, factor, page_size);
+            const uint64_t excess = ssd_memory_boost::min_watermark_excess(text, zones, factor, page_size);
+            headroom = std::min(bytes, ssd::host::add(drop, excess));
         }
         bytes -= headroom;
         return true;
@@ -220,9 +262,11 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     room measure(uint64_t extra, bool full_boost = false) const {
         room r;
         cgroup_term(extra, r);
-        uint64_t available = 0, headroom = 0;
-        if (full_boost ? memory_available_at_full_boost(available, headroom) : memory_available(available)) {
+        uint64_t available = 0, headroom = 0, reclaimable = 0;
+        if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable)
+                       : memory_available(available, &reclaimable)) {
             system_term(available, headroom, extra, r);
+            r.reclaimable_file = reclaimable;
         }
         return r;
     }
@@ -239,15 +283,68 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         }
         return false;
     }
-    // Unified memory: measures the file reserve the first time, then adds the refaults since. True when it grew.
+    // Tightest finite memory envelope (MemTotal and finite cgroup memory.max ancestors) used to bound file_reserve.
+    uint64_t file_reserve_cap() const {
+        uint64_t envelope = UINT64_MAX;
+        std::string text;
+        uint64_t mem_total = 0;
+        if (get("/proc/meminfo", text) && field(text, "MemTotal", mem_total)) {
+            envelope = std::min(envelope, mem_total);
+        }
+        if (!cgroup.empty()) {
+            const size_t root = std::strlen("/sys/fs/cgroup");
+            std::string path = cgroup;
+            while (path.size() >= root) {
+                const std::string maximum = get(path + "/memory.max", text) ? first_token(text) : "";
+                uint64_t limit = 0;
+                if (!maximum.empty() && maximum != "max" && decimal(maximum, limit)) {
+                    envelope = std::min(envelope, limit);
+                }
+                const size_t slash = path.find_last_of('/');
+                if (slash == std::string::npos) { break; }
+                path.resize(slash);
+            }
+        }
+        if (envelope == UINT64_MAX) { return file_reserve_floor_cap; }
+        const uint64_t small_host_cap = std::min(file_reserve_floor_cap, envelope / 16);
+        return std::min(file_reserve_max_cap, std::max(small_host_cap, envelope / 64));
+    }
+    // Unified memory: measures the file reserve the first time (clamped to file_reserve_cap), adds refaults since
+    // up to the cap, and halves excess above max(file_baseline, file) per 30 s quiet interval without new refaults.
+    // True when file_reserve changed.
     bool update_file_reserve() {
         if (!unified) { return false; }
         uint64_t file = 0, refault = 0;
         if (!file_working_set(file, refault)) { return false; }
-        uint64_t next = file_reserve;
-        if (!file_measured) { next = std::max(next, file); file_measured = true; }
-        else if (refault > refaults) {
-            next = ssd::host::add(next, (refault - refaults) > UINT64_MAX / page_size ? UINT64_MAX : (refault - refaults) * page_size);
+        const uint64_t cap = file_reserve_cap();
+        const uint64_t now = clock_ns();
+        uint64_t next = std::min(file_reserve, cap);
+        if (!file_measured) {
+            file_baseline = std::min(file, cap);
+            next = std::max(next, file_baseline);
+            file_last_refault_ns = now;
+            file_measured = true;
+        } else if (refault > refaults) {
+            const uint64_t delta = (refault - refaults) > UINT64_MAX / page_size
+                ? UINT64_MAX : (refault - refaults) * page_size;
+            next = std::min(ssd::host::add(next, delta), cap);
+            file_last_refault_ns = now;
+        } else {
+            const uint64_t target = std::min(std::max(file_baseline, file), cap);
+            if (next <= target) {
+                file_last_refault_ns = now;
+            } else if (now >= file_last_refault_ns && now - file_last_refault_ns >= file_decay_interval_ns) {
+                const uint64_t intervals = (now - file_last_refault_ns) / file_decay_interval_ns;
+                uint64_t excess = next - target;
+                if (intervals >= 64) {
+                    excess = 0;
+                } else {
+                    excess >>= intervals;
+                    if (excess < page_size) { excess = 0; }
+                }
+                next = target + excess;
+                file_last_refault_ns += intervals * file_decay_interval_ns;
+            }
         }
         refaults = refault;
         if (next == file_reserve) { return false; }

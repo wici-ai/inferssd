@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <initializer_list>
 #include <list>
+#include <optional>
 #include <tuple>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -129,6 +131,40 @@ static void test_full_removal_keeps_exact_shorter_without_checkpoint() {
             "cache should retain both long and short prompts without a restorable prefix checkpoint");
 }
 
+static void test_memory_refusal_is_local_to_the_request() {
+    server_prompt_cache cache(0, 0);
+    auto a = make_prompt({ 1, 2, 3 });
+    auto b = make_prompt({ 1, 2, 3, 4, 5 });
+    auto request = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    auto * shorter = server_prompt_cache_testing::alloc_metadata(cache, a, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+    auto * longer  = server_prompt_cache_testing::alloc_metadata(cache, b, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+    require(shorter && longer, "both recurrent checkpoints fit the cache index");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer}) == 3,
+            "a shorter checkpoint can be tried after a resource refusal");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer, shorter}) == 0,
+            "the request stops trying after exhausting its candidates");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}) == 5,
+            "a later request can restore the same longer checkpoint");
+}
+
+static void test_adaptive_lookup_compares_reusable_lengths() {
+    server_prompt_cache cache(0, 0);
+    const auto live = make_prompt({ 1, 2 });
+    const auto request = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    const auto partial = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    auto * shorter = server_prompt_cache_testing::alloc_metadata(cache, make_prompt({ 1, 2, 3, 9 }), 8, partial);
+    auto * longer = server_prompt_cache_testing::alloc_metadata(cache, make_prompt({ 1, 2, 3, 4, 5 }), 8, partial);
+    require(shorter && longer, "two independently restorable cached branches");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, live) == 0,
+            "ordinary admission keeps the fully matching live state");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, live, true) == 5,
+            "a selected candidate uses the longest compatible prefix");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer}, partial, live, true) == 3,
+            "a refused entry leaves the next compatible branch available");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}, partial, request, true) == 0,
+            "a longer live state wins over both cached branches");
+}
+
 static void test_full_removal_reuses_longer_checkpoint_for_shorter_prompt() {
     server_prompt_cache cache(0, 0);
 
@@ -188,16 +224,16 @@ static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, s
 }
 
 // The batches update_slots fills for a prompt of n_prompt tokens from n_start, for a memory that is checkpointed only
-// between batches.
+// between batches; with at_branch (--checkpoint-branch-points), at the branch points too.
 static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, const server_prompt_points & points,
-                                           int64_t n_batch) {
+                                           int64_t n_batch, bool at_branch = false) {
     std::vector<int64_t> batches;
     for (int64_t n_done = n_start; n_done < n_prompt;) {
         int64_t n = 0;
         while (n_done < n_prompt && n < n_batch) {
             ++n_done;
             ++n;
-            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch)) {
+            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch, at_branch)) {
                 break;
             }
         }
@@ -237,6 +273,11 @@ static void test_prompt_batches_stop_at_kept_prefixes_only() {
             "a new prompt stops at its shared and context prefixes and before its end");
     require(prompt_batches(11000, 12700, points, 65536) == std::vector<int64_t>({ 1500, 196, 4 }),
             "a prompt resumed at the shared prefix stops only at the points after it");
+    // a server that makes prefix caches stops at every point, for a checkpoint at each in the cached prompt
+    require(prompt_batches(0, 12700, points, 65536, true) == std::vector<int64_t>({ 6000, 1000, 4000, 1400, 100, 196, 4 }),
+            "with --checkpoint-branch-points a new prompt stops at its branch points too");
+    require(prompt_batches(6500, 12700, points, 65536, true) == std::vector<int64_t>({ 500, 4000, 1400, 100, 196, 4 }),
+            "and a resumed one at those after where it resumes");
 }
 
 // A sliding-window model's prompt resumed at 8192 tokens, with batches of 2048 and ubatches of 512: a batch that holds
@@ -351,6 +392,10 @@ static void test_shared_prefix_serves_a_new_conversation() {
             "the previous conversation's state and checkpoint lie past where the new one branches off");
     require(server_prompt_reuse_full(prefix, next, &checkpoint) == 6 && checkpoint == nullptr,
             "the shared prefix restores its whole state for the new conversation");
+    require(server_prompt_reuse_full(prefix, prefix.tokens, &checkpoint) == -1,
+            "generation must evaluate a token for logits");
+    require(server_prompt_reuse_full(prefix, prefix.tokens, &checkpoint, true) == 6 && checkpoint == nullptr,
+            "prewarm can use an exact recurrent end state");
 }
 
 // a cached prompt file as the cache writes it (no checkpoints), with `n_data` bytes of state
@@ -441,7 +486,9 @@ static void test_prefix_dir_takes_only_this_models_files() {
     const auto dir = fresh_dir("inferssd-test-prefix-dir-models");
     // a file of another build's prompt cache for this model, one for another model, one whose model's fingerprint
     // only starts the same
-    write_prompt_file((dir / "a.prompt").string(), "prefix-cache 1|this model|build 2|adapter-cache=1",
+    const std::string digest(64, 'a');
+    const auto published = dir / ("prefix-cache-" + digest + ".prompt");
+    write_prompt_file(published.string(), "prefix-cache 1|this model|build 2|adapter-cache=1",
                       { 1, 2, 3, 4, 5, 6 }, 64);
     write_prompt_file((dir / "b.prompt").string(), "prefix-cache 1|another model|build 1|adapter-cache=1",
                       { 1, 2, 3, 4, 5, 6 }, 64);
@@ -458,7 +505,7 @@ static void test_prefix_dir_takes_only_this_models_files() {
     server_prompt_cache cache(1, 0);
     cache.use_prefix_dir(dir.string(), "prefix-cache 1|this model");
     require(cache.states.size() == 1 && cache.states.front().read_only, "the cache takes the prefix cache of its model");
-    require(cache.states.front().n_tokens() == 6 && cache.states.front().file == (dir / "a.prompt").string(),
+    require(cache.states.front().n_tokens() == 6 && cache.states.front().file == published.string(),
             "the prefix cache keeps its tokens and its file");
     require(std::filesystem::exists(dir / "b.prompt"), "a prefix cache of another model stays where it is");
     require(std::filesystem::exists(legacy), "an unverified legacy file stays where it is");
@@ -467,6 +514,10 @@ static void test_prefix_dir_takes_only_this_models_files() {
     adapted.adapter_key = "0123456789abcdef";
     require(!server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
             "a portable base prefix does not satisfy an adapted request");
+    require(cache.published_tokens(digest).size() == 6, "the publisher basename must resolve by digest");
+    std::filesystem::rename(published, dir / (digest + ".prompt"));
+    touch_dir(dir, 2);
+    require(cache.published_tokens(digest).size() == 6, "the bare digest basename must also resolve");
     std::filesystem::remove_all(dir);
 }
 
@@ -872,7 +923,623 @@ static void test_kept_checkpoint_counts_against_the_limit() {
     std::filesystem::remove_all(dir);
 }
 
+struct scoped_env_var {
+    std::string name;
+    std::optional<std::string> prev;
+
+    scoped_env_var(const char * key, const char * val) : name(key) {
+        if (const char * old = std::getenv(key)) {
+            prev = old;
+        }
+        set(val);
+    }
+
+    ~scoped_env_var() {
+        set(prev ? prev->c_str() : nullptr);
+    }
+
+    void set(const char * val) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+static void test_settings_identity() {
+    scoped_env_var clear_rot("LLAMA_ATTN_ROT_DISABLE", nullptr);
+    common_params base;
+    require(server_prompt_settings_identity(base, -1).empty(),
+            "default settings with context-independent RoPE must keep an empty settings identity");
+
+    common_params with_rope = base;
+    with_rope.rope_freq_base = 20000.0f;
+    const std::string rope_id = server_prompt_settings_identity(with_rope, -1);
+    require(rope_id.size() == 16, "non-default rope_freq_base must produce a 16-hex settings hash");
+
+    common_params with_yarn = base;
+    with_yarn.yarn_orig_ctx = 8192;
+    const std::string yarn_id = server_prompt_settings_identity(with_yarn, -1);
+    require(yarn_id.size() == 16 && yarn_id != rope_id, "different runtime settings must produce distinct hashes");
+
+    common_params with_kv = base;
+    llama_model_kv_override ov {};
+    std::snprintf(ov.key, sizeof(ov.key), "llama.rope.freq_base");
+    ov.tag = LLAMA_KV_OVERRIDE_TYPE_FLOAT;
+    ov.val_f64 = 500000.0;
+    with_kv.kv_overrides.push_back(ov);
+    with_kv.kv_overrides.push_back({});
+    require(server_prompt_settings_identity(with_kv, -1).size() == 16, "kv_overrides must alter settings identity");
+
+    const std::string lr_short = server_prompt_settings_identity(base, 0);
+    const std::string lr_long  = server_prompt_settings_identity(base, 1);
+    require(lr_short.size() == 16 && lr_long.size() == 16 && lr_short != lr_long,
+            "LongRoPE short and long factor selections must produce distinct settings hashes");
+
+    common_params with_cvec = base;
+    with_cvec.control_vectors.push_back({ 1.0f, "vec.gguf" });
+    with_cvec.control_vector_identity = "0123456789abcdef";
+    const std::string cvec_a = server_prompt_settings_identity(with_cvec, -1);
+    with_cvec.control_vector_identity = "fedcba9876543210";
+    const std::string cvec_b = server_prompt_settings_identity(with_cvec, -1);
+    require(cvec_a.size() == 16 && cvec_b.size() == 16 && cvec_a != cvec_b,
+            "distinct applied control vectors must produce distinct settings hashes");
+
+    {
+        scoped_env_var rot_off("LLAMA_ATTN_ROT_DISABLE", "1");
+        require(server_prompt_settings_identity(base, -1).empty(),
+                "LLAMA_ATTN_ROT_DISABLE must not affect unquantized F16 KV settings identity");
+        common_params q8 = base;
+        q8.cache_type_k = GGML_TYPE_Q8_0;
+        require(server_prompt_settings_identity(q8, -1).size() == 16,
+                "LLAMA_ATTN_ROT_DISABLE must alter settings identity for quantized KV caches");
+    }
+}
+
+static void test_prefix_dir_mtp_compatibility() {
+    const auto dir = fresh_dir("inferssd-test-prefix-dir-mtp");
+    const std::string base = "prefix-cache 1|100:aaaaaaaaaaaaaaaa|qwen4exp 35B Q4_K";
+    const std::string mtp_a = base + "|mtp=200:bbbbbbbbbbbbbbbb";
+    const std::string mtp_b = base + "|mtp=300:cccccccccccccccc";
+
+    write_prompt_file((dir / "base.prompt").string(), base + "|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4 }, 64);
+    write_prompt_file((dir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5, 6 }, 64);
+    write_prompt_file((dir / "other.prompt").string(),
+                      "prefix-cache 1|999:dddddddddddddddd|qwen4exp 35B Q4_K|mtp=200:bbbbbbbbbbbbbbbb|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5, 6, 7 }, 64);
+    write_prompt_file((dir / "empty_mtp.prompt").string(), base + "|mtp=|build 1|adapter-cache=1",
+                      { 1, 2, 3, 4, 5 }, 64);
+
+    // Base server (no MTP) accepts both base-only and MTP prefix caches for the same base model.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), base);
+        bool saw_base = false, saw_mtp = false, saw_other = false;
+        for (const auto & s : cache.states) {
+            saw_base  |= s.file == (dir / "base.prompt").string();
+            saw_mtp   |= s.file == (dir / "mtp_a.prompt").string();
+            saw_other |= s.file == (dir / "other.prompt").string();
+        }
+        require(saw_base && saw_mtp && !saw_other,
+                "non-MTP server accepts both base and MTP prefix caches of its model only");
+    }
+
+    // MTP server with same MTP file accepts MTP prefix cache and rejects non-MTP and malformed files.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), mtp_a);
+        require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a.prompt").string(),
+                "MTP server accepts matching MTP prefix cache and rejects non-MTP files");
+    }
+
+    // MTP server with a different MTP quantization for the same base model also reuses the MTP prefix cache.
+    {
+        server_prompt_cache cache(1, 0);
+        cache.use_prefix_dir(dir.string(), mtp_b);
+        require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a.prompt").string(),
+                "MTP server accepts MTP prefix cache made with another MTP quant of the same base model");
+    }
+
+    // Writable prompt cache stays strict on the exact MTP head (while allowing compatible engine builds).
+    {
+        const auto wdir = fresh_dir("inferssd-test-writable-mtp");
+        write_prompt_file((wdir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(wdir.string(), mtp_b + "|build 1|adapter-cache=1");
+        require(cache.states.empty(), "writable cache requires exact MTP fingerprint match");
+        std::filesystem::remove_all(wdir);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+static void test_writable_cross_build_fingerprint() {
+    const std::string base      = "prefix-cache 1|100:aaaaaaaaaaaaaaaa|qwen4 35B Q4_K";
+    const std::string settings  = "prefix-cache 1|settings=1234567890abcdef|100:aaaaaaaaaaaaaaaa|qwen4 35B Q4_K";
+    const std::string other     = "prefix-cache 1|200:bbbbbbbbbbbbbbbb|qwen4 35B Q4_K";
+    const std::string mtp_a     = base + "|mtp=300:cccccccccccccccc";
+    const std::string mtp_b     = base + "|mtp=400:dddddddddddddddd";
+    const std::string build_old = "261204.481-bad24ac4";
+    const std::string build_new = "261205.500-9451253a";
+
+    // Portable writable caches reuse across engine builds when model, settings, MTP and provenance match.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-cross-build");
+        write_prompt_file((dir / "base_old.prompt").string(), base + "|" + build_old + "|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        write_prompt_file((dir / "lora_old.prompt").string(),
+                          base + "|" + build_old + "|adapter-cache=1|lora=0123456789abcdef",
+                          { 1, 2, 3, 4 }, 64);
+        write_prompt_file((dir / "settings_old.prompt").string(), settings + "|" + build_old + "|adapter-cache=1",
+                          { 5, 6, 7 }, 64);
+        write_prompt_file((dir / "other_model.prompt").string(), other + "|" + build_old + "|adapter-cache=1",
+                          { 8, 9, 10 }, 64);
+        write_prompt_file((dir / "mtp_a_old.prompt").string(), mtp_a + "|" + build_old + "|adapter-cache=1",
+                          { 11, 12, 13 }, 64);
+        write_prompt_file((dir / "legacy_old.prompt").string(), base + "|" + build_old,
+                          { 14, 15, 16 }, 64);
+        write_prompt_file((dir / "bad_prov.prompt").string(), base + "|" + build_old + "|adapter-cache=0",
+                          { 17, 18, 19 }, 64);
+        write_prompt_file((dir / "missing_build_mtp.prompt").string(), mtp_a + "|adapter-cache=1",
+                          { 20, 21, 22 }, 64);
+
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), base + "|" + build_new + "|adapter-cache=1");
+            require(cache.states.size() == 2,
+                    "cross-build writable cache must keep matching base and LoRA files only");
+            require(std::filesystem::exists(dir / "base_old.prompt") &&
+                    std::filesystem::exists(dir / "lora_old.prompt"),
+                    "matching cross-build files must stay on disk");
+            require(!std::filesystem::exists(dir / "settings_old.prompt") &&
+                    !std::filesystem::exists(dir / "other_model.prompt") &&
+                    !std::filesystem::exists(dir / "mtp_a_old.prompt") &&
+                    !std::filesystem::exists(dir / "legacy_old.prompt") &&
+                    !std::filesystem::exists(dir / "bad_prov.prompt") &&
+                    !std::filesystem::exists(dir / "missing_build_mtp.prompt"),
+                    "mismatched settings, model, MTP, legacy, or malformed files must be removed");
+            require(server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build base prompt must stay accessible to base requests");
+            auto adapted = make_prompt({ 1, 2, 3, 4 });
+            adapted.adapter_key = "0123456789abcdef";
+            require(server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build LoRA prompt must stay accessible to matching adapter requests");
+            require(!server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3, 4 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build LoRA prompt must remain isolated from base requests");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // Matching exact |mtp=<id> also reuses across builds, while a different MTP head or non-MTP file is rejected.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-cross-build-mtp");
+        write_prompt_file((dir / "mtp_a_old.prompt").string(), mtp_a + "|" + build_old + "|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        write_prompt_file((dir / "mtp_b_old.prompt").string(), mtp_b + "|" + build_old + "|adapter-cache=1",
+                          { 4, 5, 6 }, 64);
+        write_prompt_file((dir / "base_old.prompt").string(), base + "|" + build_old + "|adapter-cache=1",
+                          { 7, 8, 9 }, 64);
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), mtp_a + "|" + build_new + "|adapter-cache=1");
+            require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a_old.prompt").string(),
+                    "cross-build MTP writable cache must reuse only the exact same MTP head");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // Non-portable (non-GGUF fallback) fingerprints continue to require an exact match.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-nonportable-build");
+        write_prompt_file((dir / "fallback.prompt").string(),
+                          build_old + "|/model.bin|1234|5678|desc|adapter-cache=1", { 1, 2, 3 }, 64);
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), build_new + "|/model.bin|1234|5678|desc|adapter-cache=1");
+            require(cache.states.empty(), "non-portable fallback fingerprints must still require exact build match");
+        }
+        std::filesystem::remove_all(dir);
+    }
+}
+
+static void test_prompt_batches_stop_at_end_toggle() {
+    const server_prompt_points points = shared_at(200, 300);
+    // With stop_at_end = false (in-batch keep_at for n_end), batches still stop at shared/context prefixes
+    // but do NOT split the final 4 tokens into a separate pass.
+    auto batches_no_end = [&](int64_t start, int64_t n_prompt, const server_prompt_points & pts, int32_t n_batch) {
+        std::vector<int64_t> out;
+        for (int64_t done = start; done < n_prompt;) {
+            int64_t cur = 0;
+            while (done < n_prompt && cur < n_batch) {
+                ++done;
+                ++cur;
+                if (server_prompt_batch_stops(done, n_prompt, pts, n_batch, false, /*stop_at_end=*/false)) {
+                    break;
+                }
+            }
+            out.push_back(cur);
+        }
+        return out;
+    };
+    require(batches_no_end(0, 461, shared_at(0), 512) == std::vector<int64_t>({ 461 }),
+            "stop_at_end=false keeps a 461-token prompt in a single batch");
+    require(batches_no_end(0, 461, points, 512) == std::vector<int64_t>({ 200, 100, 161 }),
+            "stop_at_end=false still stops at shared/context prefixes but not at n_end");
+    // Short prompts (< 68 tokens -> n_end < 64) never split at n_end even with stop_at_end = true.
+    require(prompt_batches(0, 66, shared_at(0), 512) == std::vector<int64_t>({ 66 }),
+            "prompts with n_end < 64 must not split before the last 4 tokens");
+    require(prompt_batches(0, 68, shared_at(0), 512) == std::vector<int64_t>({ 64, 4 }),
+            "prompts with n_end == 64 still split when stop_at_end = true");
+}
+
+static void test_state_bytes_relaxed_reuse_and_cow_buffer() {
+    server_state_bytes_release();
+    // 10 MiB block freed, then reused by 8 MiB (within 25%: 10 - 8 <= 8 >> 2 == 2 MiB),
+    // while preserving logical size() == 8 MiB and full 10 MiB mapped length on return.
+    const size_t len_10 = size_t(10) << 20;
+    const size_t len_8  = size_t(8)  << 20;
+    const size_t len_6  = size_t(6)  << 20;
+    const uint8_t * ptr_10 = nullptr;
+    {
+        server_state_bytes a(len_10);
+        ptr_10 = a.data();
+    }
+    {
+        // 6 MiB is outside 25% of 6 MiB (10 - 6 = 4 > 1.5 MiB): must NOT reuse the 10 MiB block.
+        server_state_bytes too_small(len_6);
+        require(too_small.data() != ptr_10, "a block >25% larger than requested must not be reused");
+    }
+    {
+        server_state_bytes reused(len_8);
+        require(reused.data() == ptr_10, "a spare block within +25% must be reused");
+        require(reused.size() == len_8, "reused spare block must preserve logical size()");
+    }
+    {
+        // Returning the 8 MiB vector must put the full 10 MiB block back so 10 MiB reuses it again.
+        server_state_bytes full_again(len_10);
+        require(full_again.data() == ptr_10, "returning a partially-used spare must keep its full mapped length");
+    }
+    require(server_state_bytes_release() >= len_10 + len_6, "release must unmap all relaxed spare blocks");
+    require(server_state_bytes_release() == 0, "no spares left after release");
+
+    // Copy-on-write server_state_buffer: copy is O(1) shared, mutation detaches cleanly.
+    server_state_buffer buf1;
+    buf1 = { 1, 2, 3, 4 };
+    server_state_buffer buf2 = buf1;
+    require(buf1.cdata() == buf2.cdata(), "copying server_state_buffer must share underlying storage");
+    require(buf1.size() == 4 && buf2.size() == 4, "shared buffer size must match");
+    buf2.data()[0] = 99;
+    require(buf1.cdata() != buf2.cdata(), "mutable data() access must detach shared buffer");
+    require(buf1.cdata()[0] == 1 && buf2.cdata()[0] == 99, "detaching must preserve original contents");
+
+    // server_prompt::clone() shares checkpoint buffers without deep copying.
+    server_prompt p = make_prompt({ 1, 2, 3, 4 });
+    add_checkpoint(p, 2);
+    server_prompt p_copy = p.clone();
+    require(p_copy.checkpoints.size() == 1 &&
+            p_copy.checkpoints.front().data.cdata() == p.checkpoints.front().data.cdata(),
+            "server_prompt::clone() must share checkpoint buffers zero-copy");
+}
+
+static void test_moved_rows_are_not_saved() {
+    server_prompt moved = make_prompt({ 1, 2, 3, 4 });
+    moved.n_in_place = 2;
+    require(!moved.rows_in_place(), "n_in_place < n_tokens marks rows as moved");
+    server_prompt_cache cache(4, 0);
+    cache.save(moved, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    require(cache.states.empty(), "states with moved rows must never be saved to the prompt cache");
+
+    moved.n_in_place = 4;
+    require(moved.rows_in_place(), "n_in_place >= n_tokens means all rows are in place");
+}
+
+static void test_async_disk_write_prefill_pause() {
+    const auto count_ext = [](const std::filesystem::path & d, const char * ext) {
+        size_t n = 0;
+        for (const auto & e : std::filesystem::directory_iterator(d)) {
+            if (e.path().extension() == ext) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const auto wait_until = [](auto && pred, int timeout_ms = 5000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+    const auto make_buf = [](size_t n, uint8_t fill) {
+        server_state_bytes raw(n, fill);
+        return server_state_buffer(std::move(raw));
+    };
+    const std::string fp = "prefix-cache 1|pause-test-model|build 1|adapter-cache=1";
+
+    // 1) Pause holds async disk flush off disk while keeping live RAM entry intact; nested refcounts
+    //    stay paused until balanced, extra end_prefill_pause() does not underflow, and multi-chunk
+    //    (> 4 MiB) payloads flush byte-exact on resume.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-basic");
+        const size_t large_size = (size_t(5) << 20) + 123;
+        std::string expected_file;
+        {
+            server_prompt_cache cache(32, 0);
+            cache.use_dir(dir.string(), fp);
+
+            // Extra end_prefill_pause() at count 0 must not underflow.
+            cache.end_prefill_pause();
+
+            cache.begin_prefill_pause();
+            server_prompt p = make_prompt({ 10, 20, 30, 40 });
+            add_checkpoint_with_bounds(p, 1, 2, 0x33);
+            const server_state_buffer staged = make_buf(large_size, 0x5a);
+            require(cache.save(p, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                               /*with_kept=*/false, /*async_disk=*/true, &staged),
+                    "paused async disk save must succeed");
+            require(cache.has_cached(p, COMMON_CONTEXT_SEQ_RM_TYPE_PART),
+                    "paused async disk entry must remain immediately visible in RAM index");
+            require(cache.states.size() == 1 && cache.states.front().pending_write_id != 0 &&
+                    cache.states.front().data.size() == large_size &&
+                    cache.states.front().data.cdata()[0] == 0x5a &&
+                    cache.states.front().data.cdata()[large_size - 1] == 0x5a &&
+                    cache.states.front().checkpoints.size() == 1 &&
+                    cache.states.front().checkpoints.front().data == server_state_bytes{ 0x33 },
+                    "paused async entry must preserve immutable RAM state and checkpoint bytes");
+            expected_file = cache.states.front().file;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                    "paused async write must not create .prompt or .tmp files on disk");
+            require(server_prompt_cache_testing::pending_write_count(cache) == 1,
+                    "pending write must remain queued while paused");
+
+            // Nested pause: begin + end must keep writer paused.
+            cache.begin_prefill_pause();
+            cache.end_prefill_pause();
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                    "writer must remain paused while nested prefill refcount is non-zero");
+
+            // Balanced final end_prefill_pause() resumes writer and finalizes file promptly.
+            cache.end_prefill_pause();
+            require(wait_until([&]() { return server_prompt_cache_testing::pending_write_count(cache) == 0; }),
+                    "pending write must flush promptly after final end_prefill_pause");
+            require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0,
+                    "resumed async write must finalize .prompt with no leftover .tmp");
+            require(cache.states.size() == 1 && cache.states.front().pending_write_id == 0 &&
+                    cache.states.front().data.empty(),
+                    "completed async entry must clear in-RAM buffer after resume");
+        }
+        {
+            server_prompt_cache reloaded(32, 0);
+            reloaded.use_dir(dir.string(), fp);
+            require(reloaded.states.size() == 1 && reloaded.states.front().file == expected_file &&
+                    reloaded.states.front().file_data_size == large_size,
+                    "reloaded multi-chunk .prompt file must match saved state size");
+            const auto tail = read_bytes(expected_file,
+                    reloaded.states.front().file_data_offset + large_size - 16, 16);
+            require(tail == std::vector<uint8_t>(16, 0x5a),
+                    "reloaded multi-chunk .prompt payload bytes must match");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // 2) flush_pending_writes() overrides active pause without deadlocking, and pause remains
+    //    in effect for subsequent async saves afterwards.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-flush");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        server_prompt p1 = make_prompt({ 1, 2, 3, 4 });
+        const server_state_buffer s1 = make_buf(128, 0x11);
+        require(cache.save(p1, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s1),
+                "first paused save must succeed");
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 0,
+                "flush_pending_writes must override active prefill pause");
+
+        server_prompt p2 = make_prompt({ 5, 6, 7, 8 });
+        const server_state_buffer s2 = make_buf(128, 0x22);
+        require(cache.save(p2, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s2),
+                "second paused save must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "prefill pause must still apply after flush_pending_writes returns");
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 2, "second save must flush after end_prefill_pause");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3) Destroying server_prompt_cache while paused drains pending writes without deadlocking.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-dtor");
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), fp);
+            cache.begin_prefill_pause();
+
+            server_prompt p = make_prompt({ 9, 8, 7, 6 });
+            const server_state_buffer s = make_buf(256, 0x44);
+            require(cache.save(p, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                               /*with_kept=*/false, /*async_disk=*/true, &s),
+                    "save before paused destruction must succeed");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            require(count_ext(dir, ".prompt") == 0, "file must still be deferred before destruction");
+            // Intentionally leave prefill pause active across ~server_prompt_cache().
+        }
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0,
+                "destructor must override active prefill pause and complete pending write");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 4) Abandoning/evicting a queued job while paused frees it immediately without flushing
+    //    surviving paused jobs or leaving stray files.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-abandon");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        server_prompt p1 = make_prompt({ 1, 2, 3, 4 });
+        p1.n_conversation = 2;
+        const server_state_buffer s1 = make_buf(300, 0x61);
+        require(cache.save(p1, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s1),
+                "initial conversation save must succeed");
+
+        // Supersede p1 with longer p2 while paused: p1's pending write must be dropped immediately.
+        server_prompt p2 = make_prompt({ 1, 2, 3, 4, 5, 6 });
+        p2.n_conversation = 2;
+        const server_state_buffer s2 = make_buf(180, 0x62);
+        require(cache.save(p2, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s2),
+                "superseding conversation save must succeed");
+        require(wait_until([&]() {
+                    return server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 180;
+                }),
+                "superseded pending job must be reclaimed immediately even while paused");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                "surviving paused job must remain deferred after reclaiming superseded job");
+
+        // Save unrelated p3 and evict p2 via update() while paused: p2 must also be reclaimed immediately.
+        server_prompt p3 = make_prompt({ 90, 91, 92, 93 });
+        const server_state_buffer s3 = make_buf(96, 0x63);
+        require(cache.save(p3, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           /*with_kept=*/false, /*async_disk=*/true, &s3),
+                "unrelated save must succeed");
+        cache.limit_size = 1;
+        cache.update(); // evicts p2, keeping p3
+        require(wait_until([&]() {
+                    return server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 96;
+                }),
+                "evicted pending job must be reclaimed immediately even while paused");
+        require(count_ext(dir, ".prompt") == 0 && count_ext(dir, ".tmp") == 0,
+                "no .prompt or .tmp files may be created for evicted or still-paused jobs");
+
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 1 && count_ext(dir, ".tmp") == 0 &&
+                cache.states.size() == 1 && cache.states.front().file_data_size == 96,
+                "only surviving entry must be written on resume");
+        std::filesystem::remove_all(dir);
+    }
+
+    // 5) Safety-cap bypass: both pending RAM byte cap and pending job-count cap drain oldest
+    //    jobs while paused until back under limits, then resume pausing.
+    {
+        const auto dir = fresh_dir("inferssd-test-prefill-pause-caps");
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        cache.begin_prefill_pause();
+
+        // Byte cap = 256 bytes, job cap = 4.
+        server_prompt_cache_testing::set_prefill_pause_limits(cache, 256, 4);
+        const server_state_buffer b1 = make_buf(128, 0x71);
+        const server_state_buffer b2 = make_buf(200, 0x72);
+        require(cache.save(make_prompt({ 11, 12 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b1),
+                "under-cap save must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 0 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "save within byte cap must remain paused");
+
+        // Total 128 + 200 = 328 > 256 -> drains oldest (128), then re-pauses with 200 <= 256.
+        require(cache.save(make_prompt({ 13, 14 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b2),
+                "over-byte-cap save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 1 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 1 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 200;
+                }),
+                "exceeding byte cap must flush oldest job while paused and keep remainder queued");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 1 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 1,
+                "remaining job back under byte cap must stay paused");
+
+        // Single oversized job (300 > 256) drains both queued jobs immediately.
+        const server_state_buffer b3 = make_buf(300, 0x73);
+        require(cache.save(make_prompt({ 15, 16 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &b3),
+                "oversized save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 3 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 0;
+                }),
+                "single job larger than byte cap must bypass prefill pause immediately");
+
+        // Job-count cap = 2 with ample byte cap: 2 jobs stay paused, 3rd drains oldest back to 2.
+        server_prompt_cache_testing::set_prefill_pause_limits(cache, size_t(1) << 20, 2);
+        const server_state_buffer j1 = make_buf(32, 0x81);
+        const server_state_buffer j2 = make_buf(40, 0x82);
+        const server_state_buffer j3 = make_buf(48, 0x83);
+        require(cache.save(make_prompt({ 21, 22 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j1) &&
+                cache.save(make_prompt({ 23, 24 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j2),
+                "two small paused saves must succeed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 3 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 2,
+                "up to max_jobs pending writes must remain paused");
+        require(cache.save(make_prompt({ 25, 26 }), true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                           false, true, &j3),
+                "third small paused save must succeed");
+        require(wait_until([&]() {
+                    return count_ext(dir, ".prompt") == 4 &&
+                           server_prompt_cache_testing::pending_write_count(cache) == 2 &&
+                           server_prompt_cache_testing::pending_write_bytes(cache) == 88;
+                }),
+                "exceeding max_jobs must flush oldest job while keeping newest two paused");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(count_ext(dir, ".prompt") == 4 &&
+                server_prompt_cache_testing::pending_write_count(cache) == 2,
+                "newest two jobs back within max_jobs must stay paused");
+
+        cache.end_prefill_pause();
+        cache.flush_pending_writes();
+        require(count_ext(dir, ".prompt") == 6 && count_ext(dir, ".tmp") == 0,
+                "all remaining paused writes must finalize after resume");
+        std::filesystem::remove_all(dir);
+    }
+
+    server_state_bytes_release();
+}
+
 int main() {
+    for (bool multimodal : { false, true }) {
+        const llama_tokens text = { 1, 2, 3 };
+        const server_tokens plain(text, multimodal);
+        const auto * disk_tokens = plain.get_tokens_if_text_only();
+        require(disk_tokens && *disk_tokens == text, "text must be cacheable in either slot");
+        const server_tokens media(llama_tokens{ 1, LLAMA_TOKEN_NULL }, multimodal);
+        require(!media.get_tokens_if_text_only(), "media placeholders cannot identify an image on disk");
+    }
+
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
     test_prefix_cache_outlives_the_cache_limits_and_newer_states();
@@ -897,8 +1564,17 @@ int main() {
     test_oaicompat_chat_streams_reasoning_delta();
     test_oaicompat_chat_final_contains_reasoning();
     test_full_removal_keeps_exact_shorter_without_checkpoint();
+    test_memory_refusal_is_local_to_the_request();
+    test_adaptive_lookup_compares_reusable_lengths();
     test_full_removal_reuses_longer_checkpoint_for_shorter_prompt();
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
+    test_settings_identity();
+    test_prefix_dir_mtp_compatibility();
+    test_writable_cross_build_fingerprint();
+    test_prompt_batches_stop_at_end_toggle();
+    test_state_bytes_relaxed_reuse_and_cow_buffer();
+    test_moved_rows_are_not_saved();
+    test_async_disk_write_prefill_pause();
 
     return 0;
 }

@@ -150,7 +150,7 @@ class Runtime:
 
         # Measure the machine, if it must be, before the run directory exists.
         self.characteristics(launch)
-        effects = NativeEffects(connect_host(host))
+        effects = NativeEffects(connect_host(host), bind_address=host)
 
         def own(result: Resolution, path: str) -> OwnedProcess:
             assert effects.reservation is not None

@@ -536,3 +536,486 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
     entry["model"] = [["/elsewhere/other.gguf", 1]]
     kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
     assert dense_ms() == priced
+
+
+@linux_launch
+def test_an_embedded_head_drafts_without_a_separate_head_file(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    # Even if an external head file sits beside the model, the embedded head takes precedence.
+    unused = touch(tmp_path / "models" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q8_0.gguf")
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 4] == ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+    assert "--spec-draft-model" not in argv and unused not in argv
+    assert native(out, spec).at("expert.source").value == (spec.model,)
+    notes = line["strategy"]["notes"]
+    assert "draft head: embedded, drafts of up to 3 tokens" in notes
+    assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    assert (request.model, request.head) == ((spec.model,), "")
+
+
+@linux_launch
+def test_an_embedded_head_is_left_out_when_unloaded_or_slower(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path / "slow", head=False, measured=NEVER)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    assert line["strategy"]["notes"][-1].startswith(
+        "draft head: embedded left out; no draft length costs less than the "
+    )
+
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path / "none", head=False, measured=None)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    adapter.host["draft_model_facts"] = dict(adapter.host["model_facts"])
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    assert line["strategy"]["notes"][-1] == (
+        "draft head: embedded left out; the model loaded no draft layer"
+    )
+    assert not asked(result, "decode_steps") and not asked(result, "decode_probe")
+
+
+def test_embedded_head_facts_and_probe_round_trip(tmp_path):
+    model = str(tmp_path / "m.gguf")
+    shape = dict(experts=8, used=2, latent=64, hidden=32, gate=Q8_0, up=Q8_0, down=Q8_0)
+    plain = engine_facts(*moe("qwen4exp", layers=2, **shape), path=model)
+    plain["metadata"] = {"qwen4exp.nextn_predict_layers": 1}
+    assert facts_from_engine(plain).embedded_draft_layers == 1
+    assert model_facts_from(model_facts_json(facts_from_engine(plain))).embedded_draft_layers == 1
+    assert "embedded_draft_layers" not in model_facts_json(
+        facts_from_engine(dict(plain, metadata={}))
+    )
+
+    loaded = dict(engine_facts(*moe("qwen4exp", layers=3, **shape), path=model), draft_layers=1)
+    host = EngineHost(loaded)
+    adapter = LiveArtifacts(LaunchInput("", ()), host=host)
+    value = adapter(Fact("draft_model_facts", ("/bin/server", model, "", "/t/table.gguf"))).value
+    assert host.asked == [
+        ["/bin/server", "--ssd-model-facts", model, "--shard", "/t/table.gguf"]
+        + ["--spec-type", "draft-mtp"]
+    ]
+    assert model_facts_from(value).draft_layers == 1
+
+    request, server = probe_files(tmp_path)
+    embedded_argv = tuple(
+        item for item in request.argv if item not in ("--spec-draft-model", request.head)
+    )
+    embedded = replace(request, head="", argv=embedded_argv)
+    kept = tmp_path / "state" / "decode-steps.json"
+    engine = Engine()
+    probe_adapter = LiveArtifacts(LaunchInput("", ()), host=engine, measurements=kept)
+    assert probe_adapter(Fact("decode_steps", embedded.arguments())).value is None
+    assert probe_adapter(Fact("decode_probe", embedded.arguments())).value == PAYS
+    (entry,) = json.loads(kept.read_text())["entries"]
+    assert entry["head"] is None
+    assert probe_adapter(Fact("decode_steps", embedded.arguments())).value == PAYS
+    assert len(engine.asked) == 1
+    assert (
+        decode_steps.dense_ms(
+            decode_steps.kept(kept),
+            decode_steps.file_sha256(str(server)),
+            embedded.characteristics_sha256,
+            embedded.model,
+        )
+        == PAYS["rows"][0]["dense_ms"]
+    )
+
+
+@linux_launch
+def test_gpu_homed_probe_with_zero_sink_ms_does_not_double_count_experts(tmp_path):
+    # When all routed layers are homed natively on the GPU, decode-probe reports sink_ms == 0
+    # and dense_ms already includes routed expert time. Even if a CPU/RAM estimate would penalize
+    # loading the head, launch.py must compare measured step times directly.
+    gpu_homed = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms}
+            for i, ms in enumerate((14.4, 16.7, 20.8, 23.4, 24.8, 26.9, 29.6, 31.4, 35.5))
+        ],
+        "draft": {"ms": 2.0, "sink_ms": 0.0, "dense_ms": 2.0},
+    }
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=gpu_homed)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith("draft head: loaded; ")
+    assert "routed experts homed natively on GPU and included in measured step times" in note
+    assert "against 14.40 ms without it" in note
+
+
+@linux_launch
+def test_target_gpu_homed_with_cpu_sink_draft_layer_charges_full_draft_step(tmp_path):
+    # Target layers 0..L-1 ran natively on GPU (rows[*].sink_ms == 0), while the tail MTP draft
+    # layer ran on the CPU sink (draft.sink_ms > 0). Launch selection must charge draft.ms
+    # (dense_ms + sink_ms) rather than dropping draft.sink_ms and falsely admitting a slow head.
+    mixed_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms}
+            for i, ms in enumerate((14.4, 16.7, 20.8, 23.4))
+        ],
+        "draft": {"ms": 18.0, "sink_ms": 16.0, "dense_ms": 2.0},
+    }
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=mixed_probe)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(f"draft head: {head} left out; ")
+    assert "and of a draft 18.00" in note
+    assert "draft step includes its CPU-sink routed experts" in note
+
+
+def test_gpu_homed_kept_measurement_avoids_double_counting_and_skips_spilled_budgets(tmp_path):
+    import copy
+
+    gib = 1 << 30
+    qwen4 = next(m for m in catalog.MODELS if "Qwen4-35B-A3B" in m.repo)
+    mac48 = copy.deepcopy(MAC)
+    mac48["memory"]["total_bytes"] = 48 * gib
+    drive = mac48["storage"][0]["drive_key"]
+    cpus = tuple(row["id"] for row in mac48["cpu"]["logical"])
+
+    # Resident 48 GiB budget: measured GPU-homed step (14.66 ms) must not add CPU experts on top.
+    fit_est = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 40 * gib),
+        "darwin",
+        drive,
+        measured_dense_ms=14.66,
+        measured_includes_experts=True,
+    )
+    assert fit_est.tokens_per_second == pytest.approx(1e3 / 14.66)
+    assert fit_est.components["dense_ms"] == 14.66
+    assert fit_est.components["cpu_experts_ms"] == 0.0
+    assert fit_est.components["gpu_experts_ms"] == 0.0
+    assert fit_est.components["storage_ms"] == 0.0
+    assert fit_est.components["gpu_hit_fraction"] == 1.0
+    assert fit_est.components["measured_includes_experts"] == 1.0
+    assert routed_ms(fit_est) is None
+
+    # Spilled 8 GiB budget: a kept GPU-homed probe must not be applied or hide SSD spill.
+    spilled_plain = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 8 * gib),
+        "darwin",
+        drive,
+    )
+    spilled_with_probe = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 8 * gib),
+        "darwin",
+        drive,
+        measured_dense_ms=14.66,
+        measured_includes_experts=True,
+    )
+    assert spilled_with_probe.tokens_per_second == spilled_plain.tokens_per_second
+    assert spilled_with_probe.components["storage_ms"] > 0.0
+    assert "measured_includes_experts" not in spilled_with_probe.components
+    assert any("not applied" in note for note in spilled_with_probe.assumptions)
+
+    # End-to-end profile --show --json with a kept GPU-homed decode-steps.json entry.
+    host, paths, build = machine(tmp_path)
+    profile, runtime = gpu_machine()
+    saved = tmp_path / "machine.json"
+    save(profile, saved)
+    server = build / "bin" / "inferssd-server"
+    server.write_bytes(b"server build")
+    raw = engine_facts(*moe("qwen4exp", layers=2, **FLASH_SHAPE), path=paths[0])
+    exported = tmp_path / "facts.json"
+    exported.write_text(json.dumps(raw))
+    kept = tmp_path / "state" / "inferssd" / decode_steps.FILENAME
+    gpu_homed_measurement = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": 1, "ms": 14.66, "sink_ms": 0.0, "dense_ms": 14.66},
+            {"rows": 2, "ms": 16.95, "sink_ms": 0.0, "dense_ms": 16.95},
+        ],
+        "draft": {"ms": 2.07, "sink_ms": 0.0, "dense_ms": 2.07},
+    }
+    entry = {
+        "key": "k",
+        "server_sha256": decode_steps.file_sha256(str(server)),
+        "characteristics_sha256": hashlib.sha256(dumps(profile).encode()).hexdigest(),
+        "model": [["/elsewhere/" + Path(paths[0]).name, 1]],
+        "head": None,
+        "arguments": [str(server)],
+        "measured_utc": "2026-12-05T00:00:00Z",
+        "measurement": gpu_homed_measurement,
+    }
+    kept.parent.mkdir(parents=True)
+    kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
+    assert decode_steps.step_measurement(
+        decode_steps.kept(kept),
+        entry["server_sha256"],
+        entry["characteristics_sha256"],
+        [paths[0]],
+    ) == (14.66, True)
+    args = ["--show", "--output", str(saved), "--json", "--build", str(build)]
+    args += ["--estimate-facts", str(exported)]
+    (row,) = json.loads(execute(args, host, FakeRunner({}), tmp_path, runtime=runtime)[1][0])[
+        "estimates"
+    ]
+    assert row["decode_tokens_per_second"] == pytest.approx(1e3 / 14.66)
+    assert row["components"]["dense_ms"] == 14.66
+    assert row["components"]["cpu_experts_ms"] == 0.0
+    assert row["components"]["gpu_experts_ms"] == 0.0
+    assert row["components"]["measured_includes_experts"] == 1.0
+
+
+def test_breakeven_acceptance_for_sequential_and_parallel_gpu_homed_drafting():
+    # GPU-homed Qwen4-35B-A3B step timings (rows 1..8) on Apple Silicon / unified GPU.
+    rows = (14.66, 16.95, 21.18, 23.75, 24.88, 26.83, 29.50, 31.38)
+    mtp = drafting(rows[:4], 2.07, None, None, 41, 1, parallel=False)
+    assert mtp.length == 3
+    # At n=3: step_ms = 23.75 + 3 * 2.07 = 29.96 ms; beats 14.66 ms once k > 29.96/14.66 - 1.
+    expected_mtp = (29.96 / 14.66 - 1.0) / 3.0
+    assert mtp.breakeven_acceptance() == pytest.approx(expected_mtp)
+    assert 0.0 < mtp.breakeven_acceptance() < 1.0
+
+    dflash2 = drafting(rows, 3.50, None, None, 40, 0, parallel=True)
+    assert dflash2.length == 7
+    # At n=7: step_ms = 31.38 + 3.50 = 34.88 ms; parallel draft pays once per block.
+    expected_df2 = (34.88 / 14.66 - 1.0) / 7.0
+    assert dflash2.breakeven_acceptance() == pytest.approx(expected_df2)
+    assert dflash2.breakeven_acceptance() < mtp.breakeven_acceptance()
+
+    # A head that cannot beat plain even at 100% acceptance has breakeven >= 1.0.
+    slow = drafting((10.0, 20.0), 5.0, None, None, 40, 1, parallel=False)
+    assert slow.length is None
+    assert slow.breakeven_acceptance() is None
+    assert slow.breakeven_acceptance(1) == pytest.approx((25.0 / 10.0 - 1.0) / 1.0)
+    assert slow.breakeven_acceptance(1) >= 1.0
+    assert slow.breakeven_acceptance(0) is None
+    assert slow.breakeven_acceptance(2) is None
+
+
+def _homed_probe(rows, draft, *, draft_sink=0.0, homes=None):
+    out = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms} for i, ms in enumerate(rows)
+        ],
+        "draft": {"ms": draft + draft_sink, "sink_ms": draft_sink, "dense_ms": draft},
+    }
+    if homes is not None:
+        out["homes"] = homes
+    return out
+
+
+@linux_launch
+def test_cold_one_row_outlier_is_clamped_while_preserving_raw_probe_log(tmp_path):
+    # Cold 1-row outlier (18.0 ms vs 10.0 ms for 2 rows) would fabricate fake dense savings
+    # without a monotonic lower envelope, since (10.0 + 10.5) / 2 = 10.25 < 18.0.
+    noisy = _homed_probe((18.0, 10.0, 12.0, 14.0), draft=10.5)
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "one", measured=noisy)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; no draft length costs less than the "
+        "10.00 ms a token without it"
+    )
+    assert "dense ms of a step of 1 to 4 rows 18.00, 10.00, 12.00, 14.00" in note
+
+    # Multi-row dip: [20.0, 16.0, 10.0, 12.0] clamps to [10.0, 10.0, 10.0, 12.0].
+    dip = _homed_probe((20.0, 16.0, 10.0, 12.0), draft=10.5)
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "dip", measured=dip)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert "10.00 ms a token without it" in note
+    assert "dense ms of a step of 1 to 4 rows 20.00, 16.00, 10.00, 12.00" in note
+
+
+@linux_launch
+def test_breakeven_acceptance_gate_rejects_marginal_heads_and_admits_strong_ones(tmp_path):
+    from inferssd.strategy.launch import MAX_BREAKEVEN_ACCEPTANCE
+
+    assert MAX_BREAKEVEN_ACCEPTANCE == 0.88
+
+    # Direct Drafting.length stays the all-accepted optimum even above MAX_BREAKEVEN_ACCEPTANCE.
+    marginal = drafting((100.0, 110.0, 112.8, 113.5), 88.0, None, None, 41, 1)
+    assert marginal.length == 3
+    assert [marginal.breakeven_acceptance(n) for n in (1, 2, 3)] == pytest.approx(
+        [0.980, 0.944, 0.925]
+    )
+
+    cases = [
+        # (name, rows, draft, expected_admitted, expected_min_be)
+        ("discrete_8bit", (100.0, 110.0, 112.8, 113.5), 88.0, False, 0.925),
+        ("discrete_16bit_clamped", (100.0, 106.2, 108.6, 112.3), 90.0, False, 0.941),
+        ("uma_4bit", (100.0, 115.7, 144.8, 162.4), 14.0, True, 0.297),
+        ("uma_8bit", (100.0, 115.6, 134.6, 154.0), 14.0, True, 0.296),
+        ("uma_16bit", (100.0, 110.0, 124.0, 142.0), 70.0, True, 0.800),
+        # All-accepted optimum is n=3 (cost 91.75, be=0.89 > 0.88), while n=1 has cost 92.50
+        # and be=0.85 <= 0.88: gate checks min breakeven across winning lengths, so admitted.
+        ("shorter_length_breaks_even", (100.0, 105.0, 118.0, 127.0), 80.0, True, 0.850),
+    ]
+    for name, rows, draft, want_admitted, want_be in cases:
+        measured = _homed_probe(rows, draft)
+        choice = drafting(rows, draft, None, None, 41, 1)
+        assert min(
+            choice.breakeven_acceptance(n)
+            for n, c in enumerate(choice.costs_ms, start=1)
+            if c < choice.plain_ms
+        ) == pytest.approx(want_be)
+        inputs, spec, adapter, out, head = flash_launch(tmp_path / name, measured=measured)
+        result, line, _ = resolved(inputs, spec, adapter, out)
+        assert result.code == 0
+        note = line["strategy"]["notes"][-1]
+        if want_admitted:
+            assert "--spec-type" in result.argv and head in result.argv
+            assert note.startswith(
+                f"draft head: loaded; drafting {choice.length} a step, all accepted, costs "
+            )
+        else:
+            assert "--spec-type" not in result.argv and head not in result.argv
+            assert note.startswith(f"draft head: {head} left out; ")
+            assert f"{want_be * 100:.1f}%" in note
+            assert "88%" in note
+            assert "dense ms of a step of 1 to 4 rows " in note
+
+
+def test_decode_steps_optional_homes_validation():
+    from inferssd.contracts import ContractError
+
+    assert decode_steps.validate(PAYS) == PAYS
+    with_homes = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": True})
+    assert decode_steps.validate(with_homes) == with_homes
+
+    for bad in (
+        None,
+        {"held": 0, "target": 40, "total": 41},
+        {"held": -1, "target": 40, "total": 41, "plain_target_fits": False},
+        {"held": True, "target": 40, "total": 41, "plain_target_fits": False},
+        {"held": 0, "target": 40, "total": 41, "plain_target_fits": 1},
+        {"held": 0, "target": 40, "total": 41, "plain_target_fits": False, "extra": 0},
+    ):
+        with pytest.raises(ContractError):
+            decode_steps.validate(dict(PAYS, homes=bad))
+
+
+@linux_launch
+def test_discrete_gpu_homing_loss_guard_with_probe_homes(tmp_path):
+    # Unhomed target (sink_ms > 0) where engine reports plain target would have fit: rejected.
+    lost = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": True})
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "lost", measured=lost)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; loading it breaks full GPU homing of the "
+        "target model's routed experts (0/40 held); "
+    )
+    assert "dense ms of a step of 1 to 4 rows 10.00, 10.20, 10.40, 10.60" in note
+
+    # Engine reports plain target does not fit either -> authoritative homes allows normal pricing
+    # even when approximate byte totals straddle gpu_room.
+    gib = 1 << 30
+    no_fit = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": False})
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "no-fit", measured=no_fit)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=20 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=40 * gib
+    )
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # All target layers held (held == target) -> homing-loss guard steps aside.
+    held_all_target = dict(
+        PAYS, homes={"held": 40, "target": 40, "total": 41, "plain_target_fits": True}
+    )
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "held-eq", measured=held_all_target)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # target_gpu_homed == True (rows[*].sink_ms == 0) with held == target (e.g. partial homing of
+    # target trunk + CPU-sink draft layer): guard steps aside and normal pricing applies.
+    partial_homed = _homed_probe(
+        (14.4, 16.7, 20.8, 23.4),
+        draft=2.0,
+        draft_sink=2.0,
+        homes={"held": 40, "target": 40, "total": 41, "plain_target_fits": False},
+    )
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "partial", measured=partial_homed)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+
+@linux_launch
+def test_discrete_gpu_homing_loss_fallback_strict_straddle(tmp_path):
+    import copy
+
+    gib = 1 << 30
+    # Default flash_launch (both plain and loaded tiny vs GPU room) must not trigger fallback.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "both-fit", measured=PAYS)
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # Strict straddle on a discrete GPU without decode_compute: plain <= gpu_room < loaded.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "straddle", measured=PAYS)
+    raw_chars = adapter.host["machine_characteristics"]
+    chars = copy.deepcopy(json.loads(raw_chars) if isinstance(raw_chars, str) else raw_chars)
+    chars["gpus"][0].pop("decode_compute", None)
+    chars["gpus"][0]["vram_total_bytes"] = 32 * gib
+    adapter.host["machine_characteristics"] = dumps(chars)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": chars["gpus"][0]["uuid"], "free_bytes": 30 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(
+        f"draft head: {head} left out; loading it breaks full GPU homing of the "
+        "target model's routed experts ("
+    )
+
+    # Both plain and loaded exceed gpu_room -> not a straddle, fallback does not reject.
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "both-over", measured=PAYS)
+    adapter.host["machine_characteristics"] = dumps(chars)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": chars["gpus"][0]["uuid"], "free_bytes": 20 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+
+    # Unified memory machine (tier_gpu returns None) -> discrete fallback does not fire.
+    uma = copy.deepcopy(chars)
+    uma["memory"]["unified"] = True
+    inputs, spec, adapter, out, head = flash_launch(tmp_path / "uma", measured=PAYS)
+    adapter.host["machine_characteristics"] = dumps(uma)
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"],
+        gpus=[{"uuid": uma["gpus"][0]["uuid"], "free_bytes": 30 * gib, "processes": 0}],
+    )
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], dense_bytes=28 * gib)
+    adapter.host["draft_model_facts"] = dict(
+        adapter.host["draft_model_facts"], dense_bytes=31 * gib
+    )
+    result, _, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
