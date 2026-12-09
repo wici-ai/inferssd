@@ -11,6 +11,8 @@ import time
 import pytest
 
 BENCH = Path(__file__).resolve().parents[1]
+if str(BENCH) not in sys.path:
+    sys.path.insert(0, str(BENCH))
 
 
 def module(name, path):

@@ -12,6 +12,8 @@ import subprocess
 import time
 import uuid
 
+from stream_chat import decode_json
+
 ORDER = ("A", "B", "B", "A")
 
 
@@ -39,7 +41,7 @@ def load_config(path):
 
 
 def read_result(path, protocol):
-    result = json.loads(path.read_text())
+    result = decode_json(path.read_bytes())
     if not isinstance(result, dict):
         raise ValueError("result must be an object")
     for field in ("input_tokens", "output_tokens"):
@@ -57,11 +59,6 @@ def read_result(path, protocol):
             numeric = False
         if not isinstance(key, str) or not key.strip() or not numeric:
             raise ValueError("metrics must have string keys and finite nonnegative values")
-    # Validate supplemental fields before the result is attached to a ledger row.
-    try:
-        json.dumps(result, allow_nan=False)
-    except ValueError as error:
-        raise ValueError("result fields must be finite JSON values") from error
     return result
 
 
