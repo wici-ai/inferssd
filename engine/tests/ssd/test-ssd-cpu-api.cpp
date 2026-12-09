@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "ssd/api.h"
 #include <cstdio>
+#include <cstdlib>
 
 // Exercise the loaded CPU registry, including builds which hide the individual
 // executor exports. Invalid tables must be rejected before any allocation/run.
@@ -51,6 +52,16 @@ int main() {
     changed = *api;
     changed.vram_release = nullptr;
     if (ssd::cpu::valid(&changed)) { return 13; }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!std::getenv("INFERSSD_ALLOW_NO_AVX2")) {
+        if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() || !ggml_cpu_has_f16c() || !ggml_cpu_has_bmi2()) {
+            std::fprintf(stderr,
+                "x86_64 ggml-cpu build is missing required AVX2 baseline (avx2=%d fma=%d f16c=%d bmi2=%d)\n",
+                ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), ggml_cpu_has_bmi2());
+            return 14;
+        }
+    }
+#endif
     std::puts("CPU_EXECUTOR_REGISTRY_ABI_PASS");
     return 0;
 }

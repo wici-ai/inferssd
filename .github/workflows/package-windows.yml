@@ -171,7 +171,7 @@ jobs:
         with:
           preset: ${{ matrix.backend == 'cuda' && 'windows-cuda' || 'windows-llvm' }}
           purpose: ${{ matrix.backend == 'cuda' && 'package' || 'package-vulkan' }}
-          configure-flags: backend=${{ matrix.backend }} ${{ matrix.backend == 'cuda' && 'cuda-launcher=direct ' || '' }}-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
+          configure-flags: backend=${{ matrix.backend }} ${{ matrix.backend == 'cuda' && 'cuda-launcher=direct ' || '' }}-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
       - name: Build the relocatable engine package
         shell: cmd
         env:
