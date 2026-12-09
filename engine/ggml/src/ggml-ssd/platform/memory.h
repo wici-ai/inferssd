@@ -49,4 +49,14 @@ bool arena_populate(void * begin, size_t bytes);
 // Aborts on failure: the arena handle would be corrupt.
 void arena_release(void * p, size_t bytes);
 
+// Process physical working set and private commit bytes on OSes with idle
+// working-set trimming (Windows GetProcessMemoryInfo). Returns false on other OSes.
+bool process_memory_ws(uint64_t & working_set_bytes, uint64_t & private_commit_bytes);
+
+// Queries physical working-set residency for `count` virtual addresses in batched
+// OS calls (Windows QueryWorkingSetEx). Sets `resident_out[i]` to 1 if the page
+// containing `addrs[i]` is valid in the process working set, 0 if trimmed.
+// Returns false if unsupported or the OS query fails.
+bool query_pages_resident(void * const * addrs, size_t count, uint8_t * resident_out);
+
 } } // namespace ssd::platform

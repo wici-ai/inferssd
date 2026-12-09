@@ -15,7 +15,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <malloc.h>
+#include <algorithm>
+#include <vector>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -178,6 +181,56 @@ void arena_release(void * p, size_t bytes) {
         std::fprintf(stderr, "[ssd_platform] cannot release arena; aborting\n");
         std::abort();
     }
+}
+
+bool process_memory_ws(uint64_t & working_set_bytes, uint64_t & private_commit_bytes) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters), sizeof(counters))) {
+        return false;
+    }
+    working_set_bytes = uint64_t(counters.WorkingSetSize);
+    private_commit_bytes = uint64_t(counters.PrivateUsage);
+    return true;
+#else
+    (void) working_set_bytes;
+    (void) private_commit_bytes;
+    return false;
+#endif
+}
+
+bool query_pages_resident(void * const * addrs, size_t count, uint8_t * resident_out) {
+#if defined(_WIN32)
+    if (count == 0) { return true; }
+    if (!addrs || !resident_out) { return false; }
+    const size_t page = page_size();
+    const uintptr_t mask = ~uintptr_t(page - 1);
+    constexpr size_t kChunk = 65536;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> info;
+    for (size_t offset = 0; offset < count; offset += kChunk) {
+        const size_t n = std::min(count - offset, kChunk);
+        info.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            info[i].VirtualAddress = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(addrs[offset + i]) & mask);
+            info[i].VirtualAttributes.Flags = 0;
+        }
+        if (!QueryWorkingSetEx(GetCurrentProcess(), info.data(),
+                DWORD(n * sizeof(PSAPI_WORKING_SET_EX_INFORMATION)))) {
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            resident_out[offset + i] = info[i].VirtualAttributes.Valid ? 1 : 0;
+        }
+    }
+    return true;
+#else
+    (void) addrs;
+    (void) count;
+    (void) resident_out;
+    return false;
+#endif
 }
 
 } } // namespace ssd::platform

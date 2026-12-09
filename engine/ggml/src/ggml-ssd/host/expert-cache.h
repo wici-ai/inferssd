@@ -464,8 +464,86 @@ struct expert_cache {
                     (unsigned long long) ledger.state().reserve);
         }
     }
-    void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
+    static bool win_trim_evict_enabled() {
+        const char * env = std::getenv("INFERSSD_WIN_TRIM_EVICT");
+        return !env || std::strcmp(env, "0") != 0;
+    }
+    // On Windows, an idle server's committed RAM expert cache can be trimmed out of the process working set into
+    // pagefile.sys while PrivateUsage (commit charge) stays unchanged. Probing trimmed slots with QueryWorkingSetEx
+    // and decommitting non-resident slots avoids synchronous 4 KiB pagefile faults on the next request so IoRing
+    // streams them cleanly at high QD while preserving still-resident (Valid==1) slots.
+    size_t evict_trimmed_slots(const char * reason, bool force_probe = false) {
+        if (!win_trim_evict_enabled() || !arena || !stride || !stats.committed_bytes || !page_slots()) { return 0; }
+        uint64_t ws_bytes = 0, commit_bytes = 0;
+        if (!ssd::platform::process_memory_ws(ws_bytes, commit_bytes)) { return 0; }
+        if (!force_probe && ws_bytes >= stats.committed_bytes && ws_bytes >= commit_bytes) { return 0; }
+        const auto started = detail::cache_clock::now();
+        struct probed_slot { size_t index; size_t sample_begin; size_t sample_count; };
+        std::vector<probed_slot> slots;
+        std::vector<void *> addrs;
+        slots.reserve(entries.size());
+        addrs.reserve(entries.size() * 3);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const entry & e = entries[i];
+            if (!e.resident || e.leases || e.reserved || e.protected_now || e.inflight || e.lent) { continue; }
+            const uint64_t bytes = slot_bytes(i);
+            if (!bytes) { continue; }
+            const size_t begin_idx = addrs.size();
+            char * base = arena + offsets[i];
+            addrs.push_back(base);
+            if (bytes > page_size) {
+                const uint64_t mid = (bytes / 2) & ~(page_size - 1);
+                if (mid > 0 && mid < bytes - page_size) { addrs.push_back(base + mid); }
+                addrs.push_back(base + bytes - page_size);
+            }
+            slots.push_back({ i, begin_idx, addrs.size() - begin_idx });
+        }
+        if (slots.empty()) { return 0; }
+        std::vector<uint8_t> valid_flags(addrs.size(), 1);
+        if (!ssd::platform::query_pages_resident(addrs.data(), addrs.size(), valid_flags.data())) { return 0; }
+        size_t evicted_slots = 0, kept_slots = 0;
+        uint64_t freed_bytes = 0;
+        for (const auto & s : slots) {
+            bool all_resident = true;
+            for (size_t k = 0; k < s.sample_count; ++k) {
+                if (!valid_flags[s.sample_begin + k]) { all_resident = false; break; }
+            }
+            if (all_resident) { ++kept_slots; continue; }
+            entry & e = entries[s.index];
+            const uint64_t bytes = slot_bytes(s.index);
+            if (before_discard) { before_discard(before_discard_arg, s.index, 1); }
+            if (!ssd::platform::arena_discard(arena + offsets[s.index], size_t(bytes))) {
+                const auto error = detail::cache_sys_error("CPU sink cache trimmed slot discard");
+                release();
+                throw error;
+            }
+            e.resident = false;
+            e.was_released = true;
+            stats.committed_bytes -= bytes;
+            stats.released_bytes = add(stats.released_bytes, bytes);
+            if (e.valid) {
+                e.valid = false;
+                e.id = -1;
+                e.prefetched = false;
+                stats.valid_bytes -= bytes;
+                ++stats.evictions;
+            }
+            ++evicted_slots;
+            freed_bytes = add(freed_bytes, bytes);
+        }
+        if (evicted_slots > 0) {
+            GGML_LOG_INFO("[ssd_cpu_sink_cache] win_trim_evict=1 reason=%s evicted_slots=%zu kept_slots=%zu freed_bytes=%llu ws_bytes=%llu commit_bytes=%llu us=%.0f\n",
+                    reason, evicted_slots, kept_slots, (unsigned long long) freed_bytes,
+                    (unsigned long long) ws_bytes, (unsigned long long) commit_bytes,
+                    detail::cache_elapsed_us(started));
+        }
+        return evicted_slots;
+    }
+    void begin(uint64_t next_epoch, uint64_t next_token, bool decode, bool request = false) {
         if (!decode) {
+            if ((request || active) && arena) {
+                evict_trimmed_slots("prefill_begin");
+            }
             // No run can be in flight under run_mutex. The optional read-only
             // prefill path may lease retained valid entries, but never trains,
             // admits or evicts here. Recheck headroom before each grouped
@@ -496,6 +574,13 @@ struct expert_cache {
                 }
             } else if (keep_across_requests && arena &&
                     (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0))) {
+                if (room_sized()) {
+                    const uint64_t prefill_headroom = ledger.state().prefill_pages
+                            ? uint64_t(0)
+                            : std::min<uint64_t>(256ull << 20,
+                                    multiply(uint64_t(std::max<size_t>(1, active_layers())), slot_cost_bytes));
+                    regrow("prefill_begin", true, prefill_headroom);
+                }
                 if (active) {
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] retained_prefill=1 valid_bytes=%llu\n",
                             (unsigned long long) stats.valid_bytes);
@@ -526,6 +611,9 @@ struct expert_cache {
         // A retained mapping is bound to the model/context epoch even after
         // prefill cleared has_token. Per-entry file identity keys also reject fd reuse.
         if (keep_across_requests && arena && next_epoch != epoch && !adopt) { release(); }
+        if (!has_token && arena) {
+            evict_trimmed_slots("decode_begin");
+        }
         // The first decode token after a prefill: the ledger no longer holds the prefill's pages, and the slots the
         // prefill gave back come back as far as the room allows now.
         if (!has_token) {
@@ -1565,7 +1653,7 @@ struct expert_cache {
     // again at this request. A grow leaves one slot of room unused: the cache changes by whole slots, and a slot
     // enabled into the last of the room would be taken back by the next dip smaller than a slot, when it is filled.
     // `after` "decode": a later decode token of a room-sized cache; quiet: no line unless it grew.
-    void regrow(const char * after, bool quiet = false) {
+    void regrow(const char * after, bool quiet = false, uint64_t extra_headroom = 0) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
         if (stats.budget_bytes == auto_budget && entries.empty()) { drop_geometry(); return; }
@@ -1577,7 +1665,7 @@ struct expert_cache {
         if (!more) { return; }
         if (stats.budget_bytes == auto_budget) {
             // at the full watermark boost, as the slots' admissions take their room
-            if (check_room(0, nullptr, &surplus, true) == room_unreadable || !slot_cost_bytes) { return; }
+            if (check_room(extra_headroom, nullptr, &surplus, true) == room_unreadable || !slot_cost_bytes) { return; }
             std::vector<size_t> have(layers.size(), 0);
             for (size_t li = 0; li < layers.size(); ++li) {
                 const auto & l = layers[li];

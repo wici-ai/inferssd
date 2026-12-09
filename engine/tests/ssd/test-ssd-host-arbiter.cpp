@@ -1824,6 +1824,43 @@ static void tier_cache_budget_cap_and_prefill_headroom() {
         "tier_cache: geometry did not re-size after regrow dropped empty geometry");
 }
 
+// Room-sized RAM cache at prefill_begin:
+// begin(..., decode=false, request=true) regrows enabled slots when host RAM recovered before prefill.
+static void prefill_begin_regrow() {
+    files f;
+    f.limit = 32 * GiB;
+    f.current = 1 * GiB;
+    f.available = 512 * MiB + 12 * MiB; // floor = 512 MiB -> surplus = 12 MiB
+    auto owner = std::make_shared<process_arbiter>(f.reader());
+    auto client = checked(owner->make_client());
+    expert_cache_options options;
+    options.host = client.get();
+    options.budget = config(false);
+    options.gpu_tier = false;
+    options.cache_policy = "lru";
+    options.cache_allocation = "uniform";
+    options.cache_keep = true;
+    options.cache_partial_reclaim = true;
+    expert_cache cache(options);
+    require(cache.room_sized(), "prefill_begin fixture must be room_sized");
+
+    const int32_t layers[2] = { 0, 1 };
+    const uint64_t read[3] = { 128 * 1024, 128 * 1024, 128 * 1024 }; // 384 KiB per slot
+    cache.configure(expert_cache::auto_budget, layers, 2, 16, read, 16);
+
+    double us = 0;
+    const size_t loaded = cache.reserve_at_load(4, 1, us);
+    require(loaded > 0 && loaded < 32 && cache.arena != nullptr,
+        "prefill_begin: expected partial load under tight 12 MiB surplus");
+    const size_t before_regrow = cache.enabled_slots();
+
+    // Host RAM recovers before the next prefill -> begin(..., decode=false) must regrow before prefill.
+    f.available = 512 * MiB + 128 * MiB;
+    cache.begin(1, 0, false, true);
+    require(cache.enabled_slots() > before_regrow,
+        "prefill_begin: begin(decode=false) did not regrow room-sized cache when host RAM recovered");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -1835,6 +1872,7 @@ int main() {
         ple_warmer_self_accounting_reclaim_and_stop(); reclaimable_file_accounting_and_ple_warmer();
         ple_warmer_discrete_margin_and_atomic_watermarks();
         file_reserve_cap_and_decay(); tier_cache_budget_cap_and_prefill_headroom();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, and tier_cache headroom passed\n";
+        prefill_begin_regrow();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and prefill_begin regrow passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

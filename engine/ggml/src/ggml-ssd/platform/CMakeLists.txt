@@ -16,7 +16,7 @@ endif()
 # memory primitives. Windows parks on addresses through Synchronization.lib.
 target_sources(ggml-ssd-platform PRIVATE threads.cpp threads.h memory.cpp memory.h)
 if (WIN32)
-    target_link_libraries(ggml-ssd-platform PRIVATE synchronization)
+    target_link_libraries(ggml-ssd-platform PRIVATE synchronization psapi)
 endif()
 
 # Files: direct and buffered opens, positional reads and file identity. Windows

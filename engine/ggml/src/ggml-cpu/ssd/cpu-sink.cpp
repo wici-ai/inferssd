@@ -5766,7 +5766,7 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         sink->refresh_floor(decode ? "decode" : "prefill");
         sink->file_identities.clear();
         sink->vram.begin(epoch, token, decode, sink->cache, request);
-        sink->cache.begin(epoch, token, decode);
+        sink->cache.begin(epoch, token, decode, request);
         sink->vram.set_host_demand(sink->host_demand());
         sink->begin_margin_interval(decode);
     } catch (const std::exception & e) {

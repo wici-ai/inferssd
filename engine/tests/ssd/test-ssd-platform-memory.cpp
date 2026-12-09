@@ -189,10 +189,46 @@ static void test_arena() {
     arena_release(arena, bytes);
 }
 
+#if defined(_WIN32)
+static void test_working_set_query() {
+    uint64_t ws = 0, commit = 0;
+    require(process_memory_ws(ws, commit) && ws > 0 && commit > 0, "process_memory_ws");
+
+    const size_t slot = size_t(4) << 20, slots = 2, bytes = slot * slots;
+    std::vector<uint64_t> units = { 0, slot, bytes };
+    std::string why;
+    auto * arena = static_cast<unsigned char *>(arena_reserve(bytes, units.data(), slots, &why));
+    require(arena != nullptr, "ws query arena_reserve: " + why);
+    unsigned char * a = arena, * b = arena + slot;
+    require(arena_commit(a, slot) && arena_commit(b, slot), "ws query arena_commit");
+    fill(a, slot, 5);
+    fill(b, slot, 9);
+
+    void * addrs[2] = { a, b };
+    uint8_t flags[2] = { 0, 0 };
+    require(query_pages_resident(addrs, 2, flags), "query_pages_resident before trim");
+    require(flags[0] == 1 && flags[1] == 1, "both touched slots must be resident before trim");
+
+    // Trigger an actual Windows working-set trim, then re-touch only slot b.
+    require(SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1)) != 0, "SetProcessWorkingSetSize trim");
+    volatile unsigned char touch_b = b[0] ^ b[slot / 2] ^ b[slot - 1];
+    (void) touch_b;
+
+    flags[0] = flags[1] = 0;
+    require(query_pages_resident(addrs, 2, flags), "query_pages_resident after trim");
+    require(flags[0] == 0 && flags[1] == 1, "trimmed slot a must report non-resident while re-touched slot b is resident");
+
+    arena_release(arena, bytes);
+}
+#endif
+
 int main() {
     try {
         test_aligned();
         test_arena();
+#if defined(_WIN32)
+        test_working_set_query();
+#endif
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

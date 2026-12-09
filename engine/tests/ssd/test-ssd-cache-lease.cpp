@@ -3,8 +3,15 @@
 #include "ggml-ssd/host/expert-cache.h"
 #include "test-resources.h"
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 using sink_cache = ssd::host::expert_cache;
 using sink_request = ssd::host::expert_request;
 // A hand-made cache's slots: every layer's `stride` bytes, each role `role` bytes, the entries laid out as geometry does.
@@ -457,5 +464,60 @@ int main() {
         c.age_steps = 32; // +30 tokens -> < 1.0
         require(c.score(0, 7).second < 1.0);
     }
+#if defined(_WIN32)
+    {
+        // Windows idle working-set trim eviction: decommit trimmed slots while preserving resident slots,
+        // and honor INFERSSD_WIN_TRIM_EVICT=0; also verify prefill_begin regrow expands a shrunk room-sized cache.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        const int32_t layer_ids[2] = { 0, 1 };
+        const uint64_t role_reads[3] = { 128 * 1024, 128 * 1024, 128 * 1024 };
+        c.configure(sink_cache::auto_budget, layer_ids, 2, 4, role_reads, 8);
+        require(c.room_sized());
+        double load_us = 0.0;
+        const size_t loaded = c.reserve_at_load(4, 1, load_us);
+        require(loaded >= 4 && c.arena != nullptr);
+
+        // Shrink from loaded -> 2 enabled slots, then call begin(..., decode=false, request=true)
+        // and verify prefill_begin regrows enabled_slots() back up before prefill.
+        require(c.shrink_to(2, true, "test_prefill_regrow", false) == 2);
+        c.begin(1, 0, false, true);
+        require(c.enabled_slots() > 2);
+
+        // Find two committed slots, mark both valid, trim the process working set, and re-touch only slot s1.
+        size_t s0 = SIZE_MAX, s1 = SIZE_MAX;
+        for (size_t i = 0; i < c.entries.size(); ++i) {
+            if (c.entries[i].enabled && c.entries[i].resident) {
+                if (s0 == SIZE_MAX) { s0 = i; }
+                else { s1 = i; break; }
+            }
+        }
+        require(s0 != SIZE_MAX && s1 != SIZE_MAX);
+        c.entries[s0].valid = true; c.entries[s0].id = 1;
+        c.entries[s1].valid = true; c.entries[s1].id = 2;
+        c.stats.valid_bytes = c.slot_bytes(s0) + c.slot_bytes(s1);
+        const uint64_t committed_before = c.stats.committed_bytes;
+
+        require(SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1)) != 0);
+        const size_t page = ssd::platform::page_size();
+        auto * p1 = reinterpret_cast<volatile unsigned char *>(c.arena + c.offsets[s1]);
+        for (uint64_t off = 0; off < c.slot_bytes(s1); off += page) { (void) p1[off]; }
+
+        _putenv_s("INFERSSD_WIN_TRIM_EVICT", "0");
+        require(c.evict_trimmed_slots("test_disabled", true) == 0);
+        require(c.entries[s0].resident && c.entries[s0].valid);
+
+        _putenv_s("INFERSSD_WIN_TRIM_EVICT", "1");
+        const size_t evicted = c.evict_trimmed_slots("test_enabled", true);
+        require(evicted >= 1);
+        require(!c.entries[s0].resident && !c.entries[s0].valid && c.entries[s0].was_released);
+        require(c.entries[s1].resident && c.entries[s1].valid && c.entries[s1].id == 2);
+        require(c.stats.committed_bytes < committed_before);
+        _putenv_s("INFERSSD_WIN_TRIM_EVICT", "");
+    }
+#endif
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }
