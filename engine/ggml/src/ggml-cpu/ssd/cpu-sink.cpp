@@ -68,6 +68,32 @@ static double elapsed_us(sink_clock::time_point start) {
     return std::chrono::duration<double, std::micro>(sink_clock::now() - start).count();
 }
 
+static bool sink_env_disabled(const char * name) {
+    const char * v = std::getenv(name);
+    return v && (!std::strcmp(v, "0") || !std::strcmp(v, "false") || !std::strcmp(v, "off"));
+}
+
+static bool sink_env_enabled(const char * name) {
+    const char * v = std::getenv(name);
+    return v && (!std::strcmp(v, "1") || !std::strcmp(v, "true") || !std::strcmp(v, "on"));
+}
+
+static double sink_env_double(const char * name, double fallback) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) { return fallback; }
+    char * end = nullptr;
+    const double parsed = std::strtod(v, &end);
+    return (end && *end == '\0' && std::isfinite(parsed)) ? parsed : fallback;
+}
+
+static int sink_env_int(const char * name, int fallback) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) { return fallback; }
+    char * end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end && *end == '\0') ? int(parsed) : fallback;
+}
+
 template <typename Predicate>
 static void sink_poll(int microseconds, Predicate ready) {
     const auto deadline = sink_clock::now() + std::chrono::microseconds(microseconds);
@@ -739,11 +765,12 @@ struct ssd_cpu_sink {
         // read; spills counts the reads that spilled, each once however many windows it runs past (spilled), spill_us_r
         // adds each one's own time past a close to the rank of its expert in the hint, and started_r counts per rank
         // the reads (experts) that began.
+        static constexpr int reading_slots = 24;
         struct read_state {
             prefetch_job * job = nullptr;
             bool urgent = false, spill = false, spilled = false;
             sink_clock::time_point since;
-        } reading[3];
+        } reading[reading_slots];
         int spilling = 0;
         double spill_us = 0;
         uint64_t spills = 0;
@@ -854,6 +881,8 @@ struct ssd_cpu_sink {
     const bool early_up_gate;
     const bool role_major;
     const bool nonblocking_down_sched;
+    const bool stage_cache_fill_via_ring;
+    const bool win_async_prefetch;
     const int poll_us;
     const bool dynamic_rows;
     const int dynamic_chunk_rows;
@@ -1014,7 +1043,16 @@ struct ssd_cpu_sink {
         cache(sink_cache_options(configuration)),
         ready_first(configuration.policy.ready_first),
         early_up_gate(configuration.policy.early_up_gate), role_major(configuration.policy.role_major),
-        nonblocking_down_sched(configuration.policy.nonblocking_down_sched), poll_us(configuration.policy.poll_us),
+        nonblocking_down_sched(configuration.policy.nonblocking_down_sched),
+#if defined(_WIN32)
+        stage_cache_fill_via_ring(configuration.production && configuration.policy.read_fixed &&
+                                  !sink_env_disabled("INFERSSD_WIN_STAGE_CACHE_FILL")),
+        win_async_prefetch(configuration.production && !sink_env_disabled("INFERSSD_WIN_ASYNC_PREFETCH")),
+#else
+        stage_cache_fill_via_ring(false),
+        win_async_prefetch(false),
+#endif
+        poll_us(configuration.policy.poll_us),
         dynamic_rows(configuration.policy.dynamic_rows), dynamic_chunk_rows(configuration.policy.dynamic_chunk_rows),
         row_weights(configuration.policy.row_weights),
         io_cpus(sink_cpus(configuration.policy.io_cpus)),
@@ -1031,6 +1069,7 @@ struct ssd_cpu_sink {
         if (configuration.policy.prefetch_depth && (!ready_first || !nonblocking_down_sched)) {
             throw std::runtime_error("next-layer prefetch requires the ordered nonblocking scheduler");
         }
+        cache.priority_last_layer = configuration.production && !sink_env_disabled("INFERSSD_PIN_LAST_LAYER");
         for (double value : row_weights) {
             if (!std::isfinite(value) || value <= 0) { throw std::runtime_error("invalid explicit row weight"); }
         }
@@ -1173,7 +1212,10 @@ struct ssd_cpu_sink {
             stop_threads();
             throw;
         }
-        if (prefetch.topk) { GGML_LOG_INFO("[ssd_cpu_sink_prefetch] enabled topk=%d readers=3\n", prefetch.topk); }
+        if (prefetch.topk) {
+            GGML_LOG_INFO("[ssd_cpu_sink_prefetch] enabled topk=%d readers=%d mode=%s\n",
+                prefetch.topk, win_async_prefetch ? 1 : 3, win_async_prefetch ? "ioring" : "pread");
+        }
         if (lookahead.enabled) { GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] enabled=1\n"); }
     }
 
@@ -1209,6 +1251,15 @@ struct ssd_cpu_sink {
         prefetch.fail_every = configuration.policy.prefetch_fail_every;
         prefetch.throw_drain = configuration.policy.prefetch_throw_drain;
         prefetch.throw_schedule = configuration.policy.prefetch_throw_schedule;
+        if (win_async_prefetch) {
+            prefetch.readers.reserve(1);
+            prefetch.readers.emplace_back([this] {
+                (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
+                prefetch_reader_ring();
+            });
+            sink_pin(prefetch.readers.back(), io_cpus);
+            return;
+        }
         prefetch.readers.reserve(3);
         for (int i = 0; i < 3; ++i) {
             prefetch.readers.emplace_back([this, i] {
@@ -1275,6 +1326,221 @@ struct ssd_cpu_sink {
             io_cv.notify_all();
             lock.lock();
         }
+    }
+    void prefetch_reader_ring() {
+        constexpr int depth = prefetch_state::reading_slots;
+        const size_t max_role = std::max({ reads[0], reads[1], reads[2], size_t(4096) });
+        const size_t slot_stride = ((max_role + 4095u) / 4096u) * 4096u;
+        ssd::io::read_ring pr_ring;
+        char * staging = nullptr;
+        bool ring_ready = false;
+        auto init_ring = [&]() -> bool {
+            if (ring_ready) { return true; }
+            auto r_init = pr_ring.init(unsigned(depth), true);
+            if (!r_init) { return false; }
+            staging = static_cast<char *>(ssd::platform::aligned_alloc_bytes(4096, size_t(depth) * slot_stride));
+            if (!staging) { pr_ring.close_ring(); return false; }
+            ssd::host::touch_pages(staging, size_t(depth) * slot_stride, size_t(cache.page_size));
+            std::vector<ssd::io::buffer_span> spans;
+            spans.reserve(depth);
+            for (int s = 0; s < depth; ++s) { spans.push_back({ staging + size_t(s) * slot_stride, slot_stride }); }
+            auto r_reg = pr_ring.register_buffers(spans);
+            if (!r_reg) {
+                ssd::platform::aligned_free(staging); staging = nullptr;
+                pr_ring.close_ring();
+                return false;
+            }
+            ring_ready = true;
+            return true;
+        };
+        struct slot_meta {
+            prefetch_job * job = nullptr;
+            int role = 0;
+            ssd_cpu_sink_source source = {};
+            char * target = nullptr;
+            bool in_use = false;
+        };
+        std::array<slot_meta, depth> meta{};
+        std::vector<int> free_slots;
+        free_slots.reserve(depth);
+        for (int s = depth; s-- > 0;) { free_slots.push_back(s); }
+        int inflight = 0;
+
+        auto finish_slot = [&](int s, bool ok, size_t got_bytes, std::unique_lock<std::mutex> & lock) {
+            slot_meta m = meta[size_t(s)];
+            meta[size_t(s)] = {};
+            free_slots.push_back(s);
+            --inflight;
+            auto & rs = prefetch.reading[s];
+            if (rs.spill) { prefetch_end_spill(rs, sink_clock::now()); }
+            rs.job = nullptr;
+            prefetch_job & job = *m.job;
+            if (ok) {
+                if (++job.done == 3) { prefetch.read_time.add(elapsed_us(job.started_at)); }
+            } else {
+                job.failed = true;
+            }
+            prefetch.reader_bytes += got_bytes;
+            if (!--prefetch.running) { prefetch.reader_busy_us += elapsed_us(prefetch.busy_since); }
+            --job.running;
+            prefetch_settle(job);
+            prefetch.cv.notify_all();
+            lock.unlock();
+            { std::lock_guard<std::mutex> io_lock(io_mutex); }
+            io_cv.notify_all();
+            lock.lock();
+        };
+
+        std::unique_lock<std::mutex> lock(prefetch.mutex);
+        for (;;) {
+            if (!inflight) {
+                prefetch.cv.wait(lock, [&] {
+                    return prefetch.stop || !prefetch.urgent.empty() || (prefetch.gate_open && !prefetch.queue.empty());
+                });
+                if (prefetch.stop) { break; }
+            }
+            if (!ring_ready) {
+                lock.unlock();
+                const bool ok_init = init_ring();
+                lock.lock();
+                if (!ok_init) {
+                    lock.unlock();
+                    prefetch_reader(0);
+                    return;
+                }
+            }
+            struct to_issue { int slot; ssd_cpu_sink_source source; };
+            std::vector<to_issue> batch;
+            std::vector<int> injected_fail;
+            while (!prefetch.stop && !free_slots.empty() &&
+                   (!prefetch.urgent.empty() || (prefetch.gate_open && !prefetch.queue.empty()))) {
+                const bool urgent = !prefetch.urgent.empty();
+                auto & from = urgent ? prefetch.urgent : prefetch.queue;
+                const auto item = from.front();
+                from.pop_front();
+                prefetch_job & job = *item.first;
+                const int role = item.second;
+                const int s = free_slots.back();
+                free_slots.pop_back();
+                if (!job.started) { job.started = true; job.started_at = sink_clock::now(); ++prefetch.started_r[job.rank]; }
+                auto & rs = prefetch.reading[s];
+                rs.job = &job; rs.urgent = urgent; rs.spill = rs.spilled = false;
+                if (!prefetch.running++) { prefetch.busy_since = sink_clock::now(); }
+                ++job.running;
+                --job.queued;
+                ++inflight;
+                meta[size_t(s)] = { &job, role, job.role[role], job.target[role], true };
+                const bool inject = prefetch.fail_every && ++prefetch.reads % prefetch.fail_every == 0;
+                if (inject || job.role[role].nbytes > slot_stride) {
+                    injected_fail.push_back(s);
+                } else {
+                    batch.push_back({ s, job.role[role] });
+                }
+            }
+            for (int s : injected_fail) { finish_slot(s, false, 0, lock); }
+            bool ring_broken = false;
+            if (!batch.empty()) {
+                lock.unlock();
+                unsigned queued = 0;
+                std::vector<int> queue_failed;
+                for (const auto & item : batch) {
+                    auto q = pr_ring.queue({ item.source.fd_direct, item.source.offset, item.source.nbytes },
+                        staging + size_t(item.slot) * slot_stride, uint64_t(item.slot), true);
+                    if (q) { ++queued; } else { queue_failed.push_back(item.slot); }
+                }
+                if (queued) {
+                    auto sub = pr_ring.submit(queued);
+                    if (!sub) { ring_broken = true; }
+                }
+                if (ring_broken) {
+                    // Drain any partially submitted DMA reads BEFORE freeing/reusing staging buffers.
+                    const bool drained = bool(pr_ring.drain(nullptr, [](void *, const ssd::io::completion &) {}));
+                    pr_ring.close_ring();
+                    ring_ready = false;
+                    lock.lock();
+                    for (int s = 0; s < depth; ++s) {
+                        if (meta[size_t(s)].in_use) { finish_slot(s, false, 0, lock); }
+                    }
+                    if (drained) { ssd::platform::aligned_free(staging); }
+                    staging = nullptr;
+                    lock.unlock();
+                    prefetch_reader(0);
+                    return;
+                }
+                lock.lock();
+                for (int s : queue_failed) { finish_slot(s, false, 0, lock); }
+            }
+            if (!inflight) { continue; }
+            lock.unlock();
+            std::vector<ssd::io::completion> done_list;
+            ssd::io::completion cqe{};
+            bool pop_ok = true;
+            while (true) {
+                auto popped = pr_ring.pop(cqe);
+                if (!popped) { pop_ok = false; break; }
+                if (!popped.value) { break; }
+                done_list.push_back(cqe);
+            }
+            if (pop_ok && done_list.empty()) {
+                auto waited = pr_ring.wait();
+                if (!waited) {
+                    pop_ok = false;
+                } else {
+                    while (true) {
+                        auto popped = pr_ring.pop(cqe);
+                        if (!popped) { pop_ok = false; break; }
+                        if (!popped.value) { break; }
+                        done_list.push_back(cqe);
+                    }
+                }
+            }
+            if (!pop_ok) {
+                const bool drained = bool(pr_ring.drain(nullptr, [](void *, const ssd::io::completion &) {}));
+                pr_ring.close_ring();
+                ring_ready = false;
+                lock.lock();
+                for (int s = 0; s < depth; ++s) {
+                    if (meta[size_t(s)].in_use) { finish_slot(s, false, 0, lock); }
+                }
+                if (drained) { ssd::platform::aligned_free(staging); }
+                staging = nullptr;
+                lock.unlock();
+                prefetch_reader(0);
+                return;
+            }
+            // Copy completed payloads from registered staging buffers into cache slots outside lock.
+            struct slot_result { int slot; bool ok; size_t bytes; };
+            std::vector<slot_result> results;
+            results.reserve(done_list.size());
+            const bool align_zero = payload_align_zero;
+            for (const auto & c : done_list) {
+                const int s = int(c.user_data);
+                if (s < 0 || s >= depth || !meta[size_t(s)].in_use) { continue; }
+                const auto & m = meta[size_t(s)];
+                const size_t required = m.source.payload_nbytes ? m.source.data_offset + m.source.payload_nbytes : m.source.nbytes;
+                const bool ok = c.res >= 0 && size_t(c.res) >= required && size_t(c.res) <= m.source.nbytes;
+                if (ok) {
+                    const char * src = staging + size_t(s) * slot_stride;
+                    if (align_zero && m.source.data_offset > 0 && m.source.payload_nbytes > 0) {
+                        std::memcpy(m.target, src + m.source.data_offset, m.source.payload_nbytes);
+                    } else {
+                        const size_t ncopy = m.source.payload_nbytes ? m.source.data_offset + m.source.payload_nbytes : m.source.nbytes;
+                        std::memcpy(m.target, src, ncopy);
+                    }
+                }
+                results.push_back({ s, ok, c.res > 0 ? size_t(c.res) : size_t(0) });
+            }
+            lock.lock();
+            for (const auto & r : results) {
+                finish_slot(r.slot, r.ok, r.bytes, lock);
+            }
+        }
+        lock.unlock();
+        if (ring_ready) {
+            (void) pr_ring.drain(nullptr, [](void *, const ssd::io::completion &) {});
+            pr_ring.close_ring();
+        }
+        if (staging) { ssd::platform::aligned_free(staging); }
     }
     static void prefetch_alloc(uint64_t at, uint64_t & count) {
         if (at && ++count == at) { throw std::bad_alloc(); }
@@ -1588,9 +1854,20 @@ struct ssd_cpu_sink {
         // How often a matched target starts no demand reads. Until one is seen, assume demand competes.
         const double no_demand_probability = prefetch.observed_targets
             ? double(prefetch.targets_without_demand) / double(prefetch.observed_targets) : 0.0;
+        const bool tighten_prefetch = configuration.production && !sink_env_disabled("INFERSSD_PREFETCH_TIGHTEN");
+        const double min_prefetch_p = tighten_prefetch ? sink_env_double("INFERSSD_PREFETCH_MIN_P", 0.40) : 0.0;
+        const int max_prefetch_experts = tighten_prefetch ? std::max(0, sink_env_int("INFERSSD_PREFETCH_MAX_EXPERTS", 4)) : 64;
         for (int c = 0; c < candidates; ++c) {
+            if (int(jobs.size()) >= max_prefetch_experts) {
+                for (int d = c; d < candidates; ++d) { ++prefetch.declined; ++prefetch.declined_r[order[size_t(d)]]; }
+                break;
+            }
             const int i = order[size_t(c)];
             const int32_t expert = prefetch.hint[i];
+            if (tighten_prefetch && use[size_t(i)] < min_prefetch_p) {
+                for (int d = c; d < candidates; ++d) { ++prefetch.declined; ++prefetch.declined_r[order[size_t(d)]]; }
+                break;
+            }
             // no read time measured yet: read, which measures it; a reader takes one read at a time
             const double start_us = double(jobs.size()) * read_us;
             if (read_us > 0 &&
@@ -2766,10 +3043,23 @@ struct ssd_cpu_sink {
         if (slot_imports.decode_disabled || slot_imports.decode_layer_regs >= 1 || uncovered_slots.empty()) {
             return;
         }
-        // Stop paying driver host-import overhead when measured GPU fixed launch latency alone exceeds
-        // running the full layer on CPU (e.g., many-core CPU on compact quantized weights).
-        if (learning.cpu_expert_us > 0.0 && costs.host_call_us > 0.0 &&
-                costs.host_call_us >= double(std::max<size_t>(1, requests.size())) * learning.cpu_expert_us * 1.5) {
+        if (sink_env_enabled("INFERSSD_DISABLE_DECODE_SLOT_IMPORT")) {
+            slot_imports.decode_disabled = true;
+            return;
+        }
+        // Stop paying driver host-import overhead when measured GPU launch + expert latency exceeds
+        // running the layer on CPU (e.g., AVX2 CPU on compact quantized weights), or when earlier
+        // ~64 MiB window registrations are averaging < 1 decode GPU hit each.
+        if (learning.cpu_expert_us > 0.0 && (costs.host_call_us > 0.0 || costs.host_expert_us > 0.0)) {
+            const double cpu_layer_us = double(std::max<size_t>(1, requests.size())) * learning.cpu_expert_us;
+            if (costs.host_call_us >= cpu_layer_us * 1.5 ||
+                    (configuration.production && (costs.host_call_us + costs.host_expert_us) >= cpu_layer_us)) {
+                return;
+            }
+        }
+        if (configuration.production && slot_imports.decode_registered >= 4 &&
+                slot_imports.decode_hits < slot_imports.decode_registered) {
+            slot_imports.decode_disabled = true;
             return;
         }
 
@@ -3564,11 +3854,13 @@ struct ssd_cpu_sink {
                 const size_t index = ordinal % slots.size();
                 auto & request = requests[io_requests[ordinal]];
                 const bool cache_fill = request.cache_admit >= 0;
-                const bool external_target = cache_fill ||
+                const bool staged_fill = cache_fill && stage_cache_fill_via_ring && ring.read_fixed();
+                const bool external_target = (cache_fill && !staged_fill) ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
+                void * io_dst = staged_fill ? slots[index].role[role].data : request.read_target[role];
                 sink_io_value(ring.queue({request.role[role].fd_direct, request.role[role].offset, request.role[role].nbytes},
-                    request.read_target[role], 3 * index + role, fixed));
+                    io_dst, 3 * index + role, fixed));
                 ++queued;
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
@@ -3643,7 +3935,22 @@ struct ssd_cpu_sink {
                                " expected=" + std::to_string(expected);
                 }
             } else {
-                if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
+                const bool staged_fill = requests[slot.request].cache_admit >= 0 &&
+                    stage_cache_fill_via_ring && ring.read_fixed();
+                if (staged_fill) {
+                    const char * src = static_cast<const char *>(slots[index].role[role].data);
+                    char * dst = static_cast<char *>(requests[slot.request].read_target[role]);
+                    const ssd_cpu_sink_source copy = range;
+                    const bool align_zero = payload_align_zero;
+                    lock.unlock();
+                    if (align_zero && copy.data_offset > 0 && copy.payload_nbytes > 0) {
+                        std::memcpy(dst, src + copy.data_offset, copy.payload_nbytes);
+                    } else {
+                        const size_t ncopy = copy.payload_nbytes ? copy.data_offset + copy.payload_nbytes : copy.nbytes;
+                        std::memcpy(dst, src, ncopy);
+                    }
+                    lock.lock();
+                } else if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
                     void * target = requests[slot.request].read_target[role];
                     const ssd_cpu_sink_source copy = range;
                     lock.unlock();
@@ -4426,9 +4733,10 @@ struct ssd_cpu_sink {
             slot.ready_roles = 0;
         }
         bool has_ring_reads = false;
+        const bool stage_fill = stage_cache_fill_via_ring && ring.read_fixed();
         for (size_t index : io_requests) {
             auto & request = requests[index];
-            has_ring_reads |= request.cache_admit < 0;
+            has_ring_reads |= (request.cache_admit < 0 || stage_fill);
             for (int role = 0; role < 3; ++role) {
                 request.read_target[role] = request.cache_admit >= 0 ?
                     cache.data(request.cache_admit, role) : slots[request.io_slot].role[role].data;
@@ -5312,6 +5620,9 @@ sink_configuration configured(const settings::snapshot * input, const runtime_se
     }
     auto & p = out.policy;
     p.ready_first = p.early_up_gate = p.role_major = p.nonblocking_down_sched = p.dynamic_rows = true;
+#if defined(_WIN32)
+    p.read_fixed = !sink_env_disabled("INFERSSD_WIN_READ_FIXED");
+#endif
     p.dynamic_chunk_rows = 64;
     p.decode_participants = int(participants);
     p.prefetch_depth = int(prefetch);

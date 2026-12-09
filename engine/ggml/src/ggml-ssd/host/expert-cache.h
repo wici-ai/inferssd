@@ -187,6 +187,7 @@ struct expert_cache {
     bool prefill_read = false;
     bool elastic = false;
     bool partial_reclaim = false;
+    bool priority_last_layer = false;
     size_t prefill_slots = 0;
     enum allocation_type { priority_order, uniform, global } allocation = priority_order;
     uint64_t clock = 0, age_steps = 0;
@@ -848,10 +849,22 @@ struct expert_cache {
         }
         if (active.empty()) { return wanted; }
         size_t assigned = 0;
-        for (size_t k = 0; k < active.size(); ++k) {
+        size_t rest_count = active.size();
+        // When the model appends a NextN/MTP draft layer as its final routed layer and total cache
+        // capacity comfortably exceeds per-layer baseline, prioritize full residency for that draft
+        // layer (~480 MiB on 256-expert Q4_K) so speculative draft_mtp steps avoid SSD misses.
+        if (priority_last_layer && active.size() >= 16 && target >= active.size() * 64) {
+            const size_t last = active.back();
+            const size_t cap = use_entry_counts ? layers[last].count : size_t(quota);
+            wanted[last] = std::min(cap, target);
+            assigned += wanted[last];
+            --rest_count;
+        }
+        const size_t remaining = target - assigned;
+        for (size_t k = 0; k < rest_count; ++k) {
             const size_t i = active[k];
             const size_t cap = use_entry_counts ? layers[i].count : size_t(quota);
-            const size_t share = target / active.size() + (k < target % active.size());
+            const size_t share = remaining / rest_count + (k < remaining % rest_count);
             wanted[i] = std::min(cap, share);
             assigned += wanted[i];
         }

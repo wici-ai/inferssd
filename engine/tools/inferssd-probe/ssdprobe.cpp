@@ -73,6 +73,7 @@ struct options {
     double max_seconds = 5.0;
     uint64_t repeats = 2;
     uint64_t seed = 1;
+    bool fixed = false;
 };
 
 // Bytes [begin, end) of a file that reads may cover.
@@ -109,6 +110,7 @@ void print_usage(std::FILE * out) {
         "                               (default 5)\n"
         "  --repeats N                  sweeps over all points (default 2)\n"
         "  --seed N                     seed of the random offsets (default 1)\n"
+        "  --fixed                      use registered fixed read buffers\n"
         "  --help                       show this help\n"
         "\n"
         "Exit status: 0 success, 1 bad arguments, 2 a file cannot be opened for\n"
@@ -190,6 +192,10 @@ options parse(const std::vector<std::string> & args) {
         if (name == "--help" || name == "-h") {
             print_usage(stdout);
             std::exit(0);
+        }
+        if (name == "--fixed") {
+            opt.fixed = true;
+            continue;
         }
         if (i + 1 >= args.size()) { fail(exit_usage, "unknown option or missing value: " + name + " (see --help)"); }
         const char * value = args[++i].c_str();
@@ -405,7 +411,7 @@ bool measure(const measurement & m, const offset_sampler & offsets, uint64_t byt
             size_t f = 0;
             uint64_t offset = 0;
             offsets.draw(random, f, offset);
-            auto queued = m.ring.queue({m.files[f].fd, offset, size_t(bytes)}, m.buffers + s * m.stride, s, false);
+            auto queued = m.ring.queue({m.files[f].fd, offset, size_t(bytes)}, m.buffers + s * m.stride, s, m.opt.fixed);
             if (!queued) { return abandon("queueing a read failed: " + queued.error); }
             idle.pop_back();
             slots[s].file = f;
@@ -621,8 +627,15 @@ int main(int argc, char ** argv) {
     std::string reader;
     {
         ssd::io::read_ring ring;
-        auto ready = ring.init(depth, false);
+        auto ready = ring.init(depth, opt.fixed);
         if (!ready) { fail(exit_io, "cannot start the read ring: " + ready.error); }
+        if (opt.fixed) {
+            std::vector<ssd::io::buffer_span> spans;
+            spans.reserve(depth);
+            for (unsigned s = 0; s < depth; ++s) { spans.push_back({buffers + uint64_t(s) * largest, size_t(largest)}); }
+            auto reg = ring.register_buffers(spans);
+            if (!reg) { fail(exit_io, "cannot register fixed read buffers: " + reg.error); }
+        }
 #if defined(__linux__)
         reader = reader_name_fixed;
 #else

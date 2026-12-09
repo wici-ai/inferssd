@@ -42,6 +42,7 @@ class ring_backend {
 public:
     virtual ~ring_backend() = default;
     virtual const char * name() const noexcept = 0;
+    virtual void prepare_batch(const std::deque<staged_read> &, unsigned) {}
     virtual void start(const staged_read & read) = 0;
     // Hands every started read to the device.
     virtual void flush() = 0;
@@ -138,6 +139,7 @@ public:
     void submit(unsigned count) {
         require();
         if (count > staged_.size()) { throw std::runtime_error("read ring submission made no progress"); }
+        if (count) { backend_->prepare_batch(staged_, count); }
         unsigned started = 0;
         try {
             for (; started < count; ++started) { backend_->start(staged_[started]); }
