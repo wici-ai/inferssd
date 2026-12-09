@@ -550,10 +550,8 @@ private:
     bool kv_page_cache_active      = false;
     bool kv_page_cache_is_discrete = false;
     bool kv_page_cache_policy_init = false;
-#if !defined(_WIN32)
     size_t kv_host_limit_initial   = 0;
     bool   kv_host_limit_init_set  = false;
-#endif
     uint64_t kv_page_cache_last_ssd_bytes = 0;
     int64_t  kv_page_cache_last_probe_us  = 0;
     std::atomic<int64_t> kv_page_cache_cooldown_until_us { 0 };

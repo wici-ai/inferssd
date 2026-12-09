@@ -3540,6 +3540,138 @@ bool test_dynamic_kv_host_limit_policy_and_fast_promote(
     return ok;
 }
 
+bool test_driver_pinned_host_store_lifecycle(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    const uint32_t n_layer = 2;
+    const uint32_t grow    = 8;
+    const uint32_t size    = 64;
+    const uint32_t head_d  = 64;
+    const uint32_t n_hkv   = 2;
+    const size_t   row_f   = head_d * n_hkv;
+    const size_t   layer_b = row_f * sizeof(float) * 2 * size;
+
+    auto make_model = [&]() {
+        auto m = std::make_unique<llama_model>(llama_model_default_params());
+        m->hparams = {};
+        m->arch = LLM_ARCH_LLAMA;
+        m->hparams.n_layer = n_layer;
+        m->hparams.n_embd_head_k_full = head_d;
+        m->hparams.n_embd_head_v_full = head_d;
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            m->hparams.n_head_kv_arr[i] = n_hkv;
+        }
+        return m;
+    };
+
+    // 14j-a: Non-growable driver_host_buft (ggml_backend_cpu_buffer_type has device == nullptr, so
+    // any stray llama_kv_set_committed() call would assert): spill -> grow -> trim -> SSD -> HOST.
+    {
+        auto model = make_model();
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        int sync_calls = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->driver_host_buft           = ggml_backend_cpu_buffer_type();
+        budget->dynamic_q8                 = false;
+        budget->resident_cells             = 0;
+        budget->device_limit[&gpu.device]  = 0;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 4 * layer_b;
+        budget->synchronize                = [&](int32_t) { ++sync_calls; };
+        kv.set_kv_spill(budget);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        ok = require(kv.grow_cells(16) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == n_layer,
+                     "14j-a: spilled both layers to driver_host_buft HOST tier") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == 16 && kv.get_k_storage(1)->ne[1] == 16,
+                     "14j-a: driver-pinned tensors are sized to n_cells (16), not size_max (64)") && ok;
+        ok = require(kv.is_tensor_host_pinned(kv.get_k_storage(0)) && kv.is_tensor_host_pinned(kv.get_k_storage(1)),
+                     "14j-a: driver-pinned HOST tensors report pinned=true") && ok;
+        write_cells(ctx, kv, n_layer, 0, 16);
+
+        // Grow 16 -> 32: must sync, reallocate to 32 cells, preserve [0, 16), and zero [16, 32).
+        const int sync_before_grow = sync_calls;
+        ok = require(kv.grow_cells(32), "14j-a: grew driver-pinned HOST cache 16 -> 32") && ok;
+        ok = require(sync_calls > sync_before_grow, "14j-a: synced before swapping driver-pinned HOST buffers") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == 32 && kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                     "14j-a: grown tensor resized to 32 cells and remains driver-pinned") && ok;
+        ok = check_values(ctx, kv, n_layer, 16, "14j-a: rows [0, 16) preserved across driver-pinned grow") && ok;
+        {
+            ggml_tensor * full_k = view(ctx, kv, 0, 0, 32);
+            std::vector<float> tail(16 * row_f, 1.0f);
+            ggml_backend_tensor_get(full_k, tail.data(), 16 * row_f * sizeof(float), tail.size() * sizeof(float));
+            bool zero_ok = true;
+            for (float v : tail) { if (v != 0.0f) { zero_ok = false; break; } }
+            ok = require(zero_ok, "14j-a: grown tail [16, 32) zero-initialized") && ok;
+        }
+
+        // Shrink 32 -> 16: must sync, shrink back to 16 cells, and preserve [0, 16).
+        const int sync_before_trim = sync_calls;
+        kv.trim_cells(16);
+        ok = require(sync_calls > sync_before_trim, "14j-a: synced before shrinking driver-pinned HOST buffers") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == 16 && kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                     "14j-a: shrunk tensor resized to 16 cells and remains driver-pinned") && ok;
+        ok = check_values(ctx, kv, n_layer, 16, "14j-a: rows [0, 16) preserved across driver-pinned trim") && ok;
+
+        // Unquantized HOST (ne[1]=16) -> SSD must rebuild tensor geometry back to size_max (64).
+        budget->host_limit = 0;
+        ok = require(kv.grow_cells(32) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == n_layer,
+                     "14j-a: demoted driver-pinned HOST layers to SSD") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == size && !kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                     "14j-a: demoted SSD tensor restored ne[1]=size_max (64) and pinned=false") && ok;
+        ok = check_values(ctx, kv, n_layer, 16, "14j-a: rows [0, 16) preserved across HOST->SSD geometry rebuild") && ok;
+
+        // Promote SSD -> driver-pinned HOST at 32 cells and verify data + backing release.
+        budget->host_limit = 4 * layer_b;
+        kv.trim_cells(32);
+        ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == n_layer && !kv.has_ssd_backing(),
+                     "14j-a: promoted SSD layers back into driver-pinned HOST and released backing") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == 32 && kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                     "14j-a: re-promoted tensor sized to 32 cells and pinned=true") && ok;
+        ok = check_values(ctx, kv, n_layer, 16, "14j-a: rows [0, 16) bit-exact after SSD->HOST round-trip") && ok;
+        ggml_free(ctx);
+    }
+
+    // 14j-b: Silent wrong-buft return (simulating CUDA_Host falling back to pageable CPU on OOM)
+    // is rejected cleanly and routed to the unpinned growable host_buft without pinning or asserting.
+    {
+        ggml_backend_buffer_type fake_mismatch_buft = *ggml_backend_cpu_buffer_type();
+        fake_mismatch_buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "FakeFallbackPinned"; };
+        fake_mismatch_buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t, size_t nbytes) {
+            return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nbytes);
+        };
+        auto model = make_model();
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->driver_host_buft           = &fake_mismatch_buft;
+        budget->dynamic_q8                 = false;
+        budget->resident_cells             = 0;
+        budget->device_limit[&gpu.device]  = 0;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 4 * layer_b;
+        kv.set_kv_spill(budget);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+        ok = require(kv.grow_cells(16) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == n_layer,
+                     "14j-b: silent buft mismatch fell back cleanly to growable HOST tier") && ok;
+        ok = require(kv.get_k_storage(0)->ne[1] == size && !kv.is_tensor_host_pinned(kv.get_k_storage(0)),
+                     "14j-b: fallback HOST tensor uses size_max growable store and reports pinned=false") && ok;
+        write_cells(ctx, kv, n_layer, 0, 16);
+        ok = require(kv.grow_cells(32), "14j-b: growable fallback resizes cleanly 16 -> 32") && ok;
+        ok = check_values(ctx, kv, n_layer, 16, "14j-b: rows [0, 16) preserved on fallback grow") && ok;
+        ggml_free(ctx);
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3573,6 +3705,7 @@ int main() {
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
         ok = test_adaptive_kv_page_cache_policy() && ok;
         ok = test_dynamic_kv_host_limit_policy_and_fast_promote(cpu, gpu, directory) && ok;
+        ok = test_driver_pinned_host_store_lifecycle(cpu, gpu, directory) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/false) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/true) && ok;
 #if defined(__linux__)

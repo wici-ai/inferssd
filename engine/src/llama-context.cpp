@@ -819,10 +819,8 @@ llama_context::llama_context(
                     ? kv_spill_budget->host_limit - host_comp_overhead
                     : 0;
             }
-#if !defined(_WIN32)
             kv_host_limit_initial  = kv_spill_budget->host_limit;
             kv_host_limit_init_set = true;
-#endif
         }
 
         // the layers the GPU holds, once the graph is reserved and before the expert caches take their storage
@@ -2976,20 +2974,30 @@ void llama_context::update_ssd_kv_page_cache_policy(bool force) {
 }
 
 void llama_context::refresh_kv_host_limit() {
-#if defined(_WIN32)
-    // On Windows WDDM, expanding host_limit across requests triggers bursts of
-    // VirtualAlloc + cudaHostRegister (ExistingSysMem) while VRAM is saturated and
-    // the scheduler is live, causing reproducible dxgmms2.sys kernel crashes on
-    // discrete GPUs. Keep host_limit fixed at its startup budget on Windows until
-    // Tier-2 host promotion uses driver-owned pinned allocations (CUDA_Host/ROCm_Host);
-    // CACHED memcpy and emptied-cache promotion fast paths stay enabled on all platforms.
-    return;
-#else
     if (!kv_spill_budget || !kv_spill_budget->host_spill ||
             kv_spill_budget->host_limit == SIZE_MAX ||
             !ssd_runtime || !ssd_runtime->host) {
         return;
     }
+#if defined(_WIN32)
+    // On Windows WDDM, only refresh host_limit across requests when every discrete GPU in the
+    // spill budget uses driver-owned CUDA_Host allocations (avoiding ExistingSysMem
+    // VirtualAlloc + cudaHostRegister bursts that trigger dxgmms2.sys crashes). Windows Vulkan
+    // and ROCm devices remain anchored at their startup budget until verified on driver-owned pools.
+    bool has_discrete = false;
+    for (const auto & [dev, shared] : kv_spill_budget->device_shared) {
+        if (!dev || shared || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        has_discrete = true;
+        if (llama_kv_driver_pinned_host_buft(dev) == nullptr) {
+            return;
+        }
+    }
+    if (!has_discrete) {
+        return;
+    }
+#endif
     if (!kv_host_limit_init_set) {
         kv_host_limit_initial  = kv_spill_budget->host_limit;
         kv_host_limit_init_set = true;
@@ -3030,7 +3038,6 @@ void llama_context::refresh_kv_host_limit() {
                 in.surplus_bytes / 1048576.0,
                 in.available_bytes / 1048576.0);
     }
-#endif
 }
 
 void llama_context::finish_ssd_kv_pass(bool allow_defer) {

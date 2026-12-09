@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <functional>
@@ -33,6 +34,8 @@ struct llama_kv_spill_budget {
     std::string spill_directory;
     bool host_spill = false;
     ggml_backend_buffer_type_t host_buft = nullptr;
+    // Optional fixed-size driver-owned pinned host buffer type override (tests only; nullptr in production).
+    ggml_backend_buffer_type_t driver_host_buft = nullptr;
     uint32_t resident_cells = 0;
     // Allow runtime VRAM F16 -> VRAM Q8_0 (+Hadamard) compression for eligible layers before spilling.
     // Requires FlashAttention (updated in llama_context::sched_reserve once auto_fa resolves).
@@ -243,6 +246,29 @@ inline size_t llama_ssd_kv_eval_host_limit(const llama_ssd_kv_host_limit_input &
     }
 
     return in.current_limit;
+}
+
+// Returns the driver-owned pinned host buffer type ("CUDA_Host") on Windows when `dev`
+// owns that buffer type, avoiding WDDM ExistingSysMem (VirtualAlloc + cudaHostRegister)
+// churn on discrete GPUs. Vulkan_Host is excluded because Vulkan kv_stream only resolves
+// kv_pinned_host imports; ROCm_Host remains excluded until verified on Windows AMD hardware.
+inline ggml_backend_buffer_type_t llama_kv_driver_pinned_host_buft(ggml_backend_dev_t dev) noexcept {
+#if defined(_WIN32)
+    if (!dev) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev);
+    if (!hbuft || ggml_backend_buft_get_device(hbuft) != dev) {
+        return nullptr;
+    }
+    const char * name = ggml_backend_buft_name(hbuft);
+    if (name && std::strcmp(name, "CUDA_Host") == 0) {
+        return hbuft;
+    }
+#else
+    (void) dev;
+#endif
+    return nullptr;
 }
 
 struct llama_memory_params {

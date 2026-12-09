@@ -415,6 +415,10 @@ private:
                     return;
                 }
             }
+            if (llama_kv_driver_pinned_host_buft(dev) != nullptr) {
+                // Never fall back to VirtualAlloc + cudaHostRegister (ExistingSysMem) on Windows CUDA.
+                return;
+            }
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
             if (!reg) {
                 return;
@@ -443,6 +447,10 @@ private:
         ggml_backend_buffer_ptr buf;
         // Declared after buf so ~kv_store() unpins host memory before buf unmaps it.
         kv_host_pin pin;
+        // True when buf was allocated directly from a driver-owned pinned host buffer type
+        // (e.g. Windows CUDA_Host via cudaMallocHost), sized to alloc_cells instead of size_max.
+        bool     driver_pinned = false;
+        uint32_t alloc_cells   = 0;
 
         ggml_tensor * t = nullptr;
         std::vector<ggml_tensor *> streams;
@@ -450,22 +458,42 @@ private:
         kv_store() = default;
         kv_store(const kv_store &) = delete;
         kv_store & operator=(const kv_store &) = delete;
-        kv_store(kv_store &&) noexcept = default;
+
+        kv_store(kv_store && other) noexcept
+            : buft(other.buft),
+              type(other.type),
+              ne0(other.ne0),
+              name(std::move(other.name)),
+              ctx(std::move(other.ctx)),
+              buf(std::move(other.buf)),
+              pin(std::move(other.pin)),
+              driver_pinned(other.driver_pinned),
+              alloc_cells(other.alloc_cells),
+              t(other.t),
+              streams(std::move(other.streams)) {
+            other.driver_pinned = false;
+            other.alloc_cells   = 0;
+            other.t             = nullptr;
+        }
 
         kv_store & operator=(kv_store && other) noexcept {
             if (this != &other) {
                 // Unpin the current buffer before replacing buf (which frees/unmaps it).
                 pin.clear();
-                buft    = other.buft;
-                type    = other.type;
-                ne0     = other.ne0;
-                name    = std::move(other.name);
-                ctx     = std::move(other.ctx);
-                buf     = std::move(other.buf);
-                pin     = std::move(other.pin);
-                t       = other.t;
-                streams = std::move(other.streams);
-                other.t = nullptr;
+                buft          = other.buft;
+                type          = other.type;
+                ne0           = other.ne0;
+                name          = std::move(other.name);
+                ctx           = std::move(other.ctx);
+                buf           = std::move(other.buf);
+                pin           = std::move(other.pin);
+                driver_pinned = other.driver_pinned;
+                alloc_cells   = other.alloc_cells;
+                t             = other.t;
+                streams       = std::move(other.streams);
+                other.driver_pinned = false;
+                other.alloc_cells   = 0;
+                other.t             = nullptr;
             }
             return *this;
         }
@@ -626,8 +654,18 @@ private:
     // Promotes spilled layers back toward HOST/RESIDENT after cells shrink to cur_n.
     void promote_layers(uint32_t cur_n);
 
-    // the tensor of `store`, of every cell, in a buffer of its own; false when there is no memory for it
-    bool alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft = nullptr) const;
+    // Driver-owned pinned host buffer type for `layer` when used instead of growable + pin_host_rw.
+    ggml_backend_buffer_type_t driver_pinned_host_buft(const kv_layer & layer) const noexcept;
+    // Allocate a Tier-2 HOST store sized for `cells`, preferring driver-owned pinned host memory when
+    // enabled and optionally falling back to growable spill_budget->host_buft (never cudaHostRegister on Windows CUDA).
+    bool alloc_host_store(kv_store & dst, const kv_layer & layer, ggml_backend_buffer_type_t home_buft,
+                          ggml_type type, int64_t ne0, const std::string & name, uint32_t cells,
+                          bool zero_init, bool defer_pin = false, bool allow_growable_fallback = true) const;
+    // Build a resized copy of a driver-pinned HOST store without mutating `src`.
+    bool build_resized_driver_host_store(const kv_store & src, const kv_layer & layer, uint32_t n,
+                                         uint32_t copy_rows, bool allow_growable_fallback, kv_store & dst) const;
+    // the tensor of `store`, of every cell (or `tensor_cells` when > 0), in a buffer of its own; false on OOM
+    bool alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft = nullptr, uint32_t tensor_cells = 0) const;
     // a growing cache's store holds memory for its first n cells, the ones past n_old zeroed; false when the device
     // has no room for them
     bool commit_cells(kv_store & store, uint32_t n_old, uint32_t n, bool is_ssd = false) const;
