@@ -34,6 +34,29 @@ on:
           prefix-cache inheritance when a release changes their chat template or KV layout.
         type: string
         default: ''
+      platforms:
+        description: >-
+          Platforms to build and publish to the CDN. Publishing a GitHub release requires all.
+        type: choice
+        options:
+          - all
+          - windows
+          - windows-cuda
+          - windows-vulkan
+          - macos
+        default: all
+      fast_check:
+        description: >-
+          Skip the slow macOS machine-profile benchmark during package verification.
+        type: boolean
+        default: false
+      include_docker:
+        description: >-
+          Also build and push the Linux CUDA Docker images to ghcr.io (~65m). On by default so
+          releases keep publishing matching container images (does not block the GitHub release);
+          turn off for a faster engine-only release.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -63,10 +86,16 @@ jobs:
         shell: bash
         env:
           REVISION: ${{ inputs.revision }}
+          GITHUB_RELEASE: ${{ inputs.github_release }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo '::error::A release is made from main.'
+            exit 1
+          fi
+          if [ "$GITHUB_RELEASE" = true ] && [ "${PLATFORMS:-all}" != all ]; then
+            echo '::error::A GitHub release requires platforms=all.'
             exit 1
           fi
           revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
@@ -93,15 +122,18 @@ jobs:
           { echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
 
   macos:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
     needs: validate
     uses: ./.github/workflows/package-macos.yml
     with:
       source_ref: ${{ needs.validate.outputs.revision }}
       release_tag: ${{ needs.validate.outputs.tag }}
+      fast_check: ${{ inputs.fast_check }}
 
   # The Windows packages in calls of their own, so the Vulkan package is signed, checked and
   # published while the CUDA one, which takes longest, still builds.
   windows-vulkan:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' || inputs.platforms == 'windows-vulkan' }}
     needs: validate
     uses: ./.github/workflows/package-windows.yml
     with:
@@ -120,6 +152,7 @@ jobs:
       ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
 
   windows-cuda:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' || inputs.platforms == 'windows-cuda' }}
     needs: validate
     uses: ./.github/workflows/package-windows.yml
     with:
@@ -138,8 +171,9 @@ jobs:
       ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
 
   # The Linux CUDA image, pushed to ghcr.io as <version>-cuda and cuda once both architectures are
-  # built. The GitHub release does not wait for it.
+  # built. Optional here so engine releases do not wait on the multi-arch container build.
   docker:
+    if: ${{ inputs.include_docker }}
     needs: validate
     uses: ./.github/workflows/docker.yml
     permissions:
@@ -257,7 +291,7 @@ jobs:
   # The GitHub release, once every package is published: it holds them all, with the notes and the
   # tag-pinned installers, and tags the commit. Without it the packages are published all the same.
   release:
-    if: inputs.github_release
+    if: inputs.github_release && inputs.platforms == 'all'
     needs: [validate, macos, windows-vulkan, windows-cuda, publish-macos, publish-windows-vulkan, publish-windows-cuda]
     runs-on: ubuntu-24.04
     timeout-minutes: 30

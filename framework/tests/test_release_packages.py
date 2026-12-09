@@ -273,6 +273,9 @@ def test_every_published_package_is_a_release_of_main():
         "revision",
         "inherit_prefix_caches",
         "exclude_prefix_cache_models",
+        "platforms",
+        "fast_check",
+        "include_docker",
     }
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
@@ -282,13 +285,19 @@ def test_every_published_package_is_a_release_of_main():
     assert inputs["inherit_prefix_caches"]["default"] == "true"
     assert inputs["exclude_prefix_cache_models"]["type"] == "string"
     assert inputs["exclude_prefix_cache_models"]["default"] == ""
+    assert inputs["platforms"]["type"] == "choice"
+    assert inputs["platforms"]["default"] == "all"
+    assert inputs["fast_check"]["type"] == "boolean"
+    assert inputs["fast_check"]["default"] == "false"
+    assert inputs["include_docker"]["type"] == "boolean"
+    assert inputs["include_docker"]["default"] == "true"
     jobs = workflow["jobs"]
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
         "release_tag": "${{ needs.validate.outputs.tag }}",
     }
     assert jobs["macos"]["uses"] == "./.github/workflows/package-macos.yml"
-    assert jobs["macos"]["with"] == release_with
+    assert jobs["macos"]["with"] == {**release_with, "fast_check": "${{ inputs.fast_check }}"}
     # Each Windows package in a call of its own, so one does not wait for the other.
     for backend in ("vulkan", "cuda"):
         call = jobs[f"windows-{backend}"]
@@ -309,7 +318,11 @@ def test_every_published_package_is_a_release_of_main():
             name: f"${{{{ secrets.{name} }}}}" for name in declared
         }
     version = next(s for s in jobs["validate"]["steps"] if s.get("id") == "version")
-    assert version["env"] == {"REVISION": "${{ inputs.revision }}"}
+    assert version["env"] == {
+        "REVISION": "${{ inputs.revision }}",
+        "GITHUB_RELEASE": "${{ inputs.github_release }}",
+        "PLATFORMS": "${{ inputs.platforms }}",
+    }
     choice = version["run"]
     assert "refs/heads/main" in choice
     # The commit named must be main's head or in its history.
@@ -329,6 +342,7 @@ def test_every_published_package_is_a_release_of_main():
         "publish-windows-cuda": ("windows-cuda", "package-windows-x64-cuda", "dist/windows-cuda"),
     }
     for job, (package, artifact, dist) in published.items():
+        assert jobs[job]["runs-on"] == "ubuntu-24.04"
         assert set(jobs[job]["needs"]) == {"validate", package}
         steps = jobs[job]["steps"]
         assert any(s.get("with", {}).get("name") == artifact for s in steps)
@@ -343,9 +357,11 @@ def test_every_published_package_is_a_release_of_main():
     )
     assert "scripts/publish-prefix-caches.py" in reg_run
     assert "--register-engine" in reg_run and "--from-engine auto" in reg_run
-    # The GitHub release comes last, once every package is published, and only when asked for.
+    # The GitHub release comes last, once every package is published, and only when asked for with
+    # all platforms.
     release = jobs["release"]
-    assert release["if"] == "inputs.github_release"
+    assert release["runs-on"] == "ubuntu-24.04"
+    assert release["if"] == "inputs.github_release && inputs.platforms == 'all'"
     assert set(release["needs"]) == {"validate", *(p for p, _, _ in published.values()), *published}
     preparation = next(s["run"] for s in release["steps"] if "Prepare both" in s.get("name", ""))
     assert "--signed-install-ps1 dist/install-windows/install.ps1" in preparation
@@ -363,15 +379,30 @@ def test_every_published_package_is_a_release_of_main():
     for job in ("build", "sign", "check"):
         assert windows["jobs"][job]["strategy"]["matrix"]["backend"] == every
     assert "inputs.backends" in windows["concurrency"]["group"]
-    # The CUDA build takes the organization's larger runner; signing and checking stay on the
-    # standard one.
+    assert windows["jobs"]["check"]["strategy"]["matrix"]["phase"] == ["Relocate", "Install"]
+    # Package builds route CUDA and Vulkan to dedicated build runners when configured,
+    # falling back to the larger hosted runner; checks keep using windows-2025.
     build_on = windows["jobs"]["build"]["runs-on"]
     assert build_on == (
-        "${{ matrix.backend == 'cuda' && 'release-packaging-runner-windows' || 'windows-2025' }}"
+        "${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER"
+        " || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows')"
+        " || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER"
+        " || 'release-packaging-runner-windows') }}"
     )
-    assert (
-        windows["jobs"]["sign"]["runs-on"] == windows["jobs"]["check"]["runs-on"] == "windows-2025"
+    win_build_step = next(
+        s for s in windows["jobs"]["build"]["steps"] if "relocatable engine" in s.get("name", "")
     )
+    assert "INFERSSD_CUDA_COMPILER_LAUNCHER" not in win_build_step["env"]
+    win_check_step = next(
+        s
+        for s in windows["jobs"]["check"]["steps"]
+        if "without developer tools" in s.get("name", "")
+    )
+    assert "Parameters.ContainsKey('Phase')" in win_check_step["run"]
+    assert windows["jobs"]["sign"]["runs-on"] == (
+        "${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}"
+    )
+    assert windows["jobs"]["check"]["runs-on"] == "windows-2025"
     sign = windows["jobs"]["sign"]
     assert sign["concurrency"] == {"group": "windows-signing", "cancel-in-progress": "false"}
     installer = [
@@ -389,7 +420,18 @@ def test_every_published_package_is_a_release_of_main():
         )
         assert set(package_workflow["on"]) == {"workflow_call", "workflow_dispatch"}
         assert "publish" not in package_workflow["jobs"]
-        assert "inputs" not in (package_workflow["on"]["workflow_dispatch"] or {})
+        dispatch_inputs = (package_workflow["on"]["workflow_dispatch"] or {}).get("inputs") or {}
+        assert set(dispatch_inputs) <= {"backends", "fast_check"}
+        # Release calls via workflow_call inherit github.event_name == 'workflow_dispatch' from
+        # release.yml, so inline fast_check must gate on inputs.release_tag instead.
+        check_if = package_workflow["jobs"]["check"]["if"]
+        assert "inputs.release_tag" in check_if
+        assert "github.event_name" not in check_if
+        inline_step = next(
+            s for s in package_workflow["jobs"]["build"]["steps"] if "inline" in s.get("name", "")
+        )
+        assert "!inputs.release_tag" in inline_step["if"]
+        assert "github.event_name" not in inline_step["if"]
 
 
 def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
