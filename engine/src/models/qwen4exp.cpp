@@ -7,6 +7,8 @@
 #include "ssd/ple-reader.h"
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 
 static ggml_tensor * build_ple_embd(
         ggml_context *                 ctx0,
@@ -1035,7 +1037,26 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     cb(v_conv, "v_conv_predelta", il);
 
     std::pair<ggml_tensor *, ggml_tensor *> attn_out = { nullptr, nullptr };
-    if (inp->keep >= 0) {
+    // A short prefix of this ubatch can be replayed from the incoming state using
+    // operands already live in this graph. Keep the full-width forward on its normal path.
+    static const bool enable_replay = [] {
+        const char * value = std::getenv("INFSSD_QWEN4_REPLAY");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool replay = enable_replay && inp->keep > 0 && inp->keep < n_seq_tokens && inp->keep <= 1024 &&
+                        cparams.fused_gdn_ch;
+    if (replay) {
+        GGML_ASSERT(n_seqs == 1);
+        const auto prefix = [&](ggml_tensor * x) {
+            return ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], inp->keep, 1,
+                                x->nb[1], x->nb[2], x->nb[3], 0);
+        };
+        ggml_tensor * replayed = ggml_gated_delta_net_replay(ctx0, prefix(k_conv), prefix(v_conv),
+                                                             prefix(gate), prefix(beta), state);
+        cb(replayed, "gdn_prefix_replay", il);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, replayed, mctx_cur->get_s_keep(il)));
+        attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (inp->keep >= 0) {
         attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (keeps_planes()) {
         attn_out = build_delta_net_planes(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);

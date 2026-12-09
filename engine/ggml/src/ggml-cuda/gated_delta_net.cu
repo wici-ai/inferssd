@@ -2,7 +2,7 @@
 
 // planes_t: the state after token t into plane n_tokens - 1 - t of `planes` (strides sp1 from a plane to the next, sp2
 // from a sequence to the next, in floats), and dst holds the attention output alone
-template <int S_v, bool KDA, bool planes_t>
+template <int S_v, bool KDA, bool planes_t, bool replay>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
@@ -80,7 +80,9 @@ gated_delta_net_cuda(const float * q,
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * warp_size + lane;
             k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            if constexpr (!replay) {
+                q_reg[r] = q_t[i];
+            }
         }
 
         if constexpr (!KDA) {
@@ -103,13 +105,16 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
-                attn_partial += s_shard[r] * q_reg[r];
+                if constexpr (!replay) {
+                    attn_partial += s_shard[r] * q_reg[r];
+                }
             }
 
-            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
-
-            if (lane == 0) {
-                attn_data[col] = attn_col * scale;
+            if constexpr (!replay) {
+                float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+                if (lane == 0) {
+                    attn_data[col] = attn_col * scale;
+                }
             }
         } else {
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
@@ -132,13 +137,16 @@ gated_delta_net_cuda(const float * q,
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
                 s_shard[r]  = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
-                attn_partial += s_shard[r] * q_reg[r];
+                if constexpr (!replay) {
+                    attn_partial += s_shard[r] * q_reg[r];
+                }
             }
 
-            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
-
-            if (lane == 0) {
-                attn_data[col] = attn_col * scale;
+            if constexpr (!replay) {
+                float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+                if (lane == 0) {
+                    attn_data[col] = attn_col * scale;
+                }
             }
         }
 
@@ -164,7 +172,7 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
-template <bool KDA, bool planes_t>
+template <bool KDA, bool planes_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -194,26 +202,26 @@ static void launch_gated_delta_net(
         const float * state_d = t0 == 0 ? s_d : planes_t ? planes_d + (n_tokens - t0) * sp1 : dst_d + S_v * H * n_tokens * n_seqs;
         switch (S_v) {
             case 16:
-                gated_delta_net_cuda<16, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
+                gated_delta_net_cuda<16, KDA, planes_t, replay><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
                 break;
             case 32:
-                gated_delta_net_cuda<32, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
+                gated_delta_net_cuda<32, KDA, planes_t, replay><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
                 break;
             case 64: {
-                gated_delta_net_cuda<64, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
+                gated_delta_net_cuda<64, KDA, planes_t, replay><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
                 break;
             }
             case 128: {
-                gated_delta_net_cuda<128, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
+                gated_delta_net_cuda<128, KDA, planes_t, replay><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
@@ -293,7 +301,11 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int64_t sp1      = planes ? planes->nb[1] / sizeof(float) : 0;
     const int64_t sp2      = planes ? planes->nb[2] / sizeof(float) : 0;
 
-    if (kda) {
+    if (dst->op_params[0] && !kda) {
+        launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
+            S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+            sb1, sb2, sb3, neqk1, rq3, scale, nullptr, 0, 0, stream);
+    } else if (kda) {
         if (planes) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,

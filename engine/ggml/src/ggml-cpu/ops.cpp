@@ -12100,6 +12100,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
             }
 
+            if (ggml_get_op_params_i32(dst, 0)) {
+                continue; // state-only replay
+            }
             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
             for (int64_t j = 0; j < S_v; ++j) {
                 float sum = 0.0f;

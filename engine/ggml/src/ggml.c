@@ -6584,6 +6584,17 @@ struct ggml_tensor * ggml_gated_delta_net(
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL);
 }
 
+struct ggml_tensor * ggml_gated_delta_net_replay(
+        struct ggml_context * ctx, struct ggml_tensor * k, struct ggml_tensor * v,
+        struct ggml_tensor * g, struct ggml_tensor * beta, struct ggml_tensor * state) {
+    // Keep the ordinary fused-op layout so backends without the readout
+    // optimization can execute it as-is. Only the state view escapes.
+    struct ggml_tensor * op = ggml_gated_delta_net_impl(ctx, k, k, v, g, beta, state, NULL);
+    ggml_set_op_params_i32(op, 0, 1);
+    return ggml_view_4d(ctx, op, state->ne[0], state->ne[1], state->ne[2], state->ne[3],
+                       state->nb[1], state->nb[2], state->nb[3], ggml_nbytes(op) - ggml_nbytes(state));
+}
+
 struct ggml_tensor * ggml_gated_delta_net_planes(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

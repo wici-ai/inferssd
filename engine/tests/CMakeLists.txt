@@ -1258,6 +1258,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # a recurrent state kept inside a ubatch, on the CPU alone
     llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)
+    llama_test(test-llama-archs NAME test-qwen4-gdn-replay ARGS --keep-at -a qwen4exp -s 42)
+    set_tests_properties(test-qwen4-gdn-replay PROPERTIES ENVIRONMENT "INFSSD_QWEN4_REPLAY=1")
+    inferssd_ci_test(test-llama-archs test-qwen4-gdn-replay)
     # ... and random operations on it against a model of its rule, at fixed seeds
     llama_test(test-llama-archs NAME test-llama-archs-keep-random ARGS --keep-random)
     inferssd_ci_test(test-llama-archs test-llama-archs-keep-random)

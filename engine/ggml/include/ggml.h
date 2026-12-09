@@ -2673,6 +2673,12 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state);
 
+    // Replay the recurrent updates from state over k, v, g and beta. Returns only
+    // the final F32 state, in the same layout as state.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_replay(
+            struct ggml_context * ctx, struct ggml_tensor * k, struct ggml_tensor * v,
+            struct ggml_tensor * g, struct ggml_tensor * beta, struct ggml_tensor * state);
+
     // ggml_gated_delta_net that writes the state after each token in place into `planes`, rows of the state in
     // F32 viewed as (S_v*S_v*H, n_planes, n_seqs), nb[1] the step from a plane to the next, nb[2] from a sequence to
     // the next (a recurrent cache's rollback planes of the ubatch's cells): the state after token t goes into plane
