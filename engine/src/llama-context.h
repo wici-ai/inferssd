@@ -35,6 +35,8 @@ struct llama_memory_i;
 struct llama_memory_context_i;
 struct llama_memory_params;
 struct llama_kv_spill_budget;
+struct llama_ssd_kv_page_cache_input;
+struct llama_ssd_kv_page_cache_decision;
 
 // The copies of the streamed weights in one phase of a request (the [dense_stream] line): the prefill from
 // the request's start to its end, the decode from there to the request's end.  begin when the phase starts, add the
@@ -411,6 +413,8 @@ private:
     void publish_page_cache_held(bool is_ple, uint64_t bytes) noexcept;
     bool reclaim_ssd_kv_page_cache(uint64_t bytes) noexcept;
     bool ssd_weights_streaming_active() const noexcept;
+    llama_ssd_kv_page_cache_decision eval_ssd_kv_page_cache(
+            uint64_t ssd_bytes, int64_t now_us, llama_ssd_kv_page_cache_input & out_in) const;
     void apply_ssd_kv_page_cache_mode(bool allow, const char * reason,
                                       uint64_t ssd_bytes, uint64_t surplus,
                                       uint64_t avail, uint64_t floor);
@@ -544,7 +548,7 @@ private:
     std::unique_ptr<ssd::ple_reader> ple_reader; // destroyed before ple_warmer (borrows warmer via query callback)
     size_t ple_tok_region_idx = SIZE_MAX;
 
-    std::mutex page_cache_pub_mtx;
+    mutable std::mutex page_cache_pub_mtx;
     uint64_t ple_page_cache_held = 0;
     uint64_t kv_page_cache_held  = 0;
     bool kv_page_cache_active      = false;

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -966,11 +967,13 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
         const auto path = directory / ("inferssd-kv-" + std::to_string(GetCurrentProcessId()) + "-" +
             std::to_string(stamp) + "-" + std::to_string(next.fetch_add(1)) + ".tmp");
         // Omit FILE_ATTRIBUTE_TEMPORARY (which instructs Windows Cache Manager to keep pages
-        // resident in RAM aggressively); use FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_DELETE_ON_CLOSE
-        // with shared access so we can attach a companion FILE_FLAG_NO_BUFFERING handle.
+        // resident in RAM aggressively) and FILE_FLAG_RANDOM_ACCESS on the mapped handle (which
+        // suppresses clustering during adaptive CACHED-mode prefaults without reducing Direct I/O
+        // eviction on VirtualUnlock); the companion unbuffered handle below retains both
+        // FILE_FLAG_NO_BUFFERING and FILE_FLAG_RANDOM_ACCESS.
         pimpl->file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-            CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (pimpl->file != INVALID_HANDLE_VALUE) {
             created_path = path;
             break;
@@ -1204,6 +1207,13 @@ bool   kv_backing::set_page_cache_allowed(bool allow) noexcept {
 #if defined(__APPLE__)
     if (pimpl->nocache && pimpl->file >= 0) {
         (void) fcntl(pimpl->file, F_NOCACHE, allow ? 0 : 1);
+    }
+#elif defined(__linux__)
+    if (pimpl->address && pimpl->alloc_bytes > 0) {
+        (void) madvise(pimpl->address, pimpl->alloc_bytes, allow ? MADV_NORMAL : MADV_RANDOM);
+    }
+    if (pimpl->file >= 0) {
+        (void) posix_fadvise(pimpl->file, 0, 0, allow ? POSIX_FADV_NORMAL : POSIX_FADV_RANDOM);
     }
 #endif
     pimpl->clean_for_direct_read.store(false, std::memory_order_release);
@@ -1858,6 +1868,110 @@ void kv_backing::evict_pages(size_t offset, size_t bytes, bool dirty) noexcept {
         (void) madvise(base + evict_start, evict_end - evict_start, MADV_DONTNEED);
     }
 #endif
+}
+
+void kv_backing::prefault_ranges(const byte_range * ranges, size_t count, bool writable) noexcept {
+    if (!ranges || count == 0 || !pimpl->address || pimpl->alloc_bytes == 0 || !is_page_cache_allowed()) {
+        return;
+    }
+    const size_t ps = pimpl->page_size;
+    std::vector<byte_range> work;
+    size_t total_bytes = 0;
+    try {
+        work.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t offset = ranges[i].offset;
+            const size_t bytes  = ranges[i].bytes;
+            if (bytes == 0 || offset >= pimpl->alloc_bytes) {
+                continue;
+            }
+            const size_t clamped = std::min(bytes, pimpl->alloc_bytes - offset);
+            const size_t start = writable
+                ? align_up(offset, ps)
+                : align_down(offset, ps);
+            const size_t end = writable
+                ? align_down(offset + clamped, ps)
+                : std::min(pimpl->alloc_bytes, align_up(offset + clamped, ps));
+            if (end <= start) {
+                continue;
+            }
+            work.push_back({ start, end - start });
+            total_bytes += end - start;
+        }
+    } catch (...) {
+        return;
+    }
+    if (work.empty()) {
+        return;
+    }
+
+    auto * base = static_cast<uint8_t *>(pimpl->address);
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool>   any_touched{false};
+    auto worker = [&]() noexcept {
+        uint8_t sink = 0;
+        bool local_touched = false;
+        for (;;) {
+            if (!pimpl->page_cache_allowed.load(std::memory_order_acquire)) {
+                break;
+            }
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= work.size()) {
+                break;
+            }
+            const size_t end = work[idx].offset + work[idx].bytes;
+            size_t pages = 0;
+            for (size_t off = work[idx].offset; off < end; off += ps) {
+                if ((pages & 63u) == 0 && !pimpl->page_cache_allowed.load(std::memory_order_acquire)) {
+                    break;
+                }
+                volatile uint8_t * p = base + off;
+                if (writable) {
+                    *p = 0;
+                } else {
+                    sink ^= *p;
+                }
+                local_touched = true;
+                ++pages;
+            }
+        }
+        (void) sink;
+        if (local_touched) {
+            any_touched.store(true, std::memory_order_relaxed);
+        }
+    };
+
+    constexpr size_t k_parallel_min_bytes = size_t(1) << 20;
+    constexpr size_t k_max_workers        = 8;
+    const size_t hw = std::max<size_t>(1u, size_t(std::thread::hardware_concurrency()));
+    const size_t n_threads = (work.size() > 1 && total_bytes >= k_parallel_min_bytes)
+        ? std::min(work.size(), std::min(hw, k_max_workers))
+        : size_t(1);
+
+    if (n_threads <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> workers;
+        try {
+            workers.reserve(n_threads - 1);
+            for (size_t t = 1; t < n_threads; ++t) {
+                workers.emplace_back(worker);
+            }
+        } catch (const std::system_error &) {
+            // Drain any remaining ranges across already-started workers and the calling thread.
+        } catch (const std::bad_alloc &) {
+        }
+        worker();
+        for (auto & th : workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+
+    if (writable && any_touched.load(std::memory_order_relaxed)) {
+        mark_mmap_dirty();
+    }
 }
 
 } // namespace ssd

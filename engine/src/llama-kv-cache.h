@@ -525,9 +525,11 @@ private:
         size_t ssd_k_offset = 0;
         size_t ssd_k_size = 0;
         size_t ssd_k_slot_bytes = 0;
+        mutable size_t ssd_k_prefaulted = 0;
         size_t ssd_v_offset = 0;
         size_t ssd_v_size = 0;
         size_t ssd_v_slot_bytes = 0;
+        mutable size_t ssd_v_prefaulted = 0;
     };
 
     const ggml_type orig_type_k;
@@ -598,6 +600,7 @@ private:
     std::shared_ptr<llama_kv_spill_budget> spill_budget;
     std::shared_ptr<ssd::kv_backing> spill;
     size_t ssd_total_bytes = 0;
+    uint32_t ssd_prefault_cell_cap = UINT32_MAX;
 
     static std::shared_ptr<ssd::kv_backing> find_ssd_backing_for_budget(
             const llama_kv_spill_budget * budget, const void * ptr, size_t nbytes, size_t * out_offset) noexcept;
@@ -624,8 +627,10 @@ private:
                         kv_tier new_tier, uint32_t new_cells);
     void rebind_layer_views(kv_layer & layer);
     void rebuild_store_ssd(kv_store & store, ggml_type new_type, void * addr, ggml_backend_buffer_ptr & ssd_buf) const;
-    bool ensure_ssd_backing();
+    bool ensure_ssd_backing(size_t initial_active_bytes = 0);
     void maybe_release_ssd_backing();
+    void reset_ssd_prefaulted() const noexcept;
+    void prefault_ssd_active_pages() const noexcept;
     void zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept;
     void write_store_to_ssd(const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
                             uint32_t copy_cells, bool quantize, int64_t nrot) const;

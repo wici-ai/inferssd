@@ -79,6 +79,10 @@ struct llama_kv_spill_budget {
     // when genuine spare host memory exists and no SSD weight/expert streaming competes.
     std::atomic<bool> ssd_page_cache_allowed{false};
 
+    // Optional policy query invoked right before instantiating a new SSD KV backing so initial
+    // spills start directly in cached mmap mode when host headroom already permits it.
+    std::function<bool(uint64_t ssd_active_bytes)> should_enable_ssd_page_cache;
+
     // Called before rebinding any layer's backing storage.
     // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,
     // 0 on HOST<->SSD, -k on HOST/SSD->RESIDENT).

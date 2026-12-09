@@ -618,6 +618,10 @@ llama_context::llama_context(
                 return true;
             };
 #endif
+            spill_budget->should_enable_ssd_page_cache = [this](uint64_t ssd_active_bytes) -> bool {
+                llama_ssd_kv_page_cache_input in{};
+                return eval_ssd_kv_page_cache(ssd_active_bytes, ggml_time_us(), in).allow;
+            };
             if (!memory || !memory->set_kv_spill(spill_budget)) {
                 if (!spill_directory.empty()) {
                     throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
@@ -2868,22 +2872,56 @@ bool llama_context::ssd_weights_streaming_active() const noexcept {
     return false;
 }
 
+llama_ssd_kv_page_cache_decision llama_context::eval_ssd_kv_page_cache(
+        uint64_t ssd_bytes, int64_t now_us, llama_ssd_kv_page_cache_input & out_in) const {
+    out_in = {};
+    if (!kv_spill_budget || !ssd_runtime || !ssd_runtime->host || ssd_bytes == 0) {
+        return { false, ssd_bytes == 0 ? "empty" : "headroom" };
+    }
+    if (kv_page_cache_reclaim_requested.load(std::memory_order_acquire)) {
+        return { false, "reclaim" };
+    }
+    const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
+    uint64_t other_pc = 0;
+    {
+        std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
+        other_pc = ple_page_cache_held;
+    }
+    out_in.currently_cached  = kv_page_cache_active ||
+                               kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
+    out_in.is_discrete_host  = kv_page_cache_is_discrete;
+    out_in.weights_streaming = ssd_weights_streaming_active();
+    out_in.in_cooldown       = now_us < kv_page_cache_cooldown_until_us.load(std::memory_order_acquire);
+    out_in.ssd_active_bytes  = ssd_bytes;
+    out_in.other_page_cache  = other_pc;
+    if (measured) {
+        out_in.room_fits        = measured.value.fits();
+        out_in.surplus_bytes    = measured.value.surplus();
+        out_in.available_bytes  = measured.value.available;
+        out_in.floor_bytes      = measured.value.floor;
+        out_in.reclaimable_file = measured.value.reclaimable_file;
+    }
+    return llama_ssd_kv_eval_page_cache_policy(out_in);
+}
+
 void llama_context::apply_ssd_kv_page_cache_mode(
         bool allow, const char * reason,
         uint64_t ssd_bytes, uint64_t surplus, uint64_t avail, uint64_t floor) {
     if (!kv_spill_budget) {
         return;
     }
-    const bool prev = kv_page_cache_active ||
-                      kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
-    if (sched) {
+    const bool prev_active = kv_page_cache_active;
+    const bool prev_budget = kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
+    const bool prev_any    = prev_active || prev_budget;
+    if (sched && (!allow || prev_budget != allow)) {
         ggml_backend_sched_synchronize(sched.get());
         kv_pass_in_flight.store(false, std::memory_order_release);
     }
+    bool backing_changed = false;
     if (allow) {
-        (void) llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
+        backing_changed = llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
             kv_spill_budget.get(), /*allow=*/true, /*evict_on_disable=*/false);
-        if (sched) {
+        if (sched && (prev_budget != allow || backing_changed)) {
             // Drain pending/deferred tracking vectors without disk flush (mmap holds latest writes).
             (void) ggml_backend_sched_kv_finish_ssd_pass(sched.get());
         }
@@ -2891,20 +2929,20 @@ void llama_context::apply_ssd_kv_page_cache_mode(
         kv_page_cache_reclaim_requested.store(false, std::memory_order_release);
         publish_page_cache_held(/*is_ple=*/false, ssd_bytes);
     } else {
-        (void) llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
+        backing_changed = llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
             kv_spill_budget.get(), /*allow=*/false, /*evict_on_disable=*/true);
-        if (sched) {
+        if (sched && (prev_budget != allow || backing_changed)) {
             (void) ggml_backend_sched_kv_finish_ssd_pass(sched.get());
         }
         kv_page_cache_active = false;
         kv_page_cache_reclaim_requested.store(false, std::memory_order_release);
-        if (prev && ssd_bytes > 0) {
+        if (prev_any && ssd_bytes > 0) {
             constexpr int64_t k_cooldown_us = 10LL * 1000 * 1000;
             kv_page_cache_cooldown_until_us.store(ggml_time_us() + k_cooldown_us, std::memory_order_release);
         }
         publish_page_cache_held(/*is_ple=*/false, 0);
     }
-    if (prev != allow) {
+    if (prev_budget != allow || backing_changed) {
         kv_pinned_probe_armed = false;
         (void) kv_pinned_tuner.invalidate();
         kv_pinned_tuner_flip_pending = false;
@@ -2912,6 +2950,8 @@ void llama_context::apply_ssd_kv_page_cache_mode(
         clear_gf_cache();
         clear_decode_gpu_nodes();
         sched_need_reserve = true;
+    }
+    if (prev_active != allow || prev_budget != allow || backing_changed) {
         LLAMA_LOG_INFO("[ssd_kv_io] mode=%s reason=%s ssd_mib=%.1f surplus_mib=%.1f avail_mib=%.1f floor_mib=%.1f\n",
                 allow ? "cached" : "direct",
                 reason ? reason : "unknown",
@@ -2961,28 +3001,10 @@ void llama_context::update_ssd_kv_page_cache_policy(bool force) {
     kv_page_cache_last_ssd_bytes = ssd_bytes;
     kv_page_cache_policy_init    = true;
 
-    const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
-    uint64_t other_pc = 0;
-    {
-        std::lock_guard<std::mutex> lk(page_cache_pub_mtx);
-        other_pc = ple_page_cache_held;
-    }
     llama_ssd_kv_page_cache_input in{};
-    in.currently_cached  = kv_page_cache_active;
-    in.is_discrete_host  = kv_page_cache_is_discrete;
-    in.weights_streaming = ssd_weights_streaming_active();
-    in.in_cooldown       = now_us < kv_page_cache_cooldown_until_us.load(std::memory_order_acquire);
-    in.ssd_active_bytes  = ssd_bytes;
-    in.other_page_cache  = other_pc;
-    if (measured) {
-        in.room_fits        = measured.value.fits();
-        in.surplus_bytes    = measured.value.surplus();
-        in.available_bytes  = measured.value.available;
-        in.floor_bytes      = measured.value.floor;
-        in.reclaimable_file = measured.value.reclaimable_file;
-    }
-    const auto dec = llama_ssd_kv_eval_page_cache_policy(in);
-    if (dec.allow != kv_page_cache_active) {
+    const auto dec = eval_ssd_kv_page_cache(ssd_bytes, now_us, in);
+    const bool cur_budget = kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
+    if (dec.allow != kv_page_cache_active || dec.allow != cur_budget) {
         apply_ssd_kv_page_cache_mode(
             dec.allow, dec.reason, ssd_bytes, in.surplus_bytes, in.available_bytes, in.floor_bytes);
     } else if (kv_page_cache_active && size_changed) {
@@ -5082,7 +5104,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
         LLAMA_LOG_WARN("%s: no memory for the KV cache of a batch of size %d\n", __func__, n_tokens_all);
         return 1;
     }
-    if (cells_grow && !kv_page_cache_policy_init && kv_spilled_layers > 0 && kv_spill_budget &&
+    if (cells_grow && kv_spilled_layers > 0 && kv_spill_budget &&
+            (!kv_page_cache_policy_init ||
+             kv_spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire) != kv_page_cache_active) &&
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         update_ssd_kv_page_cache_policy(/*force=*/true);
         if (sched_need_reserve &&

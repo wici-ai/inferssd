@@ -133,6 +133,15 @@ public:
     // is never discarded. When dirty is false, evicts clean cached pages only.
     void evict_pages(size_t offset, size_t bytes, bool dirty = false) noexcept;
 
+    // Best-effort parallel prefault of mapped byte ranges while OS page-cache residency is enabled.
+    // Strict no-op when is_page_cache_allowed() is false.
+    // When writable is true, aligns each range inward to whole OS pages and writes a zero byte per
+    // page to avoid read-then-write-upgrade double faults; callers must guarantee those ranges hold
+    // no live non-zero bytes (partial boundary pages are never touched). Marks mmap dirty if any
+    // page is written. When writable is false, aligns outward to whole OS pages and performs a
+    // volatile read per page without modifying backing contents.
+    void prefault_ranges(const byte_range * ranges, size_t count, bool writable) noexcept;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

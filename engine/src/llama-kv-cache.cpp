@@ -1236,12 +1236,16 @@ void llama_kv_cache::rebuild_store_ssd(kv_store & store, ggml_type new_type, voi
     store.streams       = std::move(streams);
 }
 
-bool llama_kv_cache::ensure_ssd_backing() {
+bool llama_kv_cache::ensure_ssd_backing(size_t initial_active_bytes) {
     if (spill) {
         return true;
     }
     if (!can_ssd_spill() || ssd_total_bytes == 0) {
         return false;
+    }
+    bool start_cached = spill_budget && spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire);
+    if (!start_cached && initial_active_bytes > 0 && spill_budget && spill_budget->should_enable_ssd_page_cache) {
+        start_cached = spill_budget->should_enable_ssd_page_cache(uint64_t(initial_active_bytes));
     }
     std::shared_ptr<ssd::kv_backing> created;
     try {
@@ -1250,7 +1254,8 @@ bool llama_kv_cache::ensure_ssd_backing() {
         // pass with already_flushed=true (covers any pre-scheduler raw mmap writes) without
         // forcing full-backing flushes whenever sched_reserve rebuilds the scheduler.
         created->mark_mmap_dirty();
-        if (spill_budget && spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+        if (start_cached) {
+            spill_budget->ssd_page_cache_allowed.store(true, std::memory_order_release);
             (void) created->set_page_cache_allowed(true);
         }
     } catch (const std::exception & error) {
@@ -1277,7 +1282,101 @@ void llama_kv_cache::maybe_release_ssd_backing() {
             old_spill = std::move(spill);
         }
         old_spill.reset();
+        reset_ssd_prefaulted();
         LLAMA_LOG_INFO("[ssd_kv_backing] released\n");
+    }
+}
+
+void llama_kv_cache::reset_ssd_prefaulted() const noexcept {
+    for (const auto & layer : layers) {
+        layer.ssd_k_prefaulted = 0;
+        layer.ssd_v_prefaulted = 0;
+    }
+}
+
+void llama_kv_cache::prefault_ssd_active_pages() const noexcept {
+    if (!spill || !spill->is_page_cache_allowed()) {
+        return;
+    }
+    const uint32_t active_cells = (n_grow == 0) ? size_max : get_size();
+    if (active_cells == 0) {
+        return;
+    }
+    const size_t align = spill->page_alignment();
+    const size_t backing_sz = spill->size();
+    const uint32_t streams = std::max<uint32_t>(1u, n_stream);
+    const bool all_empty = cells_ever_applied && (max_stream_used() == 0);
+    try {
+        std::vector<ssd::kv_backing::byte_range> read_ranges;
+        std::vector<ssd::kv_backing::byte_range> write_ranges;
+        std::vector<std::pair<size_t *, size_t>> updates;
+        read_ranges.reserve(layers.size() * 2);
+        write_ranges.reserve(layers.size() * 2);
+        updates.reserve(layers.size() * 2);
+
+        auto queue_store = [&](const kv_store & store, size_t offset, size_t slot_bytes, size_t & prefaulted) {
+            if (!store.buf || slot_bytes == 0 || offset >= backing_sz) {
+                return;
+            }
+            const size_t clamped_slot = std::min(slot_bytes, backing_sz - offset);
+            const size_t row = ggml_row_size(store.type, store.ne0);
+            const size_t stream_stride = row * size_t(size_max);
+            const size_t stream_active = std::min(clamped_slot, GGML_PAD(row * size_t(active_cells), align));
+            if (stream_active <= prefaulted) {
+                return;
+            }
+            size_t reached = prefaulted;
+            for (uint32_t s = 0; s < streams; ++s) {
+                const size_t s_rel = size_t(s) * stream_stride;
+                if (s_rel >= clamped_slot) {
+                    break;
+                }
+                const size_t s_end = std::min(clamped_slot - s_rel, stream_active);
+                if (s_end <= prefaulted) {
+                    continue;
+                }
+                if (!cells_ever_applied) {
+                    read_ranges.push_back({ offset + s_rel + prefaulted, s_end - prefaulted });
+                    reached = std::max(reached, s_end);
+                } else if (all_empty) {
+                    write_ranges.push_back({ offset + s_rel + prefaulted, s_end - prefaulted });
+                    reached = std::max(reached, s_end);
+                } else {
+                    const uint32_t used_end_cells = s < v_cells.size()
+                        ? std::min(active_cells, v_cells[s].used_max_p1())
+                        : active_cells;
+                    const size_t used_end = std::min(s_end, GGML_PAD(row * size_t(used_end_cells), align));
+                    if (used_end > prefaulted) {
+                        read_ranges.push_back({ offset + s_rel + prefaulted, used_end - prefaulted });
+                        reached = std::max(reached, used_end);
+                    }
+                }
+            }
+            if (reached > prefaulted) {
+                updates.emplace_back(&prefaulted, reached);
+            }
+        };
+
+        for (const auto & layer : layers) {
+            if (layer.tier != kv_tier::SSD) {
+                continue;
+            }
+            queue_store(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, layer.ssd_k_prefaulted);
+            queue_store(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, layer.ssd_v_prefaulted);
+        }
+        if (!read_ranges.empty()) {
+            spill->prefault_ranges(read_ranges.data(), read_ranges.size(), /*writable=*/false);
+        }
+        if (!write_ranges.empty()) {
+            spill->prefault_ranges(write_ranges.data(), write_ranges.size(), /*writable=*/true);
+        }
+        if (spill->is_page_cache_allowed()) {
+            for (const auto & [dst, val] : updates) {
+                *dst = val;
+            }
+        }
+    } catch (...) {
+        // Best-effort prefault only.
     }
 }
 
@@ -1411,7 +1510,9 @@ void llama_kv_cache::write_store_to_ssd(
             }
         }
     }
-    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
+    if (!spill->is_page_cache_allowed()) {
+        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
+    }
 }
 
 void llama_kv_cache::read_ssd_to_store(
@@ -1601,8 +1702,13 @@ void llama_kv_cache::set_ssd_page_cache_allowed(bool allow, bool evict_on_disabl
         return;
     }
     const bool changed = spill->set_page_cache_allowed(allow);
-    if (!allow && evict_on_disable && (changed || !spill->is_clean_for_direct_read())) {
-        evict_ssd_pages(/*flush_dirty=*/true);
+    if (!allow) {
+        reset_ssd_prefaulted();
+        if (evict_on_disable && (changed || !spill->is_clean_for_direct_read())) {
+            evict_ssd_pages(/*flush_dirty=*/true);
+        }
+    } else if (changed) {
+        prefault_ssd_active_pages();
     }
 }
 
@@ -1672,6 +1778,7 @@ void llama_kv_cache::evict_ssd_pages(bool flush_dirty) const noexcept {
                 }
             }
             (void) spill->flush_ranges(ranges.data(), ranges.size(), /*evict=*/true, /*mark_clean=*/true);
+            reset_ssd_prefaulted();
             return;
         } catch (...) {
             // Fall back to direct per-layer eviction + single finalize_dirty_evict().
@@ -1694,6 +1801,7 @@ void llama_kv_cache::evict_ssd_pages(bool flush_dirty) const noexcept {
     if (flush_dirty) {
         (void) spill->finalize_dirty_evict();
     }
+    reset_ssd_prefaulted();
 }
 
 bool llama_kv_cache::has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept {
@@ -1756,8 +1864,13 @@ bool llama_kv_cache::set_ssd_page_cache_allowed_for_budget(
         }
         const bool ch = kv->spill->set_page_cache_allowed(allow);
         any_changed = any_changed || ch;
-        if (!allow && evict_on_disable && (ch || !kv->spill->is_clean_for_direct_read())) {
-            kv->evict_ssd_pages(/*flush_dirty=*/true);
+        if (!allow) {
+            kv->reset_ssd_prefaulted();
+            if (evict_on_disable && (ch || !kv->spill->is_clean_for_direct_read())) {
+                kv->evict_ssd_pages(/*flush_dirty=*/true);
+            }
+        } else if (ch) {
+            kv->prefault_ssd_active_pages();
         }
     }
     return any_changed;
@@ -2822,6 +2935,36 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
     };
 
     const uint32_t copy_cells = std::min(n_old, n_target);
+    const size_t   plan_align = ssd::kv_backing::alignment();
+    const uint32_t plan_cells = (n_grow == 0) ? size_max : n_target;
+    const size_t   plan_streams = size_t(std::max<uint32_t>(1u, n_stream));
+    auto layer_planned_ssd_bytes = [&](const kv_layer & layer, ggml_type tk, ggml_type tv) -> size_t {
+        size_t bytes = 0;
+        if (layer.k_store.buf && layer.ssd_k_slot_bytes > 0) {
+            const size_t kb = ggml_row_size(tk, layer.k_store.ne0) * size_t(plan_cells) * plan_streams;
+            bytes += std::min(layer.ssd_k_slot_bytes, GGML_PAD(kb, plan_align));
+        }
+        if (layer.v_store.buf && layer.ssd_v_slot_bytes > 0) {
+            const size_t vb = ggml_row_size(tv, layer.v_store.ne0) * size_t(plan_cells) * plan_streams;
+            bytes += std::min(layer.ssd_v_slot_bytes, GGML_PAD(vb, plan_align));
+        }
+        return bytes;
+    };
+    size_t planned_ssd_active_bytes = 0;
+    if (!spill && can_ssd_spill() && spill_budget->should_enable_ssd_page_cache &&
+            !spill_budget->ssd_page_cache_allowed.load(std::memory_order_acquire)) {
+        planned_ssd_active_bytes = ssd_active_bytes_for_budget(spill_budget.get());
+        for (const auto & req : moves) {
+            if (req.target != kv_tier::SSD) {
+                continue;
+            }
+            const kv_layer & layer = layers[req.idx];
+            const bool do_quant = req.quantize && !layer.quantized;
+            const ggml_type tk = do_quant ? GGML_TYPE_Q8_0 : layer.k_store.type;
+            const ggml_type tv = do_quant ? GGML_TYPE_Q8_0 : layer.v_store.type;
+            planned_ssd_active_bytes += layer_planned_ssd_bytes(layer, tk, tv);
+        }
+    }
     std::vector<prepared_move> prepared;
     prepared.reserve(moves.size());
     bool all_ok = true;
@@ -2898,7 +3041,13 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
         }
 
         if (!ready && target == kv_tier::SSD) {
-            if (ensure_ssd_backing()) {
+            if (!spill && req.target != kv_tier::SSD) {
+                if (planned_ssd_active_bytes == 0) {
+                    planned_ssd_active_bytes = ssd_active_bytes_for_budget(spill_budget.get());
+                }
+                planned_ssd_active_bytes += layer_planned_ssd_bytes(layer, dst_type_k, dst_type_v);
+            }
+            if (ensure_ssd_backing(planned_ssd_active_bytes)) {
                 auto * base = static_cast<char *>(spill->data());
                 bool ok = true;
                 if (layer.k_store.buf) {
@@ -2954,6 +3103,8 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
     const int64_t nrot_k = dynamic_nrot_k();
     const int64_t nrot_v = dynamic_nrot_v();
     bool any_quantized = false;
+    std::vector<ssd::kv_backing::byte_range> prefault_write;
+    std::vector<std::pair<size_t *, size_t>> prefault_updates;
 
     for (auto & entry : prepared) {
         kv_layer & layer = layers[entry.idx];
@@ -2997,8 +3148,51 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                 store.pin.clear();
                 store.buf = std::move(ssd_buf);
             };
+            auto queue_tail_prefault = [&](const kv_store & store, size_t offset, size_t slot_bytes,
+                                           size_t & prefaulted, bool reset_prev) {
+                if (!store.buf || !spill || !spill->is_page_cache_allowed()) {
+                    prefaulted = 0;
+                    return;
+                }
+                if (old_tier != kv_tier::SSD || reset_prev) {
+                    prefaulted = 0;
+                }
+                if (n_stream > 1 && copy_cells > 0) {
+                    return;
+                }
+                const size_t backing_sz = spill->size();
+                if (slot_bytes == 0 || offset >= backing_sz) {
+                    return;
+                }
+                const size_t align = spill->page_alignment();
+                const size_t clamped_slot = std::min(slot_bytes, backing_sz - offset);
+                const size_t row = ggml_row_size(store.type, store.ne0);
+                const size_t stream_stride = row * size_t(size_max);
+                const uint32_t pf_cells = std::min(plan_cells, ssd_prefault_cell_cap);
+                const size_t stream_active = std::min(clamped_slot, GGML_PAD(row * size_t(pf_cells), align));
+                if (stream_active <= prefaulted) {
+                    return;
+                }
+                const size_t copy_bytes = std::min(stream_active, row * size_t(copy_cells));
+                const size_t w_start = std::max(prefaulted, copy_bytes);
+                const uint32_t streams = std::max<uint32_t>(1u, n_stream);
+                for (uint32_t s = 0; s < streams; ++s) {
+                    const size_t s_rel = size_t(s) * stream_stride;
+                    if (s_rel >= clamped_slot) {
+                        break;
+                    }
+                    const size_t s_end = std::min(clamped_slot - s_rel, stream_active);
+                    if (s_end > w_start) {
+                        prefault_write.push_back({ offset + s_rel + w_start, s_end - w_start });
+                    }
+                }
+                prefault_updates.emplace_back(&prefaulted, stream_active);
+            };
+            const bool zeroed_in_place = entry.quantize && old_tier == kv_tier::SSD && max_stream_used() == 0;
             rebind_ssd(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, entry.ssd_k_buf, nrot_k);
             rebind_ssd(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, entry.ssd_v_buf, nrot_v);
+            queue_tail_prefault(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, layer.ssd_k_prefaulted, zeroed_in_place);
+            queue_tail_prefault(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, layer.ssd_v_prefaulted, zeroed_in_place);
             if (entry.quantize || rebuilt_ssd) {
                 rebind_layer_views(layer);
             }
@@ -3058,6 +3252,8 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                                      kv_tier::HOST, n_target, new_row_bytes);
             layer.tier = kv_tier::HOST;
             layer.n_committed = n_target;
+            layer.ssd_k_prefaulted = 0;
+            layer.ssd_v_prefaulted = 0;
         } else {
             auto move_to_resident = [&](kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes, kv_store & next) {
                 if (!store.buf) {
@@ -3087,9 +3283,21 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                                      kv_tier::RESIDENT, n_target, new_row_bytes);
             layer.tier = kv_tier::RESIDENT;
             layer.n_committed = n_target;
+            layer.ssd_k_prefaulted = 0;
+            layer.ssd_v_prefaulted = 0;
         }
     }
 
+    if (spill && spill->is_page_cache_allowed()) {
+        if (!prefault_write.empty()) {
+            spill->prefault_ranges(prefault_write.data(), prefault_write.size(), /*writable=*/true);
+        }
+        if (spill->is_page_cache_allowed()) {
+            for (const auto & [dst, val] : prefault_updates) {
+                *dst = val;
+            }
+        }
+    }
     if (any_quantized) {
         ensure_attn_rot(/*want_k=*/true, /*want_v=*/true);
     }
@@ -3723,6 +3931,16 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         return true;
     }
 
+    // Prefault only through the caller's requested cell count rather than n_grow bucket slack so
+    // adaptive CACHED mode does not inflate working set or trigger premature pressure exits.
+    const uint32_t n_req = std::min<uint32_t>(size_max, n);
+    struct prefault_cap_guard {
+        uint32_t & cap;
+        uint32_t prev;
+        prefault_cap_guard(uint32_t & c, uint32_t v) noexcept : cap(c), prev(c) { cap = v; }
+        ~prefault_cap_guard() { cap = prev; }
+    } pf_cap_guard(ssd_prefault_cell_cap, n_req);
+
     n = std::min<uint32_t>(size_max, GGML_PAD(n, n_grow));
 
     const uint32_t n_old = get_size();
@@ -3934,6 +4152,56 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     for (auto & cells : v_cells) {
         cells.grow(n);
+    }
+    if (spill && spill->is_page_cache_allowed()) {
+        const size_t align = spill->page_alignment();
+        const size_t backing_sz = spill->size();
+        const uint32_t eff_cells = (n_grow == 0) ? size_max : n;
+        const uint32_t streams = std::max<uint32_t>(1u, n_stream);
+        const uint32_t min_safe_cells = (!restoring && cells_emptied && max_stream_used() == 0) ? 0u : n_old;
+        std::vector<ssd::kv_backing::byte_range> write_ranges;
+        std::vector<std::pair<size_t *, size_t>> updates;
+        auto queue_grown = [&](const kv_store & store, size_t offset, size_t slot_bytes, size_t & prefaulted) {
+            if (!store.buf || slot_bytes == 0 || offset >= backing_sz) {
+                return;
+            }
+            const size_t clamped_slot = std::min(slot_bytes, backing_sz - offset);
+            const size_t row = ggml_row_size(store.type, store.ne0);
+            const size_t stream_stride = row * size_t(size_max);
+            const uint32_t pf_cells = std::min(eff_cells, ssd_prefault_cell_cap);
+            const size_t stream_active = std::min(clamped_slot, GGML_PAD(row * size_t(pf_cells), align));
+            if (stream_active <= prefaulted) {
+                return;
+            }
+            const size_t safe_bytes = std::min(stream_active, row * size_t(min_safe_cells));
+            const size_t w_start = std::max(prefaulted, safe_bytes);
+            for (uint32_t s = 0; s < streams; ++s) {
+                const size_t s_rel = size_t(s) * stream_stride;
+                if (s_rel >= clamped_slot) {
+                    break;
+                }
+                const size_t s_end = std::min(clamped_slot - s_rel, stream_active);
+                if (s_end > w_start) {
+                    write_ranges.push_back({ offset + s_rel + w_start, s_end - w_start });
+                }
+            }
+            updates.emplace_back(&prefaulted, stream_active);
+        };
+        for (const auto & layer : layers) {
+            if (layer.tier != kv_tier::SSD) {
+                continue;
+            }
+            queue_grown(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, layer.ssd_k_prefaulted);
+            queue_grown(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, layer.ssd_v_prefaulted);
+        }
+        if (!write_ranges.empty()) {
+            spill->prefault_ranges(write_ranges.data(), write_ranges.size(), /*writable=*/true);
+        }
+        if (spill->is_page_cache_allowed()) {
+            for (const auto & [dst, val] : updates) {
+                *dst = val;
+            }
+        }
     }
     ++generation;
 

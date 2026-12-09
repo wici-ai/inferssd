@@ -3771,6 +3771,171 @@ bool test_driver_pinned_host_store_lifecycle(ggml_backend_t cpu, fake_gpu_growab
 
 } // namespace
 
+// 14k: kv_backing::prefault_ranges() contract (DIRECT no-op, unaligned writable boundary safety,
+// read-only preservation, parallel multi-range dirty marking) and direct CACHED backing initialization.
+bool test_ssd_kv_cached_prefault_and_direct_init(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    const size_t align = ssd::kv_backing::alignment();
+    const size_t span  = std::max<size_t>(align * 64, size_t(512) << 10);
+    const size_t total = span * 4;
+
+    // 14k-a: kv_backing::prefault_ranges() semantics.
+    {
+        ssd::kv_backing backing(directory, total);
+        auto * bytes = static_cast<uint8_t *>(backing.data());
+        const size_t prefix_len = align + 137; // intentionally mid-page boundary
+        std::vector<uint8_t> pattern(prefix_len);
+        for (size_t i = 0; i < prefix_len; ++i) {
+            pattern[i] = uint8_t((i * 37u + 11u) & 0xffu);
+        }
+        std::memcpy(bytes, pattern.data(), pattern.size());
+        const ssd::kv_backing::byte_range full[4] = {
+            { 0 * span, span },
+            { 1 * span, span },
+            { 2 * span, span },
+            { 3 * span, span },
+        };
+        ok = require(backing.flush_ranges(full, 4, /*evict=*/true, /*mark_clean=*/true),
+                     "14k-a: flushed initial backing clean") && ok;
+        ok = require(backing.is_clean_for_direct_read(), "14k-a: clean before DIRECT prefault") && ok;
+
+        // Strict no-op while page cache is disallowed (must keep clean_for_direct_read true and preserve bytes).
+        const ssd::kv_backing::byte_range unaligned_ranges[4] = {
+            { prefix_len, span - prefix_len },
+            { 1 * span, span },
+            { 2 * span, span },
+            { 3 * span, span },
+        };
+        backing.prefault_ranges(unaligned_ranges, 4, /*writable=*/true);
+        ok = require(backing.is_clean_for_direct_read(), "14k-a: DIRECT prefault_ranges is a strict no-op") && ok;
+        ok = require(std::memcmp(bytes, pattern.data(), pattern.size()) == 0,
+                     "14k-a: DIRECT prefault_ranges preserved bytes") && ok;
+
+        // Enable CACHED mode and re-mark clean via flush_ranges(evict=false, mark_clean=true) to test dirtying.
+        ok = require(backing.set_page_cache_allowed(true), "14k-a: enabled page cache mode") && ok;
+        ok = require(backing.flush_ranges(full, 4, /*evict=*/false, /*mark_clean=*/true),
+                     "14k-a: marked clean in CACHED mode") && ok;
+
+        // Read-only prefault preserves live pattern and does not dirty the mapping.
+        backing.prefault_ranges(full, 1, /*writable=*/false);
+        ok = require(backing.is_clean_for_direct_read(),
+                     "14k-a: read-only prefault_ranges does not mark mmap dirty") && ok;
+        ok = require(std::memcmp(bytes, pattern.data(), pattern.size()) == 0,
+                     "14k-a: read-only prefault_ranges preserved live bytes") && ok;
+
+        // Fill tail of the shared partial page at [prefix_len, 2 * align) with sentinel 0xA5;
+        // writable prefault starting at prefix_len must align inward to 2 * align and leave it intact.
+        const size_t next_page = align * 2;
+        std::memset(bytes + prefix_len, 0xA5, next_page - prefix_len);
+        ok = require(backing.flush_ranges(full, 1, /*evict=*/false, /*mark_clean=*/true),
+                     "14k-a: flushed sentinel partial page") && ok;
+        backing.prefault_ranges(unaligned_ranges, 4, /*writable=*/true);
+        ok = require(!backing.is_clean_for_direct_read(),
+                     "14k-a: writable prefault_ranges marks mmap dirty") && ok;
+        ok = require(std::memcmp(bytes, pattern.data(), pattern.size()) == 0,
+                     "14k-a: writable prefault_ranges preserved live prefix before mid-page boundary") && ok;
+        bool partial_ok = true;
+        for (size_t i = prefix_len; i < next_page; ++i) {
+            if (bytes[i] != 0xA5) {
+                partial_ok = false;
+                break;
+            }
+        }
+        ok = require(partial_ok, "14k-a: writable prefault_ranges did not overwrite shared partial boundary page") && ok;
+        ok = require(bytes[next_page] == 0 && bytes[span] == 0 && bytes[3 * span] == 0,
+                     "14k-a: writable prefault_ranges touched aligned interior whole pages as zero") && ok;
+    }
+
+    // 14k-b: should_enable_ssd_page_cache initializes a fresh SSD backing directly in CACHED mode
+    // and preserves live prefix bytes across spill, grow, and DIRECT -> CACHED transition.
+    {
+        const uint32_t n_layer = 2;
+        const uint32_t grow    = 8;
+        const uint32_t size    = 64;
+        const uint32_t head_d  = 64;
+        const uint32_t n_hkv   = 2;
+        const size_t   row_f   = head_d * n_hkv;
+        const size_t   row_b   = row_f * sizeof(float) * 2;
+
+        auto model = std::make_unique<llama_model>(llama_model_default_params());
+        model->hparams = {};
+        model->arch = LLM_ARCH_LLAMA;
+        model->hparams.n_layer = n_layer;
+        model->hparams.n_embd_head_k_full = head_d;
+        model->hparams.n_embd_head_v_full = head_d;
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            model->hparams.n_head_kv_arr[i] = n_hkv;
+        }
+
+        llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        int query_calls = 0;
+        uint64_t queried_bytes = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory            = directory.u8string();
+        budget->host_spill                 = true;
+        budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8                 = false;
+        budget->resident_cells             = 0;
+        budget->device_limit[&gpu.device]  = n_layer * row_b * 8;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        budget->should_enable_ssd_page_cache = [&](uint64_t ssd_active_bytes) {
+            ++query_calls;
+            queried_bytes = ssd_active_bytes;
+            return true;
+        };
+        kv.set_kv_spill(budget);
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        ok = require(kv.grow_cells(8) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == n_layer,
+                     "14k-b: initial 8 cells stay resident before spill") && ok;
+        write_cells(ctx, kv, n_layer, 0, 8);
+
+        // Grow 8 -> 24 spills layers to SSD; backing must start directly in CACHED mode with rows [0, 8) intact.
+        ok = require(kv.grow_cells(24) && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) > 0,
+                     "14k-b: grew 8 -> 24 and spilled to SSD") && ok;
+        ok = require(query_calls == 1 && queried_bytes > 0,
+                     "14k-b: queried should_enable_ssd_page_cache once with positive planned bytes") && ok;
+        ok = require(kv.ssd_backing_page_cache_allowed() && budget->ssd_page_cache_allowed.load(),
+                     "14k-b: new SSD backing initialized directly in CACHED mode") && ok;
+        ok = check_values(ctx, kv, n_layer, 8, "14k-b: rows [0, 8) preserved on direct-CACHED spill") && ok;
+
+        // Grow 24 -> 48 while already in CACHED mode (exercises grow_cells tail prefault) and toggle DIRECT -> CACHED.
+        write_cells(ctx, kv, n_layer, 8, 24);
+        ok = require(kv.grow_cells(48), "14k-b: grew 24 -> 48 in CACHED mode") && ok;
+        ok = check_values(ctx, kv, n_layer, 24, "14k-b: rows [0, 24) preserved across CACHED grow_cells") && ok;
+
+        kv.set_ssd_page_cache_allowed(false, /*evict_on_disable=*/true);
+        ok = require(!kv.ssd_backing_page_cache_allowed(), "14k-b: switched backing to DIRECT mode") && ok;
+        kv.set_ssd_page_cache_allowed(true, /*evict_on_disable=*/false);
+        ok = require(kv.ssd_backing_page_cache_allowed(), "14k-b: switched backing back to CACHED mode") && ok;
+        ok = check_values(ctx, kv, n_layer, 24, "14k-b: rows [0, 24) preserved across DIRECT -> CACHED prefault") && ok;
+
+        // 14k-c: when policy denies initial caching, backing remains in DIRECT mode.
+        llama_kv_cache kv_direct(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+        auto budget_direct = std::make_shared<llama_kv_spill_budget>();
+        budget_direct->spill_directory            = directory.u8string();
+        budget_direct->host_spill                 = true;
+        budget_direct->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget_direct->dynamic_q8                 = false;
+        budget_direct->resident_cells             = 0;
+        budget_direct->device_limit[&gpu.device]  = 0;
+        budget_direct->device_shared[&gpu.device] = false;
+        budget_direct->host_limit                 = 0;
+        budget_direct->should_enable_ssd_page_cache = [](uint64_t) { return false; };
+        kv_direct.set_kv_spill(budget_direct);
+        ok = require(kv_direct.grow_cells(16) && kv_direct.has_ssd_backing() &&
+                     !kv_direct.ssd_backing_page_cache_allowed() && !budget_direct->ssd_page_cache_allowed.load(),
+                     "14k-c: backing stays in DIRECT mode when should_enable_ssd_page_cache returns false") && ok;
+
+        ggml_free(ctx);
+    }
+
+    return ok;
+}
+
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     if (!llama_kv_growable_buft(ggml_backend_get_device(cpu))) {
@@ -3803,6 +3968,7 @@ int main() {
         ok = test_adaptive_kv_page_cache_policy() && ok;
         ok = test_dynamic_kv_host_limit_policy_and_fast_promote(cpu, gpu, directory) && ok;
         ok = test_driver_pinned_host_store_lifecycle(cpu, gpu, directory) && ok;
+        ok = test_ssd_kv_cached_prefault_and_direct_init(cpu, gpu, directory) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/false) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/true) && ok;
 #if defined(__linux__)
