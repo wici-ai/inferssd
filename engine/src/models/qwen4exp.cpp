@@ -1051,11 +1051,14 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
             return ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], inp->keep, 1,
                                 x->nb[1], x->nb[2], x->nb[3], 0);
         };
+        // Expand the producer before the replay reads its strided projection
+        // views. Visiting replay first can change the KV written by this graph.
+        attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
+        ggml_build_forward_expand(gf, attn_out.first);
         ggml_tensor * replayed = ggml_gated_delta_net_replay(ctx0, prefix(k_conv), prefix(v_conv),
                                                              prefix(gate), prefix(beta), state);
         cb(replayed, "gdn_prefix_replay", il);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, replayed, mctx_cur->get_s_keep(il)));
-        attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (inp->keep >= 0) {
         attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (keeps_planes()) {

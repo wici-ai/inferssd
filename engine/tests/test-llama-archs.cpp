@@ -1394,7 +1394,11 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level, llm_a
                 if (!m_ple_mtp || m_ple_mtp->hparams.ple_conv_state() == 0 || m_ple_mtp->hparams.n_mtp != 1) {
                     throw std::runtime_error("failed to create qwen4exp PLE+MTP model");
                 }
-                size_t replay_ops = 0;
+                struct replay_trace {
+                    size_t replay_ops = 0;
+                    int64_t forward_tokens = 0;
+                    bool producer_first = true;
+                } trace;
                 auto make_ple_mtp_ctx = [&](uint32_t n_ubatch, uint32_t n_rs_seq = 0) {
                     llama_context_params cp = llama_context_default_params();
                     cp.n_ctx           = n_ctx;
@@ -1402,10 +1406,17 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level, llm_a
                     cp.n_ubatch        = n_ubatch;
                     cp.n_seq_max       = 1;
                     cp.n_rs_seq        = n_rs_seq;
-                    cp.cb_eval_user_data = &replay_ops;
+                    cp.cb_eval_user_data = &trace;
                     cp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
-                        if (ask && t->op == GGML_OP_GATED_DELTA_NET && t->op_params[0] == 1) {
-                            ++*static_cast<size_t *>(data);
+                        if (ask && t->op == GGML_OP_GATED_DELTA_NET) {
+                            auto & trace = *static_cast<replay_trace *>(data);
+                            if (t->op_params[0] == 1) {
+                                ++trace.replay_ops;
+                                trace.producer_first &= trace.forward_tokens > t->src[2]->ne[2];
+                                trace.forward_tokens = 0;
+                            } else {
+                                trace.forward_tokens = t->src[2]->ne[2];
+                            }
                         }
                         return false;
                     };
@@ -1424,15 +1435,14 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level, llm_a
                     auto c_ref  = make_ple_mtp_ctx(n_ubatch, 4);
                     const bool can_keep = llama_state_seq_can_keep_at(c_kept.get());
                     const bool asked    = llama_state_seq_keep_at(c_kept.get(), 0, k);
+                    trace = {};
                     const auto logits = decode_at(c_kept.get(), tokens, pos_index, 0, n);
                     if (filter == LLM_ARCH_QWEN4EXP && std::getenv("INFSSD_QWEN4_REPLAY") &&
                         std::string(std::getenv("INFSSD_QWEN4_REPLAY")) == "1") {
                         auto uncut = make_ple_mtp_ctx(n_ubatch, 4);
                         const auto expected = decode_at(uncut.get(), tokens, pos_index, 0, n);
-                        ple_mtp_ok = ple_mtp_ok && replay_ops > 0 && logits == expected &&
-                            state_at(c_kept.get(), n, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ==
-                            state_at(uncut.get(), n, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                        replay_ops = 0;
+                        ple_mtp_ok = ple_mtp_ok && trace.replay_ops > 0 && trace.producer_first && logits == expected &&
+                            state_at(c_kept.get(), n, 0) == state_at(uncut.get(), n, 0);
                     }
                     const bool can_save = llama_state_seq_can_save_at(c_kept.get(), 0, k);
                     const auto kept_partial = state_at(c_kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
