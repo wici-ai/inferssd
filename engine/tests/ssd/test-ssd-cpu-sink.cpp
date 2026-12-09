@@ -10,6 +10,7 @@
 #include <array>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cerrno>
@@ -27,6 +28,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -221,6 +223,17 @@ static void make_synthetic(fixture & f, uint32_t seed = 20260908) {
     f.path = test_resources::temp_file("ssd-cpu-sink-test"); f.remove_on_destroy = true;
     std::mt19937 rng(seed);
     std::normal_distribution<float> sample(0.0f, 0.06f);
+    struct quant_spec {
+        std::string name;
+        int expert;
+        ggml_type type;
+        int rows;
+        int cols;
+        size_t bytes;
+        size_t read_bytes;
+    };
+    std::vector<quant_spec> specs;
+    std::set<ggml_type> types;
     // Keep the full on-disk GGMLMOEPACKv1 layout, including index and padding.
     for (int layer : f.layer_ids) {
         for (int role = 0; role < 3; ++role) {
@@ -228,20 +241,54 @@ static void make_synthetic(fixture & f, uint32_t seed = 20260908) {
             const int rows = role == 2 ? f.latent : f.hidden;
             const ggml_type type = f.role_type(layer, role);
             const size_t bytes = ggml_row_size(type, cols) * rows;
-            const std::vector<float> importance(
-                ggml_quantize_requires_imatrix(type) ? size_t(cols) : 0, 1.0f);
             for (int e = 0; e < f.experts; ++e) {
                 if (!f.stored.empty() && std::find(f.stored.begin(), f.stored.end(), e) == f.stored.end()) { continue; }
-                entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes);
                 if (!f.index_only) {
-                    std::vector<float> values(size_t(cols) * rows);
-                    for (auto & v : values) { v = sample(rng); }
-                    item.data.resize(bytes);
-                    require(ggml_quantize_chunk(type, values.data(), item.data.data(), 0, rows, cols,
-                            importance.empty() ? nullptr : importance.data()) == bytes,
-                            "fixture quantization bytes mismatch");
+                    types.insert(type);
+                    specs.push_back({ tensor_name(layer, role), e, type, rows, cols, bytes, aligned(bytes) });
+                } else {
+                    entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes);
+                    f.entries[{ tensor_name(layer, role), e }] = std::move(item);
                 }
-                f.entries[{ tensor_name(layer, role), e }] = std::move(item);
+            }
+        }
+    }
+    if (!specs.empty()) {
+        for (ggml_type t : types) { ggml_quantize_init(t); }
+        const size_t nthreads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), 16);
+        for (size_t base = 0; base < specs.size(); base += nthreads) {
+            const size_t batch = std::min(nthreads, specs.size() - base);
+            std::vector<std::vector<float>> inputs(batch);
+            std::vector<entry> outputs(batch);
+            for (size_t i = 0; i < batch; ++i) {
+                const auto & s = specs[base + i];
+                inputs[i].resize(size_t(s.cols) * s.rows);
+                for (auto & v : inputs[i]) { v = sample(rng); }
+                outputs[i].raw_bytes = s.bytes;
+                outputs[i].read_bytes = s.read_bytes;
+                outputs[i].data.resize(s.bytes);
+            }
+            std::atomic<bool> failed(false);
+            auto work = [&](size_t i) {
+                const auto & s = specs[base + i];
+                const std::vector<float> importance(
+                    ggml_quantize_requires_imatrix(s.type) ? size_t(s.cols) : 0, 1.0f);
+                if (ggml_quantize_chunk(s.type, inputs[i].data(), outputs[i].data.data(), 0, s.rows, s.cols,
+                        importance.empty() ? nullptr : importance.data()) != s.bytes) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            if (batch == 1) {
+                work(0);
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(batch);
+                for (size_t i = 0; i < batch; ++i) { pool.emplace_back(work, i); }
+                for (auto & th : pool) { th.join(); }
+            }
+            require(!failed.load(std::memory_order_relaxed), "fixture quantization bytes mismatch");
+            for (size_t i = 0; i < batch; ++i) {
+                f.entries[{ std::move(specs[base + i].name), specs[base + i].expert }] = std::move(outputs[i]);
             }
         }
     }
@@ -3666,6 +3713,7 @@ struct graph_layer {
     ssd_cpu_prefill * prefill = nullptr;
     const tensors * meta = nullptr;
     const ssd_cpu_sink_activation * activation = nullptr; // SiTU (4, 25) when absent
+    ssd_cpu_prefill_stats * prefill_stats = nullptr;
     bool fail = false;
     bool ok = false;
     int nth = 0; // the participants ggml gave the call
@@ -3691,9 +3739,9 @@ static void graph_layer_compute(ggml_tensor * dst, int ith, int nth, void * user
     if (layer.prefill) {
         layer.ok = layer.activation ?
             ssd_cpu_prefill_run_activation(layer.prefill, m.layer, in, id, w, nslots, ntokens,
-                layer.activation, out, nullptr, error, sizeof(error)) :
+                layer.activation, out, layer.prefill_stats, error, sizeof(error)) :
             ssd_cpu_prefill_run(layer.prefill, m.layer, in, id, w, nslots, ntokens,
-                4.0f, 25.0f, out, nullptr, error, sizeof(error));
+                4.0f, 25.0f, out, layer.prefill_stats, error, sizeof(error));
     } else {
         // an invalid slot count fails after the call opened: the joiners must still leave
         const int slots = layer.fail ? -1 : nslots;
@@ -3887,6 +3935,34 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
     return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(float));
 }
 
+// The large workspace check uses the production prefill graph and the same
+// routed inputs. Give its computation a small caller pool on CI.
+static void run_workspace_graph(graph_layer & layer, int threads, int latent, int nslots, int ntokens,
+        const std::vector<float> & input, const std::vector<int32_t> & ids, const std::vector<float> & weights) {
+    const size_t data = (2 * input.size() + weights.size()) * sizeof(float) + ids.size() * sizeof(int32_t);
+    const size_t bytes = data + 8 * ggml_tensor_overhead() + ggml_graph_overhead() + (size_t(1) << 20);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ bytes, nullptr, false }), ggml_free);
+    require(bool(ctx), "SwiGLU workspace graph context");
+    ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, latent, ntokens);
+    ggml_tensor * selection = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, nslots, ntokens);
+    ggml_tensor * routing = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nslots, ntokens);
+    std::memcpy(x->data, input.data(), ggml_nbytes(x));
+    std::memcpy(selection->data, ids.data(), ggml_nbytes(selection));
+    std::memcpy(routing->data, weights.data(), ggml_nbytes(routing));
+    ggml_tensor * args[] = { x, selection, routing };
+    ggml_tensor * out = ggml_custom_4d(ctx.get(), GGML_TYPE_F32, latent, ntokens, 1, 1, args, 3, graph_layer_compute,
+        GGML_N_TASKS_MAX, &layer);
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_threadpool_params params = ggml_threadpool_params_default(threads);
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool(ggml_threadpool_new(&params), ggml_threadpool_free);
+    require(bool(pool), "SwiGLU workspace graph threadpool");
+    ggml_cplan plan = ggml_graph_plan(graph, threads, pool.get());
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS && layer.nth == threads, "SwiGLU workspace graph compute");
+}
+
 // SiLU-gated experts as qwen4exp routes them (separate up/gate/down, softmax top-10, sum-normalized weights)
 // through sink nodes on a ggml threadpool of 1, 2, an odd count and all CPUs, against reference_swiglu_graph,
 // compared with memcmp: two chained decode layers with a dense op between, and grouped prefills. Shapes: the model's
@@ -3895,7 +3971,7 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
 // 2048 tokens, a narrow one with an IQ2_XXS up beside an IQ2_S gate and a Q2_0 down (Qwen3.8-Flash-Next UD-IQ1_S's layer
 // 18; the model shapes keep the suites within their time limit), and a BF16 one whose hidden width of 70 leaves a scalar
 // tail at every fixed vector width.
-static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
+static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2, bool graph_only, const std::string & workspace_shape) {
     const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
     const int cpus = int(test_resources::process_cpus().size());
     std::vector<int> counts = { 1, 2, 3 };
@@ -3948,14 +4024,13 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
     for (const auto & s : shapes) {
         // Keep BF16 in both suites: low-bit down inputs can hide the scalar clamp's rounding difference.
         if (s.type != GGML_TYPE_BF16 && (s.down_type == GGML_TYPE_Q2_0) != q2) { continue; }
+        const bool selected = workspace_shape.empty() || workspace_shape == s.name;
         fixture f;
         f.type = s.type; f.gate_type = s.gate_type; f.down_type = s.down_type;
         f.latent = s.latent; f.hidden = s.hidden; f.experts = s.experts; f.stored = s.stored;
         if (s.layer2[0] != GGML_TYPE_COUNT) {
             f.layer_types[2] = s.layer2[0]; f.layer_gate_types[2] = s.layer2[1]; f.layer_down_types[2] = s.layer2[2];
         }
-        make_synthetic(f, 20261028);
-        tensors meta1(f, 1), meta2(f, 2);
         std::vector<float> x(f.latent);
         for (auto & v : x) { v = s.type == GGML_TYPE_BF16 ? 5.0f * sample(rng) : sample(rng); }
         std::vector<int32_t> ids1, ids2;
@@ -3963,26 +4038,39 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
         route(f, ids1, w1);
         route(f, ids2, w2);
         ids2[4] = -1; w2[4] = 0.0f; // a dropped route, as mass reduction leaves one
-        const auto layer1 = reference_swiglu_graph(f, 1, x, ids1, w1, 1, 1);
-        require(same_bits(layer1, reference_swiglu_graph(f, 1, x, ids1, w1, 1, 4)),
-            std::string(s.name) + ": SwiGLU reference output depends on its thread count");
-        auto decoded = layer1;
-        for (auto & v : decoded) { v *= .5f; }
-        decoded = reference_swiglu_graph(f, 2, decoded, ids2, w2, 1, 1);
         struct batch { int ntokens; std::vector<float> x, weights, expected; std::vector<int32_t> ids; size_t experts; };
         std::vector<batch> batches;
         for (int ntokens : s.prefill_tokens) {
-            batch b; b.ntokens = ntokens;
+            batch b = {}; b.ntokens = ntokens;
             b.x.resize(size_t(ntokens) * f.latent);
             for (auto & v : b.x) { v = s.type == GGML_TYPE_BF16 ? 5.0f * sample(rng) : sample(rng); }
             for (int t = 0; t < ntokens; ++t) { route(f, b.ids, b.weights); }
-            b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, ntokens, 1);
-            require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, ntokens, 4)),
-                std::string(s.name) + ": SwiGLU prefill reference output depends on its thread count");
-            std::vector<int32_t> distinct(b.ids);
-            std::sort(distinct.begin(), distinct.end());
-            b.experts = size_t(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
-            batches.push_back(std::move(b));
+            if (selected) { batches.push_back(std::move(b)); }
+        }
+        // Consume the original input stream before filtering so the isolated case
+        // has the same inputs as when run as part of the complete suite.
+        if (!selected) { continue; }
+        make_synthetic(f, 20261028);
+        const bool workspace_only = !workspace_shape.empty() && !graph_only && s.experts == 512;
+        std::unique_ptr<tensors> meta1;
+        tensors meta2(f, 2);
+        std::vector<float> layer1, decoded;
+        if (!workspace_only) {
+            meta1.reset(new tensors(f, 1));
+            layer1 = reference_swiglu_graph(f, 1, x, ids1, w1, 1, 1);
+            require(same_bits(layer1, reference_swiglu_graph(f, 1, x, ids1, w1, 1, 4)),
+                std::string(s.name) + ": SwiGLU reference output depends on its thread count");
+            decoded = layer1;
+            for (auto & v : decoded) { v *= .5f; }
+            decoded = reference_swiglu_graph(f, 2, decoded, ids2, w2, 1, 1);
+            for (auto & b : batches) {
+                b.expected = reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 1);
+                require(same_bits(b.expected, reference_swiglu_graph(f, 2, b.x, b.ids, b.weights, b.ntokens, 4)),
+                    std::string(s.name) + ": SwiGLU prefill reference output depends on its thread count");
+                std::vector<int32_t> distinct(b.ids);
+                std::sort(distinct.begin(), distinct.end());
+                b.experts = size_t(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+            }
         }
 
         char error[512] = {};
@@ -3993,10 +4081,10 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
             ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
         require(bool(prefill), std::string("SwiGLU prefill create: ") + error);
 
-        // the coordinator alone, with the run's I/O counters
-        {
+        // the coordinator alone, with the run's I/O counters (covered by the graph suites; workspace cases skip it)
+        if (!workspace_only) {
             std::vector<float> exact;
-            print_sample((std::string(s.name) + "_swiglu_decode").c_str(), run_checked(inputs, s.name, f, sink.get(), meta1,
+            print_sample((std::string(s.name) + "_swiglu_decode").c_str(), run_checked(inputs, s.name, f, sink.get(), *meta1,
                 x, ids1, w1, layer1, 1, 25.0f, 0, -1, &exact, &swiglu));
             require(same_bits(exact, layer1), std::string(s.name) + ": SwiGLU decode differs from the graph");
             const auto & b = batches.back();
@@ -4024,25 +4112,39 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
                 stats.stream.read_requests == 3 * b.experts && !stats.stream.read_errors && !stats.stream.pending_reads,
                 std::string(s.name) + ": SwiGLU prefill counters");
         }
-        if (s.experts == 512) {
+        if (!graph_only && s.experts == 512) {
             // A batch whose route outputs pass the 512 MiB the workspace was once capped at: the host-memory ledger
             // prices the workspace as it grows, so the batch runs where the envelope holds it, and where it does
             // not the ledger refuses it before any read.
             const int ntokens = int((512ull << 20) / (uint64_t(nslots) * f.latent * sizeof(float))) + 1;
-            std::vector<float> big(size_t(ntokens) * f.latent, .01f), out(big.size());
+            std::vector<float> big(size_t(ntokens) * f.latent, .01f);
             std::vector<int32_t> ids(size_t(ntokens) * nslots);
             std::vector<float> weights(ids.size(), 1.0f / nslots);
             for (size_t i = 0; i < ids.size(); ++i) { ids[i] = s.stored[i % nslots]; }
             ssd_cpu_prefill_stats stats = {};
-            const bool ran = ssd_cpu_prefill_run_activation(prefill.get(), meta2.layer, big.data(), ids.data(), weights.data(), nslots, ntokens, &swiglu, out.data(), &stats,
-                error, sizeof(error));
+            bool ran;
+            std::string workspace_error;
+            if (workspace_shape.empty()) {
+                std::vector<float> out(big.size());
+                ran = ssd_cpu_prefill_run_activation(prefill.get(), meta2.layer, big.data(), ids.data(), weights.data(), nslots,
+                    ntokens, &swiglu, out.data(), &stats, error, sizeof(error));
+                workspace_error = error;
+            } else {
+                graph_layer layer;
+                layer.sink = sink.get(); layer.prefill = prefill.get(); layer.meta = &meta2;
+                layer.activation = &swiglu; layer.prefill_stats = &stats;
+                run_workspace_graph(layer, std::clamp(cpus, 1, 16), f.latent, nslots, ntokens, big, ids, weights);
+                ran = layer.ok;
+                workspace_error = std::move(layer.error);
+            }
             require(ran ? stats.workspace_bytes > (512ull << 20) && stats.stream.read_requests > 0 &&
                     !stats.stream.read_errors && !stats.stream.pending_reads
-                    : std::strstr(error, "refused") && stats.stream.read_requests == 0,
+                    : workspace_error.find("refused") != std::string::npos && stats.stream.read_requests == 0,
                 std::string(s.name) + ": a prefill batch past 512 MiB of route workspace neither ran nor was refused "
-                "by the ledger before its reads: " + error);
+                "by the ledger before its reads: " + workspace_error);
             std::printf("case=%s_prefill_workspace_past_512mib tokens=%d status=PASS %s\n", s.name, ntokens,
-                ran ? "ran" : error);
+                ran ? "ran" : workspace_error.c_str());
+            if (!workspace_shape.empty()) { return; }
         }
 
         for (int n : counts) {
@@ -4077,7 +4179,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
             {
                 ggml_context * ctx = context(size_t(4) * f.latent);
                 graph_layer layers[2];
-                ggml_tensor * y = node(ctx, layers[0], meta1, tensor(ctx, GGML_TYPE_F32, f.latent, 1, x.data()),
+                ggml_tensor * y = node(ctx, layers[0], *meta1, tensor(ctx, GGML_TYPE_F32, f.latent, 1, x.data()),
                     tensor(ctx, GGML_TYPE_I32, nslots, 1, ids1.data()), tensor(ctx, GGML_TYPE_F32, nslots, 1, w1.data()));
                 y = ggml_scale(ctx, y, .5f);
                 y = node(ctx, layers[1], meta2, y, tensor(ctx, GGML_TYPE_I32, nslots, 1, ids2.data()),
@@ -4114,6 +4216,7 @@ static void swiglu_tests(fixture_inputs & inputs, int depth, bool q2) {
                 s.name, n, batches.size());
         }
     }
+    require(workspace_shape.empty(), "unknown SwiGLU workspace fixture: " + workspace_shape);
     require(discriminating, "no batch tells the graph's SwiGLU kernel from the scalar clamp kernel at an infinite limit");
     std::printf("CPU_SINK_SWIGLU_OK counts=%zu discriminating=%zu\n", counts.size(), discriminating);
 }
@@ -4875,7 +4978,8 @@ int main(int argc, char ** argv) {
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
         bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false;
-        std::string pack, prefix;
+        bool swiglu_graph_only = false;
+        std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
             auto argument = [&]() { require(i + 1 < argc, "missing option argument"); return argv[++i]; };
             if (!std::strcmp(argv[i], "--fixture")) { inputs.argument(argument()); }
@@ -4919,6 +5023,8 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--threadpool-tests")) { threadpool_mode = true; }
             else if (!std::strcmp(argv[i], "--swiglu-tests")) { swiglu_mode = true; }
             else if (!std::strcmp(argv[i], "--swiglu-q2-tests")) { swiglu_q2_mode = true; }
+            else if (!std::strcmp(argv[i], "--swiglu-graph-only")) { swiglu_graph_only = true; }
+            else if (!std::strcmp(argv[i], "--swiglu-workspace-shape")) { swiglu_workspace_shape = argument(); }
             else if (!std::strcmp(argv[i], "--lookahead-tests")) { lookahead_mode = true; }
             else if (!std::strcmp(argv[i], "--rows-tests")) { rows_mode = true; }
             else { throw std::runtime_error("usage: test-ssd-cpu-sink [--registered-lifecycle|--cache-tests|--cache-pressure] [--threads N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --ring-experts N --repeats N --warmup N --policy fixture|top16|top8|mass085 --jsonl FILE --resident-dir TMPFS]"); }
@@ -4974,7 +5080,11 @@ int main(int argc, char ** argv) {
         if (schedules_mode) { schedule_tests(inputs, options.threads, options.ring_experts, true); return 0; }
         if (schedule_invalid_mode) { schedule_invalid_tests(inputs); return 0; }
         if (threadpool_mode) { threadpool_tests(inputs, ring_set ? options.ring_experts : 2); return 0; }
-        if (swiglu_mode || swiglu_q2_mode) { swiglu_tests(inputs, ring_set ? options.ring_experts : 2, swiglu_q2_mode); return 0; }
+        if (swiglu_mode || swiglu_q2_mode) {
+            require(!swiglu_graph_only || swiglu_workspace_shape.empty(), "SwiGLU graph and workspace modes are exclusive");
+            swiglu_tests(inputs, ring_set ? options.ring_experts : 2, swiglu_q2_mode, swiglu_graph_only, swiglu_workspace_shape);
+            return 0;
+        }
         if (lookahead_mode) { lookahead_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (rows_mode) { rows_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (trace_profile_mode) { trace_profile_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }

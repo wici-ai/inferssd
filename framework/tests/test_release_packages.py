@@ -390,3 +390,167 @@ def test_every_published_package_is_a_release_of_main():
         assert set(package_workflow["on"]) == {"workflow_call", "workflow_dispatch"}
         assert "publish" not in package_workflow["jobs"]
         assert "inputs" not in (package_workflow["on"]["workflow_dispatch"] or {})
+
+
+def test_ctest_shard_emits_exact_anchored_regexes_for_ctest_328():
+    shard_spec = importlib.util.spec_from_file_location(
+        "ci_test_shard", ROOT / "scripts/inferssd/ci-test-shard.py"
+    )
+    shard_mod = importlib.util.module_from_spec(shard_spec)
+    shard_spec.loader.exec_module(shard_mod)
+
+    names = ["qwen4_tokenizer", "ssd.cpu+sink(a)", "qwen4_tokenizer_extra"]
+    patterns = shard_mod._exact_patterns(names[:2], max_chars=200)
+    assert len(patterns) == 1
+    regex = re.compile(patterns[0])
+    assert regex.search("qwen4_tokenizer")
+    assert regex.search("ssd.cpu+sink(a)")
+    assert not regex.search("qwen4_tokenizer_extra")
+    assert not regex.search("ssdXcpu+sink(a)")
+
+    chunked = shard_mod._exact_patterns(["test_alpha", "test_beta", "test_gamma"], max_chars=24)
+    assert len(chunked) >= 2
+    matched = {
+        n for p in chunked for n in ["test_alpha", "test_beta", "test_gamma"] if re.search(p, n)
+    }
+    assert matched == {"test_alpha", "test_beta", "test_gamma"}
+
+
+def test_native_build_directory_hashes_cmakelists_and_configure_flags():
+    text = (ROOT / ".github/actions/native-build-directory/action.yml").read_text(encoding="utf-8")
+    assert "CMakeLists.txt" in text
+    assert "engine/**/CMakeLists.txt" in text
+    assert "engine/ggml/cmake/**" in text
+    assert "engine/ggml/src/ggml-cpu/cmake/**" in text
+    assert "configure-flags:" in text
+    assert "$CONFIGURE_FLAGS" in text
+    win_cache = (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "SCCACHE_SERVER_PORT=" in win_cache
+
+
+def test_ci_macos_shards_stay_within_org_concurrency_budget():
+    yaml = pytest.importorskip("yaml")
+    ci = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
+    assert 1 <= len(shards) <= 4
+    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
+    assert "needs" not in ci["jobs"]["macos"]
+    assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert ci["jobs"]["windows"]["needs"] == "windows-build"
+    assert "ci-native-build.yml@" in ci["jobs"]["linux-build"]["uses"]
+    assert "ci-native-build.yml@" in ci["jobs"]["windows-build"]["uses"]
+
+
+def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
+    mod_spec = importlib.util.spec_from_file_location(
+        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+    )
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+
+    build_dir = tmp_path / "b"
+    src_dir = tmp_path / "s"
+    (build_dir / "bin").mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    ok_script = src_dir / "ok.py"
+    ok_script.write_text("import sys; print('ok', sys.argv[1])\n", encoding="utf-8")
+
+    rel_cmd = mod._relativize(
+        str(build_dir / "bin" / "test-a"),
+        mod._path_variants(build_dir),
+        mod._path_variants(src_dir),
+    )
+    assert rel_cmd == "@BUILD@/bin/test-a"
+
+    manifest = tmp_path / "ci-tests-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tests": [
+                    {
+                        "name": "portable_a",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "a"],
+                        "labels": ["ci"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                    {
+                        "name": "device_b",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "b"],
+                        "labels": ["ci", "device", "envelope"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                ],
+                "extra_files": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = mod.run_manifest(manifest, build_dir, src_dir, 1, 1, 2, True)
+    assert rc == 0
+    assert mod._needs_serial({"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-dspark"]}, True)
+    assert mod._needs_serial(
+        {"labels": ["ci"], "run_serial": True, "command": ["@BUILD@/bin/test-graph-lane"]}, False
+    )
+    assert mod._needs_serial(
+        {"name": "ssd_cpu_sink_cache_t2_fixed0", "labels": ["ci", "device", "cgroup"]}, False
+    )
+    assert mod._needs_serial({"name": "ssd_cpu_prefill", "labels": ["ci", "device"]}, False)
+    assert mod._needs_serial(
+        {"name": "ssd_cpu_sink_early_cache", "labels": ["ci", "device", "envelope"]}, False
+    )
+    assert not mod._needs_serial(
+        {"name": "ssd_cpu_sink_activation_t16_d8_ready0", "labels": ["ci", "device", "envelope"]},
+        True,
+    )
+    assert mod._needs_serial(
+        {
+            "name": "ssd_cpu_sink_swiglu_workspace_q8_0_model_ready",
+            "labels": ["ci", "device"],
+        },
+        False,
+    )
+    assert not mod._needs_serial(
+        {"name": "ssd_cpu_sink_swiglu_q2", "labels": ["ci", "device"]}, True
+    )
+    assert not mod._needs_serial(
+        {"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-tokenizer"]}, True
+    )
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["absent[.]gguf: "]}, 1, "absent.gguf: missing"
+    ) == (True, False)
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["ok"], "fail_regex": ["unexpected backend"]}, 0, "ok unexpected backend"
+    ) == (False, False)
+    assert mod._evaluate_outcome({"will_fail": True}, 1, "err") == (True, False)
+    (build_dir / "build.ninja").write_text(
+        "build test-alpha: phony bin/test-alpha\n"
+        "build test-beta: phony bin/test-beta\n"
+        "build inferssd-server: phony bin/inferssd-server\n",
+        encoding="utf-8",
+    )
+    (build_dir / "CTestTestfile.cmake").write_text(
+        f'add_test([=[beta]=] "{build_dir.as_posix()}/bin/test-beta" "--flag")\n',
+        encoding="utf-8",
+    )
+    tgt_tests = [
+        {"name": "alpha", "command": [f"{build_dir.as_posix()}/bin/test-alpha"], "properties": []},
+        {"name": "beta", "properties": []},
+        {"name": "server_x", "command": ["python3", "x.py"], "properties": []},
+    ]
+    assert mod._targets_for_tests(build_dir, tgt_tests, 1, 1) == [
+        "inferssd-server",
+        "test-alpha",
+        "test-beta",
+    ]

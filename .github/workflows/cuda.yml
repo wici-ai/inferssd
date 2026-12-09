@@ -12,6 +12,11 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - .github/workflows/cuda.yml
+      - .github/workflows/accelerator-build.yml
+      - .github/actions/windows-compiler-cache/**
+      - .github/actions/linux-accelerator-cache/**
+      - .github/actions/native-build-directory/**
+      - scripts/inferssd/ci-toolchain.Dockerfile
   push:
     branches: [main]
     paths:
@@ -19,10 +24,25 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - .github/workflows/cuda.yml
+      - .github/workflows/accelerator-build.yml
+      - .github/actions/windows-compiler-cache/**
+      - .github/actions/linux-accelerator-cache/**
+      - .github/actions/native-build-directory/**
+      - scripts/inferssd/ci-toolchain.Dockerfile
   workflow_dispatch:
+    inputs:
+      prewarm-only:
+        description: Preload the pinned container images on the dedicated Linux runner.
+        type: boolean
+        default: false
+      large-windows:
+        description: Use the existing 32-core Windows runner if no dedicated runner is configured.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  packages: read
 
 # A new push to a pull request cancels its older run; every run on main completes.
 concurrency:
@@ -30,86 +50,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cuda-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    container: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # No source branch separates 120a from 121a, so each toolkit runs once.
-          # CUDA 13.0's CCCL 3.0 skips the newer CCCL branches in the CUB code.
-          - arch: 121a
-            image: nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6
-          - arch: 120a
-            image: nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367
-    steps:
-      - run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Prepare the driver stub for link-only validation
-        shell: bash
-        run: |
-          set -eu
-          stub=/usr/local/cuda/lib64/stubs/libcuda.so
-          test -f "$stub"
-          link_dir="$RUNNER_TEMP/cuda-driver-link"
-          mkdir -p "$link_dir"
-          # The toolkit stub has SONAME libcuda.so.1 but ships as libcuda.so.
-          # Resolve that transitive dependency without a GPU driver or runtime RPATH.
-          ln -s "$stub" "$link_dir/libcuda.so.1"
-          printf 'CUDA_DRIVER_LINK_DIR=%s\n' "$link_dir" >> "$GITHUB_ENV"
-      - name: Configure
-        run: cmake --preset linux-cuda -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
-      - name: Build
-        run: cmake --build build-linux-cuda --parallel 4 --target inferssd-server inferssd-memprobe ssd-vram-tier
-
-  # ggml's HIP backend builds the CUDA backend's sources, the expert tier included, for AMD GPUs (ROCm).
-  rocm-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    container: rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054
-    steps:
-      - run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev hipblas-dev rocblas-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Configure
-        # A hosted runner has no GPU to build for: name one architecture (RDNA4).
-        run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -DGGML_NATIVE=OFF -DGPU_TARGETS=gfx1201
-      - name: Build
-        run: cmake --build build-linux-rocm --parallel 4 --target inferssd-server inferssd-memprobe ssd-vram-tier
-
-  windows-cuda-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      CUDA_REDIST: 12.9.1
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Cache NVIDIA redistributable archives
-        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
-        with:
-          # A relative path keeps the cache version the same on both Windows runner drives.
-          path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
-          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/install-cuda-redist.ps1') }}
-      - name: CUDA toolkit
-        # The compiler, runtime, CCCL and cuBLAS archives, each checked against NVIDIA's manifest.
-        shell: pwsh
-        run: scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root (Join-Path $env:RUNNER_TEMP 'cuda') -ArchiveCache .cache/cuda-archives
-      - name: Configure and build
-        # CUDA 12.9 needs the VS 2022-era host toolset, not the runner's default VS 2026 compiler.
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
-          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
-          set "PATH=%ProgramFiles%\LLVM\bin;%CUDA_PATH%\bin;%PATH%"
-          cmake --preset windows-cuda -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=120a "-DCUDAToolkit_ROOT=%CUDA_PATH:\=/%" "-DCMAKE_CUDA_COMPILER=%CUDA_PATH:\=/%/bin/nvcc.exe" || exit /b 1
-          cmake --build build-windows-cuda --parallel 4 --target inferssd-server || exit /b 1
+  accelerator:
+    # This commit is also allowed in the dedicated runner group. Update the
+    # allowlist before changing the pin and keep the policy commit reachable.
+    uses: wici-ai/inferssd/.github/workflows/accelerator-build.yml@f77a11ea4ab39ef3ed1024c18378d63cf1bc8073
+    with:
+      prewarm-only: ${{ inputs.prewarm-only || false }}
+      large-windows: ${{ inputs.large-windows || false }}

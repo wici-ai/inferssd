@@ -354,6 +354,8 @@ if (NOT GGML_METAL AND NOT GGML_VULKAN)
     target_compile_definitions(test-graph-lane PRIVATE SSD_TEST_GRAPH_LANE_DIRECT=1)
 endif()
 add_test(NAME graph_lane COMMAND test-graph-lane)
+# The decode cost fit compares timed GPU runs at different row counts.
+set_tests_properties(graph_lane PROPERTIES RUN_SERIAL TRUE)
 # Hosted Linux and Windows runners have no GPU for the lane; the test passes there without running it.
 if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
@@ -435,7 +437,8 @@ add_executable(test-ssd-platform-threads ssd/test-ssd-platform-threads.cpp)
 target_include_directories(test-ssd-platform-threads PRIVATE ../ggml/src)
 target_link_libraries(test-ssd-platform-threads PRIVATE ggml-ssd-platform)
 add_test(NAME ssd_platform_threads COMMAND test-ssd-platform-threads)
-set_tests_properties(ssd_platform_threads PROPERTIES LABELS main TIMEOUT 60)
+# This test measures CPU busy time across the process CPU set.
+set_tests_properties(ssd_platform_threads PROPERTIES LABELS main TIMEOUT 60 RUN_SERIAL TRUE)
 inferssd_ci_test(test-ssd-platform-threads ssd_platform_threads)
 add_executable(test-ssd-platform-memory ssd/test-ssd-platform-memory.cpp)
 target_include_directories(test-ssd-platform-memory PRIVATE ../ggml/src)
@@ -750,19 +753,30 @@ if (TARGET ggml-cpu)
     # SwiGLU experts (qwen4exp's geometry; a BF16 shape with a scalar tail) in decode and grouped prefill on a
     # ggml threadpool, against build_moe_ffn's graph with ggml_swiglu_split: the production schedule and the
     # ordinary one.
-    add_test(NAME ssd_cpu_sink_swiglu COMMAND test-ssd-cpu-sink --swiglu-tests --ring-experts 8
+    set(swiglu_ready_args --ring-experts 8
         --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
         --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1 --fixture dynamic_chunk_rows=64)
-    add_test(NAME ssd_cpu_sink_swiglu_ordinary COMMAND test-ssd-cpu-sink --swiglu-tests --ring-experts 1
-        --fixture ready_first=0)
+    set(swiglu_ordinary_args --ring-experts 1 --fixture ready_first=0)
+    add_test(NAME ssd_cpu_sink_swiglu COMMAND test-ssd-cpu-sink --swiglu-tests --swiglu-graph-only ${swiglu_ready_args})
+    add_test(NAME ssd_cpu_sink_swiglu_ordinary COMMAND test-ssd-cpu-sink --swiglu-tests --swiglu-graph-only ${swiglu_ordinary_args})
     # Keep the mixed IQ3_XXS/Q2_0 fixture in separate processes so each SwiGLU suite fits the hosted timeout.
-    add_test(NAME ssd_cpu_sink_swiglu_q2 COMMAND test-ssd-cpu-sink --swiglu-q2-tests --ring-experts 8
-        --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
-        --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1 --fixture dynamic_chunk_rows=64)
-    add_test(NAME ssd_cpu_sink_swiglu_q2_ordinary COMMAND test-ssd-cpu-sink --swiglu-q2-tests --ring-experts 1
-        --fixture ready_first=0)
+    add_test(NAME ssd_cpu_sink_swiglu_q2 COMMAND test-ssd-cpu-sink --swiglu-q2-tests --swiglu-graph-only ${swiglu_ready_args})
+    add_test(NAME ssd_cpu_sink_swiglu_q2_ordinary COMMAND test-ssd-cpu-sink --swiglu-q2-tests --swiglu-graph-only ${swiglu_ordinary_args})
     set_tests_properties(ssd_cpu_sink_swiglu ssd_cpu_sink_swiglu_ordinary
         ssd_cpu_sink_swiglu_q2 ssd_cpu_sink_swiglu_q2_ordinary PROPERTIES TIMEOUT 300)
+    # Keep each model's large workspace check independently schedulable under both schedules.
+    foreach(swiglu_shape q8_0_model iq1_s_iq4_nl_model iq3_xxs_q2_0_model)
+        set(swiglu_suite --swiglu-tests)
+        if (swiglu_shape STREQUAL "iq3_xxs_q2_0_model")
+            set(swiglu_suite --swiglu-q2-tests)
+        endif()
+        foreach(swiglu_schedule ready ordinary)
+            set(swiglu_test ssd_cpu_sink_swiglu_workspace_${swiglu_shape}_${swiglu_schedule})
+            add_test(NAME ${swiglu_test} COMMAND test-ssd-cpu-sink ${swiglu_suite}
+                --swiglu-workspace-shape ${swiglu_shape} ${swiglu_${swiglu_schedule}_args})
+            set_tests_properties(${swiglu_test} PROPERTIES TIMEOUT 300)
+        endforeach()
+    endforeach()
     # The grouped prefill's cross-layer read-ahead: layer 2's experts read into the pool during layer 1's call, used
     # bit for bit as reads; injected read failures; a decode run between layers; destruction while it reads. The
     # production schedule with several participants, and one participant with one expert in flight.
@@ -1217,13 +1231,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-llama-archs PRIVATE ../ggml/src)
     llama_test(test-llama-archs NAME test-gemma4-shared-kv ARGS --gemma4-shared-kv -s 42)
     inferssd_ci_test(test-llama-archs test-gemma4-shared-kv)
-    llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
+    foreach(kv_grow_arch llama qwen35moe deepseek41 qwen4exp)
+        set(kv_grow_test test-kv-cache-grow-${kv_grow_arch})
+        llama_test(test-llama-archs NAME ${kv_grow_test} ARGS --kv-grow -a ${kv_grow_arch} -s 42)
+        # Each case uses four inference threads. The hosted macOS Metal backend cannot run these cases.
+        set_tests_properties(${kv_grow_test} PROPERTIES PROCESSORS 4)
+        if (NOT APPLE)
+            inferssd_ci_test(test-llama-archs ${kv_grow_test})
+        endif()
+    endforeach()
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-gpu-splits ARGS --gpu-splits -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
-        inferssd_ci_test(test-llama-archs test-kv-cache-grow test-dsv41-engram-layouts test-llama-archs-dense-ssd test-llama-archs-gpu-splits)
+        inferssd_ci_test(test-llama-archs test-dsv41-engram-layouts test-llama-archs-dense-ssd test-llama-archs-gpu-splits)
         llama_test(test-llama-archs NAME test-kimi-k3-roundtrip ARGS -a kimi-k3 -s 42)
         inferssd_ci_test(test-llama-archs test-kimi-k3-roundtrip)
     endif()
@@ -1484,7 +1506,7 @@ foreach(resource_test IN LISTS ssdash_registered_tests)
         else()
             set_property(TEST ${resource_test} APPEND PROPERTY LABELS device)
             set_property(TEST ${resource_test} PROPERTY SKIP_RETURN_CODE 77)
-            if (NOT resource_test MATCHES "^(ssd_cpu_sink|ssd_cpu_sink_schedule_invalid|ssd_cpu_sink_threadpool|ssd_cpu_sink_threadpool_poll|ssd_cpu_sink_swiglu|ssd_cpu_sink_swiglu_ordinary|ssd_cpu_sink_swiglu_q2|ssd_cpu_sink_swiglu_q2_ordinary|ssd_cpu_sink_registered|ssd_cpu_sink_trace_profile|dsv41_q2_cpu_sink_decode|ssd_cpu_prefill|ssd_cpu_prefill_registered)$")
+            if (NOT resource_test MATCHES "^(ssd_cpu_sink|ssd_cpu_sink_schedule_invalid|ssd_cpu_sink_threadpool|ssd_cpu_sink_threadpool_poll|ssd_cpu_sink_swiglu|ssd_cpu_sink_swiglu_ordinary|ssd_cpu_sink_swiglu_q2|ssd_cpu_sink_swiglu_q2_ordinary|ssd_cpu_sink_swiglu_workspace_.*|ssd_cpu_sink_registered|ssd_cpu_sink_trace_profile|dsv41_q2_cpu_sink_decode|ssd_cpu_prefill|ssd_cpu_prefill_registered)$")
                 set_property(TEST ${resource_test} APPEND PROPERTY LABELS ${ssd_envelope_label})
             endif()
         endif()
