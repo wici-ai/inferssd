@@ -66,6 +66,14 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
         help="extra GGUF shards of the model, as the server takes them: comma separated, "
         "repeatable (a per-layer embedding table kept apart from the model, say)",
     )
+    launch.add_argument(
+        "--draft-model",
+        metavar="PATH|off",
+        help=(
+            "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
+            "or 'off' to disable automatic drafting"
+        ),
+    )
     launch.add_argument("--runtime-policy", type=Path, required=True)
     launch.add_argument(
         "--output-dir",
@@ -210,6 +218,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         main_gpu=args.main_gpu,
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
+        draft_model=args.draft_model,
     )
 
 

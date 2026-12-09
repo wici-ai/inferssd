@@ -11,10 +11,12 @@ saved file still describes correctly are reused (see ``plan_refresh``).
 CPU clusters: Linux takes each CPU's ``cpu_capacity``, else
 ``cpuinfo_max_freq``, sorts them in descending order and cuts at the largest
 relative drop above 10%; one CPU without either value makes one cluster. macOS
-takes ``hw.perflevel0.logicalcpu`` as the performance cluster and the remaining
-CPUs as efficiency. Windows takes the CPUs of the highest CPU Set efficiency
-class as the performance cluster; without a CPU Set for every logical
-CPU the machine is one cluster.
+reads ``hw.nperflevels`` and classifies each ``hw.perflevel{i}`` as efficiency
+only when ``hw.perflevel{i}.name`` names an efficiency tier (so Super +
+Performance chips stay one uniform cluster), falling back to
+``hw.perflevel0.logicalcpu`` when level names are unavailable. Windows takes
+the CPUs of the highest CPU Set efficiency class as the performance cluster;
+without a CPU Set for every logical CPU the machine is one cluster.
 """
 
 from __future__ import annotations
@@ -163,12 +165,33 @@ def linux_topology(host: Host) -> CPU:
     }
 
 
+def _darwin_fast_cpus(host: Host, total: int) -> int:
+    """Count non-efficiency logical CPUs via hw.perflevel*.name, falling back to perflevel0."""
+    levels = _number(sysctl(host, "hw.nperflevels"))
+    if levels is not None and 0 < levels <= 64:
+        fast = 0
+        seen = 0
+        complete = True
+        for index in range(levels):
+            name = sysctl(host, f"hw.perflevel{index}.name")
+            cpus_at = _number(sysctl(host, f"hw.perflevel{index}.logicalcpu"))
+            if name is None or not name.strip() or cpus_at is None:
+                complete = False
+                break
+            seen += cpus_at
+            if "efficiency" not in name.strip().lower():
+                fast += cpus_at
+        if complete and fast > 0 and seen == total:
+            return fast
+    level0 = _number(sysctl(host, "hw.perflevel0.logicalcpu")) or 0
+    return level0 if 0 < level0 < total else total
+
+
 def darwin_topology(host: Host) -> CPU:
     """macOS has no affinity, so CPU ids only count CPUs; the engine treats them the same."""
     count = sysctl_int(host, "hw.logicalcpu")
     physical = _number(sysctl(host, "hw.physicalcpu"))
-    level0 = _number(sysctl(host, "hw.perflevel0.logicalcpu")) or 0
-    cut = level0 if 0 < level0 < count else count
+    cut = _darwin_fast_cpus(host, count)
     single = physical == count
     logical: list[LogicalCPU] = [
         {

@@ -6,6 +6,7 @@
 #include "../log.h"
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inferssd { namespace chat {
@@ -32,6 +33,70 @@ void keep_history_stable(const std::string & source, json & extra_context) {
     if (source.find("preserve_thinking") != std::string::npos) {
         extra_context["preserve_thinking"] = true;
     }
+}
+
+bool normalize_qwen4_reasoning_effort(std::string & source) {
+    // Qwen4's embedded Jinja template emits "Reasoning effort is set to <effort>." at byte 0 of the first system
+    // block, ahead of # Tools and all leading system/developer instructions. Changing effort (e.g. high -> low/off)
+    // invalidates the entire 10k-50k token shared prefix. Moving the directive into its own system block right
+    // before the first non-system message keeps tools and leading system/developer prompts in their original order
+    // and identical across all reasoning_effort levels, while remaining byte-identical when no tools/system precede user.
+    static constexpr std::string_view k_anchor_header =
+        "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n"
+        "{%- if tools -%}\n"
+        "    {{- '\\n\\n' -}}\n"
+        "    {{- render_tools(tools) -}}\n"
+        "{%- endif -%}\n"
+        "{{- '<|im_end|>\\n' -}}";
+    static constexpr std::string_view k_replace_header =
+        "{%- if tools -%}\n"
+        "    {{- '<|im_start|>system\\n' -}}\n"
+        "    {{- render_tools(tools) -}}\n"
+        "    {{- '<|im_end|>\\n' -}}\n"
+        "{%- endif -%}";
+
+    static constexpr std::string_view k_anchor_loop =
+        "{%- for message in messages -%}\n"
+        "    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}";
+    static constexpr std::string_view k_replace_loop =
+        "{%- set effort_ns = namespace(emitted=false) -%}\n"
+        "{%- for message in messages -%}\n"
+        "    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}\n"
+        "    {%- if role != 'system' and not effort_ns.emitted -%}\n"
+        "        {{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\n"
+        "        {%- set effort_ns.emitted = true -%}\n"
+        "    {%- endif -%}";
+
+    static constexpr std::string_view k_anchor_gen =
+        "{%- if add_generation_prompt -%}\n"
+        "    {{- '<|im_start|>assistant\\n' -}}";
+    static constexpr std::string_view k_replace_gen =
+        "{%- if add_generation_prompt -%}\n"
+        "    {%- if not effort_ns.emitted -%}\n"
+        "        {{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\n"
+        "        {%- set effort_ns.emitted = true -%}\n"
+        "    {%- endif -%}\n"
+        "    {{- '<|im_start|>assistant\\n' -}}";
+
+    const size_t p_header = source.find(k_anchor_header);
+    if (p_header == std::string::npos || source.find(k_anchor_header, p_header + 1) != std::string::npos) {
+        return false;
+    }
+    const size_t p_loop = source.find(k_anchor_loop);
+    if (p_loop == std::string::npos || p_loop <= p_header || source.find(k_anchor_loop, p_loop + 1) != std::string::npos) {
+        return false;
+    }
+    const size_t p_gen = source.find(k_anchor_gen);
+    if (p_gen == std::string::npos || p_gen <= p_loop || source.find(k_anchor_gen, p_gen + 1) != std::string::npos) {
+        return false;
+    }
+
+    // Apply from back to front so earlier offsets remain valid.
+    source.replace(p_gen,    k_anchor_gen.size(),    k_replace_gen);
+    source.replace(p_loop,   k_anchor_loop.size(),   k_replace_loop);
+    source.replace(p_header, k_anchor_header.size(), k_replace_header);
+    LOG_INF("%s: normalized Qwen4 reasoning_effort placement for cross-effort prefix reuse\n", __func__);
+    return true;
 }
 
 // DeepSeek DSML tool calls. V3.2 writes <｜DSML｜function_calls>, <｜DSML｜invoke and <｜DSML｜parameter; V4.1 (v41)

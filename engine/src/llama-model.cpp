@@ -2,6 +2,7 @@
 #include "ssd/model-adapter.h"
 #include "ssd/model-pages.h"
 #include "ssd/dense-homes.h"
+#include "ssd/expert-homes.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -24,6 +25,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-ssd/platform/memory.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -31,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <climits>
@@ -701,6 +704,9 @@ struct llama_model::impl {
 
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
+    std::unique_ptr<llama_expert_homes> expert_homes;
+    std::vector<llama_ple_region> ple_regions;
+    std::unique_ptr<std::atomic<uint64_t>[]> ple_warmed;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -3297,10 +3303,110 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             }
 
             switch (hparams.n_layer) {
+                case 40: type = LLM_TYPE_35B_A3B; break;
                 case 48: type = LLM_TYPE_A3B; break;
                 default: type = LLM_TYPE_UNKNOWN;
             }
         } break;
+        case LLM_ARCH_DFLASH:
+            {
+                hparams.causal_attn = false;
+                hparams.f_final_logit_softcapping = 0.0f;
+                ml.get_key(LLM_KV_ATTENTION_CAUSAL, hparams.causal_attn, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_SCALE, hparams.f_attention_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_SCALE, hparams.f_attn_out_scale, false);
+                ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false);
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+                ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE, hparams.dflash_block_size, false);
+                if (!hparams.n_embd || !ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) || target_layer_ids.empty() ||
+                        target_layer_ids.size() > LLAMA_MAX_LAYERS ||
+                        target_layer_ids.size() > UINT32_MAX / hparams.n_embd ||
+                        hparams.dflash_block_size < 2 || hparams.dflash_block_size > hparams.n_ctx_train) {
+                    throw std::runtime_error("invalid DFlash target layer or block geometry");
+                }
+                hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+
+                const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
+                const bool has_conv = ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
+                if (has_selector || has_conv) {
+                    ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
+                    ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE, hparams.dflash_conv_group_size);
+                    const auto group_size = hparams.dflash_conv_group_size;
+                    const auto kernel = hparams.dflash_conv_kernel_size;
+                    if (!group_size || hparams.n_embd % group_size ||
+                            !kernel || kernel > INT64_MAX / 2 / (hparams.n_embd / group_size)) {
+                        throw std::runtime_error("invalid DFlash convolution geometry");
+                    }
+                }
+                if (has_selector) {
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK, hparams.dflash_selector_rank);
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K, hparams.dflash_selector_top_k);
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+                    const uint64_t k = hparams.dflash_selector_top_k;
+                    if (!k || k > hparams.n_embd / (k + 1) || !hparams.dflash_selector_rank) {
+                        throw std::runtime_error("invalid DFlash2 selector geometry");
+                    }
+                }
+
+                const bool dspark = ml.get_tensor_meta("markov_w1.weight") != nullptr;
+                hparams.dflash_context_mix = ml.get_tensor_meta("blk.0.ctx_mix.weight") != nullptr;
+                if (dspark) {
+                    ml.get_key(LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR, hparams.dspark_sample_from_anchor, false);
+                    ml.get_key(LLM_KV_DFLASH_HAS_CONFIDENCE_HEAD, hparams.dspark_has_confidence, false);
+                    ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
+                    if (!hparams.dspark_has_confidence && ml.get_tensor_meta("conf_proj.weight") != nullptr) {
+                        hparams.dspark_has_confidence = true;
+                    }
+                    if (hparams.dflash_selector_top_k || hparams.n_embd < 2) {
+                        throw std::runtime_error("invalid DSpark head geometry");
+                    }
+                    if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight") != nullptr) {
+                        throw std::runtime_error("DSpark model has 'markov_ctx_norm.weight' without 'has_markov_context'");
+                    }
+                }
+
+                std::string activation = "silu";
+                ml.get_key(LLM_KV_HIDDEN_ACT, activation, false);
+                if (activation == "silu") {
+                    hparams.dflash_ffn_op = LLM_FFN_SILU;
+                } else if (activation == "gelu" || activation == "gelu_pytorch_tanh") {
+                    hparams.dflash_ffn_op = LLM_FFN_GELU;
+                } else if (activation == "swigluoai") {
+                    hparams.dflash_ffn_op = LLM_FFN_SWIGLU_OAI_MOE;
+                } else {
+                    throw std::runtime_error("unsupported DFlash hidden activation: " + activation);
+                }
+
+                if (hparams.n_embd_head_k() != hparams.n_embd_head_v() || !hparams.n_head_kv()) {
+                    throw std::runtime_error("DFlash requires matching key and value head dimensions");
+                }
+
+                std::array<bool, LLAMA_MAX_LAYERS> use_rope;
+                use_rope.fill(true);
+                if (ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, use_rope, hparams.n_block(), false)) {
+                    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                        hparams.rope_disabled_layers[il] = !use_rope[il];
+                    }
+                }
+
+                if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+                    hparams.swa_layers.fill(true);
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                    if (hparams.is_swa_any()) {
+                        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                        ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                    } else {
+                        hparams.swa_type = LLAMA_SWA_TYPE_NONE;
+                    }
+                }
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_QWEN3NEXT:
             {
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
@@ -3690,8 +3796,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
+    // assign the input layer (default to CPU; elastically promoted to dev_layer[0] below when GPU headroom allows)
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
@@ -3733,6 +3838,137 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     if (ml.map_deferred_experts) {
         LLAMA_LOG_INFO("%s: keeping deferred expert tensors in mapped CPU buffers (arch=%s name='%s')\n",
                 __func__, llm_arch_name(arch), name.c_str());
+    }
+
+    // Elastic GPU placement for input embeddings (tok_embd) when layer 0 is on a GPU, the device supports
+    // GGML_OP_GET_ROWS for tok_embd's quant type, no explicit user override targets token_embd, and the GPU
+    // has comfortable memory headroom (or output is already tied to token_embd on the same device).
+    // Keeps PLE/Engram tables on CPU and never starves layers or KV cache on tight-VRAM GPUs.
+    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0 && !ml.home_layer_matrices) {
+        ggml_backend_dev_t dev0 = pimpl->dev_layer[0].dev;
+        const enum ggml_backend_dev_type dev0_type = ggml_backend_dev_type(dev0);
+        if (dev0_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev0_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const std::string tok_name = LLM_TN(arch)(LLM_TENSOR_TOKEN_EMBD, "weight").str();
+            const std::string out_name = LLM_TN(arch)(LLM_TENSOR_OUTPUT,     "weight").str();
+
+            bool tok_overridden = false;
+            if (ml.tensor_buft_overrides) {
+                for (const auto * ov = ml.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                    if (std::regex_search(tok_name, std::regex(ov->pattern))) {
+                        tok_overridden = true;
+                        break;
+                    }
+                }
+            }
+
+            ggml_type tok_type   = GGML_TYPE_COUNT;
+            int64_t   tok_ne0    = 0;
+            int64_t   tok_ne1    = 0;
+            size_t    tok_bytes  = 0;
+            bool      has_output = false;
+
+            if (!ml.files.empty()) {
+                if (const auto * tok_w = ml.get_weight(tok_name.c_str())) {
+                    tok_type  = tok_w->tensor->type;
+                    tok_ne0   = tok_w->tensor->ne[0];
+                    tok_ne1   = tok_w->tensor->ne[1];
+                    tok_bytes = ggml_nbytes(tok_w->tensor);
+                }
+                has_output = ml.get_weight(out_name.c_str()) != nullptr;
+            } else if (ml.metadata) {
+                const int64_t tid = gguf_find_tensor(ml.metadata, tok_name.c_str());
+                if (tid != -1) {
+                    tok_type  = gguf_get_tensor_type(ml.metadata, tid);
+                    tok_ne0   = hparams.n_embd;
+                    tok_ne1   = vocab.n_tokens();
+                    tok_bytes = gguf_get_tensor_size(ml.metadata, tid);
+                }
+                has_output = gguf_find_tensor(ml.metadata, out_name.c_str()) != -1;
+            }
+
+            if (!tok_overridden && tok_type != GGML_TYPE_COUNT && tok_ne0 > 0 && tok_ne1 > 0 && tok_bytes > 0) {
+                ggml_backend_buffer_type_t dev0_buft = ggml_backend_dev_buffer_type(dev0);
+                bool get_rows_ok = false;
+                if (dev0_buft != nullptr) {
+                    ggml_init_params probe_p = {
+                        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr probe_ctx { ggml_init(probe_p) };
+                    if (probe_ctx) {
+                        ggml_tensor * w = ggml_new_tensor_2d(probe_ctx.get(), tok_type, tok_ne0, tok_ne1);
+                        ggml_tensor * b = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, 1);
+                        ggml_tensor * op = ggml_get_rows(probe_ctx.get(), w, b);
+                        w->buffer = ggml_backend_buft_alloc_buffer(dev0_buft, 0);
+                        if (w->buffer) {
+                            get_rows_ok = ggml_backend_dev_supports_op(dev0, op);
+                            ggml_backend_buffer_free(w->buffer);
+                            w->buffer = nullptr;
+                        }
+                    }
+                }
+
+                if (get_rows_ok) {
+                    size_t dev_free  = 0;
+                    size_t dev_total = 0;
+                    ggml_backend_dev_memory(dev0, &dev_free, &dev_total);
+
+                    const bool tied_on_dev0 = !has_output && pimpl->dev_output.dev == dev0;
+
+                    auto is_host_only_table = [](const std::string & tname) {
+                        return tname == "per_layer_token_embd.weight" ||
+                               tname.find(".engram_embd.weight") != std::string::npos;
+                    };
+
+                    // Count all non-host-only weights (including deferred routed experts that UMA homing
+                    // or expert caching will place in GPU-accessible memory) so input embeddings are only
+                    // promoted when the whole model fits with comfortable headroom for KV and prefill graphs.
+                    uint64_t resident_bytes = 0;
+                    if (!ml.files.empty()) {
+                        for (const auto & kv : ml.weights_map) {
+                            if (is_host_only_table(kv.first)) {
+                                continue;
+                            }
+                            resident_bytes += ggml_nbytes(kv.second.tensor);
+                        }
+                    } else if (ml.metadata) {
+                        const int64_t n_meta = gguf_get_n_tensors(ml.metadata);
+                        for (int64_t i = 0; i < n_meta; ++i) {
+                            const std::string tname = gguf_get_tensor_name(ml.metadata, i);
+                            if (is_host_only_table(tname)) {
+                                continue;
+                            }
+                            resident_bytes += gguf_get_tensor_size(ml.metadata, i);
+                        }
+                    }
+
+                    size_t dev0_layers = 0;
+                    for (int il = 0; il < n_layer; ++il) {
+                        if (pimpl->dev_layer[il].dev == dev0) {
+                            ++dev0_layers;
+                        }
+                    }
+                    const uint64_t dev0_resident = n_devices() > 1
+                        ? (uint64_t) (resident_bytes * (double) dev0_layers / (double) n_layer) + tok_bytes
+                        : resident_bytes;
+
+                    constexpr uint64_t kInputOffloadMinSpare = 4ull << 30;
+                    const uint64_t spare_req = std::max<uint64_t>(kInputOffloadMinSpare, (uint64_t) tok_bytes * 4);
+
+                    const bool fits_budget = tied_on_dev0
+                        ? (dev_free > 0 && dev_total > 0)
+                        : (dev_free > dev0_resident && (dev_free - dev0_resident) >= spare_req);
+
+                    if (fits_budget) {
+                        pimpl->dev_input = pimpl->dev_layer[0];
+                        LLAMA_LOG_INFO("%s: placing input embeddings (%.2f MiB %s) on %s%s\n",
+                                __func__, tok_bytes / 1024.0 / 1024.0, ggml_type_name(tok_type),
+                                ggml_backend_dev_name(dev0), tied_on_dev0 ? " (tied with output)" : "");
+                    }
+                }
+            }
+        }
     }
 
     // DeepSeek-V4.1 engram tables are about 100 GB each and a token reads only a few rows. Pin them
@@ -8484,17 +8720,21 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                 // flat [ple_head_dim, n_rows] gather target; n_rows is padded, so read it back
                 if (hparams.ple_n_heads > 0) {
-                    const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-                    const auto & ple_w = ml.require_weight(ple_name.c_str());
-                    const int64_t ple_rows = ple_w.tensor->ne[1];
-
-                    ml.mark_ple_lazy(ple_w);
-
-                    // sanity check
+                    int64_t ple_rows = 0;
                     for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
-                        if ((int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h] > ple_rows) {
-                            throw std::runtime_error(format("PLE head %u range exceeds the %" PRId64 " table rows", h, ple_rows));
+                        ple_rows = std::max<int64_t>(ple_rows, (int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+                    }
+                    const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+                    if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+                        for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                            if ((int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h] > ple_w->tensor->ne[1]) {
+                                throw std::runtime_error(format("PLE head %u range exceeds the %" PRId64 " table rows", h, ple_w->tensor->ne[1]));
+                            }
                         }
+                        ple_rows = ple_w->tensor->ne[1];
+                        ml.mark_ple_lazy(*ple_w);
+                    } else if (!ml.files.empty()) {
+                        ml.require_weight(ple_name.c_str());
                     }
                     per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                                        { hparams.ple_head_dim, ple_rows }, 0);
@@ -8526,15 +8766,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t value_dim  = head_v_dim * n_v_heads;
                     const int64_t conv_dim   = key_dim * 2 + value_dim;
 
+                    // Current GGUFs concatenate projections that read the same input along their output rows.
+                    auto create_pair = [&](llm_tensor packed_id, llm_tensor first_id, llm_tensor second_id,
+                                           int64_t width, int64_t first_rows, int64_t second_rows,
+                                           ggml_tensor *& packed, ggml_tensor *& first, ggml_tensor *& second) {
+                        packed = create_tensor(tn(packed_id, "weight", il), { width, first_rows + second_rows },
+                                               TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                        if (!packed) {
+                            first  = create_tensor(tn(first_id,  "weight", il), { width, first_rows }, 0);
+                            second = create_tensor(tn(second_id, "weight", il), { width, second_rows }, 0);
+                        }
+                    };
+
                     // two HC modules per layer: before the token mixer, before the MoE
                     layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { hc_dim }, 0);
-                    layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", il), { hc_dim, hc_lr }, 0);
                     layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, 0);
-                    layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", il), { hc_dim, hc }, 0);
+                    create_pair(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT,
+                                hc_dim, hc_lr, hc, layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject);
                     layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", il), { hc_dim }, 0);
-                    layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", il), { hc_dim, hc_lr }, 0);
                     layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, 0);
-                    layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", il), { hc_dim, hc }, 0);
+                    create_pair(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT,
+                                hc_dim, hc_lr, hc, layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
 
                     if (!hparams.is_recurrent(il)) {
                         // full attention: wq holds [q|gate] interleaved per head
@@ -8550,13 +8802,13 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, 0);
                         layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, 0);
                     } else {
-                        layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, 0);
-                        layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, 0);
+                        create_pair(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE,
+                                    n_embd, conv_dim, value_dim, layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
                         layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", il), { hparams.ssm_d_conv, conv_dim }, 0);
                         layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,     "bias",   il), { hparams.ssm_dt_rank }, 0);
                         layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,         il), { hparams.ssm_dt_rank }, 0);
-                        layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,   "weight", il), { n_embd, n_v_heads }, 0);
-                        layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", il), { n_embd, n_v_heads }, 0);
+                        create_pair(LLM_TENSOR_SSM_BETA_ALPHA_CAT, LLM_TENSOR_SSM_BETA, LLM_TENSOR_SSM_ALPHA,
+                                    n_embd, n_v_heads, n_v_heads, layer.ssm_beta_alpha_cat, layer.ssm_beta, layer.ssm_alpha);
                         layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, 0);
                         layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, 0);
                     }
@@ -8580,6 +8832,113 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, 0);
                 }
             } break;
+            case LLM_ARCH_DFLASH:
+                {
+                    const int64_t n_embd_inp = hparams.n_embd_inp_enc();
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+                    int64_t n_vocab_draft = n_vocab;
+                    if (const struct ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t")) {
+                        n_vocab_draft = d2t_meta->ne[0];
+                        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
+                        if (d2t->type != GGML_TYPE_I64) {
+                            throw std::runtime_error("DFlash d2t mapping tensor must be I64");
+                        }
+                    }
+
+                    if (const struct ggml_tensor * w1_meta = ml.get_tensor_meta("markov_w1.weight")) {
+                        const int64_t markov_rank = w1_meta->ne[0];
+                        dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { markov_rank, n_vocab }, 0);
+                        dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { markov_rank, n_vocab_draft }, 0);
+                        dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"),   { n_vocab_draft }, TENSOR_NOT_REQUIRED);
+
+                        const int conf_flags = hparams.dspark_has_confidence ? 0 : TENSOR_NOT_REQUIRED;
+                        dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + markov_rank, 1 }, conf_flags);
+                        dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 }, TENSOR_NOT_REQUIRED);
+
+                        const int64_t n_joint = (hparams.dspark_f_rnn ? 2 * n_embd : n_embd) + 2 * markov_rank;
+                        dspark_joint_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "weight"), { n_joint, 3 * markov_rank }, TENSOR_NOT_REQUIRED);
+                        dspark_joint_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "bias"),   { 3 * markov_rank }, dspark_joint_proj ? 0 : TENSOR_NOT_REQUIRED);
+
+                        if (hparams.dspark_f_rnn) {
+                            dspark_markov_ctx_mix  = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,  "weight"), { (int64_t) target_layer_ids.size() }, 0);
+                            dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), { n_embd }, 0);
+                        }
+
+                        dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"),
+                                { n_embd, (int64_t) hparams.dflash_block_size - 1 }, TENSOR_NOT_REQUIRED);
+                    }
+
+                    if (hparams.dflash_selector_top_k) {
+                        const int64_t rank = hparams.dflash_selector_rank;
+                        if (hparams.dflash_selector_top_k > (uint32_t) n_vocab) {
+                            throw std::runtime_error("DFlash2 selector top-k exceeds the vocabulary");
+                        }
+                        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
+                        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+                        dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+                    }
+
+                    const int fc_flags = hparams.dflash_context_mix ? TENSOR_NOT_REQUIRED : 0;
+                    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+                    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags);
+                    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,     "weight"), { n_embd }, 0);
+                    tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
+                    output          = create_tensor(tn(LLM_TENSOR_OUTPUT,          "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_head_l   = hparams.n_head(i);
+                        const int64_t n_head_k_l = hparams.n_embd_head_k(i);
+                        const int64_t n_k_gqa_l  = hparams.n_embd_k_gqa(i);
+                        const int64_t n_v_gqa_l  = hparams.n_embd_v_gqa(i);
+                        const int64_t n_ff_l     = hparams.n_ff(i);
+
+                        if (hparams.dflash_conv_kernel_size > 0) {
+                            const int64_t kernel    = hparams.dflash_conv_kernel_size;
+                            const int64_t groups    = n_embd / hparams.dflash_conv_group_size;
+                            const int64_t projected = 2 * kernel * groups;
+                            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+                            layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+                            layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE,  i), { n_embd, kernel, 2 }, 0);
+                            layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+                            if (layer.dflash_attn_conv_base->type != GGML_TYPE_F32 || layer.dflash_ffn_conv_base->type != GGML_TYPE_F32) {
+                                throw std::runtime_error("DFlash2 convolution base must be F32");
+                            }
+                        }
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_head_k_l * n_head_l }, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_k_gqa_l }, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_v_gqa_l }, TENSOR_NOT_REQUIRED);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_head_k_l * n_head_l, n_embd }, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                        layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 },      TENSOR_NOT_REQUIRED);
+                        layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS,      "weight", i), { n_head_k_l / 2 },
+                                TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+                        layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,      "weight", i), { n_head_l }, TENSOR_NOT_REQUIRED);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff_l }, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff_l, n_embd }, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff_l }, 0);
+
+                        layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i),
+                                { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
+                        if (layer.dflash_ctx_mix) {
+                            layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,        "weight", i), { n_embd }, 0);
+                            layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_k_gqa_l }, 0);
+                            layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_v_gqa_l }, 0);
+                            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                        }
+                    }
+                } break;
             case LLM_ARCH_QWEN3NEXT:
                 {
                     if (n_expert == 0) {
@@ -9337,11 +9696,133 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         pimpl->dense_homes = std::move(homes);
     }
 
+    if (!ml.homed_expert_tensors.empty() && !ml.no_alloc) {
+        auto homes = std::make_unique<llama_expert_homes>();
+        for (const auto & path : ml.paths) {
+            homes->add_file(path);
+        }
+        for (const auto & entry : ml.homed_expert_tensors) {
+            const auto * w = entry.tensor ? ml.get_weight(ggml_get_name(entry.tensor)) : nullptr;
+            homes->add_tensor(
+                entry.il,
+                entry.preferred_buft,
+                entry.tensor,
+                w ? uint32_t(w->idx) : UINT32_MAX,
+                w ? w->offs : 0);
+        }
+        homes->set_drop_pages([this](const void * data, size_t bytes) {
+            for (const auto & mapping : pimpl->mappings) {
+                const auto * base = static_cast<const uint8_t *>(mapping->addr());
+                const auto * at = static_cast<const uint8_t *>(data);
+                if (at >= base && at + bytes <= base + mapping->size()) {
+                    (void) mapping->dontneed_fragment(size_t(at - base), size_t(at - base) + bytes);
+                    return;
+                }
+            }
+        });
+        homes->finish();
+        if (homes->has_eligible()) {
+            LLAMA_LOG_INFO("%s: %zu/%zu routed expert layers (%.2f GiB) eligible for elastic GPU homing\n",
+                    __func__, homes->eligible_layers(), homes->total_layers(),
+                    homes->total_bytes() / 1024.0 / 1024.0 / 1024.0);
+        }
+        pimpl->expert_homes = std::move(homes);
+    }
+
+    if (!ml.ple_lazy_ranges.empty() && !ml.no_alloc) {
+        for (const auto & [file_idx, range] : ml.ple_lazy_ranges) {
+            if (file_idx >= pimpl->mappings.size() || file_idx >= ml.paths.size()) {
+                continue;
+            }
+            const auto & mapping = pimpl->mappings[file_idx];
+            if (!mapping || !mapping->addr()) {
+                continue;
+            }
+            const size_t first = range.first;
+            const size_t last  = range.second;
+            if (first >= last || last > mapping->size()) {
+                continue;
+            }
+            const auto * reg_begin = static_cast<const uint8_t *>(mapping->addr()) + first;
+            const size_t reg_bytes = last - first;
+            const auto * reg_end   = reg_begin + reg_bytes;
+            bool tensor_mapped_here = false;
+            for (const auto & [_, cur] : tensors_by_name) {
+                if (!cur || !cur->data) {
+                    continue;
+                }
+                const auto * p = static_cast<const uint8_t *>(cur->data);
+                if (p >= reg_begin && p < reg_end) {
+                    tensor_mapped_here = true;
+                    break;
+                }
+            }
+            if (!tensor_mapped_here) {
+                continue;
+            }
+            llama_ple_region reg;
+            reg.path     = ml.paths[file_idx];
+            reg.file_idx = file_idx;
+            reg.offs     = first;
+            reg.bytes    = reg_bytes;
+            reg.data     = reg_begin;
+            pimpl->ple_regions.push_back(std::move(reg));
+        }
+        if (!pimpl->ple_regions.empty()) {
+            pimpl->ple_warmed = std::make_unique<std::atomic<uint64_t>[]>(pimpl->ple_regions.size());
+            for (size_t i = 0; i < pimpl->ple_regions.size(); ++i) {
+                pimpl->ple_warmed[i].store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+
     return true;
 }
 
 llama_dense_homes * llama_model::dense_homes() const {
     return pimpl->dense_homes.get();
+}
+
+llama_expert_homes * llama_model::expert_homes() const {
+    return pimpl->expert_homes.get();
+}
+
+const std::vector<llama_ple_region> & llama_model::ple_regions() const {
+    return pimpl->ple_regions;
+}
+
+bool llama_model::drop_ple_pages(size_t region_idx, size_t rel_offs, size_t len) const {
+    if (region_idx >= pimpl->ple_regions.size()) {
+        return false;
+    }
+    const auto & reg = pimpl->ple_regions[region_idx];
+    if (rel_offs > reg.bytes || len > reg.bytes - rel_offs) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (reg.file_idx >= pimpl->mappings.size() || !pimpl->mappings[reg.file_idx]) {
+        return false;
+    }
+    const size_t first = reg.offs + rel_offs;
+    const size_t last  = first + len;
+    return pimpl->mappings[reg.file_idx]->dontneed_fragment(first, last);
+}
+
+uint64_t llama_model::ple_warmed_bytes(size_t region_idx) const {
+    if (region_idx >= pimpl->ple_regions.size() || !pimpl->ple_warmed) {
+        return 0;
+    }
+    return pimpl->ple_warmed[region_idx].load(std::memory_order_acquire);
+}
+
+void llama_model::set_ple_warmed_bytes(size_t region_idx, uint64_t bytes) const {
+    if (region_idx >= pimpl->ple_regions.size() || !pimpl->ple_warmed) {
+        return;
+    }
+    const uint64_t clamped = std::min<uint64_t>(bytes, uint64_t(pimpl->ple_regions[region_idx].bytes));
+    pimpl->ple_warmed[region_idx].store(clamped, std::memory_order_release);
 }
 
 std::string llama_model::arch_name() const {
@@ -10382,6 +10863,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_QWEN4EXP:
             llm = std::make_unique<llm_build_qwen4exp>(*this, params);
             break;
+        case LLM_ARCH_DFLASH:
+            llm = std::make_unique<llm_build_dflash>(*this, params);
+            break;
         case LLM_ARCH_QWEN3NEXT:
             {
                 llm = std::make_unique<llm_build_qwen3next>(*this, params);
@@ -10506,6 +10990,17 @@ int32_t llama_model_n_head(const llama_model * model) {
 
 int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
+}
+
+bool llama_model_swa_covers(const llama_model * model, llama_pos first, llama_pos next) {
+    if (first < 0 || next < 0) {
+        return false;
+    }
+    // Historical positions visible to a sliding layer form a contiguous suffix; test whether
+    // the latest missing past position is masked out by the model's SWA mask at `next`.
+    const llama_pos missing = std::min(first, next) - 1;
+    const auto & hp = model->hparams;
+    return missing < 0 || llama_hparams::is_masked_swa(hp.n_swa, hp.swa_type, missing, next);
 }
 
 int32_t llama_model_n_swa(const llama_model * model) {
@@ -10698,6 +11193,12 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_HUNYUAN_VL:
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NEOX;
 
+        case LLM_ARCH_DFLASH:
+            if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
+                return LLAMA_ROPE_TYPE_MROPE;
+            }
+            return LLAMA_ROPE_TYPE_NEOX;
+
         // all model arches should be listed explicitly here
         case LLM_ARCH_UNKNOWN:
             GGML_ABORT("unknown architecture");
@@ -10814,6 +11315,34 @@ uint32_t llama_model_target_layer_ids_n(const llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
 }
 
+uint32_t llama_model_n_embd_inp_enc(const llama_model * model) {
+    return model->hparams.n_embd_inp_enc();
+}
+
+uint32_t llama_model_dflash_block_size(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH ? model->hparams.dflash_block_size : 0;
+}
+
+uint32_t llama_model_dflash_selector_top_k(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH ? model->hparams.dflash_selector_top_k : 0;
+}
+
+bool llama_model_dflash_is_dspark(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH && model->dspark_markov_w1 != nullptr;
+}
+
+bool llama_model_dspark_has_confidence(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH && model->dspark_conf_proj != nullptr;
+}
+
+bool llama_model_dspark_samples_anchor(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH && model->dspark_markov_w1 != nullptr && model->hparams.dspark_sample_from_anchor;
+}
+
+bool llama_model_dspark_has_markov_context(const llama_model * model) {
+    return model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_f_rnn;
+}
+
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
@@ -10856,6 +11385,116 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
     return model->devices[i].dev;
 }
 
+ggml_backend_dev_t llama_model_get_device_output(const struct llama_model * model) {
+    return model ? model->dev_output() : nullptr;
+}
+
+void llama_hash_ple_ngram_rows(
+        const llama_hparams & hp,
+        llama_token           tok,
+        const llama_token   * prev_oldest_first,
+        size_t                n_prev_avail,
+        int32_t             * out_rows) {
+    const int64_t n_gram   = hp.ple_ngram_size;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    const int64_t eos      = hp.ple_eos_token_id;
+
+    int64_t ctx_stack[16];
+    std::vector<int64_t> ctx_heap;
+    int64_t * ctx = ctx_stack;
+    if (n_gram > 16) {
+        ctx_heap.resize(size_t(n_gram));
+        ctx = ctx_heap.data();
+    }
+
+    ctx[0] = tok;
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        // predecessor s positions back; prev_oldest_first ends at s = 1, missing entries are LLAMA_TOKEN_NULL
+        const llama_token t = (cut || !prev_oldest_first || size_t(s) > n_prev_avail)
+            ? LLAMA_TOKEN_NULL
+            : prev_oldest_first[n_prev_avail - size_t(s)];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out_rows[h_i] =
+                (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+size_t llama_model::ple_rows_per_token() const noexcept {
+    if (!per_layer_tok_embd) {
+        return 0;
+    }
+    if (hparams.ple_n_heads > 0) {
+        return hparams.ple_ngram_size >= 2 ? size_t(hparams.ple_n_heads) : 0;
+    }
+    if (hparams.n_embd_per_layer > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+size_t llama_model::compute_ple_rows_for_tokens(
+        const llama_token * prev_tokens,
+        size_t              n_prev,
+        const llama_token * next_tokens,
+        size_t              n_next,
+        int32_t           * out_rows,
+        size_t              out_cap) const {
+    if (!next_tokens || !out_rows || n_next == 0) {
+        return 0;
+    }
+    const size_t rows_per_tok = ple_rows_per_token();
+    if (rows_per_tok == 0 || n_next > out_cap / rows_per_tok) {
+        return 0;
+    }
+    if (!prev_tokens) {
+        n_prev = 0;
+    }
+    if (hparams.ple_n_heads > 0) {
+        const size_t need = size_t(hparams.ple_ngram_size - 1);
+        llama_token win_stack[16];
+        std::vector<llama_token> win_heap;
+        llama_token * win = win_stack;
+        if (n_next > 1 && need > 16) {
+            win_heap.resize(need);
+            win = win_heap.data();
+        }
+        for (size_t i = 0; i < n_next; ++i) {
+            int32_t * dst = out_rows + i * rows_per_tok;
+            if (i == 0) {
+                llama_hash_ple_ngram_rows(hparams, next_tokens[0], prev_tokens, n_prev, dst);
+            } else {
+                const size_t from_next = std::min(i, need);
+                const size_t from_prev = std::min(n_prev, need - from_next);
+                for (size_t k = 0; k < from_prev; ++k) {
+                    win[k] = prev_tokens[n_prev - from_prev + k];
+                }
+                for (size_t k = 0; k < from_next; ++k) {
+                    win[from_prev + k] = next_tokens[i - from_next + k];
+                }
+                llama_hash_ple_ngram_rows(hparams, next_tokens[i], win, from_prev + from_next, dst);
+            }
+        }
+        return n_next * rows_per_tok;
+    }
+    for (size_t i = 0; i < n_next; ++i) {
+        out_rows[i] = int32_t(next_tokens[i]);
+    }
+    return n_next;
+}
+
 void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
     if (!per_layer_tok_embd || !per_layer_tok_embd->data || count == 0) return;
     const uintptr_t base = reinterpret_cast<uintptr_t>(per_layer_tok_embd->data);
@@ -10870,7 +11509,111 @@ void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
     }
     if (!mapped) return;
     const size_t row_bytes = ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]);
-    if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, per_layer_tok_embd->ne[1], rows, count)) {
+    const int64_t n_rows = per_layer_tok_embd->ne[1];
+    if (row_bytes == 0 || n_rows <= 0) return;
+
+    // Skip queuing madvise(MADV_WILLNEED) syscalls for rows whose byte range falls completely
+    // inside the warmed prefix tracked by the background PLE warmer.
+    for (size_t region_idx = 0; region_idx < pimpl->ple_regions.size(); ++region_idx) {
+        const auto & reg = pimpl->ple_regions[region_idx];
+        if (reg.data != per_layer_tok_embd->data || reg.bytes != bytes) {
+            continue;
+        }
+        const uint64_t warmed = ple_warmed_bytes(region_idx);
+        if (warmed > 0) {
+            const size_t page = ssd::platform::page_size();
+            const size_t lead_pad = (page > 0 && (reg.offs % page) != 0) ? (page - (reg.offs % page)) : 0;
+            const uint64_t raw_end = uint64_t(reg.offs) + uint64_t(reg.bytes);
+            const uint64_t aligned_start = uint64_t(reg.offs) + lead_pad;
+            const uint64_t aligned_end = page > 0 ? (raw_end - (raw_end % page)) : raw_end;
+            const uint64_t warmable = aligned_end > aligned_start ? (aligned_end - aligned_start) : 0;
+            const bool fully_warm = warmable > 0 ? (warmed >= warmable) : (warmed >= uint64_t(bytes));
+            const uint64_t warm_begin = lead_pad;
+            const uint64_t warm_end   = warm_begin + warmed;
+            if (fully_warm && warm_begin == 0 && warm_end >= bytes) {
+                return;
+            }
+#if !defined(__linux__) && !defined(__APPLE__)
+            // When only partially warmed, the OS may have passively evicted earlier prefix pages
+            // under memory pressure without invoking ple_warmer::reclaim(); advise all rows.
+            if (!fully_warm) {
+                break;
+            }
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+            constexpr size_t k_rcache = 64;
+            uintptr_t rcache_page[k_rcache] = {};
+            uint8_t   rcache_state[k_rcache] = {}; // 0 = unknown, 1 = cold, 2 = resident
+            auto row_resident = [&](uint64_t r_start) noexcept -> bool {
+                if (page == 0 || (page & (page - 1)) != 0) {
+                    return false;
+                }
+                const uintptr_t addr    = base + uintptr_t(r_start);
+                const uintptr_t p_first = addr & ~(uintptr_t(page) - 1);
+                const uintptr_t p_last  = (addr + row_bytes - 1) & ~(uintptr_t(page) - 1);
+                for (uintptr_t p = p_first; ; p += page) {
+                    const size_t slot = (p / page) & (k_rcache - 1);
+                    if (rcache_state[slot] == 0 || rcache_page[slot] != p) {
+#if defined(__APPLE__)
+                        char vec = 0;
+#else
+                        unsigned char vec = 0;
+#endif
+                        const bool in_core = (::mincore(reinterpret_cast<void *>(p), page, &vec) == 0) && ((vec & 1) != 0);
+                        rcache_page[slot]  = p;
+                        rcache_state[slot] = in_core ? 2 : 1;
+                    }
+                    if (rcache_state[slot] != 2) {
+                        return false;
+                    }
+                    if (p == p_last) {
+                        break;
+                    }
+                }
+                return true;
+            };
+#endif
+            constexpr size_t k_stack_cold = 64;
+            int32_t stack_cold[k_stack_cold];
+            size_t n_cold = 0;
+            std::vector<int32_t> heap_cold;
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t r = rows[i];
+                if (r < 0 || r >= n_rows) { continue; }
+                const uint64_t r_start = uint64_t(r) * row_bytes;
+                const uint64_t r_end   = r_start + row_bytes;
+                bool is_cold = (r_start < warm_begin || r_end > warm_end);
+#if defined(__linux__) || defined(__APPLE__)
+                if (!is_cold && !fully_warm) {
+                    is_cold = !row_resident(r_start);
+                }
+#endif
+                if (is_cold) {
+                    if (heap_cold.empty()) {
+                        if (n_cold < k_stack_cold) {
+                            stack_cold[n_cold++] = r;
+                            continue;
+                        }
+                        heap_cold.reserve(count);
+                        heap_cold.assign(stack_cold, stack_cold + n_cold);
+                    }
+                    heap_cold.push_back(r);
+                }
+            }
+            const int32_t * cold_ptr = heap_cold.empty() ? stack_cold : heap_cold.data();
+            const size_t cold_count  = heap_cold.empty() ? n_cold : heap_cold.size();
+            if (cold_count == 0) {
+                return;
+            }
+            if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, cold_ptr, cold_count)) {
+                LLAMA_LOG_WARN("PLE exact-page prefetch failed\n");
+            }
+            return;
+        }
+        break;
+    }
+
+    if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, rows, count)) {
         LLAMA_LOG_WARN("PLE exact-page prefetch failed\n");
     }
 }

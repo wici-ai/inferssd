@@ -38,11 +38,11 @@ from inferssd.strategy.inputs import (
     visible_gpus,
 )
 
-MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F32 = 39, 11, 12, 13, 14, 8, 0
+MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F32, F16, BF16 = 39, 11, 12, 13, 14, 8, 0, 1, 30
 # ggml type -> (its name, elements per block, bytes per block), as the GGUF format defines them
 TYPES = {MXFP4: ("mxfp4", 32, 17), Q3_K: ("q3_K", 256, 110), Q4_K: ("q4_K", 256, 144)}
 TYPES.update({Q5_K: ("q5_K", 256, 176), Q6_K: ("q6_K", 256, 210), Q8_0: ("q8_0", 32, 34)})
-TYPES[F32] = ("f32", 1, 4)
+TYPES.update({F32: ("f32", 1, 4), F16: ("f16", 1, 2), BF16: ("bf16", 1, 2)})
 PAGE = 4096
 ROOT = Path(__file__).resolve().parents[2]
 # The split toy model's facts as the engine prints them (engine/tests/ssd/test-model-facts.cpp).

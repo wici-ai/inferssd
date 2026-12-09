@@ -1,5 +1,6 @@
 #include "ssd/cpu-prefill.h"
 #include "ssd/cpu-sink-internal.h"
+#include "ggml-ssd/platform/memory.h"
 #include "../quants.h"
 #include "../vec.h"
 #include "../../ggml-impl.h"
@@ -14,6 +15,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -70,6 +72,39 @@ static void prefill_mxfp4_dot_quad(ggml_vec_dot_t dot, int n, float * out,
 #endif
 }
 
+static void prefill_dot_pair(ggml_vec_dot_t dot, bool mxfp4, bool bf16, int n, float * out,
+        const void * weights, const void * input0, const void * input1) {
+    if (bf16) {
+        ggml_vec_dot_bf16_2x(n, out, static_cast<const ggml_bf16_t *>(weights),
+                static_cast<const ggml_bf16_t *>(input0),
+                static_cast<const ggml_bf16_t *>(input1));
+    } else if (mxfp4) {
+        prefill_mxfp4_dot_pair(dot, n, out, weights, input0, input1);
+    } else {
+        dot(n, out + 0, 0, weights, 0, input0, 0, 1);
+        dot(n, out + 1, 0, weights, 0, input1, 0, 1);
+    }
+}
+
+static void prefill_dot_quad(ggml_vec_dot_t dot, bool mxfp4, bool bf16, int n, float * out,
+        const void * weights, const void * input0, const void * input1,
+        const void * input2, const void * input3) {
+    if (bf16) {
+        ggml_vec_dot_bf16_4x(n, out, static_cast<const ggml_bf16_t *>(weights),
+                static_cast<const ggml_bf16_t *>(input0),
+                static_cast<const ggml_bf16_t *>(input1),
+                static_cast<const ggml_bf16_t *>(input2),
+                static_cast<const ggml_bf16_t *>(input3));
+    } else if (mxfp4) {
+        prefill_mxfp4_dot_quad(dot, n, out, weights, input0, input1, input2, input3);
+    } else {
+        dot(n, out + 0, 0, weights, 0, input0, 0, 1);
+        dot(n, out + 1, 0, weights, 0, input1, 0, 1);
+        dot(n, out + 2, 0, weights, 0, input2, 0, 1);
+        dot(n, out + 3, 0, weights, 0, input3, 0, 1);
+    }
+}
+
 struct prefill_column {
     int token;
     std::vector<int> slots; // original flattened token/slot positions
@@ -78,6 +113,66 @@ struct prefill_column {
 struct prefill_group {
     int32_t expert;
     std::vector<prefill_column> columns;
+};
+
+// OS VM-backed workspace buffer: releasing returns physical pages directly to the OS
+// (munmap / VirtualFree) so process memory accounting (notably macOS phys_footprint, where
+// libmalloc retains freed large allocations) reflects the drop immediately.
+template<class T>
+struct prefill_vm_buffer {
+    T * ptr = nullptr;
+    size_t count = 0;
+    size_t mapped_bytes = 0;
+
+    prefill_vm_buffer() = default;
+    ~prefill_vm_buffer() { (void) release(); }
+    prefill_vm_buffer(const prefill_vm_buffer &) = delete;
+    prefill_vm_buffer & operator=(const prefill_vm_buffer &) = delete;
+
+    T * data() noexcept { return ptr; }
+    const T * data() const noexcept { return ptr; }
+    T & operator[](size_t i) noexcept { return ptr[i]; }
+    const T & operator[](size_t i) const noexcept { return ptr[i]; }
+    size_t capacity() const noexcept { return count; }
+
+    bool release() noexcept {
+        if (!ptr) { return false; }
+        ssd::platform::arena_release(ptr, mapped_bytes);
+        ptr = nullptr;
+        count = 0;
+        mapped_bytes = 0;
+        return true;
+    }
+
+    static size_t aligned_bytes(size_t elements) {
+        if (!elements) { return 0; }
+        if (elements > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        const size_t raw = elements * sizeof(T);
+        const size_t page = ssd::platform::page_size();
+        if (raw > std::numeric_limits<size_t>::max() - (page - 1)) {
+            throw std::bad_alloc();
+        }
+        return (raw + page - 1) & ~(page - 1);
+    }
+
+    void allocate(size_t elements) {
+        (void) release();
+        if (!elements) { return; }
+        const size_t bytes = aligned_bytes(elements);
+        std::string why;
+        void * mem = ssd::platform::arena_reserve(bytes, nullptr, 0, &why);
+        if (!mem) { throw std::runtime_error(why.empty() ? "CPU prefill workspace reserve failed" : why); }
+        if (!ssd::platform::arena_commit(mem, bytes)) {
+            ssd::platform::arena_release(mem, bytes);
+            throw std::bad_alloc();
+        }
+        ssd::platform::arena_populate(mem, bytes);
+        ptr = static_cast<T *>(mem);
+        count = elements;
+        mapped_bytes = bytes;
+    }
 };
 
 } // namespace
@@ -91,8 +186,8 @@ struct ssd_cpu_prefill {
     std::vector<int32_t> route_request_index;
     std::vector<uint8_t> consumed; // groups the CPU computed; the GPU tier added the others into output
     // activation_up: SWIGLU's u beside g in activation until the chunk is gated
-    std::vector<float> activation, activation_up, routed_output, post_exp_output;
-    std::vector<uint8_t> quant_input, quant_hidden;
+    prefill_vm_buffer<float> activation, activation_up, routed_output, post_exp_output;
+    prefill_vm_buffer<uint8_t> quant_input, quant_hidden;
     // up and gate may be of different types, each with its own vec_dot, against one quantized input
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
@@ -120,6 +215,7 @@ struct ssd_cpu_prefill {
     bool down_phase = false;
     int mxfp4_gemm = 2; // 0: scalar, 1: two columns, 2: four columns
     int active_mxfp4_gemm = 0;
+    bool bf16_up = false, bf16_gate = false, bf16_down = false;
     bool group_trace = false;
     ssd_cpu_prefill_stats current = {};
 
@@ -143,27 +239,74 @@ struct ssd_cpu_prefill {
         };
     }
 
+    // Release every VM-backed workspace buffer back to the OS immediately.
+    void release_workspace(bool clear_routing) noexcept {
+        bool freed = false;
+        freed |= activation.release();
+        freed |= activation_up.release();
+        freed |= post_exp_output.release();
+        freed |= routed_output.release();
+        freed |= quant_hidden.release();
+        freed |= quant_input.release();
+        if (clear_routing) {
+            std::vector<prefill_group>().swap(groups);
+            std::vector<int32_t>().swap(expert_ids);
+            std::vector<int32_t>().swap(group_of_expert);
+            std::vector<int32_t>().swap(route_request_index);
+            std::vector<uint8_t>().swap(consumed);
+        }
+        if (freed) { ssd_cpu_sink_host_note_change(sink); }
+    }
+
     // The workspace at `sizes`, as host memory outside the caches: the sink's host-memory ledger makes room for what
-    // it adds before any read and refuses only what the envelope cannot hold. A buffer that grows is replaced whole,
-    // the old one alive until the new one holds its values, so each is priced at its new size. `exact` gives back
-    // what a buffer holds beyond its size first, for a pass reserved with its graph (ssd::host::requester::pass).
+    // it adds before any read and refuses only what the envelope cannot hold. Any buffer that changes size is unmapped
+    // first so old and new mappings never coexist and the ledger sees the returned OS memory immediately. `exact`
+    // matches each buffer's size exactly (shrinking oversized ones too), for a pass reserved with its graph
+    // (ssd::host::requester::pass).
     void hold(const workspace_sizes & sizes, bool exact) {
-        std::vector<float> * floats[] = { &activation, &activation_up, &post_exp_output, &routed_output };
-        std::vector<uint8_t> * bytes[] = { &quant_hidden, &quant_input };
+        prefill_vm_buffer<float> * floats[] = { &activation, &activation_up, &post_exp_output, &routed_output };
+        prefill_vm_buffer<uint8_t> * bytes[] = { &quant_hidden, &quant_input };
+        bool replace_f[4] = {};
+        bool replace_b[2] = {};
+        bool freed = false;
         uint64_t growth = 0;
+        const auto add_growth = [&](size_t add_bytes) {
+            if (add_bytes > std::numeric_limits<uint64_t>::max() - growth) { throw std::bad_alloc(); }
+            growth += uint64_t(add_bytes);
+        };
         for (size_t i = 0; i < 4; ++i) {
-            if (exact && floats[i]->capacity() > sizes.floats[i]) { std::vector<float>().swap(*floats[i]); }
-            if (sizes.floats[i] > floats[i]->capacity()) { growth += uint64_t(sizes.floats[i]) * sizeof(float); }
+            const bool change = exact ? floats[i]->capacity() != sizes.floats[i] : sizes.floats[i] > floats[i]->capacity();
+            if (change) {
+                freed |= floats[i]->release();
+                replace_f[i] = sizes.floats[i] > 0;
+                if (replace_f[i]) { add_growth(prefill_vm_buffer<float>::aligned_bytes(sizes.floats[i])); }
+            }
         }
         for (size_t i = 0; i < 2; ++i) {
-            if (exact && bytes[i]->capacity() > sizes.bytes[i]) { std::vector<uint8_t>().swap(*bytes[i]); }
-            if (sizes.bytes[i] > bytes[i]->capacity()) { growth += uint64_t(sizes.bytes[i]); }
+            const bool change = exact ? bytes[i]->capacity() != sizes.bytes[i] : sizes.bytes[i] > bytes[i]->capacity();
+            if (change) {
+                freed |= bytes[i]->release();
+                replace_b[i] = sizes.bytes[i] > 0;
+                if (replace_b[i]) { add_growth(prefill_vm_buffer<uint8_t>::aligned_bytes(sizes.bytes[i])); }
+            }
         }
-        ssd_cpu_sink_host_grow(sink, growth, [&] {
-            // reserve allocates exactly the priced size; resize then writes every new element
-            for (size_t i = 0; i < 4; ++i) { floats[i]->reserve(sizes.floats[i]); floats[i]->resize(sizes.floats[i]); }
-            for (size_t i = 0; i < 2; ++i) { bytes[i]->reserve(sizes.bytes[i]); bytes[i]->resize(sizes.bytes[i]); }
-        }, exact);
+        if (freed) { ssd_cpu_sink_host_note_change(sink); }
+        try {
+            ssd_cpu_sink_host_grow(sink, growth, [&] {
+                for (size_t i = 0; i < 4; ++i) { if (replace_f[i]) { floats[i]->allocate(sizes.floats[i]); } }
+                for (size_t i = 0; i < 2; ++i) { if (replace_b[i]) { bytes[i]->allocate(sizes.bytes[i]); } }
+            }, exact);
+        } catch (...) {
+            if (exact) {
+                release_workspace(false);
+            } else {
+                bool rolled_back = false;
+                for (size_t i = 0; i < 4; ++i) { if (replace_f[i]) { rolled_back |= floats[i]->release(); } }
+                for (size_t i = 0; i < 2; ++i) { if (replace_b[i]) { rolled_back |= bytes[i]->release(); } }
+                if (rolled_back) { ssd_cpu_sink_host_note_change(sink); }
+            }
+            throw;
+        }
     }
 
     // Before a prompt pass of `ntokens` tokens: the workspace the pass can need on any of the sink's routed layers,
@@ -193,6 +336,9 @@ struct ssd_cpu_prefill {
 #else
         active_mxfp4_gemm = 0;
 #endif
+        bf16_up = k->bf16[SSD_EXPERT_UP];
+        bf16_gate = k->bf16[SSD_EXPERT_GATE];
+        bf16_down = k->bf16[SSD_EXPERT_DOWN];
         dot_up = k->dot[SSD_EXPERT_UP];
         dot_gate = k->dot[SSD_EXPERT_GATE];
         dot_down = k->dot[SSD_EXPERT_DOWN];
@@ -259,7 +405,10 @@ struct ssd_cpu_prefill {
         const int rows = self.down_phase ? self.latent : self.hidden;
         auto compute_range = [&](int begin, int end) {
         // Keep a weight row hot across token columns while preserving each dot's reductions.
-        const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : 1;
+        const bool mxfp4 = self.active_mxfp4_gemm > 0;
+        const bool bf16_phase = self.down_phase ? self.bf16_down : (self.bf16_up || self.bf16_gate);
+        const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : bf16_phase ? 4 : 1;
+        const bool use_column_block = (self.active_mxfp4_gemm == 2 || bf16_phase) && self.column_block > 0;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
             for (size_t column = first; column < last; column += tile) {
                 const size_t count = std::min(tile, last - column);
@@ -272,16 +421,16 @@ struct ssd_cpu_prefill {
                         for (size_t offset = 0; offset < 4; ++offset) {
                             input[offset] = self.quant_input.data() + columns[column + offset].token * self.quant_bytes_input;
                         }
-                        prefill_mxfp4_dot_quad(self.dot_up, self.latent, u, up,
+                        prefill_dot_quad(self.dot_up, mxfp4, self.bf16_up, self.latent, u, up,
                                 input[0], input[1], input[2], input[3]);
-                        prefill_mxfp4_dot_quad(self.dot_gate, self.latent, g, gate,
+                        prefill_dot_quad(self.dot_gate, mxfp4, self.bf16_gate, self.latent, g, gate,
                                 input[0], input[1], input[2], input[3]);
                     } else {
                         const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                         if (count >= 2) {
                             const void * next = self.quant_input.data() + columns[column + 1].token * self.quant_bytes_input;
-                            prefill_mxfp4_dot_pair(self.dot_up, self.latent, u, up, input, next);
-                            prefill_mxfp4_dot_pair(self.dot_gate, self.latent, g, gate, input, next);
+                            prefill_dot_pair(self.dot_up, mxfp4, self.bf16_up, self.latent, u, up, input, next);
+                            prefill_dot_pair(self.dot_gate, mxfp4, self.bf16_gate, self.latent, g, gate, input, next);
                         }
                         if (count == 1 || count == 3) {
                             const size_t offset = count == 1 ? 0 : 2;
@@ -317,12 +466,12 @@ struct ssd_cpu_prefill {
                     float values[4];
                     const auto * input = self.quant_hidden.data() + column * self.quant_bytes_hidden;
                     if (count == 4) {
-                        prefill_mxfp4_dot_quad(self.dot_down, self.hidden, values,
+                        prefill_dot_quad(self.dot_down, mxfp4, self.bf16_down, self.hidden, values,
                                 self.down_data + row * self.row_bytes_down, input,
                                 input + self.quant_bytes_hidden, input + 2 * self.quant_bytes_hidden,
                                 input + 3 * self.quant_bytes_hidden);
                     } else if (count >= 2) {
-                        prefill_mxfp4_dot_pair(self.dot_down, self.hidden, values,
+                        prefill_dot_pair(self.dot_down, mxfp4, self.bf16_down, self.hidden, values,
                                 self.down_data + row * self.row_bytes_down,
                                 input, input + self.quant_bytes_hidden);
                     }
@@ -347,7 +496,7 @@ struct ssd_cpu_prefill {
                 }
             }
         };
-        if (self.active_mxfp4_gemm == 2 && self.column_block > 0) {
+        if (use_column_block) {
             const size_t block = static_cast<size_t>(self.column_block);
             for (size_t first = 0; first < columns.size(); first += block) {
                 const size_t last = std::min(columns.size(), first + block);
@@ -482,6 +631,12 @@ extern "C" bool ssd_cpu_prefill_reserve(struct ssd_cpu_prefill * prefill, int nt
         prefill_error(error, error_size, e.what());
         return false;
     }
+}
+
+extern "C" void ssd_cpu_prefill_release(struct ssd_cpu_prefill * prefill) {
+    if (!prefill) { return; }
+    std::lock_guard<std::mutex> serial(prefill->mutex);
+    prefill->release_workspace(true);
 }
 
 extern "C" bool ssd_cpu_prefill_run_activation(

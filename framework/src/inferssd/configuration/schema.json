@@ -84,6 +84,11 @@
                     "maximum": 1000000,
                     "minimum": 0
                 },
+                "dram_gbps": {
+                    "type": "number",
+                    "maximum": 1000000,
+                    "minimum": 0
+                },
                 "drive_fixed_us": {
                     "type": "number",
                     "maximum": 1000000,
@@ -171,7 +176,7 @@
             "unit": "slots",
             "producer": "plan",
             "scope": "all",
-            "backend": "CUDA,ROCm",
+            "backend": "CUDA,ROCm,Vulkan",
             "cli": "--ssd-vram-max-slots",
             "default_literal": "0",
             "type": "integer",
@@ -185,7 +190,7 @@
             "unit": "MiB",
             "producer": "launch",
             "scope": "all",
-            "backend": "CUDA,ROCm",
+            "backend": "CUDA,ROCm,Vulkan",
             "cli": "--ssd-vram-reserve-mib",
             "default_literal": "0",
             "type": "integer",

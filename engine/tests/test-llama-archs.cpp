@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
@@ -84,7 +85,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -273,6 +274,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
         // without this the QSA layers fall back to dense and go uncovered
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
+        if (n_nextn > 0) {
+            std::vector<uint8_t> rec(n_block, 0);
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                rec[il] = ((il + 1) % 2 != 0) ? 1 : 0;
+            }
+            const LLM_KV kv(arch);
+            gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(),
+                              GGUF_TYPE_BOOL, rec.data(), rec.size());
+        }
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
@@ -536,6 +546,9 @@ static bool arch_supported(const llm_arch arch) {
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
+    }
+    if (arch == LLM_ARCH_DFLASH) {
+        return false; // Paired draft model; tested end-to-end with a target in test-qwen4-dspark.
     }
 
     // FIXME some models are segfaulting with WebGPU:
@@ -1083,9 +1096,9 @@ static std::vector<float> decode_range(llama_context * lctx, const std::vector<l
     return ret;
 }
 
-static std::vector<uint8_t> seq_state(llama_context * lctx) {
-    std::vector<uint8_t> ret(llama_state_seq_get_size(lctx, 0));
-    if (llama_state_seq_get_data(lctx, ret.data(), ret.size(), 0) != ret.size()) {
+static std::vector<uint8_t> seq_state(llama_context * lctx, llama_seq_id seq = 0, llama_state_seq_flags flags = 0) {
+    std::vector<uint8_t> ret(llama_state_seq_get_size_ext(lctx, seq, flags));
+    if (llama_state_seq_get_data_ext(lctx, ret.data(), ret.size(), seq, flags) != ret.size()) {
         throw std::runtime_error("failed to save the sequence state");
     }
     return ret;
@@ -1141,12 +1154,16 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         // another prompt of the same length
         const std::vector<llama_token> other = get_tokens(n + 1, n_vocab, seed + 1);
 
-        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1) {
+        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1, uint32_t capacity = 0, uint32_t planes = 0) {
             llama_context_params ctx_params = llama_context_default_params();
-            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_ctx           = capacity ? capacity : n_ctx;
             ctx_params.n_batch         = 512;
             ctx_params.n_ubatch        = n_ubatch;
             ctx_params.n_seq_max       = n_seq;
+            ctx_params.n_rs_seq        = planes;
+            if (planes) {
+                ctx_params.offload_kqv = false; // exercise CPU rollback planes
+            }
             ctx_params.kv_unified      = n_seq > 1; // a copy shares the cells
             ctx_params.n_threads       = KEEP_TEST_THREADS;
             ctx_params.n_threads_batch = KEEP_TEST_THREADS;
@@ -1158,10 +1175,10 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         };
         // tokens [i0, i1) of the prompt at positions pos[i0 .. i1), in one batch; the last token's logits
         const auto decode_at = [&](llama_context * lctx, const std::vector<llama_token> & toks,
-                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1) {
+                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1, llama_seq_id seq = 0) {
             llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
             for (uint32_t i = i0; i < i1; i++) {
-                common_batch_add(batch, toks[i], pos[i], {0}, i == i1 - 1);
+                common_batch_add(batch, toks[i], pos[i], {seq}, i == i1 - 1);
             }
             const int32_t ret = llama_decode(lctx, batch);
             llama_batch_free(batch);
@@ -1195,11 +1212,16 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
 
         if (arch == LLM_ARCH_LLAMA) {
             llama_context_ptr lctx = make_ctx(512);
-            ok = !llama_state_seq_keep_at(lctx.get(), 0, 177);
+            ok = !llama_state_seq_can_keep_at(lctx.get()) && !llama_state_seq_keep_at(lctx.get(), 0, 177);
             LOG_INF("%s: %s: request refused: %s\n", __func__, name.c_str(), ok ? "yes" : "no");
             printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
             failures += ok ? 0 : 1;
             continue;
+        }
+
+        {
+            llama_context_ptr probe = make_ctx(512);
+            ok = ok && llama_state_seq_can_keep_at(probe.get());
         }
 
         // Restoring a partial checkpoint replaces only the recurrence. A numbered full export must pair
@@ -1223,9 +1245,280 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = ok && exact && trimmed && unavailable;
         }
         if (arch == LLM_ARCH_QWEN4EXP) {
-            // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
-            failures += ok ? 0 : 1;
-            continue;
+            // Exercise hybrid-idx format validation and admission on both full and partial states.
+            llama_context_ptr src = make_ctx(512);
+            llama_context_ptr dst = make_ctx(512);
+            decode_at(src.get(), tokens, pos_index, 0, 64);
+            for (const llama_state_seq_flags flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) }) {
+                auto saved = seq_state(src.get(), 0, flags);
+                const bool admitted = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(), flags) ==
+                                      LLAMA_SSD_STATE_ADMITTED;
+                const bool wrong_flags = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(),
+                                                               flags ^ LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ==
+                                         LLAMA_SSD_STATE_INVALID;
+                auto truncated = saved;
+                truncated.pop_back();
+                const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
+                                           LLAMA_SSD_STATE_INVALID;
+                ok = ok && admitted && wrong_flags && trunc_invalid;
+            }
+
+            // Verify that a qwen4exp state saved with MTP restores identically into a non-MTP context
+            // (both full state and PARTIAL_ONLY checkpoint, and both flash-attn on/off), while a
+            // non-MTP state is rejected by an MTP context.
+            gguf_context_ptr gguf_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+            auto fill_by_name = [](struct ggml_tensor * t, void * ud) {
+                uint64_t h = 1469598103934665603ULL ^ *(const size_t *) ud;
+                for (const char * p = t->name; *p; ++p) {
+                    h ^= (uint8_t) *p;
+                    h *= 1099511628211ULL;
+                }
+                size_t s = (size_t) h;
+                set_tensor_data(t, &s);
+            };
+            size_t mtp_seed = seed;
+            llama_model_params mp_base = model_params;
+            mp_base.mtp = false;
+            llama_model_params mp_mtp = model_params;
+            mp_mtp.mtp = true;
+            llama_model_ptr m_base(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_base));
+            llama_model_ptr m_mtp(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_mtp));
+            if (!m_base || !m_mtp || m_base->hparams.n_mtp != 0 || m_mtp->hparams.n_mtp != 1) {
+                throw std::runtime_error("failed to create qwen4exp base/MTP models");
+            }
+            for (const llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+                auto make_pair_ctx = [&](llama_model * m) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = 512;
+                    cp.n_seq_max       = 1;
+                    cp.flash_attn_type = fa;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m, cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create qwen4exp compat context");
+                    }
+                    return c;
+                };
+                auto c_mtp_src  = make_pair_ctx(m_mtp.get());
+                auto c_mtp_dst  = make_pair_ctx(m_mtp.get());
+                auto c_base_ref = make_pair_ctx(m_base.get());
+                auto c_base_dst = make_pair_ctx(m_base.get());
+
+                decode_at(c_mtp_src.get(), tokens, pos_index, 0, 32);
+                const auto mtp_cp32 = seq_state(c_mtp_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_mtp_src.get(), tokens, pos_index, 32, 64);
+                const auto mtp_full64 = seq_state(c_mtp_src.get(), 0, 0);
+
+                decode_at(c_base_ref.get(), tokens, pos_index, 0, 32);
+                const auto base_cp32 = seq_state(c_base_ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_base_ref.get(), tokens, pos_index, 32, 64);
+                const auto base_full64 = seq_state(c_base_ref.get(), 0, 0);
+                const auto ref_logits  = decode_at(c_base_ref.get(), tokens, pos_index, 64, 65);
+
+                // Non-MTP admits and restores full MTP state bit-identically, producing matching logits.
+                const bool admit_full = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_full64.data(), mtp_full64.size(), 0) ==
+                                        LLAMA_SSD_STATE_ADMITTED;
+                const bool set_full   = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_full64.data(), mtp_full64.size(), 0, 0) ==
+                                        mtp_full64.size();
+                const bool full_exact = seq_state(c_base_dst.get(), 0, 0) == base_full64;
+                const auto got_full_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float full_max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    full_max_diff = std::max(full_max_diff, std::fabs(got_full_logits[i] - ref_logits[i]));
+                }
+                const bool full_logits_ok = full_max_diff < 1e-5f;
+
+                // Non-MTP restores PARTIAL_ONLY MTP checkpoint (at 32), trims KV to 32, replays 32..65 -> identical logits.
+                const bool admit_cp  = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_cp32.data(), mtp_cp32.size(),
+                                                             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_ADMITTED;
+                const bool set_cp    = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_cp32.data(), mtp_cp32.size(), 0,
+                                                                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == mtp_cp32.size();
+                const bool cp_exact  = seq_state(c_base_dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == base_cp32;
+                const bool trimmed32 = llama_memory_seq_rm(llama_get_memory(c_base_dst.get()), 0, 32, -1);
+                decode_at(c_base_dst.get(), tokens, pos_index, 32, 64);
+                const auto got_cp_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    max_diff = std::max(max_diff, std::fabs(got_cp_logits[i] - ref_logits[i]));
+                }
+                const bool cp_logits_ok = max_diff < 1e-5f;
+
+                // MTP context rejects non-MTP full and partial states.
+                const bool reject_base_full =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_full64.data(), base_full64.size(), 0) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_full64.data(), base_full64.size(), 0, 0) == 0;
+                const bool reject_base_cp =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_cp32.data(), base_cp32.size(),
+                                          LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_cp32.data(), base_cp32.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0;
+
+                const bool fa_ok = admit_full && set_full && full_exact && full_logits_ok &&
+                                   admit_cp && set_cp && cp_exact && trimmed32 && cp_logits_ok &&
+                                   reject_base_full && reject_base_cp;
+                printf("qwen4exp MTP->base (fa=%d): full=%d/%d full_exact=%d full_max_diff=%.3e cp=%d/%d cp_exact=%d trim=%d max_diff=%.3e reject_base=%d/%d\n",
+                       (int) fa, admit_full, set_full, full_exact, full_max_diff,
+                       admit_cp, set_cp, cp_exact, trimmed32, max_diff, reject_base_full, reject_base_cp);
+                ok = ok && fa_ok;
+            }
+
+            // Verify byte-exact in-batch keep_at for qwen4exp with BOTH PLE and MTP enabled, plus short-ubatch
+            // keeps_planes() collision safety (n_rs_seq = 4) and full-clear zeroing of r_keep/p_keep/h_keep/s_keep.
+            {
+                gguf_context_ptr gguf_ple_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+                {
+                    const LLM_KV kv(LLM_ARCH_QWEN4EXP);
+                    const std::vector<uint32_t> ple_layers = { 0 };
+                    const std::vector<uint64_t> ple_mults  = { 23703573157769ULL, 20109073645365ULL, 8052911324071ULL };
+                    const std::vector<uint64_t> ple_mods   = { 17, 19, 23, 29 };
+                    const std::vector<uint64_t> ple_offs   = { 0, 17, 36, 59 };
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_LAYERS).c_str(),            GGUF_TYPE_UINT32, ple_layers.data(), ple_layers.size());
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_NGRAM_SIZE).c_str(),        3);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEADS_PER_NGRAM).c_str(),   2);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_CONV_KERNEL).c_str(),       4);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_EOS_TOKEN_ID).c_str(),      127);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER).c_str(), 64);
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, ple_mults.data(), ple_mults.size());
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(),  GGUF_TYPE_UINT64, ple_mods.data(),  ple_mods.size());
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(),      GGUF_TYPE_UINT64, ple_offs.data(),  ple_offs.size());
+                }
+
+                size_t ple_seed = seed + 7;
+                llama_model_ptr m_ple_mtp(llama_model_init_from_user(gguf_ple_mtp.get(), fill_by_name, &ple_seed, mp_mtp));
+                if (!m_ple_mtp || m_ple_mtp->hparams.ple_conv_state() == 0 || m_ple_mtp->hparams.n_mtp != 1) {
+                    throw std::runtime_error("failed to create qwen4exp PLE+MTP model");
+                }
+                auto make_ple_mtp_ctx = [&](uint32_t n_ubatch, uint32_t n_rs_seq = 0) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = n_ubatch;
+                    cp.n_seq_max       = 1;
+                    cp.n_rs_seq        = n_rs_seq;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m_ple_mtp.get(), cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create qwen4exp PLE+MTP context");
+                    }
+                    return c;
+                };
+
+                bool ple_mtp_ok = true;
+                for (const auto & [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 } }) {
+                    auto c_kept = make_ple_mtp_ctx(n_ubatch, 4);
+                    auto c_ref  = make_ple_mtp_ctx(n_ubatch, 4);
+                    const bool can_keep = llama_state_seq_can_keep_at(c_kept.get());
+                    const bool asked    = llama_state_seq_keep_at(c_kept.get(), 0, k);
+                    decode_at(c_kept.get(), tokens, pos_index, 0, n);
+                    const bool can_save = llama_state_seq_can_save_at(c_kept.get(), 0, k);
+                    const auto kept_partial = state_at(c_kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto kept_full    = state_at(c_kept.get(), k, 0);
+
+                    decode_at(c_ref.get(), tokens, pos_index, 0, k);
+                    const auto ref_partial = state_at(c_ref.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto ref_full    = state_at(c_ref.get(), k, 0);
+
+                    const bool exact = can_keep && asked && can_save &&
+                                       kept_partial == ref_partial && kept_full == ref_full;
+
+                    // Full clear must zero r_keep, p_keep, h_keep, and s_keep.
+                    const auto * recurrent = static_cast<llama_memory_hybrid *>(llama_get_memory(c_kept.get()))->get_mem_recr();
+                    const auto nonzero_all = [&]() {
+                        size_t count = 0;
+                        for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
+                            for (const auto * row : *rows) {
+                                if (row) {
+                                    std::vector<uint8_t> bytes(ggml_nbytes(row));
+                                    ggml_backend_tensor_get(row, bytes.data(), 0, bytes.size());
+                                    count += std::count_if(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; });
+                                }
+                            }
+                        }
+                        return count;
+                    };
+                    const size_t before_clear = nonzero_all();
+                    llama_memory_clear(llama_get_memory(c_kept.get()), true);
+                    const size_t after_clear = nonzero_all();
+                    const bool clear_ok = before_clear > 0 && after_clear == 0;
+                    printf("qwen4exp PLE+MTP keep_at (ubatch=%u, k=%u): exact=%d clear=%zu->%zu\n",
+                           n_ubatch, k, exact, before_clear, after_clear);
+                    ple_mtp_ok = ple_mtp_ok && exact && clear_ok;
+                }
+
+                // Short follow-up prefill (n_seq_tokens = 12 <= 1 + n_rs_seq = 15) with keep_at armed:
+                // keep_at must take precedence over keeps_planes() and match the 2-pass reference byte-for-byte.
+                // Keep n_rs_seq = 14 (< 15 so sched_reserve's 16-token chunked GDN check stays non-planes),
+                // use 8 reference tokens (>= 8, < 32 so ARM NEON llamafile_sgemm runs on both batches), and
+                // keep c_ref on the standard non-planes path (n_rs_seq = 0).
+                {
+                    auto c_short = make_ple_mtp_ctx(512, 14);
+                    auto c_ref   = make_ple_mtp_ctx(512, 0);
+                    decode_at(c_short.get(), tokens, pos_index, 0, 100);
+                    const bool asked = llama_state_seq_keep_at(c_short.get(), 0, 108);
+                    decode_at(c_short.get(), tokens, pos_index, 100, 112);
+                    const bool can_save = llama_state_seq_can_save_at(c_short.get(), 0, 108);
+                    const auto short_partial = state_at(c_short.get(), 108, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto short_full    = state_at(c_short.get(), 108, 0);
+                    // Because keep_in_ubatch suppressed rollback planes (cell.rs_max == 0), partial rollback must fail
+                    // and leave the kept state intact.
+                    const bool no_planes = !llama_memory_seq_rm(llama_get_memory(c_short.get()), 0, 111, -1);
+                    const bool still_ok  = llama_state_seq_can_save_at(c_short.get(), 0, 108) &&
+                                           state_at(c_short.get(), 108, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == short_partial;
+
+                    decode_at(c_ref.get(), tokens, pos_index, 0, 100);
+                    decode_at(c_ref.get(), tokens, pos_index, 100, 108);
+                    const auto ref_partial = state_at(c_ref.get(), 108, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto ref_full    = state_at(c_ref.get(), 108, 0);
+
+                    const bool part_eq  = short_partial == ref_partial;
+                    const bool full_eq  = short_full == ref_full;
+                    const bool short_ok = asked && can_save && part_eq && full_eq && no_planes && still_ok;
+                    printf("qwen4exp PLE+MTP short-ubatch keep_at (n_rs_seq=14, 12 tokens): ok=%d part=%d full=%d no_planes=%d\n",
+                           short_ok, part_eq, full_eq, no_planes);
+                    ple_mtp_ok = ple_mtp_ok && short_ok;
+                }
+                ok = ok && ple_mtp_ok;
+            }
+        }
+
+        if (arch == LLM_ARCH_QWEN35MOE) {
+            // Both consumers have live recurrent states. The sibling rolled back one token
+            // and can roll back once more; a whole-context restore would destroy that history.
+            constexpr uint32_t capacity = 256;
+            auto source = make_ctx(512, 2, capacity, 2);
+            auto live = make_ctx(512, 2, capacity, 2);
+            decode_at(source.get(), tokens, pos_index, 0, capacity);
+            const auto saved = seq_state(source.get());
+            decode_at(live.get(), other, pos_index, 0, 3);
+            decode_at(live.get(), tokens, pos_index, 0, 3, 1);
+            auto * memory = llama_get_memory(live.get());
+            if (!llama_memory_seq_rm(memory, 1, 2, -1)) {
+                throw std::runtime_error("sibling has no pending recurrent rollback");
+            }
+            const auto target_state = seq_state(live.get(), 0);
+            const auto sibling_state = seq_state(live.get(), 1);
+            const auto admit = [&] {
+                return llama_ssd_state_admit(live.get(), 0, nullptr, saved.data(), saved.size(), 0);
+            };
+            if (admit() != LLAMA_SSD_STATE_REFUSED || seq_state(live.get(), 0) != target_state ||
+                seq_state(live.get(), 1) != sibling_state || !llama_memory_seq_rm(memory, 1, 1, -1)) {
+                throw std::runtime_error("a refused hybrid import changed an active sequence or its rollback planes");
+            }
+            if (!llama_memory_seq_rm(memory, 1, -1, -1) || admit() != LLAMA_SSD_STATE_ADMITTED) {
+                throw std::runtime_error("hybrid admission failed after capacity was released");
+            }
+            if (llama_state_seq_set_data(live.get(), saved.data(), saved.size(), 0) != saved.size()) {
+                throw std::runtime_error("admitted hybrid import failed to restore");
+            }
+            if (llama_memory_seq_pos_max(memory, 0) != capacity - 1 ||
+                seq_state(live.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) !=
+                seq_state(source.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                throw std::runtime_error("restored hybrid prefix differs from the source");
+            }
         }
 
         if (arch == LLM_ARCH_QWEN35MOE) {
@@ -1240,7 +1533,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             bool grant = false;
             int calls = 0;
             size_t charged = 0;
-            mem->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
+            mem->set_commit([&](size_t host, size_t device, bool, const std::function<bool()> & allocate) {
                 ++calls;
                 charged = host + device;
                 return grant && allocate();
@@ -1261,7 +1554,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
             const auto nonzero_bytes = [&]() {
                 size_t count = 0;
-                for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
                     for (const auto * row : *rows) {
                         if (row) {
                             std::vector<uint8_t> bytes(ggml_nbytes(row));
@@ -1404,7 +1697,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = ok && same;
         }
 
-        if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) {
+        if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) {
             // M-RoPE positions that jump by 20 after token `at`: before k in the ubatch that keeps the state (the
             // only one) or in an earlier ubatch, the state is not kept; after k, it is the reference's. Nor is the
             // state after k tokens whose last position the tokens after them repeat, kept or current.
@@ -1453,6 +1746,76 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             }
         }
         printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    // Verify native state format validation and admission on the remaining memory implementations:
+    // llama_kv_cache_dsv4 (deepseek41), llama_memory_recurrent (mamba2), and llama_memory_hybrid_iswa (granitehybrid).
+    for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_MAMBA2, LLM_ARCH_GRANITE_HYBRID }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { cpu, nullptr };
+        model_params.devices = devs.data();
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model for state format/admission check");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+        auto make_ctx = [&]() {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_batch         = 128;
+            ctx_params.n_ubatch        = 128;
+            ctx_params.n_seq_max       = 1;
+            ctx_params.n_threads       = KEEP_TEST_THREADS;
+            ctx_params.n_threads_batch = KEEP_TEST_THREADS;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context for state format/admission check");
+            }
+            return lctx;
+        };
+        llama_context_ptr src = make_ctx();
+        llama_context_ptr dst = make_ctx();
+        {
+            llama_batch batch = llama_batch_init(64, 0, 1);
+            for (uint32_t i = 0; i < 64; ++i) {
+                common_batch_add(batch, tokens[i], (llama_pos) i, { 0 }, i == 63);
+            }
+            const int32_t ret = llama_decode(src.get(), batch);
+            llama_batch_free(batch);
+            if (ret != 0) {
+                throw std::runtime_error("failed to decode batch for state format/admission check");
+            }
+        }
+        bool ok = true;
+        const bool distinguishes_partial = arch != LLM_ARCH_MAMBA2;
+        for (const llama_state_seq_flags flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) }) {
+            auto saved = seq_state(src.get(), 0, flags);
+            const bool admitted = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(), flags) ==
+                                  LLAMA_SSD_STATE_ADMITTED;
+            struct file_closer { void operator()(FILE * f) const { if (f) { std::fclose(f); } } };
+            std::unique_ptr<FILE, file_closer> fp(std::tmpfile());
+            const bool wrote = fp && std::fwrite(saved.data(), 1, saved.size(), fp.get()) == saved.size();
+            if (fp) { std::rewind(fp.get()); }
+            const bool file_ok = wrote && llama_state_seq_file_compatible(dst.get(), fp.get(), saved.size(), flags);
+            bool wrong_flags_ok = true;
+            if (distinguishes_partial) {
+                wrong_flags_ok = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(),
+                                                       flags ^ LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ==
+                                 LLAMA_SSD_STATE_INVALID;
+            }
+            auto truncated = saved;
+            truncated.pop_back();
+            const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
+                                       LLAMA_SSD_STATE_INVALID;
+            ok = ok && admitted && file_ok && wrong_flags_ok && trunc_invalid;
+        }
+        const std::string name = llm_arch_name(arch);
+        printf("%s: %s state format/admit: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
         failures += ok ? 0 : 1;
     }
 
@@ -1510,7 +1873,7 @@ static int test_keep_random(const ggml_log_level log_level) {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     int failures = 0;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT }) {
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN4EXP }) {
         const bool mrope = arch != LLM_ARCH_QWEN3NEXT;
         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
         llama_model_params model_params = llama_model_default_params();
@@ -1898,7 +2261,7 @@ static int test_keep_random(const ggml_log_level log_level) {
                     keep = {};
                     const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
                     size_t nonzero = 0;
-                    for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                    for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
                         for (const auto * row : *rows) {
                             if (row) {
                                 std::vector<uint8_t> bytes(ggml_nbytes(row));
@@ -1966,8 +2329,12 @@ static int test_keep_random(const ggml_log_level log_level) {
                                 last = cell;
                             }
                         }
-                        const llama_state_seq_flags flags = in_order ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-                        n_whole += in_order ? 1 : 0;
+                        // For qwen4exp's k-pool indexer, dead pooled halves of non-rep cells serve as pad scatter
+                        // targets that depend on other sequences' occupancy; compare the recurrent state byte-for-byte
+                        // while still restoring the full state (`whole`) and verifying bit-exact next-token logits.
+                        const bool exact_whole = in_order && arch != LLM_ARCH_QWEN4EXP;
+                        const llama_state_seq_flags flags = exact_whole ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                        n_whole += exact_whole ? 1 : 0;
                         const auto state_of = [&](llama_context * lctx, int32_t at, llama_state_seq_flags f) {
                             std::vector<uint8_t> ret(llama_state_seq_get_size_at(lctx, c, f, at));
                             if (ret.empty() || llama_state_seq_get_data_at(lctx, ret.data(), ret.size(), c, f, at) != ret.size()) {
@@ -2051,6 +2418,63 @@ static int test_keep_random(const ggml_log_level log_level) {
 
     llama_log_set(ud.callback, ud.user_data);
     return failures == 0 ? 0 : 1;
+}
+
+// Compare sparse output rows with the same prompt requesting every row (the full graph).
+// The first ubatch has no requested output; later ones cross the sliding window.
+static int test_gemma4_shared_kv(size_t seed) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_GEMMA4, false);
+    const LLM_KV kv(LLM_ARCH_GEMMA4);
+    const bool pattern[] = {true, true, false, true, false};
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                      GGUF_TYPE_BOOL, pattern, 5);
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS).c_str(), 2);
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &seed, mp));
+    if (!model) {
+        throw std::runtime_error("failed to create shared-KV Gemma 4 fixture");
+    }
+    const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(53, vocab, seed);
+    const std::vector<int> positions = {17, 29, 48, 52};
+    for (auto flash : {LLAMA_FLASH_ATTN_TYPE_DISABLED, LLAMA_FLASH_ATTN_TYPE_ENABLED}) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_ubatch = 16;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.flash_attn_type = flash;
+        cp.op_offload = cp.offload_kqv = false;
+        const auto run = [&](bool all) {
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("failed to create shared-KV Gemma 4 context");
+            }
+            llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+            for (int i = 0; i < (int) tokens.size(); ++i) {
+                common_batch_add(batch, tokens[i], i, {0}, all || std::binary_search(positions.begin(), positions.end(), i));
+            }
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                throw std::runtime_error("shared-KV Gemma 4 decode failed");
+            }
+            std::vector<float> result;
+            for (const int pos : positions) {
+                const float * row = llama_get_logits_ith(ctx.get(), pos);
+                result.insert(result.end(), row, row + vocab);
+            }
+            return result;
+        };
+        const auto reference = run(true);
+        const auto sparse = run(false);
+        const double error = nmse(reference, sparse);
+        if (!(error < 1e-6)) {
+            fprintf(stderr, "shared-KV sparse outputs: NMSE %g (flash attention %d)\n", error, int(flash));
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // A KV cache allocates its cells as they are used, 8192 at a time (llama_kv_cache::n_grow_default). A context that
@@ -2138,11 +2562,24 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         llama_context_ptr grown = make_ctx(1);
         decode_range(grown.get(), tokens, 0, n0);
         const std::vector<uint8_t> state_n0 = seq_state(grown.get());
+        int decode_commits = 0;
+        int decode_restore_commits = 0;
+        llama_get_memory(grown.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+            ++decode_commits;
+            decode_restore_commits += restoring ? 1 : 0;
+            return allocate();
+        });
         ud.grows = 0;
         decode_range(grown.get(), tokens, n0, n1);
-        LOG_INF("%s: %s: grew: %s (%s)\n", __func__, name, ud.grows > 0 ? "yes" : "no", grows ? "growable" : "not growable");
-        ok = ok && (ud.grows > 0) == grows;
+        llama_get_memory(grown.get())->set_commit({});
+        LOG_INF("%s: %s: grew: %s (%s, commits=%d, restore=%d)\n", __func__, name, ud.grows > 0 ? "yes" : "no",
+                grows ? "growable" : "not growable", decode_commits, decode_restore_commits);
+        ok = ok && (ud.grows > 0) == grows && (decode_commits > 0) == grows && decode_restore_commits == 0;
         const std::vector<uint8_t> state_n1 = seq_state(grown.get());
+        std::vector<uint8_t> whole_state(llama_state_get_size(grown.get()));
+        if (llama_state_get_data(grown.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+            throw std::runtime_error("failed to save the whole state");
+        }
         const std::vector<float> logits_grown = decode_range(grown.get(), tokens, n1, n1 + 1);
 
         // every cell from the start: a sequence in a stream of its own
@@ -2160,8 +2597,23 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         for (uint32_t i = 0; i < 2; i++) {
             llama_context_ptr restored = make_ctx(i + 1);
             const std::vector<uint8_t> & state = i == 0 ? state_n1 : state_full;
+            int restore_commits = 0;
+            int restore_non_restore = 0;
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                    ++restore_commits;
+                    restore_non_restore += restoring ? 0 : 1;
+                    return allocate();
+                });
+            }
             if (llama_state_seq_set_data(restored.get(), state.data(), state.size(), 0) != state.size()) {
                 throw std::runtime_error("failed to restore the sequence state");
+            }
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit({});
+                LOG_INF("%s: %s: seq restore commits=%d, non_restore=%d\n", __func__, name,
+                        restore_commits, restore_non_restore);
+                ok = ok && (restore_commits > 0) == grows && restore_non_restore == 0;
             }
             logits_restored[i] = decode_range(restored.get(), tokens, n1, n1 + 1);
         }
@@ -2169,6 +2621,30 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
                 logits_restored[0] == logits_restored[1] ? "identical" : "DIFFERENT",
                 nmse(logits_restored[0], logits_restored[1]));
         ok = ok && logits_restored[0] == logits_restored[1];
+
+        // whole-cache restore into a cache of 8192 cells also marks every growth commit as restoring
+        {
+            llama_context_ptr restored_whole = make_ctx(1);
+            int whole_commits = 0;
+            int whole_non_restore = 0;
+            llama_get_memory(restored_whole.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                ++whole_commits;
+                whole_non_restore += restoring ? 0 : 1;
+                return allocate();
+            });
+            if (llama_state_set_data(restored_whole.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+                throw std::runtime_error("failed to restore the whole state");
+            }
+            llama_get_memory(restored_whole.get())->set_commit({});
+            const std::vector<float> logits_whole = decode_range(restored_whole.get(), tokens, n1, n1 + 1);
+            const auto & whole_ref = arch == LLM_ARCH_DEEPSEEK41 ? logits_grown : logits_restored[0];
+            const double whole_nmse = nmse(logits_whole, whole_ref);
+            // Whole-cache restore compacts wrapped SWA cells from index 0, so DeepSeek-V4.1 FA tiling can differ by ~1 ULP.
+            const bool whole_ok = arch == LLM_ARCH_DEEPSEEK41 ? whole_nmse < 1e-10 : logits_whole == whole_ref;
+            LOG_INF("%s: %s: whole restore commits=%d, non_restore=%d, logits=%s (nmse %.3g)\n", __func__, name,
+                    whole_commits, whole_non_restore, whole_ok ? "identical" : "DIFFERENT", whole_nmse);
+            ok = ok && (whole_commits > 0) == grows && whole_non_restore == 0 && whole_ok;
+        }
 
         // the first n0 cells after the growth, where the cache can drop the later ones; then a request of one token
         // gives back the cells past 8192, and the cache decodes as one that never grew
@@ -3049,7 +3525,39 @@ static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
         LLM_ARCH_MINIMAX_M2,
         LLM_ARCH_STEP35,
         LLM_ARCH_OPENAI_MOE,
+        LLM_ARCH_LLAMA,
+        LLM_ARCH_QWEN3,
+        LLM_ARCH_QWEN3MOE,
+        LLM_ARCH_QWEN35,
+        LLM_ARCH_GLM4_MOE,
+        LLM_ARCH_GEMMA3,
+        LLM_ARCH_GEMMA3N,
+        LLM_ARCH_GEMMA4,
+        LLM_ARCH_MIMO2,
+        LLM_ARCH_NEMOTRON_H_MOE,
     };
+}
+
+// Explicit per-architecture bounds when all layers are offloaded to a single GPU.
+// By default tok_embd stays in host memory (1 leading CPU split + 1 GPU split = 2).
+// Gemma 3n / Gemma 4 also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
+// DeepSeek-V4.1 adds 2 mid-graph host-pinned Engram lookups (DSV41_ENGRAM_LAYERS = {1, 3}),
+// each adding a GPU -> CPU -> GPU transition (2 + 2 * 2 = 6 splits).
+static int max_expected_gpu_splits(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 2 + 2 * (int) DSV41_ENGRAM_LAYERS.size();
+    }
+    return 2;
+}
+
+static size_t max_expected_cpu_nodes(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 1 + DSV41_ENGRAM_LAYERS.size();
+    }
+    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
+        return 2; // tok_embd + per_layer_tok_embd
+    }
+    return 1; // tok_embd
 }
 
 static int run_decode_batch(llama_context * lctx, const std::vector<llama_token> & tokens, const uint32_t pos0) {
@@ -3103,6 +3611,8 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
 
     struct audit_state {
         ggml_backend_dev_t gpu_dev = nullptr;
+        llama_context * lctx = nullptr;
+        ggml_backend_dev_t prev_exec_dev = nullptr;
         bool active = false;
         bool dump_ops = false;
         bool saw_fa = false;
@@ -3111,6 +3621,7 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         std::map<std::string, size_t> all_ops;
         std::map<std::string, size_t> unsupported_ops;
         std::map<std::string, size_t> unexpected_cpu_ops;
+        std::vector<std::string> split_transitions;
     };
 
     auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
@@ -3121,6 +3632,17 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         ++st->n_nodes;
         if (t->op == GGML_OP_FLASH_ATTN_EXT) {
             st->saw_fa = true;
+        }
+        ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
+        ggml_backend_t exec_backend = sched ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
+        ggml_backend_dev_t exec_dev = exec_backend ? ggml_backend_get_device(exec_backend) : nullptr;
+        if (!st->dump_ops && exec_dev != nullptr && st->prev_exec_dev != nullptr && exec_dev != st->prev_exec_dev) {
+            st->split_transitions.push_back(
+                std::string(ggml_backend_dev_name(st->prev_exec_dev)) + " -> " +
+                ggml_backend_dev_name(exec_dev) + " @ " + describe_node_signature(t));
+        }
+        if (exec_dev != nullptr) {
+            st->prev_exec_dev = exec_dev;
         }
         if (is_expected_cpu_node(t)) {
             ++st->n_expected_cpu;
@@ -3134,9 +3656,13 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
             ++st->unsupported_ops[describe_node_signature(t)];
             return false;
         }
-        if (t->buffer != nullptr) {
+        if (exec_dev != nullptr) {
+            if (exec_dev != st->gpu_dev) {
+                ++st->unexpected_cpu_ops[describe_node_signature(t)];
+            }
+        } else if (t->buffer != nullptr) {
             ggml_backend_dev_t assigned = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-            if (assigned != nullptr && assigned != st->gpu_dev) {
+            if (assigned != st->gpu_dev) {
                 ++st->unexpected_cpu_ops[describe_node_signature(t)];
             }
         }
@@ -3147,9 +3673,9 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     std::map<std::string, std::set<std::string>> global_ops;
 
     if (!dump_ops) {
-        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%6s|\n",
-            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "Split", "Status");
-        printf("|--------------|----------------------------|----|----|------|------|------|------|------|\n");
+        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%9s|%6s|\n",
+            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "CpuOp", "Splits", "Status");
+        printf("|--------------|----------------------------|----|----|------|------|------|------|---------|------|\n");
     }
 
     // Use AUTO in GPU-split mode so synthetic fixtures whose shape intentionally falls outside
@@ -3197,15 +3723,18 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     all_ok = false;
                     continue;
                 }
+                st.lctx = lctx.get();
 
                 for (int phase = 0; phase < 2; ++phase) {
                     const char * phase_str = phase == 0 ? "pp64" : "tg1";
+                    st.prev_exec_dev = nullptr;
                     st.saw_fa = false;
                     st.n_nodes = 0;
                     st.n_expected_cpu = 0;
                     st.all_ops.clear();
                     st.unsupported_ops.clear();
                     st.unexpected_cpu_ops.clear();
+                    st.split_transitions.clear();
                     st.active = true;
 
                     const int rc = phase == 0
@@ -3219,6 +3748,10 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                         break;
                     }
 
+                    const int n_splits = lctx->get_sched() ? ggml_backend_sched_get_n_splits(lctx->get_sched()) : 0;
+                    const int max_splits = max_expected_gpu_splits(arch);
+                    const size_t max_exp_cpu = max_expected_cpu_nodes(arch);
+
                     const char * fa_eff = fa == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : (st.saw_fa ? "on" : "off*");
                     if (dump_ops) {
                         const std::string tag = std::string(llm_arch_name(arch)) + ":" + fa_req + ":" + phase_str;
@@ -3228,11 +3761,16 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     } else {
                         const bool fa_required = fa == LLAMA_FLASH_ATTN_TYPE_AUTO &&
                             (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_QWEN4EXP);
-                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() && (!fa_required || st.saw_fa);
+                        const bool splits_ok = n_splits >= 1 && n_splits <= max_splits;
+                        const bool exp_cpu_ok = st.n_expected_cpu <= max_exp_cpu;
+                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() &&
+                                        splits_ok && exp_cpu_ok && (!fa_required || st.saw_fa);
                         if (!ok) {
                             all_ok = false;
                         }
-                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%6s|\n",
+                        char splits_buf[32];
+                        snprintf(splits_buf, sizeof(splits_buf), "%d/%d", n_splits, max_splits);
+                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%9s|%6s|\n",
                             llm_arch_name(arch),
                             ggml_backend_dev_description(dev),
                             fa_eff,
@@ -3241,7 +3779,19 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                             st.n_expected_cpu,
                             st.unsupported_ops.size(),
                             st.unexpected_cpu_ops.size(),
+                            splits_buf,
                             ok ? "OK" : "FAIL");
+                        if (!exp_cpu_ok) {
+                            printf("  EXP_CPU     [%s fa=%s %s]: got %zu host-pinned CPU lookups, expected <= %zu\n",
+                                llm_arch_name(arch), fa_eff, phase_str, st.n_expected_cpu, max_exp_cpu);
+                        }
+                        if (!splits_ok) {
+                            printf("  SPLIT_COUNT [%s fa=%s %s]: got %d splits, expected <= %d\n",
+                                llm_arch_name(arch), fa_eff, phase_str, n_splits, max_splits);
+                            for (const std::string & tr : st.split_transitions) {
+                                printf("    TRANSITION: %s\n", tr.c_str());
+                            }
+                        }
                         if (fa_required && !st.saw_fa) {
                             printf("  FA_FALLBACK [%s %s]: AUTO unexpectedly disabled FLASH_ATTN_EXT\n",
                                 llm_arch_name(arch), phase_str);
@@ -3285,6 +3835,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
     std::string out;
+    bool gemma4_shared_kv = false;
     bool kv_grow = false;
     bool nextn = false;
     bool engram_layouts = false;
@@ -3295,6 +3846,10 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
+            gemma4_shared_kv = true;
+            continue;
+        }
         if (strcmp(argv[i], "--kv-grow") == 0) {
             kv_grow = true;
             continue;
@@ -3366,6 +3921,9 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch, seed, log_level, out);
+        }
+        if (gemma4_shared_kv) {
+            return test_gemma4_shared_kv(seed);
         }
         if (kv_grow) {
             return test_kv_grow(arch, seed, log_level);

@@ -187,6 +187,9 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const llama_tokens & get_tokens() const;
 
+    // Disk prompt files can represent only sequences without media chunks.
+    const llama_tokens * get_tokens_if_text_only() const;
+
     llama_tokens get_text_tokens() const;
 
     // for compatibility with speculative decoding
@@ -256,6 +259,11 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
  * - mixed string and tokens, example: [12, 34, "string", 56, 78]
  */
 llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, bool add_special = true);
+
+llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars,
+        bool add_special = true);
+int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json & data, const llama_tokens & tokens,
+        const char * key, bool add_special = true);
 
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special);
 
@@ -344,6 +352,16 @@ inline constexpr const char * SERVER_USER_CONTEXT_MODE_DATA_CHARS = "inferssd_us
 // removes it, renders the prompt without them, and builds the grammar and the parser of the reply with every tool.
 inline constexpr const char * SERVER_CONTEXT_TOOLS = "inferssd_context_tools";
 
+// A chat request field set when an app profile matched (inferssd/app-versions.h): the canonical rendered tool order
+// for that app and system, so known tools stay in reference order and new or schema-changed tools move to the end
+// (server_order_tools). oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_CANONICAL_TOOLS = "inferssd_canonical_tools";
+
+// A chat request field set alongside SERVER_CANONICAL_TOOLS: names of non-context tools whose schema contract did not
+// match the profile (or that are excluded by per-tool max_version), so server_order_tools places them after all
+// matched canonical tools. oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_UNMATCHED_TOOLS = "inferssd_unmatched_tools";
+
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of its custom tools as the prompt offers them, each a function of the one string argument "input".
 // oaicompat_chat_params_parse offers them after the other tools (server_order_tools) and passes the field on; the task
@@ -376,6 +394,17 @@ inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_
 // (inferssd/identifiers.h), so a folder beside the working directory is where the model sees it.
 // oaicompat_chat_params_parse reads and removes it.
 inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_working_directories_as_is";
+
+// A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS: sorted non-overlapping [offset, length] byte ranges
+// inside the first user message's concatenated text (at or after SERVER_FIRST_USER_CONTEXT_CHARS) holding optional
+// user-owned context (custom skills, deferred MCP names, CLAUDE.md / gitStatus reminders, user MCP tool text) that
+// may be dropped when first-turn prefill exceeds the time budget. oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_FIRST_USER_TRIM_RANGES = "inferssd_first_user_trim_ranges";
+
+// A chat request flag set when the caller supplied a published prefix digest (X-WiCi-Prefill-Prefix): instructs
+// oaicompat_chat_params_parse to record generic splice boundaries (and shown-only tool syntax when context tools are
+// separated out). oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_PINNED_PREFIX = "inferssd_pinned_prefix";
 
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */

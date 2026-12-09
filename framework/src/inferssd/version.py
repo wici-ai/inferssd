@@ -70,6 +70,11 @@ def report(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
         isinstance(item, str) and item in GPU_BACKENDS for item in backends
     ):
         value["capabilities"]["gpu_backends"] = list(backends)
+    vision_cache = (
+        capabilities.get("vision_prompt_cache") if isinstance(capabilities, dict) else None
+    )
+    if isinstance(vision_cache, bool):
+        value["capabilities"]["vision_prompt_cache"] = vision_cache
     value["label"] = label(
         build if isinstance(build, int) else None,
         value["date"],

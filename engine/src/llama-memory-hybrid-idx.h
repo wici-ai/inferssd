@@ -74,14 +74,19 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     // the attention cache's cells, and the indexer's with them (idx_follow)
     void set_commit(const commit_cb & commit) override;
-    bool set_kv_spill(const std::string & directory, uint32_t resident,
-                      const std::function<void(bool)> & synchronize) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    uint32_t max_context_cells() const override;
     bool can_spill() const override {
         return llama_memory_hybrid::can_spill() && (!mem_idx || mem_idx->can_spill());
+    }
+    bool spill_one_device_layer() override {
+        // Evict bulky attention layers before touching the smaller hot indexer cache.
+        return llama_memory_hybrid::spill_one_device_layer() || (mem_idx && mem_idx->spill_one_device_layer());
     }
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
@@ -91,6 +96,8 @@ public:
 
     // state write/load
 
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
@@ -134,7 +141,7 @@ public:
 private:
     // the indexer cache's cells set to the attention cache's; false (the attention cache back to the indexer's) when
     // there is no memory for them
-    bool idx_follow();
+    bool idx_follow(bool restoring = false);
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore

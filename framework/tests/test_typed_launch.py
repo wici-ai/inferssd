@@ -314,8 +314,9 @@ def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(
     captured = {}
     monkeypatch.setattr(runtime, "LiveArtifacts", lambda *a, **kw: adapter)
 
-    def native(at):
+    def native(at, *, bind_address=None):
         captured["address"] = at
+        captured["bind_address"] = bind_address
         return effects
 
     monkeypatch.setattr(runtime, "NativeEffects", native)
@@ -343,7 +344,11 @@ def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(
     )
     assert engine.ok and captured["result"].argv[1:3] == ("-m", spec.model)
     argv = captured["result"].argv
-    assert argv[argv.index("--host") + 1] == host and captured["address"] == address
+    assert (
+        argv[argv.index("--host") + 1] == host
+        and captured["address"] == address
+        and captured["bind_address"] == host
+    )
     env = dict(captured["result"].effective_environment)
     assert "INFERSSD_DEBUG" not in env  # controller observes JSONL without debug logging
     assert "GGML_KIMI_CPU_SINK_TRACE" not in env and "LLAMA_SERVER_PORT" not in env
@@ -360,7 +365,7 @@ def test_launch_refuses_a_host_that_is_not_an_ipv4_address(tmp_path, host):
 
 def test_busy_port_refuses_before_claim_or_owner(tmp_path, monkeypatch):
     effects = Effects(busy=True)
-    monkeypatch.setattr(runtime, "NativeEffects", lambda _address: effects)
+    monkeypatch.setattr(runtime, "NativeEffects", lambda _address, **_kw: effects)
     value = runtime.Runtime(
         LaunchInput("/unused", ()),
         policy(tmp_path),

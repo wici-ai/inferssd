@@ -456,7 +456,7 @@ void llm_build_delta_net_base::build_conv_planes(
                ggml_tensor * conv_input,
                    int64_t   state_cols,
                    int64_t   channels) const {
-    if (!keeps_planes()) {
+    if (!keeps_planes() || inp->keep >= 0) {
         return;
     }
     const int64_t n      = ubatch.n_seq_tokens;
@@ -470,9 +470,10 @@ void llm_build_delta_net_base::build_conv_planes(
         ggml_tensor * window = ggml_view_3d(ctx0, conv_input, state_cols, channels, n_seqs,
                 conv_input->nb[1], conv_input->nb[2],
                 ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols - j));
-        ggml_tensor * dst = ggml_view_2d(ctx0, states_all, state_cols * channels, n_seqs, row_size,
+        ggml_tensor * dst = ggml_view_3d(ctx0, states_all, state_cols, channels, n_seqs,
+                ggml_row_size(states_all->type, state_cols), row_size,
                 (size_t(j) * size + head) * row_size);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, window), dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, window, dst));
     }
 }
 
@@ -504,7 +505,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
                 size * row_size, row_size, head * row_size);
         ggml_tensor * output = ggml_gated_delta_net_planes(ctx0, q, k, v, g, b, s, planes);
         ggml_backend_buffer_t buf = states_all->buffer;
-        if (buf && ggml_backend_dev_supports_op(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)), output)) {
+        ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+        if (dev && ggml_backend_dev_supports_op(dev, output)) {
             cb(output, LLAMA_TENSOR_NAME_FGDN_CH, il);
             return { ggml_reshape_4d(ctx0, output, S_v, H_v, n, n_seqs), nullptr };
         }
@@ -570,20 +572,31 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     return { output, second.second };
 }
 
+void llm_build_delta_net_base::build_conv_keep_at(
+        llm_graph_input_rs * inp,
+               ggml_tensor * dst_keep,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels) const {
+    const int64_t n_keep = inp->keep;
+    if (n_keep < 0) {
+        return;
+    }
+    GGML_ASSERT(dst_keep != nullptr);
+    GGML_ASSERT(conv_input->ne[2] == 1 && n_keep + state_cols <= conv_input->ne[0]);
+    ggml_tensor * window = ggml_view_3d(ctx0, conv_input, state_cols, channels, 1, conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, n_keep));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, window, dst_keep));
+}
+
 void llm_build_delta_net_base::build_conv_keep(
         llm_graph_input_rs * inp,
                ggml_tensor * conv_input,
                    int64_t   state_cols,
                    int64_t   channels,
                        int   il) const {
-    const int64_t n_keep = inp->keep;
-    if (n_keep < 0) {
+    if (inp->keep < 0) {
         return;
     }
-    GGML_ASSERT(conv_input->ne[2] == 1 && n_keep + state_cols <= conv_input->ne[0]);
-    ggml_tensor * kept = inp->mctx->get_r_keep(il);
-    GGML_ASSERT(kept != nullptr);
-    ggml_tensor * window = ggml_view_3d(ctx0, conv_input, state_cols, channels, 1, conv_input->nb[1], conv_input->nb[2],
-            ggml_row_size(conv_input->type, n_keep));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, window, kept));
+    build_conv_keep_at(inp, inp->mctx->get_r_keep(il), conv_input, state_cols, channels);
 }

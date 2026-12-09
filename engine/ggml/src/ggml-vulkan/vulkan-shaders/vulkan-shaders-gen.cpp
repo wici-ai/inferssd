@@ -812,6 +812,8 @@ void process_shaders() {
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
+    string_to_spv("fa_sparse_idx", "flash_attn_sparse_idx.comp", {});
+    string_to_spv("fa_sparse_idx_i32", "flash_attn_sparse_idx.comp", {{"SPARSE_IDX_I32", "1"}});
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
@@ -844,6 +846,8 @@ void process_shaders() {
     string_to_spv("concat_f32", "concat.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("concat_f16", "concat.comp", {{"A_TYPE", "float16_t"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
     string_to_spv("concat_i32", "concat.comp", {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}});
+    string_to_spv("concat_transpose_16", "concat_transpose.comp", {{"A_TYPE", "uint16_t"}, {"B_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
+    string_to_spv("concat_transpose_32", "concat_transpose.comp", {{"A_TYPE", "uint"}, {"B_TYPE", "uint"}, {"D_TYPE", "uint"}});
 
     string_to_spv("upscale_f32", "upscale.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
 
@@ -929,6 +933,16 @@ void process_shaders() {
     string_to_spv("row_mask_f16", "row_mask.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"D_TYPE", "float"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"D_TYPE", "float16_t"}});
+    string_to_spv("top_k_idx_f32", "top_k_mask.comp", {{"D_TYPE", "float"}, {"TOP_K_IDX", "1"}});
+    string_to_spv("top_k_idx_f16", "top_k_mask.comp", {{"D_TYPE", "float16_t"}, {"TOP_K_IDX", "1"}});
+    string_to_spv("lightning_indexer_vec_f32",  "lightning_indexer_vec.comp",  {{"DATA_K_F32",  "1"}});
+    string_to_spv("lightning_indexer_vec_f16",  "lightning_indexer_vec.comp",  {{"DATA_K_F16",  "1"}});
+    string_to_spv("lightning_indexer_vec_bf16", "lightning_indexer_vec.comp",  {{"DATA_K_BF16", "1"}});
+    string_to_spv("lightning_indexer_vec_q8_0", "lightning_indexer_vec.comp",  {{"DATA_K_Q8_0", "1"}});
+    string_to_spv("lightning_indexer_tile_f32",  "lightning_indexer_tile.comp", {{"DATA_K_F32",  "1"}});
+    string_to_spv("lightning_indexer_tile_f16",  "lightning_indexer_tile.comp", {{"DATA_K_F16",  "1"}});
+    string_to_spv("lightning_indexer_tile_bf16", "lightning_indexer_tile.comp", {{"DATA_K_BF16", "1"}});
+    string_to_spv("lightning_indexer_tile_q8_0", "lightning_indexer_tile.comp", {{"DATA_K_Q8_0", "1"}});
 
     string_to_spv("soft_max_f32", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_f32_f16", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
@@ -1041,13 +1055,17 @@ void process_shaders() {
 
     string_to_spv("add_id_f32", "add_id.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
 
+    string_to_spv("prefill_scatter_add_f32",      "prefill_scatter_add.comp", {{"HAS_NORM", "0"}});
+    string_to_spv("prefill_scatter_add_norm_f32", "prefill_scatter_add.comp", {{"HAS_NORM", "1"}});
+
     string_to_spv("multi_add_f32", "multi_add.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"ADD_RMS" , "0"}});
     string_to_spv("multi_add_rms_f32", "multi_add.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"ADD_RMS" , "1"}});
 
     string_to_spv("ssm_scan_f32",          "ssm_scan.comp", {{"A_TYPE", "float"}});
     string_to_spv("ssm_scan_subgroup_f32", "ssm_scan.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
 
-    string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv_f32",       "ssm_conv.comp",       {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv_tiled_f32", "ssm_conv_tiled.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 

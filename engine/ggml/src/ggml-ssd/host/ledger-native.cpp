@@ -191,7 +191,7 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     return true;
 }
 
-bool available(uint64_t & bytes, const gpu_set & gpus) {
+bool available(uint64_t & bytes, const gpu_set & gpus, uint64_t * reclaimable_file) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) { return false; }
@@ -202,6 +202,8 @@ bool available(uint64_t & bytes, const gpu_set & gpus) {
     // the video memory this process may still allocate on its discrete adapters, which WDDM will charge to commit.
     const uint64_t commit = status.ullAvailPageFile + paging_growth();
     bytes = std::min<uint64_t>(status.ullAvailPhys, commit > claimable ? commit - claimable : 0);
+    // The standby list (clean cached file pages) is included in ullAvailPhys: conservative full self-accounting.
+    if (reclaimable_file) { *reclaimable_file = UINT64_MAX; }
     return true;
 }
 
@@ -279,7 +281,7 @@ struct page_counter {
     }
 };
 
-bool available(uint64_t & bytes, const gpu_set &) {
+bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
     // What a new allocation takes before the kernel compresses anyone's memory, by the kernel's own live
     // thresholds: the free pages above its free target (below it the pageout scan runs); the file-backed pages
     // (the speculative ones among them) above its file cache minimum, which the scan takes before it compresses
@@ -294,7 +296,11 @@ bool available(uint64_t & bytes, const gpu_set &) {
             !free_target.read(target) || !file_minimum.read(minimum)) {
         return false;
     }
-    bytes = ((free > target ? free - target : 0) + (file > minimum ? file - minimum : 0) + purgeable) *
+    const uint64_t file_above_min = file > minimum ? file - minimum : 0;
+    if (reclaimable_file) {
+        *reclaimable_file = file_above_min * uint64_t(vm_kernel_page_size);
+    }
+    bytes = ((free > target ? free - target : 0) + file_above_min + purgeable) *
             uint64_t(vm_kernel_page_size);
     return true;
 }

@@ -19,7 +19,7 @@ from inferssd.strategy.inputs import RuntimeFacts
 # The variable that leaves one GPU, by its UUID, to a probe of each backend's runtime; the probe
 # then names it device 0 of the backend.
 VISIBLE = {"CUDA": "CUDA_VISIBLE_DEVICES", "ROCm": "ROCR_VISIBLE_DEVICES"}
-FORMATS = "Q8_0,Q4_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16"
+FORMATS = "Q8_0,Q4_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16,BF16"
 
 
 def measure_decode_compute(

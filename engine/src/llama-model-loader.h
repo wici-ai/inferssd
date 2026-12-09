@@ -110,6 +110,14 @@ struct llama_model_loader {
     // plain CPU buffer type instead, the mapped GGUF under mmap; homed_matrices lists each with its layer.
     bool home_layer_matrices = false;
     std::vector<std::pair<int, ggml_tensor *>> homed_matrices;
+    // Deferred routed-expert tensors kept in plain host buffers, with the native GPU buffer type the loader would
+    // have chosen without --defer-experts so llama_expert_homes can elastically hold whole layers on the GPU.
+    struct homed_expert_tensor {
+        int il = -1;
+        ggml_backend_buffer_type_t preferred_buft = nullptr;
+        ggml_tensor * tensor = nullptr;
+    };
+    std::vector<homed_expert_tensor> homed_expert_tensors;
     bool no_alloc;
 
     llama_files files;

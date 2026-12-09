@@ -89,25 +89,27 @@ struct graph_case {
     ggml_backend_buffer_t weight_buffer = nullptr;
     ggml_tensor * x = nullptr, * a = nullptr, * b = nullptr, * output = nullptr;
     ggml_cgraph * graph = nullptr;
-    explicit graph_case(executor & executor) {
+    int width = 16;
+    explicit graph_case(executor & executor, int n = 16) : width(n) {
         require(context, "metadata allocation failed");
-        x = ggml_new_tensor_1d(context, GGML_TYPE_F32, 16);
+        x = ggml_new_tensor_1d(context, GGML_TYPE_F32, n);
         ggml_set_name(x, "input"); ggml_set_input(x);
-        auto * weight = ggml_new_tensor_1d(context, GGML_TYPE_F32, 16);
+        auto * weight = ggml_new_tensor_1d(context, GGML_TYPE_F32, n);
         ggml_set_name(weight, "weight");
-        weight_buffer = ggml_backend_buft_alloc_buffer(&executor.domain.type, 64);
+        weight_buffer = ggml_backend_buft_alloc_buffer(&executor.domain.type, size_t(n) * sizeof(float));
         require(weight_buffer, "weight allocation failed");
         ggml_backend_buffer_set_usage(weight_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_alloc(weight_buffer, weight, ggml_backend_buffer_get_base(weight_buffer));
-        const std::array<float, 16> ones {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-        ggml_backend_tensor_set(weight, ones.data(), 0, sizeof(ones));
+        std::vector<float> ones(size_t(n), 1.0f);
+        ggml_backend_tensor_set(weight, ones.data(), 0, ones.size() * sizeof(float));
         a = ggml_add(context, weight, x); ggml_set_name(a, "domain_add");
         ggml_tensor * args[] = {a};
         auto twice = +[](ggml_tensor * dst, int ith, int, void *) {
             if (ith) { return; }
-            for (int i = 0; i < 16; ++i) { static_cast<float *>(dst->data)[i] = 2 * static_cast<const float *>(dst->src[0]->data)[i]; }
+            const int64_t ne = ggml_nelements(dst);
+            for (int64_t i = 0; i < ne; ++i) { static_cast<float *>(dst->data)[i] = 2 * static_cast<const float *>(dst->src[0]->data)[i]; }
         };
-        b = ggml_custom_4d(context, GGML_TYPE_F32, 16, 1, 1, 1, args, 1, twice, 1, nullptr);
+        b = ggml_custom_4d(context, GGML_TYPE_F32, n, 1, 1, 1, args, 1, twice, 1, nullptr);
         ggml_set_name(b, "cpu_custom");
         output = ggml_add(context, weight, b); ggml_set_name(output, "output"); ggml_set_output(output);
         graph = ggml_new_graph_custom(context, 128, false); ggml_build_forward_expand(graph, output);
@@ -120,12 +122,11 @@ struct graph_case {
     ~graph_case() { ggml_backend_buffer_free(weight_buffer); ggml_free(context); }
     std::array<ggml_tensor *, 3> copies() const { return {a->src[1], b->src[0], output->src[1]}; }
     void compute(executor & executor) {
-        std::array<float, 16> input, result;
-        input.fill(1);
-        ggml_backend_tensor_set(x, input.data(), 0, sizeof(input));
+        std::vector<float> input(size_t(width), 1.0f), result(size_t(width), 0.0f);
+        ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));
         require(ggml_backend_sched_graph_compute(executor.scheduler.get(), graph) == GGML_STATUS_SUCCESS, "cross-domain compute failed");
         require(ggml_backend_sched_get_n_splits(executor.scheduler.get()) == 3, "graph lost a memory-domain crossing");
-        ggml_backend_tensor_get(output, result.data(), 0, sizeof(result));
+        ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(float));
         for (const float value : result) { require(value == 5, "cross-domain copies lost input data (expected 5)"); }
     }
 };
@@ -142,8 +143,14 @@ static void numerical(bool parallel) {
         const unsigned allocations = executor.domain.allocations;
         require(ggml_backend_sched_prepare_graph(executor.scheduler.get(), graph.graph, sizes), "explicit assignments prevented preparation");
         require(sizes[0] && sizes[1] && executor.domain.allocations == allocations, "probe allocated storage or lost a domain");
+        const bool expect_realloc = iteration == 0;
+        require(ggml_backend_sched_prepared_needs_realloc(executor.scheduler.get(), &executor.domain.backend) == expect_realloc,
+                "unexpected domain reallocation flag");
+        require(ggml_backend_sched_prepared_needs_realloc(executor.scheduler.get(), executor.cpu.get()) == expect_realloc,
+                "unexpected CPU reallocation flag");
         const auto copies = graph.copies();
         require(ggml_backend_sched_reserve_prepared(executor.scheduler.get(), graph.graph), "prepared reservation failed");
+        require(executor.domain.allocations == allocations + (expect_realloc ? 1u : 0u), "unexpected domain allocation count");
         require(copies == graph.copies(), "reservation rewrote copy metadata");
         require(ggml_backend_sched_alloc_prepared(executor.scheduler.get(), graph.graph), "prepared allocation failed");
         require(copies == graph.copies(), "allocation rewrote copy metadata");
@@ -151,6 +158,26 @@ static void numerical(bool parallel) {
         ggml_backend_sched_reset(executor.scheduler.get());
     }
     require(executor.domain.scratch_reserves == 2, "backend scratch was not reserved once per graph");
+    // A larger graph keeps existing compute buffers live during prepare_graph, flags reallocation,
+    // and commits the grown buffer in reserve_prepared without a redundant second planning pass.
+    {
+        graph_case grown(executor, 64);
+        size_t sizes[2] = {};
+        const unsigned allocations = executor.domain.allocations;
+        const size_t before_domain = ggml_backend_sched_get_buffer_size(executor.scheduler.get(), &executor.domain.backend);
+        require(before_domain > 0, "expected live compute buffer before growth probe");
+        require(ggml_backend_sched_prepare_graph(executor.scheduler.get(), grown.graph, sizes), "growth preparation failed");
+        require(executor.domain.allocations == allocations, "growth probe allocated storage");
+        require(ggml_backend_sched_get_buffer_size(executor.scheduler.get(), &executor.domain.backend) == before_domain,
+                "growth probe freed live compute buffer prematurely");
+        require(ggml_backend_sched_prepared_needs_realloc(executor.scheduler.get(), &executor.domain.backend),
+                "growth probe did not flag domain reallocation");
+        require(ggml_backend_sched_reserve_prepared(executor.scheduler.get(), grown.graph), "growth reservation failed");
+        require(executor.domain.allocations == allocations + 1u, "growth reservation did not reallocate domain buffer");
+        require(ggml_backend_sched_alloc_prepared(executor.scheduler.get(), grown.graph), "growth allocation failed");
+        grown.compute(executor);
+        ggml_backend_sched_reset(executor.scheduler.get());
+    }
 }
 
 // The graph assigns its output to the GPU, but the caller has already bound that output to host storage.

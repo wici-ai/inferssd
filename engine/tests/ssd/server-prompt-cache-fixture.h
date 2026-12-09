@@ -12,6 +12,30 @@
 // Metadata policy unit tests only: no context, serialization, host admission or
 // first-touch claim. Real save/load remains covered by the native fixture.
 struct server_prompt_cache_testing {
+    static int64_t best_available(server_prompt_cache & cache, const server_tokens & request,
+                                  const std::vector<const server_prompt *> & refused,
+                                  common_context_seq_rm_type seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_FULL,
+                                  const server_prompt & live = {}, bool prefer_longest = false) {
+        const server_prompt_checkpoint * checkpoint = nullptr;
+        int64_t n = 0;
+        const auto n_live = live.tokens.get_common_prefix(request);
+        auto it = cache.best_to_load(live, request, n_live, seq_rm_type, nullptr,
+                                     &checkpoint, &n, refused, false, prefer_longest);
+        return it == cache.states.end() ? 0 : n;
+    }
+
+    static int64_t best_compatible(server_prompt_cache & cache, const server_tokens & request,
+                                   common_context_seq_rm_type seq_rm_type, llama_context * ctx,
+                                   int64_t * checkpoint_tokens = nullptr, bool prewarm = false) {
+        const server_prompt_checkpoint * checkpoint = nullptr;
+        int64_t n = 0;
+        auto it = cache.best_to_load(server_prompt{}, request, 0, seq_rm_type, ctx, &checkpoint, &n, {}, prewarm);
+        if (checkpoint_tokens) {
+            *checkpoint_tokens = checkpoint ? checkpoint->n_tokens : 0;
+        }
+        return it == cache.states.end() ? 0 : n;
+    }
+
     static bool contains(server_prompt_cache & cache, const server_prompt & prompt,
                          common_context_seq_rm_type seq_rm_type) {
         return cache.contains(prompt, seq_rm_type);
@@ -144,5 +168,28 @@ struct server_prompt_cache_testing {
             n += kept.data.size();
         }
         return n;
+    }
+
+    static size_t pending_write_count(server_prompt_cache & cache) {
+        std::lock_guard<std::mutex> lock(cache.kept_mutex);
+        return cache.pending_writes.size();
+    }
+
+    static size_t pending_write_bytes(server_prompt_cache & cache) {
+        std::lock_guard<std::mutex> lock(cache.kept_mutex);
+        size_t n = 0;
+        for (const auto & job : cache.pending_writes) {
+            n += job.total_bytes;
+        }
+        return n;
+    }
+
+    static void set_prefill_pause_limits(server_prompt_cache & cache, size_t max_bytes, size_t max_jobs) {
+        {
+            std::lock_guard<std::mutex> lock(cache.kept_mutex);
+            cache.prefill_pause_max_pending_bytes = max_bytes;
+            cache.prefill_pause_max_pending_jobs  = max_jobs;
+        }
+        cache.kept_cv.notify_all();
     }
 };

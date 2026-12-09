@@ -74,17 +74,21 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     void set_commit(const commit_cb & commit) override {
         mem_attn->set_commit(commit);
         mem_recr->set_commit(commit);
     }
-    bool set_kv_spill(const std::string & directory, uint32_t resident,
-                      const std::function<void(bool)> & synchronize) override {
-        return mem_attn->set_kv_spill(directory, resident, synchronize);
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
+        return mem_attn->set_kv_spill(std::move(budget));
     }
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override { return mem_attn->kv_stage_bytes(); }
+    uint32_t max_context_cells() const override { return mem_attn->max_context_cells(); }
     bool can_spill() const override { return mem_attn->can_spill(); }
+    bool has_compressible_device_f16_layers() const override { return mem_attn->has_compressible_device_f16_layers(); }
+    bool compress_one_device_f16_layer() override { return mem_attn->compress_one_device_f16_layer(); }
+    bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }
     bool cells_short(uint32_t n_tokens) const override { return mem_attn->cells_short(n_tokens); }
     bool reserve_cells(uint32_t n_tokens) override { return mem_attn->reserve_cells(n_tokens); }
     bool fit_cells(uint32_t n_tokens) override { return mem_attn->fit_cells(n_tokens); }
@@ -93,11 +97,14 @@ public:
 
     // state write/load
 
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
     // the state the recurrent memory kept inside a ubatch (llama_memory_recurrent::state_keep_at), with the attention
     // cache up to its place
+    bool state_can_keep_at() const override;
     bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     // whether the attention cells of the sequence below position n_tokens are positions 0 .. n_tokens - 1, one each
@@ -154,6 +161,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool                 is_kv_tensor_host_pinned(const ggml_tensor * t) const override;
 
     //
     // llama_memory_hybrid_context

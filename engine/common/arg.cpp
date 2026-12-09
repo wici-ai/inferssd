@@ -618,9 +618,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
     }
 
-    // An MTP head is part of the model: a head file is one of the model's files (an extra shard), not a draft model.
+    // An MTP head is part of the model: loaded as an extra shard via model.mtp_path so prefix-cache
+    // fingerprints can identify the base model files separately from the optional MTP head.
     if (params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && !params.speculative.draft.mparams.path.empty()) {
-        params.model.shards.push_back(params.speculative.draft.mparams.path);
+        params.model.mtp_path = params.speculative.draft.mparams.path;
         params.speculative.draft.mparams = {};
     }
 
@@ -1401,6 +1402,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY_NT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--checkpoint-branch-points"},
+        "also stop prompt batches where the prompts of other users or setups are likely to part from this one, such "
+        "as where each group of tools ends, so that a model whose memory is checkpointed only between batches "
+        "(recurrent and hybrid models) keeps a checkpoint there and the cached prompt carries it; each stop reads the "
+        "model's weights once more, so this is for a server that makes prefix caches (default: disabled)",
+        [](common_params & params) {
+            params.checkpoint_branch_points = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BRANCH_POINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -2004,9 +2015,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable or disable backend sampling (default: auto for pure-greedy GPU server slots)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling          = value;
+            params.sampling.backend_sampling_disabled = !value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
@@ -3661,6 +3674,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
+            params.speculative.draft.p_min_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
@@ -3713,7 +3727,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|suffix|draft-mtp|draft-dflash|draft-dflash2|draft-dspark]",
         string_format("type of speculative decoding (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3729,9 +3743,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
             } else if (value == "ngram-mod") {
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+            } else if (value == "suffix") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_SUFFIX;
             } else if (value == "draft-mtp") {
                 // the model's own draft head; a head published as a file of its own is given with --spec-draft-model
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            } else if (value == "draft-dflash") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (value == "draft-dflash2") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            } else if (value == "draft-dspark") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type");
             }

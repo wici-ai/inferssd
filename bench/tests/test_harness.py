@@ -286,3 +286,26 @@ def test_real_ctest_return77_is_skipped_not_passed(tmp_path):
     all_skipped = gate.compare({"resource": actual["resource"]}, {"tests": {
         "resource": {"expect": "skipped", "reason": "missing runtime prerequisite"}}})
     assert not all_skipped["passed"] and {"error": "zero executed tests"} in all_skipped["differences"]
+
+
+def test_device_gate_hashes_both_inputs_and_preserves_an_existing_report(tmp_path):
+    import hashlib
+
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(b'{"tests":{"one":{"expect":"passed"}}}\n')
+    results = tmp_path / "results.json"
+    results.write_bytes(b'{"tests":[{"name":"one","status":"passed"}]}\n')
+    report = tmp_path / "gate.json"
+    args = [sys.executable, str(BENCH / "device/gate.py"), "--baseline", str(baseline),
+            "--results", str(results), "--output", str(report)]
+    first = subprocess.run(args, capture_output=True, text=True, check=True)
+    recorded = report.read_bytes()
+    receipt = json.loads(recorded)
+    assert receipt == json.loads(first.stdout)
+    assert receipt["baseline_sha256"] == hashlib.sha256(baseline.read_bytes()).hexdigest()
+    assert receipt["results_sha256"] == hashlib.sha256(results.read_bytes()).hexdigest()
+
+    results.write_bytes(b'{"tests":[{"name":"one","status":"failed"}]}\n')
+    second = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert second.returncode == 2
+    assert report.read_bytes() == recorded

@@ -173,6 +173,9 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    // Skip generation-prompt diffing, autoparser analysis and PEG/GBNF grammar construction when the caller
+    // only needs the rendered prompt and its input spans (for example, prefix-cache checkpoint probes).
+    bool                                  prompt_only = false;
 };
 
 struct common_chat_params {

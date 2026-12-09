@@ -22,6 +22,7 @@ extern "C" {
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@ extern "C" {
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <random>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -62,6 +64,9 @@ struct server_state_block {
 struct server_state_spares {
     std::mutex                      mutex;
     std::vector<server_state_block> blocks;
+    // Active large allocations whose mapped length exceeds the rounded requested length,
+    // so server_state_bytes_free() returns or unmaps the full mapped length.
+    std::unordered_map<void *, size_t> live_lengths;
 };
 
 server_state_spares & server_state_spare() {
@@ -131,12 +136,27 @@ void * server_state_bytes_allocate(size_t bytes) {
     {
         auto & spare = server_state_spare();
         std::lock_guard<std::mutex> lock(spare.mutex);
+        // Best-fit reuse of a spare block within 25% of the requested length to avoid repeated
+        // mmap + MADV_POPULATE_WRITE page faults across slightly varying prompt lengths.
+        auto best = spare.blocks.end();
         for (auto it = spare.blocks.begin(); it != spare.blocks.end(); ++it) {
-            if (it->len == len) {
-                void * p = it->p;
-                spare.blocks.erase(it);
-                return p;
+            if (it->len >= len && it->len - len <= (len >> 2)) {
+                if (best == spare.blocks.end() || it->len < best->len) {
+                    best = it;
+                    if (best->len == len) {
+                        break;
+                    }
+                }
             }
+        }
+        if (best != spare.blocks.end()) {
+            void * p = best->p;
+            const size_t mapped_len = best->len;
+            if (mapped_len != len) {
+                spare.live_lengths[p] = mapped_len;
+            }
+            spare.blocks.erase(best);
+            return p;
         }
     }
     return server_state_map(len);
@@ -150,17 +170,24 @@ void server_state_bytes_free(void * p, size_t bytes) noexcept {
         ::operator delete(p);
         return;
     }
-    const size_t len = server_state_len(bytes);
-    if (!server_state_no_reuse) {
-        try {
-            auto & spare = server_state_spare();
-            std::lock_guard<std::mutex> lock(spare.mutex);
-            spare.blocks.push_back({ p, len });
-            return;
-        } catch (...) {
+    size_t mapped_len = server_state_len(bytes);
+    {
+        auto & spare = server_state_spare();
+        std::lock_guard<std::mutex> lock(spare.mutex);
+        const auto it = spare.live_lengths.find(p);
+        if (it != spare.live_lengths.end()) {
+            mapped_len = it->second;
+            spare.live_lengths.erase(it);
+        }
+        if (!server_state_no_reuse) {
+            try {
+                spare.blocks.push_back({ p, mapped_len });
+                return;
+            } catch (...) {
+            }
         }
     }
-    server_state_unmap(p, len);
+    server_state_unmap(p, mapped_len);
 }
 
 void server_state_bytes_no_reuse_on_this_thread() noexcept {
@@ -226,11 +253,11 @@ static bool server_prompt_can_restore_prefix(
 int64_t server_prompt_reuse_full(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
-        const server_prompt_checkpoint ** checkpoint) {
+        const server_prompt_checkpoint ** checkpoint, bool prewarm) {
     *checkpoint = nullptr;
 
     const int64_t lcp   = prompt.tokens.get_common_prefix(tokens_new);
-    const int64_t limit = std::min<int64_t>(lcp, (int64_t) tokens_new.size() - 1);
+    const int64_t limit = std::min<int64_t>(lcp, (int64_t) tokens_new.size() - (prewarm ? 0 : 1));
 
     if (prompt.n_tokens() <= limit) {
         return prompt.n_tokens();
@@ -276,8 +303,69 @@ size_t server_prompt_cache::n_tokens() const {
 static constexpr uint32_t SERVER_PROMPT_FILE_MAGIC   = 0x4643504c; // "LPCF"
 static constexpr uint32_t SERVER_PROMPT_FILE_VERSION = 1;
 static constexpr char SERVER_PROMPT_ADAPTER_TAG[] = "|lora=";
+static constexpr char SERVER_PROMPT_MTP_TAG[] = "|mtp=";
 static constexpr char SERVER_PROMPT_BASE_PROVENANCE[] = "|adapter-cache=1";
+static constexpr char SERVER_PROMPT_PORTABLE_PREFIX[] = "prefix-cache 1|";
+
+// Extract the build-independent key from a portable adapter-aware writable fingerprint:
+//   prefix-cache 1|[settings=<hash>|]<files>|<desc>[|mtp=<id>]|<build>|adapter-cache=1
+// Returns empty when fp is not a portable writable fingerprint.
+static std::string_view server_prompt_writable_model_key(std::string_view fp) {
+    constexpr size_t prefix_len = sizeof(SERVER_PROMPT_PORTABLE_PREFIX) - 1;
+    constexpr size_t suffix_len = sizeof(SERVER_PROMPT_BASE_PROVENANCE) - 1;
+    if (fp.size() <= prefix_len + suffix_len ||
+            fp.substr(0, prefix_len) != SERVER_PROMPT_PORTABLE_PREFIX ||
+            fp.substr(fp.size() - suffix_len) != SERVER_PROMPT_BASE_PROVENANCE) {
+        return {};
+    }
+    const std::string_view body = fp.substr(0, fp.size() - suffix_len);
+    const size_t sep = body.rfind('|');
+    if (sep == std::string_view::npos || sep <= prefix_len) {
+        return {};
+    }
+    const std::string_view build = body.substr(sep + 1);
+    if (build.empty() || build.substr(0, 4) == "mtp=" || build.substr(0, 9) == "settings=") {
+        return {};
+    }
+    return body.substr(0, sep);
+}
+
+// Writable prompt caches require exact model identity, runtime settings, MTP head, adapter
+// provenance (|adapter-cache=1), and LoRA adapter key (stripped before matching), while allowing
+// reuse across compatible engine builds (binary layout is still validated before restore).
+static bool server_prompt_writable_fingerprint_matches(const std::string & fp, const std::string & fingerprint) {
+    if (fp == fingerprint) {
+        return true;
+    }
+    const std::string_view file_key = server_prompt_writable_model_key(fp);
+    const std::string_view srv_key  = server_prompt_writable_model_key(fingerprint);
+    return !file_key.empty() && file_key == srv_key;
+}
+
+// Portable prefix caches record optional MTP state as |mtp=<id> between the base model description
+// and the build string: <base>[|mtp=<id>]|<build>|adapter-cache=1.
+// A server without MTP accepts files with or without |mtp= (the engine skips the trailing MTP state).
+// A server with MTP requires |mtp= in the file, matching any quantization of the head for the same base model.
+static bool server_prompt_prefix_fingerprint_matches(const std::string & fp, const std::string & fingerprint) {
+    const size_t srv_mtp = fingerprint.rfind(SERVER_PROMPT_MTP_TAG);
+    const bool server_has_mtp = srv_mtp != std::string::npos &&
+        fingerprint.find('|', srv_mtp + 1) == std::string::npos;
+    const std::string base = server_has_mtp ? fingerprint.substr(0, srv_mtp) : fingerprint;
+
+    if (fp == base) {
+        return !server_has_mtp;
+    }
+    if (fp.size() <= base.size() + 1 || fp.compare(0, base.size(), base) != 0 || fp[base.size()] != '|') {
+        return false;
+    }
+    const std::string_view rest(fp.data() + base.size() + 1, fp.size() - base.size() - 1);
+    const bool file_has_mtp = rest.size() > 4 && rest.substr(0, 4) == "mtp=" &&
+        rest.find('|', 4) != std::string_view::npos && rest[4] != '|';
+    return !server_has_mtp || file_has_mtp;
+}
 static void server_fnv1a(uint64_t & hash, const char * data, size_t size);
+static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
+                                     const llama_context * ctx, FILE * file);
 
 static bool server_prompt_fwrite(FILE * f, const void * src, size_t size) {
     return size == 0 || std::fwrite(src, 1, size, f) == size;
@@ -414,8 +502,8 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
         prompt.adapter_key = key;
         fp.resize(adapter);
     }
-    const bool same = prefix ? fp == fingerprint || fp.compare(0, fingerprint.size() + 1, fingerprint + "|") == 0
-                             : fp == fingerprint;
+    const bool same = prefix ? server_prompt_prefix_fingerprint_matches(fp, fingerprint)
+                             : server_prompt_writable_fingerprint_matches(fp, fingerprint);
     if (!same || (prefix && !string_ends_with(fp, SERVER_PROMPT_BASE_PROVENANCE) &&
                   !server_prompt_is_published_legacy(f, file_size))) {
         return false;
@@ -482,6 +570,7 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
 // checkpoints, so its state cannot be restored using the previous match.
 static bool server_prompt_same_layout(const server_prompt & indexed, const server_prompt & opened) {
     return indexed.tokens.get_tokens() == opened.tokens.get_tokens() &&
+           indexed.adapter_key == opened.adapter_key &&
            indexed.file_data_offset == opened.file_data_offset &&
            indexed.file_data_size == opened.file_data_size &&
            std::equal(indexed.checkpoints.begin(), indexed.checkpoints.end(),
@@ -492,8 +581,8 @@ static bool server_prompt_same_layout(const server_prompt & indexed, const serve
                       });
 }
 
-// The checkpoint's partial state, from memory or from the already open prompt file.
-static bool server_prompt_checkpoint_data(FILE * f, const server_prompt_checkpoint & cp, server_state_bytes & out) {
+// The checkpoint's partial state, from memory (O(1) zero-copy) or from the already open prompt file.
+static bool server_prompt_checkpoint_data(FILE * f, const server_prompt_checkpoint & cp, server_state_buffer & out) {
     if (!cp.data.empty()) {
         out = cp.data;
         return true;
@@ -501,8 +590,12 @@ static bool server_prompt_checkpoint_data(FILE * f, const server_prompt_checkpoi
     if (!f || server_prompt_file_seek(f, cp.file_offset, SEEK_SET) != 0) {
         return false;
     }
-    out.resize(cp.file_size);
-    return server_prompt_fread(f, out.data(), cp.file_size);
+    server_state_bytes buf(cp.file_size);
+    if (!server_prompt_fread(f, buf.data(), cp.file_size)) {
+        return false;
+    }
+    out = server_state_buffer(std::move(buf));
+    return true;
 }
 
 // Restore a cached prompt into the slot's sequence: its whole state, then, to start at one of its checkpoints, the
@@ -514,8 +607,8 @@ static bool server_prompt_restore(
         FILE                           * f,
         llama_context                  * ctx,
         int32_t                          id_slot) {
-    if (prompt.file.empty()) {
-        if (llama_state_seq_set_data_ext(ctx, prompt.data.data(), prompt.data.size(), id_slot, 0) != prompt.data.size()) {
+    if (!prompt.data.empty()) {
+        if (llama_state_seq_set_data_ext(ctx, prompt.data.cdata(), prompt.data.size(), id_slot, 0) != prompt.data.size()) {
             return false;
         }
     } else {
@@ -526,9 +619,9 @@ static bool server_prompt_restore(
     }
 
     if (checkpoint != nullptr) {
-        // straight from the prompt's file when it is there, without a copy in memory
+        // straight from memory if present (RAM cache or pending async disk write), else straight from the prompt's file
         if (!checkpoint->data.empty()) {
-            return llama_state_seq_set_data_ext(ctx, checkpoint->data.data(), checkpoint->data.size(), id_slot,
+            return llama_state_seq_set_data_ext(ctx, checkpoint->data.cdata(), checkpoint->data.size(), id_slot,
                     LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == checkpoint->data.size();
         }
         return f && server_prompt_file_seek(f, checkpoint->file_offset, SEEK_SET) == 0 &&
@@ -579,7 +672,7 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
             std::fclose(f);
         }
         if (!ok) {
-            SRV_WRN(" - removing cached prompt %s: other model, build or format\n", path.c_str());
+            SRV_WRN(" - removing cached prompt %s: other model, settings or format\n", path.c_str());
             std::filesystem::remove(entry.path(), ec);
             continue;
         }
@@ -684,15 +777,37 @@ void server_prompt_cache::scan_prefix_dir() {
     SRV_WRN("prefix caches in %s: %zu found\n", prefix_dir.c_str(), n_found);
 }
 
-bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type) {
+bool server_prompt_cache::has_cached(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type,
+                                     const llama_context * ctx) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    return contains(prompt, seq_rm_type, ctx);
+}
+
+bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type,
+                                   const llama_context * ctx) {
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (!prompt.adapter_key || it->adapter_key != prompt.adapter_key) {
             continue;
         }
         const int lcp = it->tokens.get_common_prefix(prompt.tokens);
         if (lcp == (int) prompt.tokens.size() && server_prompt_can_restore_prefix(*it, prompt.n_tokens(), seq_rm_type)) {
+            if (ctx != nullptr && !it->file.empty() && it->data.empty()) {
+                const server_prompt_checkpoint * cp = nullptr;
+                if (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL && prompt.n_tokens() < it->n_tokens()) {
+                    for (const auto & checkpoint : it->checkpoints) {
+                        if (!checkpoint.kept && !checkpoint.empty() && checkpoint.n_tokens == prompt.n_tokens()) {
+                            cp = &checkpoint;
+                            break;
+                        }
+                    }
+                }
+                server_prompt_file file(ssd::platform::open_stream(it->file.c_str()), server_prompt_file_close);
+                if (!server_prompt_compatible(*it, cp, ctx, file.get())) {
+                    continue;
+                }
+            }
             states.splice(states.end(), states, it);
-            if (!states.back().file.empty() && !states.back().read_only) {
+            if (!states.back().file.empty() && !states.back().read_only && states.back().data.empty()) {
                 server_prompt_file_touch(states.back().file);
             }
             return true;
@@ -705,18 +820,38 @@ void server_prompt_cache::remove(std::list<server_prompt>::iterator it) {
     if (it->read_only && it->prefix_identity) {
         prefix_unusable.insert_or_assign(it->file, *it->prefix_identity);
     } else if (!it->read_only && !it->file.empty()) {
+        std::vector<std::string> orphaned;
         {
-            // the writer does not give the file's name to a file with its checkpoint once the cache removed it
+            // the writer does not give the file's name to a kept-checkpoint upgrade or pending write once removed
             std::lock_guard<std::mutex> lock(kept_mutex);
             for (auto & kept : kept_files) {
                 if (kept.entry.file == it->file) {
                     kept.abandoned = true;
                 }
             }
+            for (auto & job : pending_writes) {
+                if (job.path == it->file || (it->pending_write_id != 0 && job.id == it->pending_write_id)) {
+                    job.abandoned = true;
+                    for (auto & old_path : job.superseded_files) {
+                        orphaned.push_back(std::move(old_path));
+                    }
+                    job.superseded_files.clear();
+                }
+            }
         }
         kept_cv.notify_all();
+        const std::string file_to_remove = it->file;
+        states.erase(it);
         std::error_code ec;
-        std::filesystem::remove(it->file, ec);
+        std::filesystem::remove(file_to_remove, ec);
+        for (const auto & old_path : orphaned) {
+            const bool still_live = std::any_of(states.begin(), states.end(),
+                    [&](const server_prompt & s) { return !s.read_only && s.file == old_path; });
+            if (!still_live) {
+                std::filesystem::remove(old_path, ec);
+            }
+        }
+        return;
     }
     states.erase(it);
 }
@@ -754,29 +889,37 @@ void server_prompt_cache::remove_superseded(const server_prompt & prompt, const 
     }
 }
 
-void server_prompt_cache::save(
+bool server_prompt_cache::save(
         const server_prompt        & prompt,
         bool                         current,
         llama_context              * ctx,
         int32_t                      id_slot,
         common_context_seq_rm_type   seq_rm_type,
-        bool                         with_kept) {
+        bool                         with_kept,
+        bool                         async_disk,
+        const server_state_buffer  * staged_data,
+        const std::list<server_prompt_checkpoint> * staged_checkpoints) {
     if (!prompt.adapter_key) {
-        return;
+        return false;
+    }
+    if (!prompt.rows_in_place()) {
+        SRV_WRN("%s", " - not saving a state whose rows were moved by context shift or cache reuse\n");
+        return false;
     }
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     server_ssd_memory_change budget_changes(ctx);
     const int32_t n_state = current ? -1 : prompt.n_tokens();
 
-    if (contains(prompt, seq_rm_type)) {
+    if (contains(prompt, seq_rm_type, ctx)) {
         SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
-        return;
+        return true;
     }
 
-    const size_t state_size = llama_state_seq_get_size_at(ctx, id_slot, 0, n_state);
+    const bool has_staged = staged_data != nullptr && !staged_data->empty();
+    const size_t state_size = has_staged ? staged_data->size() : llama_state_seq_get_size_at(ctx, id_slot, 0, n_state);
     if (state_size == 0) {
         SRV_WRN(" - cannot save the state after %d tokens\n", prompt.n_tokens());
-        return;
+        return false;
     }
 
     SRV_WRN(" - saving prompt with length %d, total state size = %.3f MiB\n", prompt.n_tokens(), state_size / (1024.0 * 1024.0));
@@ -787,9 +930,10 @@ void server_prompt_cache::save(
         const server_prompt_checkpoint * cp;
         size_t                           size;
     };
+    const auto & src_checkpoints = staged_checkpoints != nullptr ? *staged_checkpoints : prompt.checkpoints;
     std::vector<entry_checkpoint> checkpoints;
     const server_prompt_checkpoint * kept = nullptr;
-    for (const auto & cp : prompt.checkpoints) {
+    for (const auto & cp : src_checkpoints) {
         if (cp.kept) {
             kept = cp.n_tokens < prompt.n_tokens() ? &cp : kept;
             continue;
@@ -801,58 +945,59 @@ void server_prompt_cache::save(
         remove_obsolete(prompt, seq_rm_type);
         remove_superseded(prompt, nullptr);
 
-        server_ssd_memory_change changes(ctx);
-        size_t allocation_bytes = state_size;
-        for (const auto & checkpoint : checkpoints) {
-            if (checkpoint.size > SIZE_MAX - allocation_bytes) {
-                SRV_WRN("%s", " - prompt cache allocation size overflow\n"); return;
+        server_state_buffer state_buf;
+        if (has_staged) {
+            state_buf = *staged_data;
+        } else {
+            server_ssd_memory_change changes(ctx);
+            // Checkpoints in memory share storage via server_state_buffer (0 newly allocated bytes).
+            server_ssd_reservation reservation = server_state_reserve(ctx, state_size);
+            if (!reservation) { SRV_WRN("%s", " - no host budget for prompt cache state\n"); return false; }
+            server_state_bytes state_data;
+
+            // check if we can allocate enough memory for the new state
+            try {
+                state_data.resize(state_size);
+            } catch (const std::bad_alloc & e) {
+                SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+
+                limit_size = std::max<size_t>(1, 0.4*size());
+
+                SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+
+                update();
+
+                return false;
             }
-            allocation_bytes += checkpoint.size;
-        }
-        server_ssd_reservation reservation = server_state_reserve(ctx, allocation_bytes);
-        if (!reservation) { SRV_WRN("%s", " - no host budget for prompt cache state\n"); return; }
-        server_state_bytes state_data;
 
-        // check if we can allocate enough memory for the new state
-        try {
-            state_data.resize(state_size);
-        } catch (const std::bad_alloc & e) {
-            SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
-
-            limit_size = std::max<size_t>(1, 0.4*size());
-
-            SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
-
-            update();
-
-            return;
-        }
-
-        if (llama_state_seq_get_data_at(ctx, state_data.data(), state_size, id_slot, 0, n_state) != state_size) {
-            SRV_WRN("%s", " - failed to save the state\n");
-            return;
+            if (llama_state_seq_get_data_at(ctx, state_data.data(), state_size, id_slot, 0, n_state) != state_size) {
+                SRV_WRN("%s", " - failed to save the state\n");
+                return false;
+            }
+            reservation.commit();
+            state_buf = server_state_buffer(std::move(state_data));
         }
 
         server_prompt entry;
-        entry.tokens      = prompt.tokens.clone();
-        entry.data        = std::move(state_data);
+        entry.tokens = prompt.tokens.clone();
+        entry.data   = std::move(state_buf);
         for (const auto & checkpoint : checkpoints) {
-            entry.checkpoints.push_back(*checkpoint.cp);
+            entry.checkpoints.push_back(*checkpoint.cp); // O(1) shared_ptr copy
         }
         entry.n_conversation = prompt.n_conversation;
         entry.adapter_key = prompt.adapter_key;
-        reservation.commit();
         states.push_back(std::move(entry));
 
-        return;
+        return true;
     }
 
-    const llama_tokens & tokens = prompt.tokens.get_tokens();
-    if (std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+    const llama_tokens * text_tokens = prompt.tokens.get_tokens_if_text_only();
+    if (!text_tokens) {
         SRV_WRN("%s", " - prompts with media are not cached on disk\n");
-        return;
+        return false;
     }
 
+    const auto & tokens = *text_tokens;
     uint64_t hash = 1469598103934665603ull; // FNV-1a over the tokens names the file
     for (llama_token t : tokens) {
         for (int b = 0; b < 4; ++b) {
@@ -864,13 +1009,165 @@ void server_prompt_cache::save(
         server_fnv1a(hash, prompt.adapter_key->data(), prompt.adapter_key->size());
         file_fingerprint += SERVER_PROMPT_ADAPTER_TAG + *prompt.adapter_key;
     }
+    server_fnv1a(hash, fingerprint.data(), fingerprint.size());
     char name[32];
     std::snprintf(name, sizeof(name), "%016" PRIx64 ".prompt", hash);
     const std::string path = (std::filesystem::path(dir) / name).string();
-    const std::string tmp  = path + ".tmp";
+
+    // Asynchronous disk write path: keep immutable RAM buffers in the live index so subsequent lookups
+    // restore immediately from RAM with zero disk wait while the background writer flushes and renames.
+    if (async_disk && !with_kept) {
+        server_state_buffer state_buf;
+        bool have_state = false;
+        if (has_staged) {
+            state_buf = *staged_data;
+            have_state = true;
+        } else if (ctx != nullptr) {
+            server_ssd_memory_change changes(ctx);
+            server_ssd_reservation reservation = server_state_reserve(ctx, state_size);
+            if (reservation) {
+                try {
+                    server_state_bytes raw(state_size);
+                    if (llama_state_seq_get_data_at(ctx, raw.data(), state_size, id_slot, 0, n_state) != state_size) {
+                        SRV_WRN("%s", " - failed to save the state\n");
+                        return false;
+                    }
+                    reservation.commit();
+                    state_buf = server_state_buffer(std::move(raw));
+                    have_state = true;
+                } catch (const std::bad_alloc &) {
+                    // Fall back to synchronous streaming fwrite when host RAM is tight.
+                }
+            }
+        }
+
+        if (have_state) {
+            server_prompt_file source(nullptr, server_prompt_file_close);
+            std::vector<pending_disk_checkpoint> job_cps;
+            job_cps.reserve(checkpoints.size());
+            bool cps_ok = true;
+            for (const auto & checkpoint : checkpoints) {
+                const auto & cp = *checkpoint.cp;
+                pending_disk_checkpoint cur;
+                cur.pos_min  = cp.pos_min;
+                cur.pos_max  = cp.pos_max;
+                cur.n_tokens = cp.n_tokens;
+                if (!cp.data.empty()) {
+                    cur.data = cp.data; // O(1) zero-copy
+                } else {
+                    server_ssd_memory_change changes(ctx);
+                    if (!source && !prompt.file.empty()) {
+                        source.reset(ssd::platform::open_stream(prompt.file.c_str()));
+                    }
+                    server_ssd_reservation reservation = server_state_reserve(ctx, cp.size());
+                    if (!reservation || !server_prompt_checkpoint_data(source.get(), cp, cur.data)) {
+                        cps_ok = false;
+                        break;
+                    }
+                    reservation.commit();
+                }
+                job_cps.push_back(std::move(cur));
+            }
+
+            if (cps_ok) {
+                const uint64_t job_id = ++pending_write_seq;
+                server_prompt entry;
+                entry.tokens           = server_tokens(tokens, false);
+                entry.data             = state_buf;
+                entry.file             = path;
+                entry.file_data_offset = 0;
+                entry.file_data_size   = state_buf.size();
+                entry.pending_write_id = job_id;
+                entry.n_conversation   = prompt.n_conversation;
+                entry.adapter_key      = prompt.adapter_key;
+                for (const auto & cp : job_cps) {
+                    server_prompt_checkpoint live_cp = {};
+                    live_cp.pos_min   = cp.pos_min;
+                    live_cp.pos_max   = cp.pos_max;
+                    live_cp.n_tokens  = cp.n_tokens;
+                    live_cp.data      = cp.data; // O(1) shared_ptr copy
+                    live_cp.file_size = cp.data.size();
+                    entry.checkpoints.push_back(std::move(live_cp));
+                }
+
+                // Collect superseded entries and abandon any in-flight jobs for replaced/superseded paths.
+                // Defer unlinking existing superseded .prompt files until this job's rename succeeds.
+                std::vector<std::string> deferred_unlink;
+                std::vector<std::string> abandon_paths;
+                abandon_paths.push_back(path);
+
+                for (auto it = states.begin(); it != states.end();) {
+                    if (it->read_only) {
+                        ++it;
+                        continue;
+                    }
+                    if (it->file == path) {
+                        it = states.erase(it);
+                        continue;
+                    }
+                    if (server_prompt_supersedes(prompt, *it)) {
+                        SRV_WRN(" - removing cached prompt with length %d (%.3f MiB): an earlier state of the conversation saved with "
+                                "length %d, same first %" PRId64 " tokens\n",
+                                it->n_tokens(), it->size() / (1024.0 * 1024.0), prompt.n_tokens(), prompt.n_conversation);
+                        abandon_paths.push_back(it->file);
+                        if (it->pending_write_id == 0 && !it->file.empty()) {
+                            deferred_unlink.push_back(it->file);
+                        }
+                        it = states.erase(it);
+                        continue;
+                    }
+                    ++it;
+                }
+
+                states.push_back(std::move(entry));
+
+                pending_disk_write job;
+                job.id               = job_id;
+                job.path             = path;
+                job.tmp              = path + ".w" + std::to_string(job_id) + ".tmp";
+                job.file_fingerprint = std::move(file_fingerprint);
+                job.tokens           = tokens;
+                job.state_data       = std::move(state_buf);
+                job.checkpoints      = std::move(job_cps);
+                job.total_bytes      = job.state_data.size();
+                for (const auto & cp : job.checkpoints) {
+                    job.total_bytes += cp.data.size();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(kept_mutex);
+                    for (auto & k : kept_files) {
+                        if (std::find(abandon_paths.begin(), abandon_paths.end(), k.entry.file) != abandon_paths.end()) {
+                            k.abandoned = true;
+                        }
+                    }
+                    for (auto & other : pending_writes) {
+                        if (std::find(abandon_paths.begin(), abandon_paths.end(), other.path) != abandon_paths.end()) {
+                            other.abandoned = true;
+                            for (auto & prev_old : other.superseded_files) {
+                                if (prev_old != path) {
+                                    deferred_unlink.push_back(std::move(prev_old));
+                                }
+                            }
+                            other.superseded_files.clear();
+                        }
+                    }
+                    job.superseded_files = std::move(deferred_unlink);
+                    pending_writes.push_back(std::move(job));
+                    if (!kept_writer.joinable()) {
+                        kept_writer = std::thread([this]() { write_kept(); });
+                    }
+                }
+                kept_cv.notify_all();
+                return true;
+            }
+        }
+    }
+
+    const std::string tmp = path + ".tmp";
 
     server_prompt entry;
-    entry.tokens = prompt.tokens.clone();
+    entry.tokens = server_tokens(tokens, false);
     entry.file   = path;
     entry.n_conversation = prompt.n_conversation;
     entry.adapter_key = prompt.adapter_key;
@@ -911,7 +1208,7 @@ void server_prompt_cache::save(
             meta.file_size   = checkpoint.size;
             // a checkpoint in memory is written as it is; one in another prompt's file is read back first
             server_ssd_memory_change changes(ctx);
-            server_state_bytes copy;
+            server_state_buffer copy;
             const bool in_memory = !cp.data.empty();
             server_ssd_reservation reservation;
             if (ok && !in_memory) {
@@ -922,17 +1219,20 @@ void server_prompt_cache::save(
                 ok = bool(reservation) && server_prompt_checkpoint_data(source.get(), cp, copy);
                 if (ok) { reservation.commit(); }
             }
-            const server_state_bytes & data = in_memory ? cp.data : copy;
-            ok = ok && server_prompt_fwrite(f, data.data(), data.size());
-            // A copied-and-cleared vector retains its payload capacity. Disk
-            // cache entries keep only metadata, not a second host checkpoint.
+            const server_state_buffer & data = in_memory ? cp.data : copy;
+            ok = ok && server_prompt_fwrite(f, data.cdata(), data.size());
+            // Disk cache entries keep only metadata, not a second host checkpoint.
             offset += data.size();
             entry.checkpoints.push_back(std::move(meta));
         }
         entry.file_data_offset = offset;
         entry.file_data_size   = state_size;
 
-        ok = ok && llama_state_seq_fwrite_at(ctx, f, id_slot, 0, n_state) == state_size;
+        if (has_staged) {
+            ok = ok && server_prompt_fwrite(f, staged_data->cdata(), staged_data->size());
+        } else {
+            ok = ok && llama_state_seq_fwrite_at(ctx, f, id_slot, 0, n_state) == state_size;
+        }
         ok = ok && std::fflush(f) == 0;
 #if defined(__linux__)
         ok = ok && fdatasync(fileno(f)) == 0;
@@ -943,15 +1243,58 @@ void server_prompt_cache::save(
     }
     std::error_code ec;
     if (ok) {
+        // Abandon any stale in-flight async write or kept upgrade targeting this exact path before renaming.
+        std::vector<std::string> stale_superseded;
+        bool abandoned_any = false;
+        {
+            std::lock_guard<std::mutex> lock(kept_mutex);
+            for (auto & k : kept_files) {
+                if (k.entry.file == path) {
+                    k.abandoned = true;
+                    abandoned_any = true;
+                }
+            }
+            for (auto & job : pending_writes) {
+                if (job.path == path) {
+                    job.abandoned = true;
+                    abandoned_any = true;
+                    for (auto & old_path : job.superseded_files) {
+                        if (old_path != path) {
+                            stale_superseded.push_back(std::move(old_path));
+                        }
+                    }
+                    job.superseded_files.clear();
+                }
+            }
+        }
+        if (abandoned_any) {
+            kept_cv.notify_all();
+        }
         std::filesystem::rename(tmp, path, ec);
         ok = !ec;
+        if (ok) {
+            for (const auto & old_path : stale_superseded) {
+                const bool still_live = std::any_of(states.begin(), states.end(),
+                        [&](const server_prompt & s) { return !s.read_only && s.file == old_path; });
+                if (!still_live) {
+                    std::filesystem::remove(old_path, ec);
+                }
+            }
+        }
     }
     if (!ok) {
         SRV_WRN(" - failed to write cached prompt %s\n", path.c_str());
         std::filesystem::remove(tmp, ec);
-        return;
+        return false;
     }
 
+    for (auto it = states.begin(); it != states.end();) {
+        if (!it->read_only && it->file == path) {
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
     states.push_back(std::move(entry));
 
     // only now that the new state is on disk
@@ -964,12 +1307,8 @@ void server_prompt_cache::save(
     if (with_kept && kept != nullptr && (kept_in_memory || !kept->data.empty())) {
         const size_t size = kept_in_memory ?
             llama_state_seq_get_size_at(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, kept->n_tokens) : kept->data.size();
-        server_ssd_reservation reservation;
-        if (!kept_in_memory) {
-            reservation = server_state_reserve(ctx, size);
-        }
         const server_prompt & saved = states.back();
-        if (written_identified && size > 0 && (kept_in_memory || reservation)) {
+        if (written_identified && size > 0) {
             kept_file add;
             add.version                = written;
             add.entry.tokens           = saved.tokens.clone();
@@ -985,8 +1324,7 @@ void server_prompt_cache::save(
             add.size = size;
             const bool taken = !kept_in_memory;
             if (taken) {
-                add.data.assign(kept->data.begin(), kept->data.end());
-                reservation.commit();
+                add.data = kept->data; // O(1) shared_ptr copy
                 add.taken = true;
             }
             std::lock_guard<std::mutex> lock(kept_mutex);
@@ -1003,6 +1341,45 @@ void server_prompt_cache::save(
             kept_cv.notify_all();
         }
     }
+    return true;
+}
+
+static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
+                                     const llama_context * ctx, FILE * file) {
+    if (entry.file.empty() || !entry.data.empty()) {
+        return true; // in-memory and pending-disk entries are serialized by this context
+    }
+    ssd::platform::file_identity version;
+    if (!ctx || !file || !server_prompt_file_identity(file, version) ||
+        (entry.prefix_identity && *entry.prefix_identity != version) ||
+        entry.file_data_offset > version.size || entry.file_data_size != version.size - entry.file_data_offset) {
+        return false;
+    }
+    if (checkpoint && checkpoint->data.empty() &&
+        (checkpoint->file_size == 0 || checkpoint->file_offset > version.size ||
+         checkpoint->file_size > version.size - checkpoint->file_offset)) {
+        return false;
+    }
+    auto & checked = entry.checked;
+    if (checked.ctx != ctx || checked.file != version) {
+        checked = { ctx, version, {} };
+    }
+    const auto compatible = [&](size_t offset, size_t size, llama_state_seq_flags flags) {
+        const auto key = std::make_pair(offset, flags);
+        const auto it = checked.sections.find(key);
+        if (it != checked.sections.end()) {
+            return it->second;
+        }
+        const bool result = server_prompt_file_seek(file, offset, SEEK_SET) == 0 &&
+                            llama_state_seq_file_compatible(ctx, file, size, flags);
+        if (!std::ferror(file)) {
+            checked.sections.emplace(key, result);
+        }
+        return result;
+    };
+    return compatible(entry.file_data_offset, entry.file_data_size, 0) &&
+           (!checkpoint || !checkpoint->data.empty() ||
+             compatible(checkpoint->file_offset, checkpoint->file_size, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 }
 
 std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
@@ -1010,11 +1387,24 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         const server_tokens              & tokens_new,
         int64_t                            n_reuse_slot,
         common_context_seq_rm_type         seq_rm_type,
+        llama_context                    * ctx,
         const server_prompt_checkpoint  ** checkpoint,
-        int64_t                          * n_tokens) {
+        int64_t                          * n_tokens,
+        const std::vector<const server_prompt *> & refused, bool prewarm, bool prefer_longest) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
+
+    const auto is_refused = [&](const server_prompt & entry) {
+        return std::find(refused.begin(), refused.end(), &entry) != refused.end();
+    };
+    const auto compatible = [&](server_prompt & entry, const server_prompt_checkpoint * cp) {
+        if (entry.file.empty() || !entry.data.empty() || !ctx) {
+            return true;
+        }
+        server_prompt_file file(ssd::platform::open_stream(entry.file.c_str()), server_prompt_file_close);
+        return server_prompt_compatible(entry, cp, ctx, file.get());
+    };
 
     if (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
         // A state that cannot be rolled back is reused up to its end or one of its checkpoints. Take the cached
@@ -1023,15 +1413,43 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         n_tokens_best = n_reuse_slot;
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
                 continue;
             }
             const server_prompt_checkpoint * checkpoint_cur = nullptr;
-            const int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur);
+            int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur, prewarm);
+            if (n_tokens_cur > n_tokens_best && !compatible(*it, checkpoint_cur)) {
+                // A damaged partial need not disqualify an earlier compatible checkpoint.
+                if (!checkpoint_cur || !compatible(*it, nullptr)) {
+                    continue;
+                }
+                const int64_t limit = n_tokens_cur;
+                n_tokens_cur = n_tokens_best;
+                checkpoint_cur = nullptr;
+                for (const auto & cp : it->checkpoints) {
+                    if (!cp.empty() && cp.n_tokens < limit && cp.n_tokens > n_tokens_cur && compatible(*it, &cp)) {
+                        n_tokens_cur = cp.n_tokens;
+                        checkpoint_cur = &cp;
+                    }
+                }
+            }
             if (n_tokens_cur > n_tokens_best) {
                 it_best         = it;
                 checkpoint_best = checkpoint_cur;
                 n_tokens_best   = n_tokens_cur;
+            }
+        }
+    } else if (prewarm || prefer_longest) {
+        // Warmups and selected slow prompts can spend disk I/O to avoid more prefill.
+        n_tokens_best = n_reuse_slot;
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
+                continue;
+            }
+            const auto count = (int64_t) it->tokens.get_common_prefix(tokens_new);
+            if (count > n_tokens_best && compatible(*it, nullptr)) {
+                it_best = it;
+                n_tokens_best = count;
             }
         }
     } else {
@@ -1044,7 +1462,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         // find the most similar cached prompt, that would also preserve the most context
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
                 continue;
             }
             const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
@@ -1057,7 +1475,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
                 continue;
             }
 
-            if (f_keep_best < f_keep_cur && sim_best < sim_cur) {
+            if (f_keep_best < f_keep_cur && sim_best < sim_cur && compatible(*it, nullptr)) {
                 f_keep_best = f_keep_cur;
                 sim_best    = sim_cur;
 
@@ -1072,13 +1490,45 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
     return it_best;
 }
 
+server_tokens server_prompt_cache::published_tokens(const std::string & digest) {
+    return published_prefix(digest).tokens;
+}
+
+server_prompt_cache::published_entry server_prompt_cache::published_prefix(const std::string & digest) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    scan_prefix_dir();
+    const std::string bare = digest + ".prompt";
+    const std::string published = "prefix-cache-" + bare;
+    for (const auto & state : states) {
+        if (!state.read_only) {
+            continue;
+        }
+        const auto name = std::filesystem::u8path(state.file).filename().u8string();
+        if (name == published || name == bare) {
+            published_entry entry;
+            entry.tokens = state.tokens.clone();
+            const int64_t n_total = (int64_t) state.tokens.size();
+            for (const auto & cp : state.checkpoints) {
+                if (cp.n_tokens > 0 && cp.n_tokens < n_total) {
+                    entry.checkpoints.push_back(cp.n_tokens);
+                }
+            }
+            std::sort(entry.checkpoints.begin(), entry.checkpoints.end());
+            entry.checkpoints.erase(std::unique(entry.checkpoints.begin(), entry.checkpoints.end()),
+                                    entry.checkpoints.end());
+            return entry;
+        }
+    }
+    return {};
+}
+
 bool server_prompt_cache::load(
         server_prompt              & prompt,
         const server_tokens        & tokens_new,
         int64_t                      n_reuse_slot,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type) {
+        common_context_seq_rm_type   seq_rm_type, bool prewarm, bool prefer_longest) {
     if (!prompt.adapter_key) {
         return true;
     }
@@ -1088,10 +1538,12 @@ bool server_prompt_cache::load(
 
     // Discard stale candidates before touching the slot. If a native restore fails after starting to replace
     // the sequence, clear the slot before trying the next candidate.
+    std::vector<const server_prompt *> refused;
     for (;;) {
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
-        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best);
+        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, ctx,
+                                          &checkpoint_best, &n_tokens_best, refused, prewarm, prefer_longest);
         if (it_best == states.end()) {
             return true;
         }
@@ -1102,9 +1554,17 @@ bool server_prompt_cache::load(
         if (result == take_result::stale_index) {
             continue;
         }
+        if (result == take_result::resource_refused) {
+            refused.push_back(&*it_best);
+            continue;
+        }
+        if (result == take_result::resource_refused_dirty) {
+            refused.push_back(&*it_best);
+        }
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        prompt.n_in_place = -1;
         n_reuse_slot = 0;
     }
 }
@@ -1116,31 +1576,81 @@ server_prompt_cache::take_result server_prompt_cache::take(
         server_prompt                      & prompt,
         llama_context                      * ctx,
         int32_t                              id_slot) {
+    const bool in_ram = it_best->file.empty() || !it_best->data.empty();
     server_prompt_file file(nullptr, server_prompt_file_close);
-    if (!it_best->file.empty()) {
-        file.reset(ssd::platform::open_stream(it_best->file.c_str()));
-    }
     server_prompt opened;
-    if (it_best->read_only) {
+    if (!in_ram) {
+        file.reset(ssd::platform::open_stream(it_best->file.c_str()));
         // Bind validation and every read to this handle. The directory index can
-        // be stale even after a scan if the pathname is replaced concurrently.
-        if (!file || !server_prompt_read_header(file.get(), prefix_fingerprint, opened, true) ||
-            !server_prompt_same_layout(*it_best, opened)) {
-            SRV_WRN(" - prefix cache changed since indexing: %s\n", it_best->file.c_str());
+        // be stale if a file was replaced concurrently.
+        const bool valid = file && (it_best->read_only
+            ? server_prompt_read_header(file.get(), prefix_fingerprint, opened, true)
+            : server_prompt_read_header(file.get(), fingerprint, opened));
+        if (!valid || !server_prompt_same_layout(*it_best, opened)) {
+            SRV_WRN(" - cached prompt changed since indexing: %s\n", it_best->file.c_str());
+            if (it_best->read_only) {
+                prefix_dir_time = -1;
+            }
             states.erase(it_best);
-            prefix_dir_time = -1;
             return take_result::stale_index;
         }
         opened.file = it_best->file;
+        if (!server_prompt_compatible(*it_best, checkpoint_best, ctx, file.get())) {
+            // A replacement or a read error after selection must leave the slot untouched.
+            if (it_best->read_only) {
+                prefix_dir_time = -1;
+            }
+            states.erase(it_best);
+            return take_result::stale_index;
+        }
     }
-    const server_prompt & entry = it_best->read_only ? opened : *it_best;
+    const server_prompt & entry = in_ram ? *it_best : opened;
 
     SRV_WRN(" - found a better prompt%s%s: reuses %" PRId64 " tokens\n", checkpoint_best ? " checkpoint" : "",
             it_best->read_only ? " (prefix cache)" : "", n_tokens_best);
 
+    // A composite or checkpoint can need several independent allocations. Admit the
+    // actual native rows of every section before replacing any part of the live slot.
+    const bool single_kv_atomic = !checkpoint_best && llama_ssd_state_admits_before_replace(ctx);
+    if (!single_kv_atomic) {
+        const auto admit = [&](const server_state_buffer & data, size_t offset, size_t size, llama_state_seq_flags flags) {
+            if (!data.empty()) {
+                return llama_ssd_state_admit(ctx, id_slot, nullptr, data.cdata(), data.size(), flags);
+            }
+            if (!file || server_prompt_file_seek(file.get(), offset, SEEK_SET) != 0) {
+                return LLAMA_SSD_STATE_INVALID;
+            }
+            return llama_ssd_state_admit(ctx, id_slot, file.get(), nullptr, size, flags);
+        };
+        auto result = admit(entry.data, entry.file_data_offset, entry.file_data_size, 0);
+        if (result == LLAMA_SSD_STATE_ADMITTED && checkpoint_best) {
+            result = admit(checkpoint_best->data, checkpoint_best->file_offset, checkpoint_best->file_size,
+                           LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if (result == LLAMA_SSD_STATE_REFUSED) {
+            SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
+            return take_result::resource_refused;
+        }
+        if (result == LLAMA_SSD_STATE_INVALID) {
+            if (it_best->read_only && file) {
+                ssd::platform::file_identity identity;
+                it_best->prefix_identity = ssd::platform::identity(ssd::platform::stream_fd(file.get()), identity)
+                    ? std::optional{identity} : std::nullopt;
+            }
+            file.reset();
+            remove(it_best);
+            return take_result::stale_index;
+        }
+    }
+
+    const auto refusals = llama_ssd_state_resource_refusals(ctx);
     if (!server_prompt_restore(entry, checkpoint_best, file.get(), ctx, id_slot)) {
+        if (llama_ssd_state_resource_refusals(ctx) != refusals) {
+            SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
+            return single_kv_atomic ? take_result::resource_refused : take_result::resource_refused_dirty;
+        }
         SRV_WRN("%s", "failed to restore the cached prompt\n");
-        if (it_best->read_only) {
+        if (it_best->read_only && file) {
             ssd::platform::file_identity identity;
             it_best->prefix_identity = ssd::platform::identity(ssd::platform::stream_fd(file.get()), identity)
                 ? std::optional{identity} : std::nullopt;
@@ -1153,9 +1663,19 @@ server_prompt_cache::take_result server_prompt_cache::take(
     // the slot takes over the cached prompt, cut back to the checkpoint it starts from; its checkpoints move to memory
     server_prompt loaded;
     loaded.tokens = entry.tokens.clone();
+    // A disk entry stores text. The live slot still accepts its model's input modalities.
+    loaded.tokens.has_mtmd = prompt.tokens.has_mtmd;
     loaded.adapter_key = entry.adapter_key;
     for (const auto & cp : entry.checkpoints) {
         if (checkpoint_best != nullptr && cp.n_tokens > n_tokens_best) {
+            continue;
+        }
+        if (!cp.data.empty()) {
+            // Already in RAM (RAM cache or pending async disk write): O(1) zero-copy share!
+            server_prompt_checkpoint cur = cp;
+            cur.file_offset = 0;
+            cur.file_size   = 0;
+            loaded.checkpoints.push_back(std::move(cur));
             continue;
         }
         // into memory as far as the memory limit allows (the RAM expert cache gives back room first)
@@ -1180,7 +1700,9 @@ server_prompt_cache::take_result server_prompt_cache::take(
     } else if (on_disk()) {
         // the file stays: other conversations may start from it too
         states.splice(states.end(), states, it_best);
-        server_prompt_file_touch(states.back().file);
+        if (states.back().data.empty()) {
+            server_prompt_file_touch(states.back().file);
+        }
     } else {
         states.erase(it_best);
     }
@@ -1225,12 +1747,15 @@ void server_prompt_cache::fill_kept(llama_context * ctx, int32_t id_slot) {
                 kept.abandoned = !reservation;
             }
             if (!kept.abandoned) {
-                kept.data.resize(kept.size);
-                kept.abandoned = llama_state_seq_get_data_at(ctx, kept.data.data(), kept.size, kept.id_slot,
+                server_state_bytes raw(kept.size);
+                kept.abandoned = llama_state_seq_get_data_at(ctx, raw.data(), kept.size, kept.id_slot,
                         LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, kept.checkpoint.n_tokens) != kept.size;
+                if (!kept.abandoned) {
+                    kept.data = server_state_buffer(std::move(raw));
+                }
             }
             if (kept.abandoned) {
-                server_state_bytes().swap(kept.data);
+                kept.data.clear();
                 continue;
             }
             reservation.commit();
@@ -1264,11 +1789,108 @@ void server_prompt_cache::set_idle(bool idle) {
     }
 }
 
+void server_prompt_cache::begin_prefill_pause() {
+    std::lock_guard<std::mutex> lock(kept_mutex);
+    ++prefill_pause_count;
+}
+
+void server_prompt_cache::end_prefill_pause() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(kept_mutex);
+        if (prefill_pause_count > 0 && --prefill_pause_count == 0) {
+            notify = true;
+        }
+    }
+    if (notify) {
+        kept_cv.notify_all();
+    }
+}
+
+void server_prompt_cache::flush_pending_writes() {
+    std::unique_lock<std::mutex> lock(kept_mutex);
+    if (pending_writes.empty()) {
+        return;
+    }
+    ++flush_waiters;
+    kept_cv.notify_all();
+    struct flush_guard {
+        size_t & waiters;
+        ~flush_guard() { --waiters; }
+    } guard{ flush_waiters };
+    kept_cv.wait(lock, [this]() { return pending_writes.empty(); });
+}
+
+bool server_prompt_cache::should_pause_pending_write_locked() const {
+    if (prefill_pause_count == 0 || kept_stop || flush_waiters > 0) {
+        return false;
+    }
+    size_t pending_jobs  = 0;
+    size_t pending_bytes = 0;
+    for (const auto & job : pending_writes) {
+        if (job.abandoned) {
+            continue;
+        }
+        ++pending_jobs;
+        if (pending_jobs > prefill_pause_max_pending_jobs ||
+                job.total_bytes > prefill_pause_max_pending_bytes - pending_bytes) {
+            return false;
+        }
+        pending_bytes += job.total_bytes;
+    }
+    return true;
+}
+
+bool server_prompt_cache::drop_abandoned_pending_locked(
+        std::unique_lock<std::mutex> & lock, const pending_disk_write * exclude) {
+    std::vector<server_state_buffer> dropped;
+    bool removed_any = false;
+    for (auto it = pending_writes.begin(); it != pending_writes.end();) {
+        if (&*it != exclude && it->abandoned) {
+            if (!it->state_data.empty()) {
+                dropped.push_back(std::move(it->state_data));
+            }
+            for (auto & cp : it->checkpoints) {
+                if (!cp.data.empty()) {
+                    dropped.push_back(std::move(cp.data));
+                }
+            }
+            it = pending_writes.erase(it);
+            removed_any = true;
+        } else {
+            ++it;
+        }
+    }
+    if (!dropped.empty()) {
+        lock.unlock();
+        dropped.clear();
+        lock.lock();
+    }
+    if (removed_any) {
+        kept_cv.notify_all();
+    }
+    return removed_any;
+}
+
 void server_prompt_cache::write_kept() {
     // the states it frees go back to the system: no slot takes them again before the server sleeps
     server_state_bytes_no_reuse_on_this_thread();
     std::unique_lock<std::mutex> lock(kept_mutex);
     while (true) {
+        // Reclaim abandoned pending disk writes promptly, even while prefill-paused.
+        if (drop_abandoned_pending_locked(lock)) {
+            continue;
+        }
+        // Drain full-file pending disk writes first so their RAM buffers are released promptly
+        // even under continuous decode traffic, deferring them only while active prompt prefill
+        // requests a pause (subject to stop, flush_pending_writes, and the pending RAM safety cap).
+        if (!pending_writes.empty() && !should_pause_pending_write_locked()) {
+            auto pit = pending_writes.begin();
+            write_pending_disk(*pit, lock);
+            pending_writes.erase(pit);
+            kept_cv.notify_all();
+            continue;
+        }
         const auto it = std::find_if(kept_files.begin(), kept_files.end(), [](const kept_file & kept) { return kept.taken; });
         if (it == kept_files.end()) {
             if (kept_stop) {
@@ -1277,10 +1899,167 @@ void server_prompt_cache::write_kept() {
             kept_cv.wait(lock);
             continue;
         }
-        // only the writer erases a taken one, and nothing else touches its state
-        add_kept(*it, lock);
-        kept_files.erase(it); // the state goes with it
+        if (kept_stop || it->abandoned || (kept_idle && prefill_pause_count == 0 && server_requests_in_flight.load() == 0)) {
+            // only the writer erases a taken one, and nothing else touches its state
+            add_kept(*it, lock);
+            kept_files.erase(it); // the state goes with it
+            continue;
+        }
+        kept_cv.wait_for(lock, std::chrono::milliseconds(20));
     }
+}
+
+void server_prompt_cache::write_pending_disk(pending_disk_write & job, std::unique_lock<std::mutex> & lock) {
+    constexpr size_t chunk = size_t(4) << 20;
+    if (job.abandoned) {
+        server_state_buffer drop_state = std::move(job.state_data);
+        std::vector<pending_disk_checkpoint> drop_cps = std::move(job.checkpoints);
+        job.total_bytes = 0;
+        lock.unlock();
+        drop_cps.clear();
+        drop_state.clear();
+        lock.lock();
+        return;
+    }
+    const auto wait_ready = [&]() {
+        lock.lock();
+        while (true) {
+            drop_abandoned_pending_locked(lock, &job);
+            if (job.abandoned) {
+                lock.unlock();
+                return false;
+            }
+            if (!should_pause_pending_write_locked()) {
+                lock.unlock();
+                return true;
+            }
+            kept_cv.wait(lock);
+        }
+    };
+    lock.unlock();
+
+    std::vector<size_t> cp_offsets;
+    cp_offsets.reserve(job.checkpoints.size());
+    size_t file_data_offset = 0;
+    const size_t file_data_size = job.state_data.size();
+    bool ok = false;
+
+    if (FILE * f = std::fopen(job.tmp.c_str(), "wb")) {
+        const uint32_t magic = SERVER_PROMPT_FILE_MAGIC, version = SERVER_PROMPT_FILE_VERSION;
+        const uint32_t n_fp = job.file_fingerprint.size(), n_tokens = job.tokens.size(), n_checkpoints = job.checkpoints.size();
+        const uint64_t data_size = file_data_size;
+        ok = server_prompt_fwrite(f, &magic, sizeof(magic)) && server_prompt_fwrite(f, &version, sizeof(version)) &&
+             server_prompt_fwrite(f, &n_fp, sizeof(n_fp)) && server_prompt_fwrite(f, job.file_fingerprint.data(), n_fp) &&
+             server_prompt_fwrite(f, &n_tokens, sizeof(n_tokens)) &&
+             server_prompt_fwrite(f, job.tokens.data(), n_tokens * sizeof(llama_token)) &&
+             server_prompt_fwrite(f, &n_checkpoints, sizeof(n_checkpoints));
+        for (const auto & cp : job.checkpoints) {
+            const uint64_t cp_size = cp.data.size();
+            ok = ok && server_prompt_fwrite(f, &cp.pos_min, sizeof(cp.pos_min)) &&
+                 server_prompt_fwrite(f, &cp.pos_max, sizeof(cp.pos_max)) &&
+                 server_prompt_fwrite(f, &cp.n_tokens, sizeof(cp.n_tokens)) &&
+                 server_prompt_fwrite(f, &cp_size, sizeof(cp_size));
+        }
+        ok = ok && server_prompt_fwrite(f, &data_size, sizeof(data_size));
+
+        const int64_t header_size = ok ? server_prompt_file_tell(f) : -1;
+        ok = ok && header_size >= 0 && uint64_t(header_size) <= SIZE_MAX;
+        size_t offset = ok ? size_t(header_size) : 0;
+
+        auto write_chunked = [&](const uint8_t * ptr, size_t n) {
+            for (size_t pos = 0; ok && pos < n; pos += chunk) {
+                if (!wait_ready()) {
+                    ok = false;
+                    return;
+                }
+                const size_t m = std::min(chunk, n - pos);
+                ok = server_prompt_fwrite(f, ptr + pos, m);
+            }
+        };
+
+        for (const auto & cp : job.checkpoints) {
+            cp_offsets.push_back(offset);
+            write_chunked(cp.data.cdata(), cp.data.size());
+            offset += cp.data.size();
+        }
+        file_data_offset = offset;
+        write_chunked(job.state_data.cdata(), file_data_size);
+
+        ok = ok && wait_ready() && std::fflush(f) == 0;
+#if defined(__linux__)
+        ok = ok && fdatasync(fileno(f)) == 0;
+#endif
+        server_prompt_file_drop_cache(f);
+        ok = std::fclose(f) == 0 && ok;
+    }
+
+    // Release RAM buffers outside index_mutex on this writer thread (server_state_no_reuse = true).
+    std::vector<server_state_buffer> to_free;
+    {
+        std::lock_guard<std::recursive_mutex> index(index_mutex);
+        std::vector<std::string> superseded;
+        bool abandoned = false;
+        {
+            lock.lock();
+            abandoned = job.abandoned;
+            if (!abandoned) {
+                superseded = std::move(job.superseded_files);
+                job.superseded_files.clear();
+            }
+            lock.unlock();
+        }
+
+        auto entry_it = states.end();
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (!it->read_only && it->pending_write_id == job.id && it->file == job.path) {
+                entry_it = it;
+                break;
+            }
+        }
+
+        std::error_code ec;
+        if (ok && !abandoned && entry_it != states.end()) {
+            std::filesystem::rename(job.tmp, job.path, ec);
+            ok = !ec;
+        }
+        if (ok && !abandoned && entry_it != states.end()) {
+            entry_it->file_data_offset = file_data_offset;
+            entry_it->file_data_size   = file_data_size;
+            entry_it->pending_write_id = 0;
+            entry_it->checked          = {};
+            to_free.push_back(std::move(entry_it->data));
+            size_t ci = 0;
+            for (auto & cp : entry_it->checkpoints) {
+                if (ci < cp_offsets.size()) {
+                    cp.file_offset = cp_offsets[ci];
+                    cp.file_size   = job.checkpoints[ci].data.size();
+                }
+                to_free.push_back(std::move(cp.data));
+                ++ci;
+            }
+            for (const auto & old_path : superseded) {
+                const bool still_live = std::any_of(states.begin(), states.end(),
+                        [&](const server_prompt & s) { return !s.read_only && s.file == old_path; });
+                if (!still_live) {
+                    std::filesystem::remove(old_path, ec);
+                }
+            }
+        } else {
+            std::filesystem::remove(job.tmp, ec);
+            if (!abandoned && entry_it != states.end()) {
+                SRV_WRN(" - failed to write cached prompt %s asynchronously\n", job.path.c_str());
+                to_free.push_back(std::move(entry_it->data));
+                for (auto & cp : entry_it->checkpoints) {
+                    to_free.push_back(std::move(cp.data));
+                }
+                states.erase(entry_it);
+            }
+        }
+    }
+    to_free.clear();
+    job.state_data.clear();
+    job.checkpoints.clear();
+    lock.lock();
 }
 
 // The file with the checkpoint, from the file as the cache saved it and the state taken from the memory: a chunk of
@@ -1291,7 +2070,17 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     // until the server is idle or stops; false once the file is not to get the checkpoint. set_idle wakes it; a
     // request ends without a call, so it looks again every 20 ms while one is in flight.
     const auto wait_idle = [&]() {
-        while (!(kept_stop || kept.abandoned || (kept_idle && server_requests_in_flight.load() == 0))) {
+        while (!(kept_stop || kept.abandoned || (kept_idle && prefill_pause_count == 0 && server_requests_in_flight.load() == 0))) {
+            if (drop_abandoned_pending_locked(lock)) {
+                continue;
+            }
+            if (!pending_writes.empty() && !should_pause_pending_write_locked()) {
+                auto pit = pending_writes.begin();
+                write_pending_disk(*pit, lock);
+                pending_writes.erase(pit);
+                kept_cv.notify_all();
+                continue;
+            }
             kept_cv.wait_for(lock, std::chrono::milliseconds(20));
         }
         return !kept.abandoned;
@@ -1373,7 +2162,7 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
                 lock.lock();
                 ok = wait_idle();
                 lock.unlock();
-                ok = ok && server_prompt_fwrite(dst.get(), kept.data.data() + pos, std::min(chunk, kept.data.size() - pos));
+                ok = ok && server_prompt_fwrite(dst.get(), kept.data.cdata() + pos, std::min(chunk, kept.data.size() - pos));
             }
             meta.file_size = kept.data.size();
         } else {
@@ -1440,7 +2229,7 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     entry->file_data_size   = upgraded.file_data_size;
     SRV_WRN(" - cached prompt %s has the checkpoint the memory kept after %" PRId64 " tokens\n", entry->file.c_str(),
             kept.checkpoint.n_tokens);
-    server_state_bytes().swap(kept.data); // the state's memory goes now, while the server is idle
+    kept.data.clear(); // the state's memory goes now, while the server is idle
     update();
     lock.lock();
     return true;
@@ -1500,6 +2289,76 @@ static void server_fnv1a(uint64_t & hash, const char * data, size_t size) {
     for (size_t i = 0; i < size; ++i) {
         hash = (hash ^ (uint8_t) data[i])*1099511628211ull;
     }
+}
+
+std::string server_prompt_settings_identity(const common_params & params, int32_t rope_factors_long) {
+    const common_params unset {};
+    std::string settings;
+    const auto add = [&](const std::string & setting) {
+        settings += setting + "\n";
+    };
+    const auto integer = [&](const char * name, int64_t value, int64_t value_unset) {
+        if (value != value_unset) {
+            add(string_format("%s %" PRId64, name, value));
+        }
+    };
+    const auto bits = [](float value) {
+        uint32_t out;
+        std::memcpy(&out, &value, sizeof(out));
+        return out;
+    };
+    const auto real = [&](const char * name, float value, float value_unset) {
+        if (bits(value) != bits(value_unset)) {
+            add(string_format("%s %08" PRIx32, name, bits(value)));
+        }
+    };
+    for (const auto & kv : params.kv_overrides) {
+        if (!kv.key[0]) {
+            break;
+        }
+        uint64_t f64 = 0;
+        switch (kv.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   add(string_format("kv %s int %" PRId64, kv.key, kv.val_i64)); break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
+                std::memcpy(&f64, &kv.val_f64, sizeof(f64));
+                add(string_format("kv %s float %016" PRIx64, kv.key, f64));
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  add(string_format("kv %s bool %d", kv.key, kv.val_bool ? 1 : 0)); break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   add(string_format("kv %s str %s", kv.key, kv.val_str)); break;
+        }
+    }
+    integer("rope-scaling", params.rope_scaling_type, unset.rope_scaling_type);
+    real("rope-freq-base", params.rope_freq_base, unset.rope_freq_base);
+    real("rope-freq-scale", params.rope_freq_scale, unset.rope_freq_scale);
+    real("yarn-ext-factor", params.yarn_ext_factor, unset.yarn_ext_factor);
+    real("yarn-attn-factor", params.yarn_attn_factor, unset.yarn_attn_factor);
+    real("yarn-beta-fast", params.yarn_beta_fast, unset.yarn_beta_fast);
+    real("yarn-beta-slow", params.yarn_beta_slow, unset.yarn_beta_slow);
+    integer("yarn-orig-ctx", params.yarn_orig_ctx, unset.yarn_orig_ctx);
+    integer("attention", params.attention_type, unset.attention_type);
+    if (rope_factors_long >= 0) {
+        add(rope_factors_long ? "rope-factors long" : "rope-factors short");
+    }
+    const char * rot_disable = std::getenv("LLAMA_ATTN_ROT_DISABLE");
+    if (rot_disable && std::atoi(rot_disable) != 0 &&
+            (ggml_is_quantized(params.cache_type_k) || ggml_is_quantized(params.cache_type_v))) {
+        add("kv-rotation off");
+    }
+    if (!params.control_vectors.empty()) {
+        static const std::string unknown = [] {
+            std::random_device rd;
+            return string_format("unknown %08x%08x", rd(), rd());
+        }();
+        add("control-vector " + (params.control_vector_identity.empty() ? unknown : params.control_vector_identity));
+    }
+    if (settings.empty()) {
+        return "";
+    }
+    uint64_t hash = 1469598103934665603ull;
+    server_fnv1a(hash, settings.data(), settings.size());
+    char out[17];
+    std::snprintf(out, sizeof(out), "%016" PRIx64, hash);
+    return out;
 }
 
 std::string server_adapter_file_identity(const std::string & path) {

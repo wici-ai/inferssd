@@ -16,6 +16,8 @@ To exercise the optional boolean recurrent-layer metadata array, add
 `--recurrent-array` after the output path. The weights and layer pattern are
 identical.
 
+With `--packed` the generator concatenates the same quantized rows into Qwen4’s four paired projections. Run the probe on both fixtures with the same text and chunk size to compare their logits.
+
 Build the CPU library, then compile the probe against that build:
 
 ```sh

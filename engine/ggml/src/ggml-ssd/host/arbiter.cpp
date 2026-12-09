@@ -44,13 +44,18 @@ struct client_state {
     uint64_t id = 0;
     bool configured = false, closing = false, closed = false;
     client_config config;
-    uint64_t prefill_pages = 0, committed_grants = 0, pending = 0, external_pending = 0, device_held = 0;
+    uint64_t prefill_pages = 0, committed_grants = 0, pending = 0, external_pending = 0;
+    uint64_t device_held = 0, homes_device_held = 0, page_cache_held = 0;
     gpu_set gpus; // use_gpu
     size_t operations = 0, tickets = 0;
     bool interval_open = false, interval_overlap = false;
     uint64_t interval_available = 0, interval_known = 0, overlap_skips = 0;
-    std::shared_ptr<const actions> reclaimer; // set_reclaimer
-    size_t reclaims = 0;                      // reclaimer runs in progress, outside the mutex
+    std::shared_ptr<const actions> reclaimer;                               // set_reclaimer
+    size_t reclaims = 0;                                                    // reclaimer runs in progress, outside the mutex
+    std::shared_ptr<const std::function<bool(uint64_t)>> homes_reclaimer;   // set_homes_reclaimer
+    size_t homes_reclaims = 0;                                              // homes reclaimer runs in progress, outside the mutex
+    std::shared_ptr<const std::function<bool(uint64_t)>> page_cache_reclaimer; // set_page_cache_reclaimer
+    size_t page_cache_reclaims = 0;                                         // page-cache reclaimer runs in progress, outside the mutex
 };
 }
 struct process_arbiter::impl {
@@ -111,11 +116,13 @@ struct process_arbiter::impl {
         }
         return total;
     }
-    // What the cgroup does not charge: the caches' device memory, on unified memory only.
+    // What the cgroup does not charge: the caches' and homed layers' device memory, on unified memory only.
     uint64_t held_device() const noexcept {
         uint64_t total = 0;
         if (!budget.unified) { return 0; }
-        for (const auto & pair : clients) { total = add(total, pair.second->device_held); }
+        for (const auto & pair : clients) {
+            total = add(total, add(pair.second->device_held, pair.second->homes_device_held));
+        }
         return total;
     }
     void refresh_config() noexcept {
@@ -153,42 +160,135 @@ struct process_arbiter::impl {
 #endif
         return view.measure(add(extra, pending), full_boost);
     }
-    // An admission of `extra` bytes that `observed` found short: the context's reclaimer gives back what `who` may
-    // ask of it, its steps run without the mutex. False when there is nothing to run.
-    result<bool> reclaim(uint64_t extra, room observed, const std::shared_ptr<detail::client_state> & state, requester who) {
-        // clear_reclaimer waits for the count; the callbacks go before it drops
+    // Proactively trims the lowest-priority page-cache tier when a fitting admission's remaining
+    // surplus dips below page_cache_held. Runs without the arbiter mutex.
+    result<bool> trim_page_cache(const room & observed, const std::shared_ptr<detail::client_state> & state) {
+        if (!observed.fits()) { return passed(false); }
+        const uint64_t surplus = observed.surplus();
+        using reclaimer_fn = std::function<bool(uint64_t)>;
         struct running {
-            impl & owner; detail::client_state & state; std::shared_ptr<const actions> callbacks;
+            impl & owner; detail::client_state & state;
+            std::shared_ptr<const reclaimer_fn> page_cache_cb;
             ~running() {
-                callbacks.reset();
+                page_cache_cb.reset();
                 std::lock_guard<std::mutex> lock(owner.mutex);
-                --state.reclaims; owner.changed.notify_all();
+                --state.page_cache_reclaims;
+                owner.changed.notify_all();
             }
         };
-        std::shared_ptr<const actions> registered;
-        bool unified = false;
+        std::shared_ptr<const reclaimer_fn> page_cache_registered;
+        uint64_t trim_bytes = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-            if (who == requester::gpu_tier || !state->reclaimer) { return passed(false); }
-            registered = state->reclaimer; ++state->reclaims; unified = budget.unified;
+            const uint64_t held_in_surplus = std::min(state->page_cache_held, observed.reclaimable_file);
+            if (!state->page_cache_reclaimer || held_in_surplus == 0 || surplus >= held_in_surplus) {
+                return passed(false);
+            }
+            trim_bytes = held_in_surplus - surplus;
+            page_cache_registered = state->page_cache_reclaimer;
+            ++state->page_cache_reclaims;
         }
-        const running done{ *this, *state, std::move(registered) };
-        const actions & callbacks = *done.callbacks;
-        if (unified && (who == requester::outside || who == requester::pass) && callbacks.reclaim_tier) {
-            if (callbacks.collect_deferred) { callbacks.collect_deferred(); }
-            uint64_t need;
+        const running done{ *this, *state, std::move(page_cache_registered) };
+        (*done.page_cache_cb)(trim_bytes);
+        return passed(true);
+    }
+    // An admission of `extra` bytes that `observed` found short: the context's reclaimer gives back what `who` may
+    // ask of it, its steps run without the mutex. False when there is nothing to run.
+    result<bool> reclaim(uint64_t extra, room observed, const std::shared_ptr<detail::client_state> & state, requester who) {
+        using reclaimer_fn = std::function<bool(uint64_t)>;
+        // clear_page_cache_reclaimer / clear_reclaimer / clear_homes_reclaimer wait for these counts;
+        // the callbacks drop before the counts decrement.
+        struct running {
+            impl & owner; detail::client_state & state;
+            std::shared_ptr<const reclaimer_fn> page_cache_cb;
+            std::shared_ptr<const actions> callbacks;
+            std::shared_ptr<const reclaimer_fn> homes_cb;
+            ~running() {
+                const bool had_page_cache = page_cache_cb != nullptr;
+                const bool had_reclaim = callbacks != nullptr;
+                const bool had_homes = homes_cb != nullptr;
+                page_cache_cb.reset();
+                callbacks.reset();
+                homes_cb.reset();
+                std::lock_guard<std::mutex> lock(owner.mutex);
+                if (had_page_cache) { --state.page_cache_reclaims; }
+                if (had_reclaim) { --state.reclaims; }
+                if (had_homes) { --state.homes_reclaims; }
+                owner.changed.notify_all();
+            }
+        };
+        std::shared_ptr<const reclaimer_fn> page_cache_registered;
+        std::shared_ptr<const actions> registered;
+        std::shared_ptr<const reclaimer_fn> homes_registered;
+        bool unified = false;
+        const bool allow_tier = who == requester::outside || who == requester::pass || who == requester::homes;
+        const bool allow_homes = who == requester::outside || who == requester::pass;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+            unified = budget.unified;
+            page_cache_registered = state->page_cache_reclaimer;
+            if (who != requester::gpu_tier) {
+                registered = state->reclaimer;
+                if (unified && allow_homes) { homes_registered = state->homes_reclaimer; }
+            }
+            if (!page_cache_registered && !registered && !homes_registered) { return passed(false); }
+            if (page_cache_registered) { ++state->page_cache_reclaims; }
+            if (registered) { ++state->reclaims; }
+            if (homes_registered) { ++state->homes_reclaims; }
+        }
+        const running done{ *this, *state, std::move(page_cache_registered), std::move(registered), std::move(homes_registered) };
+        // Step 0 (lowest priority): drop warm file page-cache pages first on both unified and discrete
+        // hosts for every requester, before touching GPU tier, RAM expert cache, or GPU expert homes.
+        if (done.page_cache_cb) {
+            uint64_t need = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-                need = add(add(extra, pages()), pending);
+                need = std::max(std::max(extra, observed.shortage()), state->page_cache_held);
             }
-            callbacks.reclaim_tier(need);
-            std::lock_guard<std::mutex> lock(mutex);
-            if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-            observed = measure(extra, true);
+            (*done.page_cache_cb)(need);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+                observed = measure(extra, true);
+            }
+            if (observed.fits()) { return passed(true); }
         }
-        if (!observed.fits() && callbacks.reclaim_cache) { callbacks.reclaim_cache(extra); }
+        if (done.callbacks) {
+            const actions & callbacks = *done.callbacks;
+            if (unified && allow_tier && callbacks.reclaim_tier) {
+                if (callbacks.collect_deferred) { callbacks.collect_deferred(); }
+                uint64_t need;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+                    need = add(add(extra, pages()), pending);
+                }
+                callbacks.reclaim_tier(need);
+                std::lock_guard<std::mutex> lock(mutex);
+                if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+                observed = measure(extra, true);
+            }
+            if (!observed.fits() && callbacks.reclaim_cache) {
+                callbacks.reclaim_cache(extra);
+                if (done.homes_cb) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+                    observed = measure(extra, true);
+                }
+            }
+        }
+        if (done.homes_cb && !observed.fits()) {
+            uint64_t need = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+                need = std::max(extra, observed.shortage());
+            }
+            (*done.homes_cb)(need);
+        }
         return passed(true);
     }
 };
@@ -255,7 +355,8 @@ result<snapshot> context_client::state() const noexcept {
         out.reserve = owner.budget.reserve; out.margin = owner.budget.margin;
         out.explicit_reserve = owner.budget.explicit_reserve; out.floor = owner.budget.floor();
         out.prefill_pages = state_->prefill_pages; out.all_prefill_pages = owner.pages(); out.pending_bytes = owner.pending;
-        out.device_held = state_->device_held; out.all_device_held = owner.held_device();
+        out.device_held = add(state_->device_held, state_->homes_device_held); out.all_device_held = owner.held_device();
+        out.page_cache_held = state_->page_cache_held;
         out.file_reserve = owner.budget.file_reserve; out.refaults = owner.budget.refaults;
         out.file_updates = owner.budget.file_updates; out.granted = add(state_->committed_grants, state_->external_pending);
         out.margin_updates = owner.margin_updates; out.overlap_skips = state_->overlap_skips; out.cgroup = owner.budget.cgroup;
@@ -279,6 +380,25 @@ result<void> context_client::set_device_held(uint64_t bytes) noexcept {
         std::lock_guard<std::mutex> lock(owner.mutex);
         const uint64_t held = state_->config.unified ? bytes : 0;
         if (state_->device_held != held) { state_->device_held = held; owner.invalidate_peers(state_->id); }
+        return {};
+    });
+}
+result<void> context_client::set_homes_device_held(uint64_t bytes) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
+        if (operation.error) { return {status::invalid, operation.error}; }
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        const uint64_t held = state_->config.unified ? bytes : 0;
+        if (state_->homes_device_held != held) { state_->homes_device_held = held; owner.invalidate_peers(state_->id); }
+        return {};
+    });
+}
+result<void> context_client::set_page_cache_held(uint64_t bytes) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
+        if (operation.error) { return {status::invalid, operation.error}; }
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        if (state_->page_cache_held != bytes) { state_->page_cache_held = bytes; owner.invalidate_peers(state_->id); }
         return {};
     });
 }
@@ -331,6 +451,40 @@ void context_client::clear_reclaimer() noexcept {
     state_->reclaimer.reset();
     owner.changed.wait(lock, [&] { return !state_->reclaims; });
 }
+result<void> context_client::set_homes_reclaimer(std::function<bool(uint64_t bytes)> callback) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        if (!callback) { return {status::invalid, "null homes reclaimer"}; }
+        auto & owner = *owner_->impl_;
+        auto registered = std::make_shared<const std::function<bool(uint64_t)>>(std::move(callback));
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        if (const auto * error = owner.invalid(*state_, false)) { return {status::invalid, error}; }
+        if (state_->homes_reclaimer) { return {status::invalid, "host context already has a homes reclaimer"}; }
+        state_->homes_reclaimer = std::move(registered);
+        return {};
+    });
+}
+void context_client::clear_homes_reclaimer() noexcept {
+    auto & owner = *owner_->impl_; std::unique_lock<std::mutex> lock(owner.mutex);
+    state_->homes_reclaimer.reset();
+    owner.changed.wait(lock, [&] { return !state_->homes_reclaims; });
+}
+result<void> context_client::set_page_cache_reclaimer(std::function<bool(uint64_t bytes)> callback) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        if (!callback) { return {status::invalid, "null page-cache reclaimer"}; }
+        auto & owner = *owner_->impl_;
+        auto registered = std::make_shared<const std::function<bool(uint64_t)>>(std::move(callback));
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        if (const auto * error = owner.invalid(*state_, false)) { return {status::invalid, error}; }
+        if (state_->page_cache_reclaimer) { return {status::invalid, "host context already has a page-cache reclaimer"}; }
+        state_->page_cache_reclaimer = std::move(registered);
+        return {};
+    });
+}
+void context_client::clear_page_cache_reclaimer() noexcept {
+    auto & owner = *owner_->impl_; std::unique_lock<std::mutex> lock(owner.mutex);
+    state_->page_cache_reclaimer.reset();
+    owner.changed.wait(lock, [&] { return !state_->page_cache_reclaims; });
+}
 result<room> context_client::make_room(uint64_t extra) noexcept {
     return guarded<room>([&]() -> result<room> {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
@@ -341,7 +495,12 @@ result<room> context_client::make_room(uint64_t extra) noexcept {
             return passed(owner.measure(extra, true));
         };
         auto observed = measured();
-        if (!observed || observed.value.fits()) { return observed; }
+        if (!observed) { return observed; }
+        if (observed.value.fits()) {
+            const auto trimmed = owner.trim_page_cache(observed.value, state_);
+            if (!trimmed) { return failed<room>(trimmed.code, trimmed.error.c_str()); }
+            return trimmed.value ? measured() : observed;
+        }
         const auto reclaimed = owner.reclaim(extra, observed.value, state_, requester::outside);
         if (!reclaimed) { return failed<room>(reclaimed.code, reclaimed.error.c_str()); }
         return reclaimed.value ? measured() : observed;
@@ -356,7 +515,7 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
             return failed<allocation_ticket>(status::invalid, "host allocation class");
         }
         if (who != requester::outside && who != requester::ram_cache && who != requester::gpu_tier &&
-                who != requester::pass) {
+                who != requester::pass && who != requester::homes) {
             return failed<allocation_ticket>(status::invalid, "host requester");
         }
         if (state_->config.unified && device > UINT64_MAX - host) {
@@ -410,6 +569,13 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
         // only the limits decide, as for the run's own.
         const bool needed = who == requester::outside, pass = who == requester::pass;
         auto ticket = admit(admission::both);
+        if (ticket) {
+            if (extra) {
+                const auto trimmed = owner.trim_page_cache(ticket.value.observation(), state_);
+                if (!trimmed) { return failed<allocation_ticket>(trimmed.code, trimmed.error.c_str()); }
+            }
+            return ticket;
+        }
         if (ticket.code == status::resource) {
             const auto reclaimed = owner.reclaim(extra, ticket.value.observation(), state_, who);
             if (!reclaimed) { return failed<allocation_ticket>(reclaimed.code, reclaimed.error.c_str()); }
@@ -481,8 +647,13 @@ void context_client::close() noexcept {
     auto & owner = *owner_->impl_; std::unique_lock<std::mutex> lock(owner.mutex);
     if (state_->closed) { return; }
     state_->closing = true;
-    owner.changed.wait(lock, [&] { return !state_->operations && !state_->tickets; });
-    state_->interval_open = false; state_->prefill_pages = 0; state_->device_held = 0; state_->reclaimer.reset();
+    owner.changed.wait(lock, [&] {
+        return !state_->operations && !state_->tickets && !state_->reclaims &&
+            !state_->homes_reclaims && !state_->page_cache_reclaims;
+    });
+    state_->interval_open = false; state_->prefill_pages = 0; state_->device_held = 0;
+    state_->homes_device_held = 0; state_->page_cache_held = 0;
+    state_->reclaimer.reset(); state_->homes_reclaimer.reset(); state_->page_cache_reclaimer.reset();
     state_->closed = true;
     owner.invalidate_peers(state_->id); owner.clients.erase(state_->id); owner.refresh_config();
 }

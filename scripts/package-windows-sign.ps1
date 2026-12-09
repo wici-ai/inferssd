@@ -11,6 +11,15 @@ param(
 # PowerShell, like package-windows.ps1, so the archive is written the same way.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Find-SevenZip {
+  $command = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+  if ($command) { return $command.Source }
+  foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+  }
+  return $null
+}
+$sevenZip = Find-SevenZip
 $utf8 = New-Object Text.UTF8Encoding $false
 $work = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) ('ps-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 try {
@@ -26,13 +35,23 @@ try {
     }
     # A short root: the package's own paths are long.
     $root = Join-Path $work ($index++)
-    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $root)
+    if ($sevenZip) {
+      & $sevenZip x -y -bd -bso0 "-o$root" $archive
+      if ($LASTEXITCODE -ne 0) { throw "7z extract failed ($LASTEXITCODE) for $archive" }
+    } else {
+      [IO.Compression.ZipFile]::ExtractToDirectory($archive, $root)
+    }
     [pscustomobject]@{Listing = $listings[0].FullName; Data = $listing; Archive = $archive; Root = $root}
   })
   & (Join-Path $PSScriptRoot 'sign-windows.ps1') -Path (@($packages | ForEach-Object Root) + $File)
   foreach ($package in $packages) {
     Remove-Item -LiteralPath $package.Archive
-    [IO.Compression.ZipFile]::CreateFromDirectory($package.Root, $package.Archive, [IO.Compression.CompressionLevel]::Optimal, $false)
+    if ($sevenZip) {
+      & $sevenZip a -tzip -mx=5 -mmt=on -bd -bso0 $package.Archive (Join-Path $package.Root '*')
+      if ($LASTEXITCODE -ne 0) { throw "7z archive failed ($LASTEXITCODE) for $($package.Archive)" }
+    } else {
+      [IO.Compression.ZipFile]::CreateFromDirectory($package.Root, $package.Archive, [IO.Compression.CompressionLevel]::Optimal, $false)
+    }
     $package.Data.size = (Get-Item -LiteralPath $package.Archive).Length
     $package.Data.sha256 = (Get-FileHash -LiteralPath $package.Archive -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText($package.Listing, ($package.Data | ConvertTo-Json -Depth 5), $utf8)

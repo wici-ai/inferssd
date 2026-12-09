@@ -57,8 +57,8 @@ replaced by a stub that fails, and profiles the machine.
 ## Releases
 
 Every published package is a release's. **Actions > Release**, run by hand on `main`, releases
-its head as its version, `<yymmdd>.<build>`: the commit's day (UTC) and `main`'s commit count, as
-every build is named. It calls **Package macOS**, and **Package Windows** once for Vulkan and once
+its head, or the earlier commit of `main` its `revision` input names, as its version,
+`<yymmdd>.<build>`: the commit's day (UTC) and `main`'s commit count, as every build is named. It calls **Package macOS**, and **Package Windows** once for Vulkan and once
 for CUDA, at that commit, with the release's tag, which is the version, and each package is checked
 against it. macOS builds on macOS 15 and checks on macOS 15 and 26; Windows also checks
 installation without developer tools, and signs (see [the Windows package](windows-package.md)).

@@ -77,8 +77,9 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #endif
-// Memory available to a new allocation (the system term before the floor).
-bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
+// Memory available to a new allocation (the system term before the floor), and optionally the file-cache bytes
+// currently counted inside it.
+bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all(), uint64_t * reclaimable_file = nullptr);
 // The machine's physical memory.
 bool physical(uint64_t & bytes);
 // Windows: appends the memory limits of the process's job; true with none outside a job. Elsewhere true, none.
@@ -112,10 +113,12 @@ struct native_ledger : ledger_terms {
         else { return false; }
         return true;
     }
-    bool memory_available(uint64_t & bytes) const { return native::available(bytes, gpus); }
-    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom) const {
+    bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
+        return native::available(bytes, gpus, reclaimable);
+    }
+    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
         headroom = 0;
-        return native::available(bytes, gpus);
+        return native::available(bytes, gpus, reclaimable);
     }
     bool update_file_reserve() { return false; }
 
@@ -136,9 +139,11 @@ struct native_ledger : ledger_terms {
     room measure(uint64_t extra, bool full_boost = false) const {
         room r;
         envelope_term(extra, r);
-        uint64_t available = 0, headroom = 0;
-        if (full_boost ? memory_available_at_full_boost(available, headroom) : memory_available(available)) {
+        uint64_t available = 0, headroom = 0, reclaimable = 0;
+        if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable)
+                       : memory_available(available, &reclaimable)) {
             system_term(available, headroom, extra, r);
+            r.reclaimable_file = reclaimable;
         }
         return r;
     }

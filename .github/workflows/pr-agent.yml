@@ -5,7 +5,9 @@ name: pr-agent
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: also when the base changes, so a pull request stacked on another one is reviewed once GitHub
+    # retargets it to main after the one below merges. A head already reviewed is not reviewed again.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   # A maintainer starts the reviewer by hand, for example on a pull request from an author without write
   # access after reading its head commit.
   workflow_dispatch:
@@ -27,7 +29,8 @@ concurrency:
 
 jobs:
   pr-agent:
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    # For edited events, run only when the base branch changed (a stacked PR retargeted to main).
+    if: (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) && (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: [self-hosted, pr-agent]
     timeout-minutes: 330
     steps:

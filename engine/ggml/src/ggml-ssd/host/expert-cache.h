@@ -135,6 +135,7 @@ struct expert_cache {
         uint64_t slot_touch = 0, slot_tables = 0;
         uint64_t token = 0;
         bool seen = false;
+        bool homed = false; // natively held in GPU memory (llama_expert_homes): excluded from RAM cache
         std::map<int32_t, uint64_t> frequency;
         std::map<int32_t, double> count_frequency;
         uint64_t count_step = 0;
@@ -156,6 +157,7 @@ struct expert_cache {
     uint64_t epoch = 0, token = 0;
     bool active = false, has_token = false, paused = false, elastic_prefill = false;
     enum policy_type { window, lru, lfu, decay, count_decay2 } policy = window;
+    static constexpr double count_decay_half_life = 16.0;
     // Room for the cache comes from the host-memory ledger, which every other host allocation asks too. Its cgroup
     // reserve is CACHE_RESERVE_BYTES; opt-in CACHE_RECLAIMABLE_FILE counts file-backed pages as cgroup headroom.
     cache_client_view ledger;
@@ -174,6 +176,8 @@ struct expert_cache {
         room_unreadable = ssd::host::room_unreadable;
     bool decode_projection = false;
     bool keep_across_requests = false;
+    // Suppresses uncommitted (!arena) staging demand after a prefill_headroom drop until decode or a new arena.
+    bool demand_suppressed = false;
     // The arena was made outside a decode token (at load, reserve_at_load, or by a grouped prefill's read-ahead,
     // take_fresh): the first decode keeps it, whatever its epoch.
     bool adopt = false;
@@ -233,6 +237,8 @@ struct expert_cache {
     // Optional fixed geometry learned from earlier requests. This only assigns
     // physical RAM slots; source identity, admission and leases stay unchanged.
     std::map<int32_t, size_t> layer_quotas;
+    // Sorted unique layer IDs natively homed on GPU (excluded from RAM cache slot assignment).
+    std::vector<int32_t> homed_ids;
     const uint64_t page_size = uint64_t(ssd::platform::page_size());
 
     static uint64_t add(uint64_t a, uint64_t b) {
@@ -246,14 +252,29 @@ struct expert_cache {
     static uint64_t ceil_div(uint64_t a, uint64_t b) { return a / b + (a % b != 0); }
     uint64_t page_tables(uint64_t bytes) const {
         if (!bytes) { return 0; }
-        // Five levels, with an extra boundary table at each level. Summing
-        // this independently for each new slot overcounts shared tables.
-        uint64_t pages = ceil_div(bytes, page_size), tables = 1;
+        // Contiguous virtual range page-table estimate across 4 levels (leaf PTEs + PMD/PUD/PGD).
+        // Each table holds (page_size / 8) entries (512 on 4 KiB pages, 2048 on 16 KiB pages),
+        // with one boundary-straddling table allowed at the leaf level and whenever upper levels span > 1 table.
+        const uint64_t ptes_per_page = page_size / sizeof(uint64_t);
+        uint64_t span = ceil_div(bytes, page_size);
+        uint64_t tables = 0;
         for (int level = 0; level < 4; ++level) {
-            pages = add(ceil_div(pages, page_size / sizeof(uint64_t)), 1);
-            tables = add(tables, pages);
+            span = ceil_div(span, ptes_per_page);
+            tables = add(tables, span);
+            if (span > 1 || level == 0) {
+                tables = add(tables, 1);
+            }
         }
         return multiply(tables, page_size);
+    }
+    // Amortized page-table bytes for one slot of `payload` bytes inside the shared contiguous arena:
+    // leaf PTEs (sizeof(uint64_t) per payload page) plus the geometric upper-level share 1/(ptes_per_page - 1).
+    // Summing across the arena matches page_tables(total_bytes) instead of charging all upper levels per slot.
+    uint64_t slot_page_tables(uint64_t payload) const {
+        if (!payload) { return 0; }
+        const uint64_t ptes_per_page = page_size / sizeof(uint64_t);
+        const uint64_t leaf = multiply(ceil_div(payload, page_size), sizeof(uint64_t));
+        return add(leaf, ceil_div(leaf, ptes_per_page - 1));
     }
     uint64_t allocation_cost(uint64_t bytes) const {
         if (!bytes) { return 0; }
@@ -403,6 +424,7 @@ struct expert_cache {
                 throw std::runtime_error("CPU sink cache layers must be distinct integers in [0,1023]");
             }
             layer item; item.id = priority[i];
+            item.homed = std::binary_search(homed_ids.begin(), homed_ids.end(), item.id);
             std::copy(read + (layer_reads ? size_t(i) * 3 : 0), read + (layer_reads ? size_t(i) * 3 : 0) + 3, item.read);
             next.push_back(item);
         }
@@ -422,7 +444,7 @@ struct expert_cache {
         std::vector<entry>().swap(entries);
         stats = {}; stats.budget_bytes = budget;
         drop_geometry(); layer_experts = experts;
-        quota = per_layer; active = has_token = paused = elastic_prefill = false;
+        quota = per_layer; active = has_token = paused = elastic_prefill = demand_suppressed = false;
         if (ledger.state().reclaimable_file) {
             GGML_LOG_INFO("[ssd_cpu_sink_cache] reclaimable_file=1 active_file_counts_as_headroom=1 inactive_file_counts_as_headroom=1\n");
         }
@@ -451,7 +473,7 @@ struct expert_cache {
                 shrink_to(prefill_slots, false, "prefill_phase", true);
                 elastic_prefill = true;
                 const bool room = partial_reclaim
-                        ? reclaim_for_guard(0, "prefill_headroom") : guard(0);
+                        ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0);
                 if (room) {
                     GGML_LOG_INFO(
                             "[ssd_cpu_sink_cache] retained_prefill=1 elastic=1 enabled_bytes=%llu resident_bytes=%llu valid_bytes=%llu\n",
@@ -464,25 +486,41 @@ struct expert_cache {
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                     release();
+                    demand_suppressed = true;
+                    if (stats.budget_bytes == auto_budget && !room_sized()) {
+                        std::vector<entry>().swap(entries);
+                        drop_geometry();
+                        stats.capacity_bytes = stats.enabled_bytes = 0;
+                    }
                 }
             } else if (keep_across_requests && arena &&
-                    (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom") : guard(0))) {
+                    (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0))) {
                 if (active) {
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] retained_prefill=1 valid_bytes=%llu\n",
                             (unsigned long long) stats.valid_bytes);
                 }
                 for (auto & l : layers) { l.seen = false; }
             } else {
-                if (keep_across_requests && arena) {
+                const bool pressure_drop = keep_across_requests && arena;
+                if (pressure_drop) {
                     ++stats.pressure_stops; count_rejection();
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                 }
                 release();
+                if (pressure_drop) {
+                    demand_suppressed = true;
+                    if (stats.budget_bytes == auto_budget && !room_sized()) {
+                        std::vector<entry>().swap(entries);
+                        drop_geometry();
+                        stats.capacity_bytes = stats.enabled_bytes = 0;
+                    }
+                }
             }
             active = has_token = paused = false;
             return;
         }
+        demand_suppressed = false;
         return_borrowed(-1); // decode's layers keep their own slots
         // A retained mapping is bound to the model/context epoch even after
         // prefill cleared has_token. Per-entry file identity keys also reject fd reuse.
@@ -528,7 +566,7 @@ struct expert_cache {
             const auto & item = layers.at(layer_id);
             const auto found = item.count_frequency.find(expert);
             const double value = found == item.count_frequency.end() ? 0.0 : found->second;
-            return { 0, value * std::exp2(-double(age_steps - item.count_step) / 2.0) };
+            return { 0, value * std::exp2(-double(age_steps - item.count_step) / count_decay_half_life) };
         }
         const auto & counts = layers.at(layer_id).frequency;
         const auto found = counts.find(expert);
@@ -579,32 +617,88 @@ struct expert_cache {
             e.enabled = false;
             stats.enabled_bytes -= bytes;
         };
-        for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
-            const auto & item = layers[layer_index];
-            const size_t wanted = target / layers.size() + (layer_index < target % layers.size());
-            if (wanted > item.count) { throw std::runtime_error("cache shrink target exceeds a layer's maximum quota"); }
-            size_t have = 0;
-            std::vector<size_t> candidates;
-            candidates.reserve(item.count);
-            for (size_t index = item.begin; index < item.begin + item.count; ++index) {
-                if (!entries[index].enabled) { continue; }
-                ++have;
-                if (idle(entries[index])) { candidates.push_back(index); }
+        size_t left = before;
+        // For non-strict guard reclaims with a VRAM tier, shed idle redundant VRAM backup copies
+        // (and empty resident slots) cross-layer before uniform per-layer shrinking so layers with
+        // high VRAM residency yield duplicate backups instead of forcing low-VRAM layers to drop
+        // unique RAM-only experts.
+        if (tier_held && guard_reclaim && !strict && left > target) {
+            std::vector<std::pair<int, size_t>> redundant;
+            for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+                const auto & item = layers[layer_index];
+                find_backups(item, layer_index);
+                for (size_t index = item.begin; index < item.begin + item.count; ++index) {
+                    const entry & e = entries[index];
+                    if (!idle(e)) { continue; }
+                    if (!e.valid && e.resident) { redundant.emplace_back(0, index); }
+                    else if (e.valid && backup_slots[index - item.begin]) { redundant.emplace_back(1, index); }
+                }
             }
-            if (have <= wanted) { continue; }
-            std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) { return colder(a, b); });
-            const size_t count = std::min(have - wanted, candidates.size());
-            for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
+            std::sort(redundant.begin(), redundant.end(), [&](const auto & a, const auto & b) {
+                if (a.first != b.first) { return a.first < b.first; }
+                return colder(a.second, b.second);
+            });
+            for (size_t k = 0; k < redundant.size() && left > target; ++k, --left) {
+                give_back(redundant[k].second);
+            }
+        }
+        if (left > target) {
+            const auto wanted_per_layer = uniform_wanted(target, true);
+            for (size_t layer_index = 0; layer_index < layers.size() && left > target; ++layer_index) {
+                const auto & item = layers[layer_index];
+                const size_t wanted = wanted_per_layer[layer_index];
+                if (wanted > item.count) { throw std::runtime_error("cache shrink target exceeds a layer's maximum quota"); }
+                size_t have = 0;
+                std::vector<size_t> candidates;
+                candidates.reserve(item.count);
+                for (size_t index = item.begin; index < item.begin + item.count; ++index) {
+                    if (!entries[index].enabled) { continue; }
+                    ++have;
+                    if (idle(entries[index])) { candidates.push_back(index); }
+                }
+                if (have <= wanted) { continue; }
+                find_backups(item, layer_index);
+                const auto rank = [&](size_t idx) -> int {
+                    if (!entries[idx].valid) { return 0; }
+                    return backup_slots[idx - item.begin] ? 1 : 2;
+                };
+                std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+                    const int ra = rank(a), rb = rank(b);
+                    if (ra != rb) { return ra < rb; }
+                    return colder(a, b);
+                });
+                const size_t count = std::min(std::min(have - wanted, candidates.size()), left - target);
+                for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
+                left -= count;
+            }
         }
         // For room (a guard's reclaim): what a layer could not give, its slots past its share busy (a run's leases, a
         // read-ahead's reads into the slots other layers lent it), the coldest idle slots of the others give, so that
         // the shrink stops short only where every slot is busy. A request's prefill takes room as it goes, and a
         // shrink that stopped short would leave its guard to drop the whole cache. enable_to evens the layers again.
-        size_t left = enabled_slots();
+        left = enabled_slots();
         if (guard_reclaim && left > target) {
+            std::vector<uint8_t> is_backup(entries.size(), 0);
+            if (tier_held) {
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & item = layers[li];
+                    find_backups(item, li);
+                    for (size_t k = 0; k < item.count && item.begin + k < entries.size(); ++k) {
+                        if (backup_slots[k]) { is_backup[item.begin + k] = 1; }
+                    }
+                }
+            }
             std::vector<size_t> others;
             for (size_t index = 0; index < entries.size(); ++index) { if (idle(entries[index])) { others.push_back(index); } }
-            std::sort(others.begin(), others.end(), [&](size_t a, size_t b) { return colder(a, b); });
+            const auto rank = [&](size_t idx) -> int {
+                if (!entries[idx].valid) { return 0; }
+                return is_backup[idx] ? 1 : 2;
+            };
+            std::sort(others.begin(), others.end(), [&](size_t a, size_t b) {
+                const int ra = rank(a), rb = rank(b);
+                if (ra != rb) { return ra < rb; }
+                return colder(a, b);
+            });
             for (size_t k = 0; k < others.size() && left > target; ++k, --left) { give_back(others[k]); }
         }
         const size_t after = enabled_slots();
@@ -720,21 +814,172 @@ struct expert_cache {
         for (auto & l : layers) {
             const uint64_t bytes = allocation == global ? stride : l.stride;
             l.slot_touch = slot_cost(bytes);
-            l.slot_tables = page_tables(slot_payload_bytes(bytes));
+            l.slot_tables = slot_page_tables(slot_payload_bytes(bytes));
             if (allocation != global) { max_page_tables = add(max_page_tables, multiply(l.count, l.slot_tables)); }
         }
-        if (allocation == global) { max_page_tables = multiply(entries.size(), page_tables(slot_payload_bytes(stride))); }
+        if (allocation == global) {
+            max_page_tables = multiply(entries.size(), slot_page_tables(slot_payload_bytes(stride)));
+        }
+    }
+    size_t active_layers() const {
+        size_t count = 0;
+        for (const auto & l : layers) { count += !l.homed; }
+        return count;
+    }
+    size_t active_slot_limit() const {
+        if (allocation == global) {
+            return active_layers() ? (entries.empty() ? static_cast<size_t>(multiply(layers.size(), uint64_t(quota))) : entries.size()) : 0;
+        }
+        size_t total = 0;
+        for (const auto & l : layers) {
+            if (!l.homed) { total = size_t(add(total, entries.empty() ? uint64_t(quota) : uint64_t(l.count))); }
+        }
+        return total;
+    }
+    // Distribute `target` slots evenly across non-homed layers (respecting each layer's cap).
+    // Homed layers always receive wanted = 0.
+    std::vector<size_t> uniform_wanted(size_t target, bool use_entry_counts) const {
+        std::vector<size_t> wanted(layers.size(), 0);
+        if (!target) { return wanted; }
+        std::vector<size_t> active;
+        active.reserve(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!layers[i].homed) { active.push_back(i); }
+        }
+        if (active.empty()) { return wanted; }
+        size_t assigned = 0;
+        for (size_t k = 0; k < active.size(); ++k) {
+            const size_t i = active[k];
+            const size_t cap = use_entry_counts ? layers[i].count : size_t(quota);
+            const size_t share = target / active.size() + (k < target % active.size());
+            wanted[i] = std::min(cap, share);
+            assigned += wanted[i];
+        }
+        while (assigned < target) {
+            bool progressed = false;
+            for (size_t i : active) {
+                const size_t cap = use_entry_counts ? layers[i].count : size_t(quota);
+                if (wanted[i] < cap && assigned < target) {
+                    ++wanted[i];
+                    ++assigned;
+                    progressed = true;
+                }
+            }
+            if (!progressed) { break; }
+        }
+        return wanted;
+    }
+    // Exclude layers natively homed in GPU memory from RAM cache capacity so 100% of remaining
+    // cache budget concentrates on unheld layers; re-enables layers automatically on eviction.
+    void set_homed_layers(const int32_t * ids, size_t n) {
+        std::vector<int32_t> next;
+        if (ids && n) {
+            next.assign(ids, ids + n);
+            std::sort(next.begin(), next.end());
+            next.erase(std::unique(next.begin(), next.end()), next.end());
+        }
+        if (next == homed_ids) { return; }
+        homed_ids = std::move(next);
+        bool changed = false;
+        bool any_newly_homed = false;
+        bool any_newly_unhomed = false;
+        for (auto & l : layers) {
+            const bool now_homed = std::binary_search(homed_ids.begin(), homed_ids.end(), l.id);
+            if (now_homed != l.homed) {
+                l.homed = now_homed;
+                changed = true;
+                if (now_homed) { any_newly_homed = true; } else { any_newly_unhomed = true; }
+            }
+        }
+        if (!changed || !stride || entries.empty()) { return; }
+        if (!room_sized()) {
+            release();
+            std::vector<entry>().swap(entries);
+            drop_geometry();
+            stats.capacity_bytes = stats.enabled_bytes = 0;
+            return;
+        }
+        const auto idle = [](const entry & e) {
+            return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+        };
+        const auto give_back = [&](size_t index) {
+            entry & e = entries[index];
+            const uint64_t bytes = slot_bytes(index);
+            if (e.resident) {
+                if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
+                if (!arena || !ssd::platform::arena_discard(arena + offsets[index], size_t(bytes))) {
+                    const auto error = detail::cache_sys_error("CPU sink cache homed-layer discard");
+                    release();
+                    throw error;
+                }
+                e.resident = false;
+                e.was_released = true;
+                stats.committed_bytes -= bytes;
+                stats.released_bytes = add(stats.released_bytes, bytes);
+            }
+            if (e.valid) {
+                e.valid = false;
+                stats.valid_bytes -= bytes;
+                ++stats.evictions;
+            }
+            e.enabled = false;
+            stats.enabled_bytes -= bytes;
+        };
+        const bool can_discard = !arena || (gives_room_back() && page_slots());
+        if (any_newly_homed && can_discard) {
+            for (const auto & l : layers) {
+                if (!l.homed) { continue; }
+                for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                    if (idle(entries[i])) { give_back(i); }
+                }
+            }
+        }
+        if (any_newly_unhomed && active_layers() > 0) {
+            const size_t current_enabled = enabled_slots();
+            const size_t target = std::min(current_enabled, active_slot_limit());
+            if (target > 0 && can_discard) {
+                const auto wanted = uniform_wanted(target, true);
+                for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+                    const auto & l = layers[layer_index];
+                    if (l.homed) { continue; }
+                    size_t have = 0;
+                    std::vector<size_t> candidates;
+                    for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                        if (!entries[i].enabled) { continue; }
+                        ++have;
+                        if (idle(entries[i])) { candidates.push_back(i); }
+                    }
+                    if (have <= wanted[layer_index]) { continue; }
+                    std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) { return colder(a, b); });
+                    const size_t drop = std::min(have - wanted[layer_index], candidates.size());
+                    for (size_t k = 0; k < drop; ++k) { give_back(candidates[k]); }
+                }
+                enable_to(target);
+            }
+        }
+        stats.capacity_bytes = stats.enabled_bytes;
     }
     // How many of `n` slots the allocation gives each layer (global: all of them to every layer; explicit quotas: each
-    // layer its quota, whatever n).
+    // layer its quota, whatever n). Homed layers always receive 0 slots.
     std::vector<size_t> assign(size_t n) const {
+        if (!layer_quotas.empty()) {
+            std::vector<size_t> counts(layers.size(), 0);
+            for (size_t i = 0; i < layers.size(); ++i) {
+                counts[i] = layers[i].homed ? 0 : layer_quotas.at(layers[i].id);
+            }
+            return counts;
+        }
+        if (allocation == global) {
+            return std::vector<size_t>(layers.size(), active_layers() ? n : 0);
+        }
+        if (allocation == uniform) {
+            return uniform_wanted(n, false);
+        }
         std::vector<size_t> counts(layers.size(), 0);
         size_t assigned = 0;
         for (size_t i = 0; i < layers.size(); ++i) {
-            counts[i] = allocation == uniform ? n / layers.size() + (i < n % layers.size()) :
-                std::min(size_t(quota), n - assigned);
-            if (!layer_quotas.empty()) { counts[i] = layer_quotas.at(layers[i].id); }
-            if (allocation == global) { counts[i] = n; continue; }
+            if (layers[i].homed) { continue; }
+            counts[i] = std::min(size_t(quota), n - assigned);
             assigned += counts[i];
         }
         return counts;
@@ -758,10 +1003,10 @@ struct expert_cache {
     uint64_t slot_payload_bytes(uint64_t bytes) const {
         return multiply(add(ceil_div(bytes, page_size), bytes % page_size != 0), page_size);
     }
-    // A slot's first touch: its pages and their page tables.
+    // A slot's first touch: its pages and amortized shared-arena page tables.
     uint64_t slot_cost(uint64_t bytes) const {
         const uint64_t payload = slot_payload_bytes(bytes);
-        return add(payload, page_tables(payload));
+        return add(payload, slot_page_tables(payload));
     }
     // Each layer's slot: its roles' reads one after the other (a global allocation's slots: the largest layer's). A
     // slot that gives its own pages back starts on a page. Roles pad to 4 KiB, which is less than the 16 KiB pages of
@@ -781,10 +1026,11 @@ struct expert_cache {
         if (allocation == global) { std::fill(strides.begin(), strides.end(), largest); smallest = largest; }
         return strides;
     }
-    // The most slots, up to every layer's quota, that `room` holds as the allocation gives them out, a slot taking
-    // size(its layer's stride).
+    // The most slots, up to every active (non-homed) layer's quota, that `room` holds as the allocation gives them out,
+    // a slot taking size(its layer's stride).
     template<class F> size_t most_slots(uint64_t room, const std::vector<size_t> & strides, F size) const {
-        size_t low = 0, high = static_cast<size_t>(multiply(layers.size(), uint64_t(quota)));
+        const size_t active = allocation == global ? (active_layers() ? layers.size() : 0) : active_layers();
+        size_t low = 0, high = static_cast<size_t>(multiply(active, uint64_t(quota)));
         while (low < high) {
             const size_t middle = low + (high - low + 1) / 2;
             if (slots_cost(middle, strides, size) <= room) { low = middle; }
@@ -792,20 +1038,20 @@ struct expert_cache {
         }
         return low;
     }
-    // What the slots enable_to(target) enables take, each layer its share of slots of its own size (uniform
-    // allocation, as a cache that enables slots has): their bytes, or (touch) what their first touches cost.
+    // What the slots enable_to(target) enables take, each active (non-homed) layer its share of slots of its own size
+    // (uniform allocation, as a cache that enables slots has): their bytes, or (touch) what their first touches cost.
     uint64_t enabled_cost(size_t target, bool touch) const {
+        const auto wanted = uniform_wanted(target, true);
         uint64_t total = 0;
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
-            const size_t wanted = std::min(item.count, target / layers.size() + (layer_index < target % layers.size()));
-            total = add(total, multiply(wanted, touch ? item.slot_touch : uint64_t(item.stride)));
+            total = add(total, multiply(wanted[layer_index], touch ? item.slot_touch : uint64_t(item.stride)));
         }
         return total;
     }
     // The most slots enable_to may enable within `bytes`.
     size_t enabled_within(uint64_t bytes) const {
-        size_t low = 0, high = entries.size();
+        size_t low = 0, high = active_slot_limit();
         while (low < high) {
             const size_t middle = low + (high - low + 1) / 2;
             if (enabled_cost(middle, false) <= bytes) { low = middle; }
@@ -830,10 +1076,11 @@ struct expert_cache {
             uint64_t surplus = 0;
             const room_state state = check_room(0, nullptr, &surplus, true);
             uint64_t staging = 0;
-            for (const size_t s : strides) { staging = add(staging, s); }
-            budget = tier_caches
-                    ? multiply(uint64_t(std::max(1, staging_per_layer)), staging)
-                    : (state == room_ok ? surplus : 0);
+            for (size_t i = 0; i < strides.size(); ++i) {
+                if (!layers[i].homed) { staging = add(staging, strides[i]); }
+            }
+            const uint64_t staging_budget = multiply(uint64_t(std::max(1, staging_per_layer)), staging);
+            budget = state == room_ok ? (tier_caches ? std::min(staging_budget, surplus) : surplus) : 0;
             const auto & r = last_room;
             // binding: the term that sizes the cache, or the short one when the room is already taken
             GGML_LOG_INFO("[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu smallest_slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
@@ -895,8 +1142,13 @@ struct expert_cache {
         if (elastic && prefill_slots > count) {
             throw std::runtime_error("CACHE_PREFILL_SLOTS exceeds the decode cache slot count");
         }
+        uint64_t arena_addressable = slots_cost(count, strides, bytes_of);
+        if (sized) {
+            arena_addressable = 0;
+            for (const size_t s : strides) { arena_addressable = add(arena_addressable, multiply(uint64_t(quota), s)); }
+        }
         if (count > size_t(INT_MAX) || count > entries.max_size() ||
-                slots_cost(count, strides, bytes_of) > uint64_t(std::numeric_limits<ptrdiff_t>::max())) {
+                arena_addressable > uint64_t(std::numeric_limits<ptrdiff_t>::max())) {
             throw std::runtime_error("CPU sink cache geometry exceeds addressable storage");
         }
         const auto sized_layers = [&]() {
@@ -928,7 +1180,10 @@ struct expert_cache {
         age_steps = active ? 1 : 0;
         sized_layers();
         entries = std::move(next);
-        const auto counts = assign(count);
+        // For a room-sized cache, every layer keeps `quota` virtual slots in the arena so a
+        // homed layer evicted back to the SSD sink later can seamlessly enable slots without
+        // remapping the arena; enable_to() enables slots only on non-homed layers.
+        const auto counts = sized ? std::vector<size_t>(layers.size(), size_t(quota)) : assign(count);
         size_t assigned = 0;
         for (size_t i = 0; i < layers.size(); ++i) {
             auto & l = layers[i];
@@ -959,15 +1214,15 @@ struct expert_cache {
         return stats.budget_bytes == auto_budget && !tier_caches && allocation == uniform && layer_quotas.empty() &&
             !elastic;
     }
-    // Enables slots evenly across the layers until `target` are enabled; disables none.
+    // Enables slots evenly across active (non-homed) layers until `target` are enabled; disables none.
     void enable_to(size_t target) {
         if (layers.empty()) { return; }
+        const auto wanted = uniform_wanted(target, true);
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
-            const size_t wanted = std::min(item.count, target / layers.size() + (layer_index < target % layers.size()));
             size_t have = 0;
             for (size_t i = item.begin; i < item.begin + item.count; ++i) { have += entries[i].enabled; }
-            for (size_t i = item.begin; i < item.begin + item.count && have < wanted; ++i) {
+            for (size_t i = item.begin; i < item.begin + item.count && have < wanted[layer_index]; ++i) {
                 if (entries[i].enabled) { continue; }
                 entries[i].enabled = true; ++have;
                 stats.enabled_bytes = add(stats.enabled_bytes, slot_bytes(i));
@@ -1014,7 +1269,7 @@ struct expert_cache {
             if (!frequency_ticket) {
                 reject_admission(requests, current, "cgroup_count_frequency_headroom"); return;
             }
-            const double factor = std::exp2(-double(age_steps - l.count_step) / 2.0);
+            const double factor = std::exp2(-double(age_steps - l.count_step) / count_decay_half_life);
             for (auto & item : l.count_frequency) { item.second *= factor; }
             l.count_step = age_steps;
             try {
@@ -1139,7 +1394,9 @@ struct expert_cache {
         void * memory = ssd::platform::arena_reserve(size_t(bytes), offsets.data(), gives_room_back() ? entries.size() : 0);
         if (!memory) { return "mmap_failed"; }
         arena = static_cast<char *>(memory); stats.mapped_bytes = bytes;
-        return ssd::platform::arena_no_hugepage(arena, stats.mapped_bytes) ? nullptr : "nohugepage_failed";
+        if (!ssd::platform::arena_no_hugepage(arena, stats.mapped_bytes)) { return "nohugepage_failed"; }
+        demand_suppressed = false;
+        return nullptr;
     }
     // Commits the pages of slots [first, first + count) before their first touch, and again after a discard: Windows
     // charges commit here; Linux and macOS charge at the touch. Pages a neighbouring slot shares stay as they are.
@@ -1156,8 +1413,8 @@ struct expert_cache {
         touch_pages(arena + offsets[index], size_t(slot_bytes(index)), size_t(page_size));
         return true;
     }
-    // The page tables slot `index` takes once paged in.
-    uint64_t slot_tables(size_t index) const { return page_tables(slot_payload_bytes(slot_bytes(index))); }
+    // The amortized page tables slot `index` takes once paged in.
+    uint64_t slot_tables(size_t index) const { return slot_page_tables(slot_payload_bytes(slot_bytes(index))); }
     // The room `slots` first touches of the largest slots take: their pages and page tables.
     uint64_t first_touch_bytes(uint64_t slots) const { return multiply(slots, slot_cost(stride)); }
     // The page tables `tables` paged in slots take. A discard may retain upper-level page tables. Keep a lifetime
@@ -1298,27 +1555,43 @@ struct expert_cache {
     void regrow(const char * after, bool quiet = false) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
-        if (sized && entries.empty()) { drop_geometry(); return; }
+        if (stats.budget_bytes == auto_budget && entries.empty()) { drop_geometry(); return; }
         if (!arena && !sized) { return; }
         const size_t before = enabled_slots();
-        uint64_t more = entries.size() - before, surplus = 0, owed = 0, owed_bytes = 0;
+        const size_t cap = active_slot_limit();
+        if (before >= cap) { return; }
+        uint64_t more = cap - before, surplus = 0, owed = 0, owed_bytes = 0;
         if (!more) { return; }
         if (stats.budget_bytes == auto_budget) {
             // at the full watermark boost, as the slots' admissions take their room
             if (check_room(0, nullptr, &surplus, true) == room_unreadable || !slot_cost_bytes) { return; }
-            for (const auto & l : layers) {
+            std::vector<size_t> have(layers.size(), 0);
+            for (size_t li = 0; li < layers.size(); ++li) {
+                const auto & l = layers[li];
                 for (size_t i = l.begin; i < l.begin + l.count; ++i) {
-                    if (entries[i].enabled && !entries[i].resident) { ++owed; owed_bytes = add(owed_bytes, l.slot_touch); }
+                    if (entries[i].enabled) {
+                        ++have[li];
+                        if (!entries[i].resident) { ++owed; owed_bytes = add(owed_bytes, l.slot_touch); }
+                    }
                 }
             }
             // the room past the metadata, the slots owed and one largest slot
             const uint64_t room = surplus > metadata_bytes ? surplus - metadata_bytes : 0;
             const uint64_t spare = room > add(owed_bytes, slot_cost_bytes) ? room - owed_bytes - slot_cost_bytes : 0;
-            const uint64_t enabled = enabled_cost(before, true);
-            size_t low = before, high = entries.size();
+            const auto added_touch = [&](size_t target) {
+                const auto wanted = uniform_wanted(target, true);
+                uint64_t total = 0;
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    if (wanted[li] > have[li]) {
+                        total = add(total, multiply(wanted[li] - have[li], layers[li].slot_touch));
+                    }
+                }
+                return total;
+            };
+            size_t low = before, high = cap;
             while (low < high) {
                 const size_t middle = low + (high - low + 1) / 2;
-                if (enabled_cost(middle, true) - enabled <= spare) { low = middle; }
+                if (added_touch(middle) <= spare) { low = middle; }
                 else { high = middle - 1; }
             }
             more = low - before;
@@ -1327,7 +1600,7 @@ struct expert_cache {
         if (quiet && enabled_slots() == before) { return; }
         if (sized) { stats.capacity_bytes = std::max(stats.capacity_bytes, stats.enabled_bytes); }
         GGML_LOG_INFO("[ssd_cpu_sink_cache] %s_regrow=1 before_slots=%zu after_slots=%zu of=%zu owed_slots=%llu surplus_bytes=%llu committed_bytes=%llu\n",
-                after, before, enabled_slots(), entries.size(), (unsigned long long) owed, (unsigned long long) surplus,
+                after, before, enabled_slots(), cap, (unsigned long long) owed, (unsigned long long) surplus,
                 (unsigned long long) stats.committed_bytes);
     }
     // Host memory the cache may still commit before a reset: its enabled but not yet resident slots (an elastic
@@ -1340,7 +1613,7 @@ struct expert_cache {
             const uint64_t usable = elastic ? stats.capacity_bytes : stats.enabled_bytes;
             return usable > stats.committed_bytes ? usable - stats.committed_bytes : 0;
         }
-        if (layers.empty()) { return 0; }
+        if (demand_suppressed || layers.empty()) { return 0; }
         size_t largest = 0, smallest = 0;
         const auto strides = layer_strides(largest, smallest);
         const auto bytes_of = [](size_t b) { return uint64_t(b); };
@@ -1348,7 +1621,9 @@ struct expert_cache {
         if (budget == auto_budget) {
             if (!tier_caches) { return 0; }
             uint64_t staging = 0;
-            for (const size_t b : strides) { staging = add(staging, b); }
+            for (size_t i = 0; i < strides.size(); ++i) {
+                if (!layers[i].homed) { staging = add(staging, strides[i]); }
+            }
             budget = multiply(uint64_t(std::max(1, staging_per_layer)), staging);
         }
         return slots_cost(most_slots(budget, strides, bytes_of), strides, bytes_of);
@@ -1359,6 +1634,123 @@ struct expert_cache {
         const auto & bytes = layers[entries[size_t(index)].layer_index].role_bytes;
         for (int r = 0; r < role; ++r) { offset += bytes[r]; }
         return arena + offset;
+    }
+    static source_key key_from_vram(const ssd_vram_source & v) {
+        return { v.device, v.inode, v.size, v.offset, v.bytes, v.mtime_s, v.mtime_ns, v.ctime_s, v.ctime_ns, v.inode_hi };
+    }
+    static bool vram_role_offsets(const ssd_vram_request & req, const layer & l, bool payload_align_zero, size_t out_off[3]) {
+        for (int r = 0; r < 3; ++r) {
+            const uint64_t n = req.role[r].bytes;
+            if (n == 0 || n > l.role_bytes[r]) { return false; }
+            const ssd_expert_read rd = ssd_expert_read_of(req.role[r].offset, n);
+            const uint64_t off = payload_align_zero ? uint64_t(0) : rd.data_offset;
+            if (off > l.role_bytes[r] - n) { return false; }
+            out_off[r] = size_t(off);
+        }
+        return true;
+    }
+    // Like holds(), but also sees retained valid entries during a prefill phase (when active == false and
+    // keep_across_requests == true) so VRAM compaction, topic-shift re-seeding, and demotion see true RAM residency.
+    bool holds_retained(int32_t layer_id, int32_t expert) const {
+        if ((!active && !keep_across_requests) || paused || !arena) { return false; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end()) { return false; }
+        const size_t layer_index = size_t(found - layers.begin());
+        if (!active && prefill_read) {
+            for (const size_t i : lent) {
+                if (i >= entries.size()) { continue; }
+                const auto & e = entries[i];
+                if (e.valid && e.resident && e.layer_index == layer_index && e.id == expert) { return true; }
+            }
+        }
+        const size_t end = std::min(found->begin + found->count, entries.size());
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Rescues an evicted VRAM-only victim directly into an already-resident, idle empty or redundant VRAM-backup slot
+    // of victim.layer (never evicting a unique RAM-only expert). copy_d2h(up, gate, down) must synchronously complete
+    // the D2H transfer and return true before this method publishes the RAM entry; on failure the slot is left empty
+    // so partially overwritten payload bytes are never served.
+    template <class CopyFn>
+    bool demote_from_tier(const ssd_vram_request & victim, bool payload_align_zero, CopyFn && copy_d2h,
+            int32_t exclude_layer = -1, const int32_t * exclude_experts = nullptr, size_t exclude_count = 0) {
+        if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == victim.layer; });
+        if (found == layers.end() || !found->count || found->homed) { return false; }
+        if (victim.expert < 0 || holds_retained(victim.layer, victim.expert)) { return false; }
+        size_t data_off[3] = {};
+        if (!vram_role_offsets(victim, *found, payload_align_zero, data_off)) { return false; }
+        const size_t layer_index = size_t(found - layers.begin());
+        find_backups(*found, layer_index);
+        const auto excluded = [&](int32_t id) {
+            if (victim.layer != exclude_layer || !exclude_experts) { return false; }
+            for (size_t k = 0; k < exclude_count; ++k) { if (exclude_experts[k] == id) { return true; } }
+            return false;
+        };
+        int dst = -1, dst_rank = 2;
+        const size_t end = std::min(found->begin + found->count, entries.size());
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (!e.enabled || !e.resident || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) { continue; }
+            if (!e.valid) { dst = int(i); dst_rank = 0; break; }
+            if (e.layer_index != layer_index || !backup_slots[i - found->begin] || excluded(e.id)) { continue; }
+            if (dst < 0 || dst_rank > 1 || colder(i, size_t(dst))) { dst = int(i); dst_rank = 1; }
+        }
+        if (dst < 0) { return false; }
+        const uint64_t reserved_gen = generation;
+        prefetch_prior prior;
+        take_victim(size_t(dst), &prior);
+        auto & e = entries[size_t(dst)];
+        e.id = victim.expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
+        e.generation = reserved_gen; e.last_touch = ++clock;
+        for (int r = 0; r < 3; ++r) { e.source[r] = key_from_vram(victim.role[r]); }
+        void * dst_roles[3] = {
+            data(dst, 0) + data_off[0],
+            data(dst, 1) + data_off[1],
+            data(dst, 2) + data_off[2],
+        };
+        bool ok = false;
+        try {
+            ok = copy_d2h(dst_roles[0], dst_roles[1], dst_roles[2]);
+        } catch (...) {
+            prefetch_issued(prior);
+            prefetch_done(dst, reserved_gen, false, false);
+            return false;
+        }
+        prefetch_issued(prior);
+        prefetch_done(dst, reserved_gen, ok, false);
+        return ok;
+    }
+    // Completes a staged swap-on-promote by replacing the now-idle RAM backup slot of `expected_id` (already published
+    // in VRAM) with the demoted `victim` payload stored in `src[0..2]`.
+    bool replace_idle_slot(int slot, int32_t expected_id, const ssd_vram_request & victim,
+            bool payload_align_zero, const void * const src[3]) {
+        if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
+        if (slot < 0 || size_t(slot) >= entries.size() || !src || !src[0] || !src[1] || !src[2]) { return false; }
+        entry & e = entries[size_t(slot)];
+        if (!e.enabled || !e.resident || !e.valid || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) {
+            return false;
+        }
+        if (e.layer_index >= layers.size() || layers[e.layer_index].id != victim.layer || e.id != expected_id) {
+            return false;
+        }
+        if (victim.expert < 0 || holds_retained(victim.layer, victim.expert)) { return false; }
+        size_t data_off[3] = {};
+        if (!vram_role_offsets(victim, layers[e.layer_index], payload_align_zero, data_off)) { return false; }
+        for (int r = 0; r < 3; ++r) {
+            std::memcpy(data(slot, r) + data_off[r], src[r], size_t(victim.role[r].bytes));
+            e.source[r] = key_from_vram(victim.role[r]);
+        }
+        evicted(e.prefetched);
+        e.id = victim.expert;
+        e.prefetched = false;
+        e.last_touch = ++clock;
+        return true;
     }
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
     // prefetch's statistics ask it for every rank of a hint, read or not.

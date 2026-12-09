@@ -23,16 +23,66 @@ static void test_fit() {
     check(near(slope, 250.0, 0.002) && std::fabs(fixed - 300.0) < 30.0, "fit recovers fixed and per-route terms");
     std::printf("fit: fixed=%.1f slope=%.2f (300, 250)\n", fixed, slope);
 
-    // One route count only (a window of 1-token passes): solvable, the line passes through the data there, and keeps
-    // the prior's shape: both terms scaled by the data over the prior there.
+    // One route count only (a window of 1-token passes): solvable, passes through the data there, and keeps
+    // the prior slope unscaled upward (assigning the fixed launch residual to fixed, like overhead fit).
     ssd_prefill_fit one;
     for (int i = 0; i < 240; ++i) { one.add(1.0, 1000.0 + (i % 7)); }
     ssd_prefill_fit_line(one, 204.0, 87.0, fixed, slope);
-    const double scale = (one.t / one.n) / (204.0 + 87.0);
     check(std::isfinite(fixed) && std::isfinite(slope) && fixed >= 0 && slope >= 0, "one route count stays solvable");
     check(near(fixed + slope, one.t / one.n, 1e-3), "one route count: the line passes through the data");
-    check(near(slope, 87.0 * scale, 1e-3) && near(fixed, 204.0 * scale, 1e-3), "one route count: the prior's shape");
+    check(near(slope, 87.0, 1e-9) && near(fixed, one.t / one.n - 87.0, 1e-3), "one route count: keeps prior slope unscaled");
     std::printf("fit one route count: fixed=%.1f slope=%.2f\n", fixed, slope);
+
+    // Cold-start 1-token or noisy 4-token tail batch on a high-fixed-cost GPU lane (prior 25 + 8.2*x,
+    // measured ~409 us at x=1): slope must NOT be inflated by mean_y / prior_mean (~101 us/route) or by
+    // small-sample jitter between x=1 and x=2.
+    ssd_prefill_fit cold_tail;
+    for (int i = 0; i < 90; ++i) { cold_tail.add(1.0, 405.0); }
+    for (int i = 0; i < 10; ++i) { cold_tail.add(2.0, 455.0); }
+    ssd_prefill_fit_line(cold_tail, 25.0, 8.2, fixed, slope);
+    check(slope <= 15.0 && fixed > 350.0 && near(fixed + slope * (cold_tail.x / cold_tail.n), cold_tail.t / cold_tail.n, 1e-6),
+        "noisy 1-2 route tail batch does not poison per-route slope");
+
+    // Single-point observation below prior_slope * mean clamps slope to mean_y / mean with fixed = 0.
+    ssd_prefill_fit below_prior;
+    below_prior.add(1.0, 5.0);
+    ssd_prefill_fit_line(below_prior, 25.0, 8.2, fixed, slope);
+    check(fixed == 0.0 && near(slope, 5.0, 1e-9), "below-prior single observation uses nonnegative boundary");
+
+    // Moderate-variance decode expert counts (x in 1..8, n=64): ridge weight vanishes cleanly and recovers
+    // the true slope without permanent prior bias.
+    ssd_prefill_fit dec;
+    for (int i = 0; i < 64; ++i) { const double x = 1.0 + (i % 8); dec.add(x, 350.0 + 45.0 * x); }
+    ssd_prefill_fit_line(dec, 150.0, 20.0, fixed, slope);
+    check(near(slope, 45.0, 0.02) && near(fixed, 350.0, 0.02), "moderate-variance decode fit has negligible prior bias");
+
+    // High-residency low-spread decode calls on slow/large-expert Vulkan devices (true ~145 + 50*k):
+    // anchoring the prior to fixed call overhead (~120 us) prevents pinning slope at 20 us and dumping
+    // the excess per-expert cost into a phantom ~400 us intercept, while wide spreads still recover OLS.
+    auto fit_anchored = [](const ssd_prefill_fit & s_in, double call_cap, double & out_fixed, double & out_slope) {
+        const double mean_x = s_in.x / s_in.n;
+        const double mean_y = std::max(0.0, s_in.t / s_in.n);
+        const double call_prior = std::min(call_cap, 0.5 * mean_y);
+        const double slope_prior = mean_x > 0.0 ? std::max(0.0, mean_y - call_prior) / mean_x : 20.0;
+        ssd_prefill_fit_line(s_in, call_prior, slope_prior, out_fixed, out_slope);
+    };
+    ssd_prefill_fit vk_const8;
+    for (int i = 0; i < 64; ++i) { vk_const8.add(8.0, 145.0 + 50.0 * 8.0); }
+    fit_anchored(vk_const8, 120.0, fixed, slope);
+    check(near(fixed, 120.0, 1e-6) && near(slope, (545.0 - 120.0) / 8.0, 1e-6),
+        "data-anchored fixed-overhead prior prevents phantom intercept on constant high-residency decode");
+
+    ssd_prefill_fit vk_narrow78;
+    for (int i = 0; i < 64; ++i) { const double x = (i % 5 == 0) ? 7.0 : 8.0; vk_narrow78.add(x, 145.0 + 50.0 * x); }
+    fit_anchored(vk_narrow78, 120.0, fixed, slope);
+    check(fixed >= 115.0 && fixed <= 155.0 && slope >= 48.0 && slope <= 55.0,
+        "data-anchored fixed-overhead prior tracks narrow high-residency decode slope");
+
+    ssd_prefill_fit vk_spread;
+    for (int i = 0; i < 64; ++i) { const double x = 1.0 + (i % 8); vk_spread.add(x, 145.0 + 50.0 * x); }
+    fit_anchored(vk_spread, 120.0, fixed, slope);
+    check(near(fixed, 145.0, 0.02) && near(slope, 50.0, 0.02),
+        "data-anchored fixed-overhead prior vanishes under wide decode spread");
 
     // The drive's line per layer, read time against MB: 40 warm-up layers of ~190 MB and big layers of ~4.6 GB, a 12 ms
     // queue fill and drain per layer at 7.2 GB/s. The ratio of the sums would give 6.7 GB/s; the line keeps the rate.
@@ -891,6 +941,41 @@ static void test_place_pending() {
         layers, moves_new / double(layers), moves_old / double(layers), more, fewer, faster, slower);
 }
 
+// Multi-row speculative decode on an in-place graph lane: CPU cost scales linearly by routes while GPU host cost
+// stays per-expert (weights read once across rows), so high-route experts move first and cut layer makespan.
+static void test_place_decode_multi_row() {
+    ssd_place_table t;
+    t.cpu_one_us = 22.0;
+    t.cpu_early = 0.65;
+    t.vector.moved = { 150.0, 20.0, 0.0 };
+    t.in_place = true;
+    t.in_place_only = true;
+    // 20 unique RAM-hit experts across 4 speculative rows (36 total routes): 2x4-row, 4x3-row, 2x2-row, 12x1-row.
+    std::vector<ssd_place_item> items(20);
+    const int routes[20] = { 1, 4, 1, 3, 2, 1, 3, 1, 4, 1, 3, 1, 2, 1, 1, 3, 1, 1, 1, 1 };
+    for (size_t i = 0; i < items.size(); ++i) {
+        items[i].routes = routes[i];
+        items[i].mb = 3.2;
+        items[i].mb_early = 2.1;
+        items[i].movable = true;
+    }
+    const auto r = ssd_place_layer(t, 1, 8, items.data(), items.size());
+    check(near(r.time_none, 36.0 * 22.0, 1e-9), "multi-row decode: CPU-only time scales by total routes");
+    check(!r.moved.empty() && r.time < r.time_none, "multi-row decode: moving shared experts cuts layer time");
+    // Candidate order puts 4-row experts first, then 3-row, then 2-row.
+    check(r.moved.size() >= 6 && items[r.moved[0]].routes == 4 && items[r.moved[1]].routes == 4 &&
+        items[r.moved[2]].routes == 3 && items[r.moved[5]].routes == 3,
+        "multi-row decode: highest-route experts move first");
+    // When every expert has 1 route on a fast CPU (10x22=220us vs GPU 150+20k), moving 2 experts still balances
+    // or stays close; verify 1-row layer scales strictly as cpu_one_us * 1.
+    std::vector<ssd_place_item> one(10);
+    for (auto & x : one) { x.routes = 1; x.mb = 3.2; x.mb_early = 2.1; x.movable = true; }
+    const auto r1 = ssd_place_layer(t, 1, 8, one.data(), one.size());
+    check(near(r1.time_none, 10.0 * 22.0, 1e-9), "1-row decode: CPU-only time matches 10 * cpu_one_us");
+    std::printf("decode multi-row: cpu_only=%.1f us -> planned=%.1f us (moved %zu of %zu experts)\n",
+        r.time_none, r.time, r.moved.size(), items.size());
+}
+
 int main() {
     test_fit();
     test_overhead_fit();
@@ -906,6 +991,7 @@ int main() {
     test_place_m8_same();
     test_place_lanes();
     test_place_pending();
+    test_place_decode_multi_row();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::printf("SSD_PREFILL_COST_OK\n");
     return 0;

@@ -122,6 +122,7 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     assert sorted(dict(settings.at("place.costs").value)) == [
         "cpu_fixed_us",
         "cpu_route_us",
+        "dram_gbps",
         "drive_gbps",
         "link_gbps",
         "pageable_gbps",
@@ -719,7 +720,7 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runtime, "machine_characteristics", measured)
     monkeypatch.setattr(runtime, "LiveArtifacts", live)
-    monkeypatch.setattr(runtime, "NativeEffects", lambda _address: effects)
+    monkeypatch.setattr(runtime, "NativeEffects", lambda _address, **_kw: effects)
     monkeypatch.setattr(runtime, "OwnedProcess", lambda *a, **k: owner)
     monkeypatch.setattr(effects, "reservation", object(), raising=False)
     source = MachineSource(reprofile=True)
