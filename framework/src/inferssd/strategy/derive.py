@@ -583,8 +583,37 @@ def link_rates(
     characteristics: Characteristics, runtime: RuntimeFacts
 ) -> tuple[dict[str, float], str]:
     """Pinned and pageable host-to-device rates in GB/s at the largest measured copy."""
+    tier = tier_backends(runtime.gpu_backends, characteristics)
+    if not tier:
+        backends = engine_gpu_backends(runtime.gpu_backends, characteristics)
+        hard_gpus = characteristics["identity"]["hard"]["gpus"]
+        lane_gpus = [gpu for gpu in hard_gpus if gpu["backend"] in backends]
+        if len(hard_gpus) == 1 and len(lane_gpus) == 1:
+            lane_gpu = lane_gpus[0]
+            if lane_gpu.get("vram_bytes", 0) == 0 or characteristics["memory"].get("unified"):
+                return {}, f"{lane_gpu['name']} shares host memory: no copy over a link"
+            return (
+                {},
+                f"{lane_gpu['name']} runs on {lane_gpu['backend']}: "
+                "link rates are calibrated at runtime",
+            )
+        if (
+            not hard_gpus
+            and characteristics["memory"].get("unified")
+            and (
+                "Metal" in backends
+                or (
+                    runtime.gpu_backends is None
+                    and characteristics["identity"]["hard"]["platform"] == "darwin"
+                )
+            )
+        ):
+            return {}, "the GPU shares host memory: no copy over a link"
+        if backends:
+            names = "/".join(sorted(backends))
+            return {}, f"{names} link rates are calibrated at runtime"
     present = tier_gpus(runtime, characteristics)
-    names = "/".join(tier_backends(runtime.gpu_backends, characteristics)) or "tier"
+    names = "/".join(tier) or "tier"
     if present is None:
         return {}, f"the {names} GPUs could not be read now"
     if len(present) != 1:
@@ -610,6 +639,38 @@ def link_rates(
             terms[term] = rate
             parts.append(f"{kind} {rate:.2f} GB/s at {size(largest['bytes'])}")
     return terms, f"{gpu['name']} host-to-device " + (", ".join(parts) or "not measured")
+
+
+def dram_rate(characteristics: Characteristics, threads: int) -> tuple[Optional[float], str]:
+    """Measured host DRAM read rate in GB/s at THREADS.
+
+    Linearly interpolates positive ``memory.dram_read_Bps`` measurements between
+    the bracketing thread counts around THREADS, clamping to the nearest
+    measured thread count outside them.
+    """
+    measured: dict[int, float] = {}
+    for row in characteristics["memory"]["dram_read_Bps"]:
+        bps = row.get("Bps", 0)
+        if bps > 0 and math.isfinite(bps):
+            count = row["threads"]
+            measured[count] = max(measured.get(count, 0.0), float(bps))
+    if not measured:
+        return None, "no host DRAM read measurement"
+    lower = max((count for count in measured if count <= threads), default=None)
+    upper = min((count for count in measured if count >= threads), default=None)
+    pair = sorted({count for count in (lower, upper) if count is not None})
+    share = (threads - pair[0]) / (pair[1] - pair[0]) if len(pair) == 2 else 0.0
+    bps = measured[pair[0]] + share * (measured[pair[-1]] - measured[pair[0]])
+    rate = bps / GB
+    source = (
+        f"the {pair[0]}-thread measurement"
+        if len(pair) == 1
+        else f"the {pair[0]}- and {pair[1]}-thread measurements"
+    )
+    why = f"host DRAM reads {rate:.2f} GB/s on {threads} threads ({source})"
+    if not (0 < rate <= COST_MAX):
+        return None, why + ", beyond the cost term range"
+    return rate, why
 
 
 def _costs(terms: Mapping[str, float], reasons: Sequence[str]) -> Optional[tuple[str, str]]:
@@ -778,6 +839,11 @@ def derive(
             terms["drive_gbps"] = drive
             reasons.append(why)
         notes.append("place.costs: drive " + ("" if drive is not None else "omitted, ") + why)
+        dram, why = dram_rate(characteristics, threads.decode or threads.batch)
+        if dram is not None:
+            terms["dram_gbps"] = dram
+            reasons.append(why)
+        notes.append("place.costs: dram " + ("" if dram is not None else "omitted, ") + why)
         costs = _costs(terms, reasons)
         if costs is not None:
             choices["place.costs"] = costs

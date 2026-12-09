@@ -70,3 +70,16 @@ def test_flash_preserves_explicit_or_priced_or_gpu_pool_choices(tmp_path, kind):
     else:
         assert "-t" not in argv and "-C" not in argv
     assert "cpu_topology" not in {fact.name for fact in result.observations}
+
+
+def test_unpriced_darwin_uniform_topology_uses_all_cores(tmp_path):
+    inputs, spec, host, adapter, out = flash(tmp_path, "darwin")
+    host["runtime_facts"] = {"cpus": list(range(18)), "gpus": [], "available_bytes": 64 << 30}
+    host["cpu_topology"] = {
+        "affinity_supported": False,
+        "clusters": [{"id": 0, "kind": "uniform", "cpus": list(range(18))}],
+    }
+    result = resolved(inputs, spec, adapter, out, "darwin")
+    argv = list(result.argv)
+    assert argv[argv.index("-t") + 1] == "18" and argv[argv.index("-tb") + 1] == "18"
+    assert "-C" not in argv

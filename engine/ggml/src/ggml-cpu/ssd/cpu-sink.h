@@ -108,6 +108,10 @@ GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_pass(
 // that cannot give room back takes nothing here: it is sized at the first decode token, after the first prefill's
 // ledger requests, which an arena made now would refuse. experts_used: the model's routed experts a token.
 GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve(struct ssd_cpu_sink * sink, int experts_used, char * error, size_t error_size);
+// Reclaimable discrete-GPU VRAM tier slot storage bytes currently allocated (0 on unified memory or without a tier).
+GGML_BACKEND_API uint64_t ssd_cpu_sink_vram_device_bytes(struct ssd_cpu_sink * sink);
+// Release quiescent GPU VRAM tier slot storage while preserving per-layer heat counters (true if empty or released).
+GGML_BACKEND_API bool ssd_cpu_sink_vram_release(struct ssd_cpu_sink * sink, char * error, size_t error_size);
 // At load, after the load's passes, before any request: the expert caches filled from the drive. No request has named
 // an expert, so each layer's experts are taken in their order: the GPU tier's empty slots, shared alike among the
 // layers, take each layer's first experts, then the RAM cache's empty slots the next ones. What no request uses is as

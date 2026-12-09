@@ -31,7 +31,7 @@ jobs=${INFERSSD_JOBS:-$(sysctl -n hw.ncpu)}
 [ "$(git -C "$root" rev-parse --is-shallow-repository)" = false ] ||
     die 'the build number is the commit count: clone with the history (not --depth)'
 
-build="$root/build-package-macos"
+build=${INFERSSD_BUILD_DIR:-"$root/build-package-macos"}
 # The preset a source build uses, but for every Apple silicon CPU: without -mcpu or -march,
 # Apple's clang targets the M1. Each binary finds its libraries beside it (@loader_path), not in
 # the build directory; the server is built without OpenSSL, since the framework downloads models;
@@ -52,16 +52,67 @@ mkdir -p "$package/bin" "$package/templates" "$package/licenses"
 # The libraries keep their version links; each binary names @rpath/lib<name>.0.dylib.
 cp -P "$build"/bin/*.dylib "$package/bin/"
 
-curl -fsSL --retry 3 -o "$stage/python.tar.gz" "$PYTHON_URL"
-printf '%s  %s\n' "$PYTHON_SHA256" "$stage/python.tar.gz" | shasum -a 256 -c - >/dev/null ||
-    die 'the Python download does not match its checksum'
-tar -xzf "$stage/python.tar.gz" -C "$package"
+# Reuse the verified Python runtime and pinned third-party wheels when INFERSSD_PACKAGE_CACHE is set.
+py_cached=0
+py_cache_dir=
+py_recipe=
+if [ -n "${INFERSSD_PACKAGE_CACHE:-}" ]; then
+    mkdir -p "$INFERSSD_PACKAGE_CACHE"
+    script_hash=$(shasum -a 256 "$root/scripts/package-macos.sh" | awk '{print $1}')
+    req_hash=$(shasum -a 256 "$root/scripts/package-macos-requirements.txt" | awk '{print $1}')
+    py_recipe="$script_hash-$req_hash"
+    py_cache_dir="$INFERSSD_PACKAGE_CACHE/py-$(printf '%s' "$script_hash" | cut -c1-12)-$(printf '%s' "$req_hash" | cut -c1-12)"
+    if [ -x "$py_cache_dir/python/bin/python3" ] && [ -f "$py_cache_dir/ready" ] &&
+        [ -f "$py_cache_dir/python-bin" ] &&
+        [ "$(cat "$py_cache_dir/ready")" = "$py_recipe" ]; then
+        echo 'Using the cached Python distribution and pinned wheels.'
+        cp -cR "$py_cache_dir/python" "$package/python" 2>/dev/null || cp -a "$py_cache_dir/python" "$package/python"
+        cp "$py_cache_dir/python-bin" "$stage/python-bin"
+        py_cached=1
+    fi
+fi
+
+if [ "$py_cached" -eq 0 ]; then
+    py_archive="$stage/python.tar.gz"
+    if [ -n "${INFERSSD_PACKAGE_CACHE:-}" ] && [ -f "$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.tar.gz" ] &&
+        printf '%s  %s\n' "$PYTHON_SHA256" "$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.tar.gz" | shasum -a 256 -c - >/dev/null 2>&1; then
+        cp "$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.tar.gz" "$py_archive"
+    else
+        curl -fsSL --retry 3 -o "$py_archive" "$PYTHON_URL"
+        printf '%s  %s\n' "$PYTHON_SHA256" "$py_archive" | shasum -a 256 -c - >/dev/null ||
+            die 'the Python download does not match its checksum'
+        if [ -n "${INFERSSD_PACKAGE_CACHE:-}" ]; then
+            py_tmp="$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.$$.tmp"
+            cp "$py_archive" "$py_tmp" && mv -f "$py_tmp" "$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.tar.gz" || rm -f "$py_tmp"
+        fi
+    fi
+    tar -xzf "$py_archive" -C "$package"
+    ls "$package/python/bin" >"$stage/python-bin"
+fi
+
 python="$package/python/bin/python3"
 pip() { "$python" -m pip --disable-pip-version-check --no-cache-dir "$@"; }
-ls "$package/python/bin" >"$stage/python-bin"
-# Only the pinned wheels, then the framework built offline with the pinned setuptools.
-pip install --no-warn-script-location --only-binary=:all: --require-hashes \
-    -r "$root/scripts/package-macos-requirements.txt"
+if [ "$py_cached" -eq 0 ]; then
+    # Only the pinned wheels, then cache the base Python + wheels before installing the framework.
+    pip install --no-warn-script-location --only-binary=:all: --require-hashes \
+        -r "$root/scripts/package-macos-requirements.txt"
+    if [ -n "$py_cache_dir" ] && [ ! -f "$py_cache_dir/ready" ]; then
+        py_pending="$py_cache_dir.$$.tmp"
+        rm -rf "$py_pending"
+        mkdir -p "$py_pending"
+        if (cp -cR "$package/python" "$py_pending/python" 2>/dev/null || cp -a "$package/python" "$py_pending/python") &&
+            cp "$stage/python-bin" "$py_pending/python-bin" &&
+            printf '%s\n' "$py_recipe" >"$py_pending/ready"; then
+            if mv "$py_pending" "$py_cache_dir" 2>/dev/null; then
+                rm -f "$INFERSSD_PACKAGE_CACHE/$PYTHON_SHA256.tar.gz"
+            else
+                rm -rf "$py_pending"
+            fi
+        else
+            rm -rf "$py_pending"
+        fi
+    fi
+fi
 pip install --no-warn-script-location --no-deps --no-build-isolation --no-index "$root/framework"
 pip uninstall -y -q setuptools pip
 # What the framework never uses: Tcl/Tk and IDLE, what only builds against or teaches Python, and
@@ -182,7 +233,17 @@ chmod 755 "$package/bin/inferssd" "$package/activate"
 mv "$package" "$stage/$name"
 python="$stage/$name/python/bin/python3"
 mkdir -p "$out"
-COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
+if command -v pigz >/dev/null 2>&1; then
+    if [ "${INFERSSD_ARCHIVE_FAST:-0}" = 1 ]; then
+        COPYFILE_DISABLE=1 tar -C "$stage" -cf - "$name" | pigz -1 >"$out/$name.tar.gz"
+    else
+        COPYFILE_DISABLE=1 tar -C "$stage" -cf - "$name" | pigz >"$out/$name.tar.gz"
+    fi
+elif [ "${INFERSSD_ARCHIVE_FAST:-0}" = 1 ]; then
+    COPYFILE_DISABLE=1 tar -C "$stage" -cf - "$name" | gzip -1 >"$out/$name.tar.gz"
+else
+    COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
+fi
 # What scripts/publish-package.py publishes as the package list, less the URL it is given.
 "$python" -I - "$stage/version.json" "$out/$name.tar.gz" "$MACOS_MINIMUM" >"$out/$name.json" <<'PY'
 import hashlib

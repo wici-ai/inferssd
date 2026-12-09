@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-attn-spill.h"
 
 #include "llama-impl.h"
 #include "llama-kimi-compat.h"
@@ -6,7 +7,9 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/expert-homes.h"
 #include "ssd/model-adapter.h"
+#include "ssd/ple-reader.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -24,25 +27,95 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 // dedup helpers
+
+static bool sched_supports_range_kq_mask(ggml_backend_sched_t sched) {
+    const char * env = std::getenv("GGML_FA_RANGE_MASK");
+    if (env != nullptr && std::strcmp(env, "0") == 0) {
+        return false;
+    }
+    if (sched == nullptr) {
+        return true;
+    }
+
+    const int n_backends = ggml_backend_sched_get_n_backends(sched);
+    if (n_backends <= 0) {
+        return true;
+    }
+
+    alignas(GGML_MEM_ALIGN) uint8_t buf[16384];
+    GGML_ASSERT(sizeof(buf) >= 10 * ggml_tensor_overhead());
+    const ggml_init_params ip = {
+        /*.mem_size   =*/ sizeof(buf),
+        /*.mem_buffer =*/ buf,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 64, 4, 1);
+    ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 4, 1);
+    ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 4, 1);
+    ggml_tensor * md = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 1, 1);
+    ggml_tensor * mr = ggml_new_tensor_4d(ctx, GGML_TYPE_I32,  2, 64, 1, 1);
+    ggml_tensor * op_dense = ggml_flash_attn_ext(ctx, q, k, v, md, 1.0f, 0.0f, 0.0f);
+    ggml_tensor * op_range = ggml_flash_attn_ext(ctx, q, k, v, mr, 1.0f, 0.0f, 0.0f);
+
+    bool ok = true;
+    for (int i = 0; i < n_backends; ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_supports_op(backend, op_dense) && !ggml_backend_supports_op(backend, op_range)) {
+            ok = false;
+            break;
+        }
+    }
+
+    ggml_free(ctx);
+    return ok;
+}
+
+static bool want_range_kq_mask(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        llm_arch arch,
+        ggml_backend_sched_t sched) {
+    if (!cparams.flash_attn) {
+        return false;
+    }
+    // T5 passes kq_b != nullptr to build_attn_mha, which disables flash attention
+    if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER) {
+        return false;
+    }
+    if (!sched_supports_range_kq_mask(sched)) {
+        return false;
+    }
+    return mctx->can_use_range_kq_mask(ubatch, cparams);
+}
 
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        llm_arch arch,
+        ggml_backend_sched_t sched) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
-    // flash attention requires an f16 mask
-    const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-
-    ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
+    ggml_tensor * res = nullptr;
+    if (want_range_kq_mask(mctx, ubatch, cparams, arch, sched)) {
+        res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tokens/n_stream, 1, n_stream);
+    } else {
+        // flash attention requires an f16 mask
+        const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
+    }
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
 
@@ -51,16 +124,23 @@ static ggml_tensor * build_attn_inp_kq_mask(
 
 static bool can_reuse_kq_mask(
         ggml_tensor * kq_mask,
+        int64_t prev_n_kv,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
-    const auto n_kv     = mctx->get_n_kv();
-    const auto n_tokens = ubatch.n_tokens;
-    const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const llama_cparams & cparams,
+        llm_arch arch,
+        ggml_backend_sched_t sched) {
+    const auto n_kv       = mctx->get_n_kv();
+    const auto n_tokens   = ubatch.n_tokens;
+    const auto n_stream   = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    const bool want_range = want_range_kq_mask(mctx, ubatch, cparams, arch, sched);
+    const bool is_range   = kq_mask->type == GGML_TYPE_I32;
 
     bool res = true;
 
-    res &= (kq_mask->ne[0] == n_kv);
+    res &= (is_range == want_range);
+    res &= (prev_n_kv == n_kv);
+    res &= (kq_mask->ne[0] == (is_range ? 2 : n_kv));
     res &= (kq_mask->ne[1] == n_tokens/n_stream);
     res &= (kq_mask->ne[2] == 1);
     res &= (kq_mask->ne[3] == n_stream);
@@ -86,6 +166,11 @@ static ggml_tensor * ggml_mul_mat_aux(
 }
 
 void llm_graph_input_embd::prefetch(const llama_ubatch * ubatch) {
+    if (ple_reader && ple_region_idx != SIZE_MAX && ubatch->token) {
+        if (ple_reader->submit_async(ple_region_idx, ubatch->token, size_t(ubatch->n_tokens))) {
+            return;
+        }
+    }
     // the batch's rows of a mapped table come in as one read each, before the lookup faults them in
     if (table && ubatch->token) {
         (void) llama_prefetch_rows(table->data, ggml_row_size(table->type, table->ne[0]), table->ne[1],
@@ -181,7 +266,7 @@ void llm_graph_input_pos_bucket::set_input(const llama_ubatch * ubatch) {
     if (pos_bucket) {
         const int64_t n_tokens = ubatch->n_tokens;
 
-        GGML_ASSERT(ggml_backend_buffer_is_host(pos_bucket->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pos_bucket->buffer));
         GGML_ASSERT(!ubatch->equal_seqs()); // TODO: use ubatch->n_seqs instead of failing
 
         int32_t * data = (int32_t *) pos_bucket->data;
@@ -205,7 +290,7 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_tokens = ubatch->n_tokens;
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(out_ids->buffer));
     int32_t * data = (int32_t *) out_ids->data;
 
     if (n_outputs == n_tokens) {
@@ -245,7 +330,7 @@ void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
         const int64_t n_seqs_unq   = ubatch->n_seqs_unq;
 
         GGML_ASSERT(mean);
-        GGML_ASSERT(ggml_backend_buffer_is_host(mean->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(mean->buffer));
 
         float * data = (float *) mean->data;
         memset(mean->data, 0, n_tokens*n_seqs_unq*ggml_element_size(mean));
@@ -291,7 +376,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
         cparams.pooling_type == LLAMA_POOLING_TYPE_LAST
     )) {
         GGML_ASSERT(cls);
-        GGML_ASSERT(ggml_backend_buffer_is_host(cls->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(cls->buffer));
 
         uint32_t * data = (uint32_t *) cls->data;
         memset(cls->data, 0, n_seqs_unq*ggml_element_size(cls));
@@ -336,7 +421,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
     if (s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
@@ -454,7 +539,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     };
 
     GGML_ASSERT(self_kq_mask);
-    GGML_ASSERT(ggml_backend_buffer_is_host(self_kq_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(self_kq_mask->buffer));
     if (self_kq_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) self_kq_mask->data, ggml_nelements(self_kq_mask), 0, LLAMA_SWA_TYPE_NONE);
     } else {
@@ -463,7 +548,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         GGML_ASSERT(self_kq_mask_swa);
-        GGML_ASSERT(ggml_backend_buffer_is_host(self_kq_mask_swa->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(self_kq_mask_swa->buffer));
         if (self_kq_mask_swa->type == GGML_TYPE_F16) {
             fill_mask((ggml_fp16_t *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type);
         } else {
@@ -498,8 +583,9 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= self_generation == mctx->get_generation();
 
-    res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
 
     return res;
 }
@@ -518,8 +604,9 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= self_generation == mctx->get_generation();
 
-    res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
 
     return res;
 }
@@ -573,9 +660,11 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= self_generation     == mctx->get_base()->get_generation();
+    res &= self_generation_swa == mctx->get_swa()->get_generation();
 
-    res &= can_reuse_kq_mask(self_kq_mask,     mctx->get_base(), params.ubatch, params.cparams);
-    res &= can_reuse_kq_mask(self_kq_mask_swa, mctx->get_swa(),  params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(self_kq_mask,     self_n_kv,     mctx->get_base(), params.ubatch, params.cparams, params.arch, params.sched);
+    res &= can_reuse_kq_mask(self_kq_mask_swa, self_n_kv_swa, mctx->get_swa(),  params.ubatch, params.cparams, params.arch, params.sched);
 
     return res;
 }
@@ -621,6 +710,14 @@ static ggml_tensor * dsv4_build_raw_kq_mask(
     ggml_set_name(res, "attn_inp_kq_mask");
 
     return res;
+}
+
+static bool llama_fa_sparse_idx_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_FA_SPARSE_IDX");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
 }
 
 static bool dsv4_can_reuse_raw_kq_mask(
@@ -789,6 +886,10 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
 
+    if (self_kq_raw_idxs && self_kq_raw_idxs->buffer) {
+        mctx->set_input_kq_raw_idxs(self_kq_raw_idxs, ubatch, cparams.causal_attn);
+    }
+
     // fork: also guard on the buffer (an unused rotation input is not allocated)
     if (self_k_rot && self_k_rot->buffer) {
         mctx->set_input_k_rot(self_k_rot);
@@ -843,6 +944,15 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     if (inp_raw->self_kq_mask && inp_raw->self_kq_mask->buffer) {
         res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_kq_mask, raw_ctx, params.ubatch, n_stream);
     }
+    if (inp_raw->self_kq_raw_idxs && inp_raw->self_kq_raw_idxs->buffer) {
+        const int64_t n_raw     = raw_ctx->get_n_kv();
+        const int64_t n_raw_max = std::min<int64_t>(n_raw, params.hparams.n_swa);
+        res &= (inp_raw->self_kq_raw_n_kv == n_raw);
+        res &= (inp_raw->self_kq_raw_idxs->ne[0] == n_raw_max);
+        res &= (inp_raw->self_kq_raw_idxs->ne[1] == params.ubatch.n_tokens / n_stream);
+        res &= (inp_raw->self_kq_raw_idxs->ne[2] == 1);
+        res &= (inp_raw->self_kq_raw_idxs->ne[3] == n_stream);
+    }
 
     res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
     res &= dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
@@ -857,7 +967,7 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
     const int64_t n_enc    = cross_kq_mask->ne[0];
     const int64_t n_tokens = ubatch->n_tokens;
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(cross_kq_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(cross_kq_mask->buffer));
     GGML_ASSERT(!ubatch->equal_seqs()); // TODO: use ubatch->n_seqs instead of failing
 
     const auto fill_mask = [&](auto * data) {
@@ -907,7 +1017,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
@@ -926,8 +1036,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
-    res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -952,7 +1063,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
@@ -970,8 +1081,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
-    res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1023,7 +1135,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
@@ -1046,16 +1158,18 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        res &= inp_attn->self_generation == attn_ctx->get_base()->get_generation();
 
-        res &= can_reuse_kq_mask(inp_attn->self_kq_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+        res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, attn_ctx->get_base(), params.ubatch, params.cparams, params.arch, params.sched);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        res &= inp_attn->self_generation_swa == attn_ctx->get_swa()->get_generation();
 
-        res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
+        res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, inp_attn->self_n_kv_swa, attn_ctx->get_swa(), params.ubatch, params.cparams, params.arch, params.sched);
     }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
@@ -1122,13 +1236,81 @@ int64_t llm_graph_result::get_max_nodes() const {
     return max_nodes;
 }
 
-llm_graph_result::~llm_graph_result() = default;
+namespace {
+struct spilled_fa_counts {
+    int host       = 0;
+    int ssd_stream = 0;
+};
+
+struct spilled_fa_registry {
+    std::mutex mtx;
+    std::unordered_map<const ggml_cgraph *, spilled_fa_counts> counts;
+};
+
+spilled_fa_registry & get_spilled_fa_registry() {
+    static spilled_fa_registry reg;
+    return reg;
+}
+
+void set_spilled_fa_counts(const ggml_cgraph * gf, int host, int ssd_stream) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts[gf] = { host, ssd_stream };
+}
+
+void erase_spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.counts.erase(gf);
+}
+} // namespace
+
+int llm_graph_result::spilled_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return 0;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    const auto it = reg.counts.find(gf);
+    return it != reg.counts.end() ? it->second.host : 0;
+}
+
+int llm_graph_result::ssd_stream_fa_count(const ggml_cgraph * gf) {
+    if (!gf) {
+        return 0;
+    }
+    auto & reg = get_spilled_fa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    const auto it = reg.counts.find(gf);
+    return it != reg.counts.end() ? it->second.ssd_stream : 0;
+}
+
+llm_graph_result::~llm_graph_result() {
+    if (n_spilled_fa > 0 || n_ssd_stream_fa > 0) {
+        erase_spilled_fa_count(gf);
+    }
+}
 
 void llm_graph_result::reset() {
+    if (n_spilled_fa > 0 || n_ssd_stream_fa > 0) {
+        erase_spilled_fa_count(gf);
+        n_spilled_fa    = 0;
+        n_ssd_stream_fa = 0;
+    }
+    n_pinned_fa     = 0;
+    n_pinned_cpu_fa = 0;
+    pinned_fa_bytes = 0;
     cpu_sink_nodes.clear();
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_argmax      = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -1144,15 +1326,20 @@ void llm_graph_result::reset() {
 
     inputs.clear();
 
-    buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ buf_compute_meta.size(),
-        /*.mem_buffer =*/ buf_compute_meta.data(),
-        /*.no_alloc   =*/ true,
-    };
-
-    ctx_compute.reset(ggml_init(params));
+    if (!ctx_compute) {
+        // Let ggml_init own the metadata buffer via ggml_aligned_malloc/ggml_aligned_free
+        // (vm_allocate/vm_deallocate on macOS) so large graph metadata never zero-fills unused
+        // slots or lingers in the heap allocator's free cache after scheduler teardown.
+        const size_t mem_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        ggml_init_params init_params = {
+            /*.mem_size   =*/ mem_size,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_compute.reset(ggml_init(init_params));
+    } else {
+        ggml_reset(ctx_compute.get());
+    }
 
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
@@ -1172,6 +1359,9 @@ void llm_graph_result::prefetch_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_argmax != nullptr) {
+        ggml_set_output(t_argmax);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1287,7 +1477,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cpu_sink_prefill (params.cpu_sink_prefill),
     cpu_sink_prefill_hint (params.cpu_sink_prefill_hint),
     cpu_sink_runtime (params.cpu_sink_runtime),
+    expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
+    mtp_argmax       (params.mtp_argmax),
+    kv_cpu_decode_costs (params.kv_cpu_decode_costs),
+    ple_reader       (params.ple_reader),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -1668,6 +1862,9 @@ llama_expert_gating_func_type gating_op,
                  int   il) {
     // a decode step's prediction is a row each (the sink's decode node gives the rows' to the next layer's prefetch)
     if (!cpu_sink_runtime || !next_gate_inp || !cpu_sink_runtime->can_prefetch_after(il) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
+        return nullptr;
+    }
+    if (expert_homes && (expert_homes->is_held(il) || expert_homes->is_held(il + 1))) {
         return nullptr;
     }
     // a router that reads the stream as it is has no norm of its own
@@ -2071,8 +2268,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
-    // The context's typed runtime selects CPU decode and grouped prefill.
-    if (cpu_sink_decode || cpu_sink_prefill) {
+    // The context's typed runtime selects CPU decode and grouped prefill, unless this layer's
+    // routed experts are currently homed natively on the GPU (llama_expert_homes).
+    const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(il);
+    if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu) {
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
@@ -2116,15 +2315,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
         ggml_tensor * hint = cpu_sink_prefetch_hint;
+        auto sink_arg = [&](ggml_tensor * t, const char * cont_name) -> ggml_tensor * {
+            if (!t) {
+                return nullptr;
+            }
+            if (ggml_is_contiguous(t) && (t->view_src == nullptr || (t->op != GGML_OP_NONE && t->view_offs == 0))) {
+                return t;
+            }
+            ggml_tensor * cont = ggml_cont(ctx0, t);
+            if (cont_name) {
+                cb(cont, cont_name, il);
+            }
+            return cont;
+        };
         // slots: input, ids, weights, then the post-expert norm, then the hint
         ggml_tensor * args[] = {
-            ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
-            post_exp_norm ? ggml_cont(ctx0, post_exp_norm) : nullptr,
-            hint ? ggml_cont(ctx0, hint) : nullptr,
+            sink_arg(cur,              "ffn_moe_cpu_sink_in"),
+            sink_arg(selected_experts, "ffn_moe_cpu_sink_ids"),
+            sink_arg(weights,          "ffn_moe_cpu_sink_weights"),
+            sink_arg(post_exp_norm,    nullptr),
+            sink_arg(hint,             nullptr),
         };
-        cb(args[0], "ffn_moe_cpu_sink_in", il);
-        cb(args[1], "ffn_moe_cpu_sink_ids", il);
-        cb(args[2], "ffn_moe_cpu_sink_weights", il);
         // every CPU thread of the graph is a compute participant of the node's call
         ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
             args, hint ? 5 : post_exp_norm ? 4 : 3, llama_ssd_cpu_sink_compute,
@@ -2627,6 +2838,60 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+bool llm_graph_context::can_use_fa_sparse_idx(
+        ggml_backend_dev_t dev,
+        int64_t   dk,
+        int64_t   dv,
+        int64_t   n_q,
+        int64_t   n_kv,
+        int64_t   n_h,
+        int64_t   n_h_kv,
+        int64_t   n_stream,
+        int64_t   n_idx,
+        ggml_type type_k,
+        ggml_type type_v,
+        bool      has_sinks) const {
+    if (!llama_fa_sparse_idx_enabled() || !cparams.flash_attn || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+    if (dk <= 0 || dv <= 0 || n_q <= 0 || n_kv <= 0 || n_h <= 0 || n_h_kv <= 0 || n_stream <= 0 || n_idx <= 0) {
+        return false;
+    }
+
+    ggml_backend_dev_t target_dev = dev;
+    if (!cparams.offload_kqv && backend_cpu != nullptr) {
+        target_dev = ggml_backend_get_device(backend_cpu);
+    }
+    if (target_dev == nullptr) {
+        return false;
+    }
+
+    // match build_attn_mha's F32 -> F16 cast for FlashAttention K/V
+    const ggml_type eff_k = type_k == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_k;
+    const ggml_type eff_v = type_v == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_v;
+
+    alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+    ggml_init_params p = { sizeof(buf), buf, true };
+    ggml_context * probe_ctx = ggml_init(p);
+
+    ggml_tensor * q    = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_F32, dk, n_q, n_h, n_stream);
+    ggml_tensor * k    = ggml_new_tensor_4d(probe_ctx, eff_k,         dk, n_kv, n_h_kv, n_stream);
+    ggml_tensor * v    = ggml_new_tensor_4d(probe_ctx, eff_v,         dv, n_kv, n_h_kv, n_stream);
+    ggml_tensor * mask = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, n_idx, n_q, 1, n_stream);
+    ggml_tensor * sinks = has_sinks ? ggml_new_tensor_1d(probe_ctx, GGML_TYPE_F32, n_h) : nullptr;
+
+    ggml_tensor * fa = ggml_flash_attn_ext(probe_ctx, q, k, v, mask, 1.0f, 0.0f,
+            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_mask_mode(fa, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx));
+    ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+
+    const bool supported = ggml_backend_dev_supports_op(target_dev, fa);
+    ggml_free(probe_ctx);
+    return supported;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -2652,6 +2917,35 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];
+    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const bool is_spilled_fa = use_flash_attn &&
+        ggml_backend_tensor_is_ssd_kv(k) && ggml_backend_tensor_is_ssd_kv(v);
+    bool is_ssd_stream_fa = is_spilled_fa && cparams.offload_kqv &&
+        (ggml_backend_sched_kv_has_direct_stream(sched, k) ||
+         ggml_backend_sched_kv_has_direct_stream(sched, v));
+    GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+    bool has_unified_gpu = false;
+    const bool prefer_pageable = is_spilled_fa && mctx != nullptr &&
+        !(mctx->is_kv_tensor_host_pinned(k) && mctx->is_kv_tensor_host_pinned(v));
+    bool pinned_eligible = false;
+    const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
+        llm_spilled_kv_should_use_cpu_decode(
+            sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu,
+            LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs,
+            prefer_pageable, &pinned_eligible);
+    const size_t pinned_active_bytes = pinned_eligible
+        ? llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max)
+        : 0;
+    if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+            sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
+        if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
+            ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
+            // Rows are compacted to [0..count) within capacity (<= n_kv_max + KQ_STRIDE - 1);
+            // dispatch dense FlashAttention directly without redundant GPU sparse compaction.
+            n_kv_max = 0;
+            is_ssd_stream_fa = false;
+        }
+    }
 
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
@@ -2664,7 +2958,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -2672,32 +2965,65 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_transpose(ctx0, v);
         }
 
+        // CPU FlashAttention reads F32 K/V natively; skip F32->F16 cast when running
+        // 1-token spilled-KV decode directly on CPU (unless a unified GPU in a mixed
+        // scheduler could still reclaim this layer in graph_get_cb).
+        const bool skip_f32_kv_cast = cpu_spilled_decode && !has_unified_gpu;
+
         // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
-        if (k->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && k->type == GGML_TYPE_F32) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(k->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, k, backend_cpu);
+                }
                 cb(k, "ssd_kv_cast_k", il);
             }
         }
 
-        if (v->type == GGML_TYPE_F32) {
+        if (!skip_f32_kv_cast && v->type == GGML_TYPE_F32) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
             if (ggml_backend_tensor_is_ssd_kv(v->src[0])) {
+                if (cpu_spilled_decode) {
+                    ggml_backend_sched_set_tensor_backend(sched, v, backend_cpu);
+                }
                 cb(v, "ssd_kv_cast_v", il);
             }
         }
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         if (n_kv_max > 0) {
+            if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
+                ggml_flash_attn_ext_set_mask_mode(cur, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+            }
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
+
+        const bool placed_on_cpu = cpu_spilled_decode && ggml_backend_supports_op(backend_cpu, cur);
+        if (placed_on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+        if (pinned_eligible && res != nullptr && gf != nullptr) {
+            ++res->n_pinned_fa;
+            res->pinned_fa_bytes += pinned_active_bytes;
+            if (placed_on_cpu) {
+                ++res->n_pinned_cpu_fa;
+            }
+        }
+        if (is_spilled_fa && res != nullptr && gf != nullptr) {
+            if (is_ssd_stream_fa) {
+                ++res->n_ssd_stream_fa;
+            } else {
+                ++res->n_spilled_fa;
+            }
+            set_spilled_fa_counts(gf, res->n_spilled_fa, res->n_ssd_stream_fa);
+        }
+        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         if (v_mla) {
 #if 0
@@ -2718,6 +3044,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
     } else {
+        GGML_ASSERT(!kq_mask || kq_mask->type != GGML_TYPE_I32);
+
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
@@ -2869,6 +3197,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
+               llm_arch   arch,
+   ggml_backend_sched_t   sched,
     const llama_kv_cache_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
@@ -2879,8 +3209,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
+        inp->self_n_kv = mctx_cur->get_n_kv();
+        inp->self_generation = mctx_cur->get_generation();
     }
 
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
@@ -2892,7 +3224,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -2912,13 +3244,18 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     GGML_ASSERT(v_mla == nullptr);
 
-    if (inp->self_k_rot) {
-        q_cur = ggml_mul_mat_aux(ctx0, q_cur, inp->self_k_rot);
-        k_cur = ggml_mul_mat_aux(ctx0, k_cur, inp->self_k_rot);
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_tensor * k_rot = mctx_cur->get_k_rot(il);
+    ggml_tensor * v_rot = mctx_cur->get_v_rot(il);
+
+    if (k_rot) {
+        q_cur = ggml_mul_mat_aux(ctx0, q_cur, k_rot);
+        k_cur = ggml_mul_mat_aux(ctx0, k_cur, k_rot);
     }
 
-    if (inp->self_v_rot) {
-        v_cur = ggml_mul_mat_aux(ctx0, v_cur, inp->self_v_rot);
+    if (v_rot) {
+        v_cur = ggml_mul_mat_aux(ctx0, v_cur, v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -2927,8 +3264,6 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
-
-    const auto * mctx_cur = inp->mctx;
 
     // store to KV cache
     {
@@ -2948,8 +3283,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
     cb(cur, "kqv_out", il);
 
-    if (inp->self_v_rot) {
-        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot);
+    if (v_rot) {
+        cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
     }
 
     if (wo) {
@@ -2977,6 +3312,8 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
+               llm_arch   arch,
+   ggml_backend_sched_t   sched,
     const llama_kv_cache_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
@@ -2986,8 +3323,10 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
 
-        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
+        inp->self_n_kv = mctx_cur->get_n_kv();
+        inp->self_generation = mctx_cur->get_generation();
     }
 
     return inp;
@@ -2996,7 +3335,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
 llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur);
 
     return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
 }
@@ -3074,8 +3413,12 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
-    auto * v_rot = is_swa ? inp->self_v_rot_swa : inp->self_v_rot;
+    const auto * mctx_iswa = inp->mctx;
+
+    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+
+    auto * k_rot = mctx_cur->get_k_rot(il);
+    auto * v_rot = mctx_cur->get_v_rot(il);
 
     if (k_rot) {
         q_cur = ggml_mul_mat_aux(ctx0, q_cur, k_rot);
@@ -3100,10 +3443,6 @@ ggml_tensor * llm_graph_context::build_attn(
     if (v_cur) {
         ggml_build_forward_expand(gf, v_cur);
     }
-
-    const auto * mctx_iswa = inp->mctx;
-
-    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     // optionally store to KV cache
     if (k_cur) {
@@ -3217,8 +3556,10 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
+        inp->self_n_kv = mctx_cur->get_base()->get_n_kv();
+        inp->self_generation = mctx_cur->get_base()->get_generation();
     }
 
     {
@@ -3227,8 +3568,10 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, arch, sched);
         inp->self_kq_mask_swa_cnv = inp->self_kq_mask_swa;
+        inp->self_n_kv_swa = mctx_cur->get_swa()->get_n_kv();
+        inp->self_generation_swa = mctx_cur->get_swa()->get_generation();
     }
 
     inp->self_k_rot = mctx_cur->get_base()->build_input_k_rot(ctx0);
@@ -3253,6 +3596,20 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ubatch);
     inp_raw->self_kq_mask = dsv4_build_raw_kq_mask(ctx0, raw_ctx, ubatch, cparams, n_stream);
     inp_raw->self_kq_mask_cnv = inp_raw->self_kq_mask;
+    inp_raw->self_kq_raw_n_kv = raw_ctx->get_n_kv();
+
+    if (llama_fa_sparse_idx_enabled() &&
+            cparams.flash_attn && cparams.causal_attn &&
+            hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0 &&
+            !hparams.use_alibi && hparams.f_max_alibi_bias == 0.0f &&
+            !ubatch.is_pos_2d()) {
+        const int64_t n_raw_max = std::min<int64_t>(raw_ctx->get_n_kv(), hparams.n_swa);
+        if (n_raw_max > 0) {
+            inp_raw->self_kq_raw_idxs = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_raw_max, ubatch.n_tokens / n_stream, 1, n_stream);
+            ggml_set_input(inp_raw->self_kq_raw_idxs);
+            ggml_set_name(inp_raw->self_kq_raw_idxs, "attn_inp_kq_raw_idxs");
+        }
+    }
 
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
@@ -3399,7 +3756,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -3410,7 +3767,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -3431,17 +3788,27 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams, arch, sched);
         inp_attn->self_kq_mask_cnv = inp_attn->self_kq_mask;
+        inp_attn->self_n_kv = attn_ctx->get_base()->get_n_kv();
+        inp_attn->self_generation = attn_ctx->get_base()->get_generation();
     }
 
     {
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams, arch, sched);
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
+        inp_attn->self_n_kv_swa = attn_ctx->get_swa()->get_n_kv();
+        inp_attn->self_generation_swa = attn_ctx->get_swa()->get_generation();
     }
+
+    inp_attn->self_k_rot = attn_ctx->get_base()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot = attn_ctx->get_base()->build_input_v_rot(ctx0);
+
+    inp_attn->self_k_rot_swa = attn_ctx->get_swa()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot_swa = attn_ctx->get_swa()->build_input_v_rot(ctx0);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -3574,7 +3941,7 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;
     }
 
@@ -3598,10 +3965,9 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // add a dummy row of logits
-    // this trick makes the graph static, regardless of which samplers are activated
-    // this is important in order to minimize graph reallocations
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // res->t_logits already has ne[1] >= 1 here, so inactive samplers can safely view row 0
+    // without allocating and copying an extra padded logits row on every step.
+    ggml_tensor * logits_t = res->t_logits;
 
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = seq_to_logit_row.find(seq_id);

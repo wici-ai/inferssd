@@ -120,7 +120,14 @@ struct llm_build_delta_net_base : public llm_graph_context {
                        int   il);
 
     // For such a ubatch, the conv history after its first k tokens, the last state_cols inputs before token k (columns
-    // k .. k + state_cols - 1 of conv_input), copied into the memory's kept row.
+    // k .. k + state_cols - 1 of conv_input), copied into dst_keep (or the memory's kept r_keep row).
+    void build_conv_keep_at(
+        llm_graph_input_rs * inp,
+               ggml_tensor * dst_keep,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels) const;
+
     void build_conv_keep(
         llm_graph_input_rs * inp,
                ggml_tensor * conv_input,
@@ -291,12 +298,14 @@ private:
     ggml_tensor * build_attention_tail(ggml_tensor * out, ggml_tensor * inp_pos, int64_t nt, int il) const;
     ggml_tensor * build_indexer_mask(llm_graph_input_dsv4 * inp_dsv4, const llm_graph_input_dsv4::comp_input & inp_comp,
                                      ggml_tensor * qr, ggml_tensor * cur, ggml_tensor * inp_pos, int64_t * n_top_k,
-                                     int il) const;
+                                     bool use_sparse_idx, int il) const;
     ggml_tensor * build_attention_v41(llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
 
-    // top-k masks published by the index sources of this graph, for the layers that read them
+    // top-k masks (dense F16 or compact I32 sparse indices) published by index sources for reader layers
     mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_masks = {};
     mutable std::array<int64_t, LLAMA_MAX_LAYERS>       top_k_counts = {};
+    // true for index source layers whose entire source+reader group supports direct I32 sparse indices
+    std::array<bool, LLAMA_MAX_LAYERS>                  sparse_idx_sources = {};
     // the candidate source's block scores for all queries of the ubatch, and the candidate blocks picked from them
     mutable ggml_tensor * candidate_scores = nullptr;
     mutable ggml_tensor * candidate_blocks = nullptr;
@@ -306,6 +315,20 @@ private:
 
 struct llm_build_deepseek : public llm_graph_context {
     llm_build_deepseek(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_dflash : public llm_graph_context {
+    llm_build_dflash(const llama_model & model, const llm_graph_params & params);
+private:
+    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
+    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
+    void          build_dspark_output(
+            const llama_model & model,
+            ggml_tensor * tokens,
+            ggml_tensor * hidden,
+            ggml_tensor * base,
+            ggml_tensor * confidence_hidden = nullptr,
+            ggml_tensor * recurrent_input = nullptr);
 };
 
 struct llm_build_dots1 : public llm_graph_context {
@@ -895,6 +918,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject,
                     ggml_tensor ** inject,
                             int   il);
 
@@ -958,6 +982,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
+                    ggml_tensor * conv_keep,
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,

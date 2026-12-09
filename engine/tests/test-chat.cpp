@@ -5177,6 +5177,151 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_prompt_only() {
+    std::cout << "[chat] Testing prompt_only fast path...\n";
+
+    const auto assert_spans_equal = [](const std::vector<llama_tokenize_input_span> & expected,
+                                       const std::vector<llama_tokenize_input_span> & actual) {
+        assert_equals(expected.size(), actual.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            assert_equals(expected[i].offset, actual[i].offset);
+            assert_equals(expected[i].length, actual[i].length);
+        }
+    };
+
+    const auto verify_case = [&](const common_chat_templates * tmpls,
+                                 const common_chat_templates_inputs & base_inputs,
+                                 bool expect_fast_path) {
+        common_chat_templates_inputs full_inputs = base_inputs;
+        full_inputs.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls, full_inputs);
+
+        common_chat_templates_inputs probe_inputs = base_inputs;
+        probe_inputs.prompt_only = true;
+        const auto probe = common_chat_templates_apply(tmpls, probe_inputs);
+
+        assert_equals(full.prompt, probe.prompt);
+        assert_spans_equal(full.prompt_input_spans, probe.prompt_input_spans);
+        if (expect_fast_path) {
+            assert_equals(std::string(), probe.parser);
+            assert_equals(std::string(), probe.grammar);
+        }
+    };
+
+    common_chat_msg sys_msg;
+    sys_msg.role = "system";
+    sys_msg.content = "You are a helpful assistant.";
+
+    common_chat_msg user_msg;
+    user_msg.role = "user";
+    user_msg.content = "Call special_function with arg1=hello.";
+
+    common_chat_msg assistant_tc;
+    assistant_tc.role = "assistant";
+    assistant_tc.reasoning_content = "Need to call the tool.";
+    assistant_tc.tool_calls = { { "special_function", R"({"arg1": "hello"})", "call_1" } };
+
+    common_chat_msg tool_msg;
+    tool_msg.role = "tool";
+    tool_msg.tool_name = "special_function";
+    tool_msg.tool_call_id = "call_1";
+    tool_msg.content = R"({"result": "ok"})";
+
+    const std::vector<std::vector<common_chat_msg>> conversations = {
+        { sys_msg, user_msg },
+        { sys_msg, user_msg, assistant_tc, tool_msg },
+    };
+
+    struct template_case {
+        std::string path;
+        bool        expect_fast_path;
+    };
+    const std::vector<template_case> file_cases = {
+        { "models/templates/google-gemma-4-31B-it.jinja", true },
+        { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true },
+        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", true },
+        { "models/templates/muse-spark.jinja", true },
+        { "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", false },
+        { "models/templates/openai-gpt-oss-120b.jinja", false },
+    };
+
+    for (const auto & tc : file_cases) {
+        auto tmpls = read_templates(tc.path);
+        for (const auto & msgs : conversations) {
+            for (bool with_tools : { false, true }) {
+                for (bool add_gen : { false, true }) {
+                    common_chat_templates_inputs inputs;
+                    inputs.messages = msgs;
+                    inputs.use_jinja = true;
+                    inputs.add_generation_prompt = add_gen;
+                    inputs.enable_thinking = true;
+                    if (with_tools) {
+                        inputs.tools = { special_function_tool };
+                        inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+                    }
+                    verify_case(tmpls.get(), inputs, tc.expect_fast_path);
+                }
+            }
+        }
+    }
+
+    // force_pure_content takes the fast path regardless of template family (including fallback templates).
+    {
+        auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { sys_msg, user_msg };
+        inputs.use_jinja = true;
+        inputs.force_pure_content = true;
+        inputs.add_generation_prompt = true;
+        verify_case(tmpls.get(), inputs, true);
+    }
+
+    // Legacy Gemma 4 template (without "{#- OpenAI Chat Completions:") applies convert_tool_responses_gemma4
+    // and appends "<|turn>model\n" after "<turn|>\n" when add_generation_prompt is true.
+    {
+        const std::string legacy_gemma4 =
+            "{%- for m in messages -%}"
+            "<|turn>{{ m['role'] }}\n"
+            "{%- if m['tool_calls'] is defined -%}"
+            "{%- for tc in m['tool_calls'] -%}<|call:{{ tc['function']['name'] }}>{{ tc['function']['arguments'] }}<call|>{%- endfor -%}"
+            "{%- endif -%}"
+            "{%- if m['tool_responses'] is defined -%}"
+            "{%- for tr in m['tool_responses'] -%}<|response:{{ tr['name'] }}>{{ tr['response'] }}<response|>{%- endfor -%}"
+            "{%- endif -%}"
+            "{{ m['content'] or '' }}<turn|>\n"
+            "{%- endfor -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, legacy_gemma4));
+        for (bool add_gen : { false, true }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages = { user_msg, assistant_tc, tool_msg };
+            inputs.tools = { special_function_tool };
+            inputs.use_jinja = true;
+            inputs.add_generation_prompt = add_gen;
+            verify_case(tmpls.get(), inputs, true);
+        }
+    }
+
+    // Kimi K3 template forwards tool_choice context ("required" / "none") into direct_apply_impl.
+    {
+        const std::string kimi_k3_stub =
+            "{%- if tools -%}<|open|>tools<|sep|>{{ tools | length }}{%- if tool_choice is defined %}:{{ tool_choice }}{% endif -%}<|close|>tools<|sep|>{%- endif -%}"
+            "{%- for m in messages -%}<|open|>{{ m['role'] }}<|sep|>{{ m['content'] }}<|close|>{{ m['role'] }}<|sep|><|end_of_msg|>{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|open|>think<|sep|>{%- endif -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, kimi_k3_stub));
+        for (auto choice : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_CHAT_TOOL_CHOICE_NONE }) {
+            for (bool add_gen : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.messages = { sys_msg, user_msg };
+                inputs.tools = { special_function_tool };
+                inputs.tool_choice = choice;
+                inputs.use_jinja = true;
+                inputs.add_generation_prompt = add_gen;
+                verify_case(tmpls.get(), inputs, true);
+            }
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -5261,6 +5406,7 @@ int main(int argc, char ** argv) {
         test_reka_edge_common_path();
         test_template_reasoning();
         test_reasoning_end_layouts();
+        test_prompt_only();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

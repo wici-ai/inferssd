@@ -76,10 +76,10 @@ result<std::vector<uint32_t>> cpu_list(const std::string & text) {
 }
 
 const std::set<std::string> & cost_names() {
-    static const std::set<std::string> names = { "cpu_fixed_us",   "cpu_route_us",      "gpu_fixed_us",
-                                                 "gpu_route_us",   "gpu_host_fixed_us", "gpu_host_route_us",
-                                                 "link_gbps",      "pageable_gbps",     "drive_gbps",
-                                                 "drive_fixed_us", "gpu_token_us" };
+    static const std::set<std::string> names = { "cpu_fixed_us",      "cpu_route_us",  "dram_gbps",
+                                                 "gpu_fixed_us",      "gpu_route_us",  "gpu_host_fixed_us",
+                                                 "gpu_host_route_us", "link_gbps",     "pageable_gbps",
+                                                 "drive_gbps",        "drive_fixed_us", "gpu_token_us" };
     return names;
 }
 

@@ -44,6 +44,14 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
             "embedding table kept apart from the model, say",
         )
+        parser.add_argument(
+            "--draft-model",
+            metavar="PATH|off",
+            help=(
+                "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
+                "or 'off' to disable automatic drafting"
+            ),
+        )
         parser.add_argument("--revision", default="main", help="Hugging Face revision")
         parser.add_argument("--model-dir", type=Path, default=data_directory() / "models")
         parser.add_argument(
@@ -201,6 +209,13 @@ def run(args: argparse.Namespace) -> int:
             command.extend(["--" + name.replace("_", "-"), str(option)])
     for shard in args.shards:
         command.extend(["--shard", shard])
+    if args.draft_model is not None:
+        draft_value = (
+            "off"
+            if args.draft_model.lower() == "off"
+            else str(Path(args.draft_model).expanduser().resolve(strict=True))
+        )
+        command.extend(["--draft-model", draft_value])
     if args.context is not None:
         command.extend(["--context", str(args.context)])
     for name in ("settings", "machine"):

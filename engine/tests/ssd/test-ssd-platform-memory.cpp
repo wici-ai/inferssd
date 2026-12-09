@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -97,6 +98,16 @@ static void test_aligned() {
     }
 }
 
+#if defined(__linux__)
+static size_t linux_map_count() {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    size_t count = 0;
+    while (std::getline(maps, line)) { ++count; }
+    return count;
+}
+#endif
+
 static void test_arena() {
     const size_t page = page_size(), slot = size_t(32) << 20, slots = 4, bytes = slot * slots;
     const size_t margin = slot / 8; // other allocations of this process during a step
@@ -154,6 +165,26 @@ static void test_arena() {
     fill(b, slot, 3);
     require(holds(b, slot, 3) && holds(a, slot, 2), "slots are independent");
     require(arena_commit(b, 0) && arena_discard(b, 0), "empty ranges are no-ops");
+
+    // Repeated slot discard zeroes pages, keeps adjacent slots intact, and merges VMAs back on Linux.
+#if defined(__linux__)
+    const size_t maps_before = linux_map_count();
+#endif
+    for (int round = 0; round < 4; ++round) {
+        require(arena_discard(a, slot), "repeated discard");
+#if !defined(_WIN32)
+        require(resident(a, slot) == 0, "repeated discard left pages resident");
+#endif
+        require(holds(b, slot, 3), "discard corrupted adjacent slot");
+        require(arena_commit(a, slot), "recommit after discard");
+        require(a[0] == 0 && a[slot / 2] == 0 && a[slot - 1] == 0, "discarded slot did not read as zero");
+        fill(a, slot, unsigned(10 + round));
+        require(holds(a, slot, unsigned(10 + round)), "refilled slot holds new data");
+    }
+#if defined(__linux__)
+    require(arena_discard(a, slot), "final discard for VMA merge check");
+    require(linux_map_count() <= maps_before + 2, "repeated arena_discard leaked Linux VMAs");
+#endif
 
     arena_release(arena, bytes);
 }

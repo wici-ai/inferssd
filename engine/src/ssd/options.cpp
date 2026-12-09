@@ -102,6 +102,10 @@ void llama_ssd_options_set_layer_events(llama_ssd_options * options, bool enable
     if (options) { options->layer_events = enabled; }
 }
 
+void llama_ssd_options_set_probe(llama_ssd_options * options, bool enabled) {
+    if (options) { options->probe_mode = enabled; }
+}
+
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
 
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
@@ -132,7 +136,7 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
 }
 
 llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
-    : settings(options.settings), debug(options.debug), stream(services) {
+    : settings(options.settings), debug(options.debug), probe_mode(options.probe_mode), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
     host_owner = ::host_owner();
@@ -188,12 +192,14 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         if (!used) { throw std::runtime_error(used.error); }
     }
     const auto registry = ggml_backend_dev_backend_reg(dev);
+    const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));
     const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
     // A backend without the provider (the CPU) has no GPU tier: a GPU there runs
     // the dense layers, and the CPU sink every routed expert.
-    if (!get) { return; }
-    const auto * provider = get();
+    if (!get_dev && !get) { return; }
+    const auto * provider = get_dev ? get_dev(dev) : get();
     if (!provider || provider->version != 2 || provider->size != sizeof(*provider) ||
             !provider->device_is_unified || !provider->device_ordinal || !provider->attach_services || !provider->stream) {
         throw std::runtime_error("GPU backend has no compatible SSD provider table");

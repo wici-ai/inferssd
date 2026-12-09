@@ -26,6 +26,7 @@ void common_ssd_prepare(common_params & params) {
         overrides.data(), overrides.size(), params.ssd_telemetry_file.c_str(), error, sizeof(error));
     if (!options) { throw std::invalid_argument(error); }
     llama_ssd_options_set_layer_events(options, params.ssd_layer_events);
+    llama_ssd_options_set_probe(options, params.ssd_decode_probe);
     params.ssd_options = std::shared_ptr<llama_ssd_options>(options, llama_ssd_options_free);
 }
 

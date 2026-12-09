@@ -349,6 +349,80 @@ int main() {
                 "an unarmed tier did not give a block back on unified memory");
         modeled = nullptr;
     }
+    // host_demand is published only while the unified elastic tier holds reclaimable blocks: deferred init,
+    // reclaiming the last block, or poisoning drops the dynamic reserve back to host_floor, and destruction clears it.
+    {
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 1);
+            int slot = -1;
+            t.begin(63, 10, true); lifecycle_prepare(t, &k, 1, &slot);
+            require(t.init_deferred && t.blocks.empty() && published == floor,
+                    "deferred init (insufficient_free) with zero blocks must publish only host_floor");
+            t.finish(out.data(), 256);
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a deferred unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + low + 5 * stride + stride / 2; published = 0;
+            t.fail_malloc_at = 1;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 1);
+            int slot = -1;
+            t.begin(63, 10, true); lifecycle_prepare(t, &k, 1, &slot);
+            require(t.init_deferred && t.blocks.empty() && published == floor,
+                    "deferred init (base_alloc_oom) with zero blocks must publish only host_floor");
+            t.finish(out.data(), 256);
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a base-oom deferred unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + low + 5 * stride + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 2);
+            int slot = -1;
+            t.begin(63, 11, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 1 && published == floor + demand,
+                    "active unified tier block did not publish floor + demand");
+            size_t freed = 0;
+            require(t.reclaim_one(4096, &freed) == 1 && t.blocks.empty() && published == floor,
+                    "draining the last unified block did not drop host_demand from ggml's reserve");
+            policy_set_host_demand(&t, demand * 2);
+            require(published == floor, "raising host_demand with zero blocks re-added demand to ggml's reserve");
+            const size_t raised_floor = floor + (size_t(64) << 20);
+            policy_set_host_floor(&t, raised_floor);
+            require(published == raised_floor, "raising host_floor with zero blocks did not publish the new floor");
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying an empty unified tier did not clear ggml's reserve");
+
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            modeled = &t; pool = floor + demand + safety + 20 * stride + stride / 2; published = 0;
+            policy_set_host_floor(&t, floor); policy_set_host_demand(&t, demand);
+            const auto k = key(5, 3);
+            int slot = -1;
+            t.begin(63, 12, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            t.begin(63, 13, true);
+            require(t.blocks.size() == 2 && published == floor + demand,
+                    "poison reserve fixture did not allocate two unified blocks");
+            t.fail_free_at = t.free_calls + 1;
+            bool threw = false;
+            size_t freed = 0;
+            try { (void) t.reclaim_one(4096, &freed); } catch (const std::exception &) { threw = true; }
+            require(threw && t.poisoned && !t.blocks.empty() && published == floor,
+                    "poisoning a unified tier did not drop host_demand from ggml's reserve");
+            t.fail_free_at = 0;
+            modeled = nullptr;
+        }
+        require(published == 0, "destroying a poisoned unified tier did not clear ggml's reserve");
+    }
     // A reserve on a discrete card is kept against what this process holds: other processes cannot take the tier's
     // memory, and what they release beyond the reserve is grown into.
     {
@@ -404,6 +478,118 @@ int main() {
         require(t.reclaim_one(4096, &freed) == GGML_CUDA_RECLAIM_LATER && freed == 0 && t.slot_locations.size() == 64,
                 "a discrete tier did not defer a decode allocation to its next boundary");
         t.finish(out.data(), 256);
+    }
+    // Multi-block batched reactive OOM reclaim: requested == 0 and shortfall == 0 free exactly 1 block,
+    // while a large request frees ceil(shortfall / block_bytes) blocks in a single call with single-pass
+    // compaction (no cascading intermediate D2D copies), and mid-batch free failure stays consistent.
+    {
+        inputs.set("tier.policy", "count_decay2");
+        inputs.set("tier.min_count", "0");
+        inputs.set("tier.watermark", "1");
+        inputs.set("tier.max_slots", "200");
+        inputs.set("tier.safety_mib", "2");
+        inputs.set("tier.margin_mib", "2");
+        inputs.set("tier.low_mib", "1");
+        inputs.set("tier.high_mib", "2");
+        const size_t line = size_t(2) << 20;
+        const size_t raw_block = tier::elastic_block_slots * stride;
+        const size_t block = ssd::gpu::device_pages(raw_block);
+        card_reserve = size_t(1) << 20;
+        card_others = 0;
+        card_room = line + 5 * block + stride / 2;
+
+        // (a) requested == 0 and shortfall == 0 each free exactly 1 block.
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            const auto k = key(7, 0);
+            int slot = -1;
+            t.begin(65, 1, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 5 && t.slot_locations.size() == 80, "batched reclaim fixture did not grow to 5 blocks");
+            t.prepare_prefill_reclaim();
+            size_t freed = 0;
+            require(t.reclaim_one(0, &freed) == 1 && freed == raw_block && t.blocks.size() == 4 && t.reactive_blocks == 1,
+                    "reclaim_one(0) did not free exactly one block");
+            // card_free is now line + block + stride/2 (~4 MiB) > device_pages(4096) + low (3 MiB) => shortfall == 0.
+            freed = 0;
+            require(t.reclaim_one(4096, &freed) == 1 && freed == raw_block && t.blocks.size() == 3 && t.reactive_blocks == 2,
+                    "reclaim_one with shortfall == 0 did not free exactly one block");
+            t.phase_complete(false);
+        }
+
+        // (b) Large requested bytes frees ceil(shortfall / raw_block) blocks in ONE call with single-pass compaction.
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            const auto k = key(7, 0);
+            int slot = -1;
+            t.begin(66, 1, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 5 && t.slot_locations.size() == 80, "compaction fixture did not grow to 5 blocks");
+            t.prepare_prefill_reclaim();
+            auto & tbl = *t.table;
+            const auto place = [&](size_t at, int expert, double cnt, unsigned char fill) {
+                const auto rk = key(7, expert);
+                tbl.change(tbl.slots[at], [&](vram_slot_table::entry & x) { x = {}; x.key = rk; x.keyed = true; x.valid = true; });
+                tbl.layers[7].counts[size_t(expert)] = cnt;
+                cuda_check(cudaMemset(t.slot_base(at), fill, stride));
+            };
+            // Fill slots [0, 30) with very hot entries (score 10) and [30, 32) with cold entries (score 1).
+            // Leave intermediate blocks [32, 63) and [64, 79) empty so naive 1-by-1 shrinking would copy
+            // slots 79 and 63 multiple times through doomed intermediate blocks (5 moves vs 2 single-pass moves).
+            for (int e = 0; e < 30; ++e) { place(size_t(e), e + 10, 10.0, 0x11); }
+            place(30, 40, 1.0, 0x22);
+            place(31, 41, 1.0, 0x22);
+            place(63, 50, 5.0, 0xcd);
+            place(79, 51, 9.0, 0xab);
+
+            size_t free_before = 0, total = 0;
+            t.mem_info(&free_before, &total);
+            const size_t reserve = t.watermark_low_mib << 20;
+            const size_t want_shortfall = 2 * raw_block + stride;
+            const size_t req = ssd::gpu::device_pages(free_before + want_shortfall - reserve);
+            const size_t shortfall = (req + reserve) - free_before;
+            const size_t expected_blocks = (shortfall + raw_block - 1) / raw_block;
+            require(expected_blocks == 3, "test shortfall setup did not target exactly 3 blocks");
+
+            size_t freed = 0;
+            require(t.reclaim_one(req, &freed) == 1 && freed == 3 * raw_block &&
+                    t.blocks.size() == 2 && t.slot_locations.size() == 32 &&
+                    t.reactive_blocks == 3 && t.phase_reclaim_requests == 1,
+                    "batched reclaim_one did not free 3 blocks in a single call");
+            require(t.compaction_moves == 2,
+                    "batched reclaim_one performed cascading intermediate compaction copies");
+            const int s50 = tbl.find(key(7, 50), [](const vram_slot_table::entry & e) { return e.valid; });
+            const int s51 = tbl.find(key(7, 51), [](const vram_slot_table::entry & e) { return e.valid; });
+            require((s50 == 30 || s50 == 31) && (s51 == 30 || s51 == 31) && s50 != s51,
+                    "hot tail experts did not compact directly into the two coldest kept slots");
+            std::vector<unsigned char> got(stride);
+            cuda_check(cudaMemcpy(got.data(), t.slot_base(size_t(s50)), stride, cudaMemcpyDefault));
+            require(std::all_of(got.begin(), got.end(), [](unsigned char b) { return b == 0xcd; }), "slot 63 payload corrupt");
+            cuda_check(cudaMemcpy(got.data(), t.slot_base(size_t(s51)), stride, cudaMemcpyDefault));
+            require(std::all_of(got.begin(), got.end(), [](unsigned char b) { return b == 0xab; }), "slot 79 payload corrupt");
+            t.phase_complete(false);
+        }
+
+        // (c) Mid-batch free failure resizes metadata to match remaining blocks and poisons cleanly.
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            const auto k = key(7, 0);
+            int slot = -1;
+            t.begin(67, 1, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 5, "partial-failure fixture did not grow to 5 blocks");
+            t.prepare_prefill_reclaim();
+            size_t free_before = 0, total = 0;
+            t.mem_info(&free_before, &total);
+            const size_t reserve = t.watermark_low_mib << 20;
+            const size_t req = ssd::gpu::device_pages(free_before + 2 * raw_block + stride - reserve);
+            t.fail_free_at = t.free_calls + 2; // succeed freeing block 4, fail on block 3
+            bool threw = false;
+            size_t freed = 0;
+            try { (void) t.reclaim_one(req, &freed); } catch (const std::exception &) { threw = true; }
+            require(threw && t.poisoned && t.blocks.size() == 4 && t.slot_locations.size() == 64 &&
+                    t.table->slots.size() == 64 && t.capacity_bytes == 4 * raw_block,
+                    "mid-batch free failure did not keep table/slot metadata consistent with remaining blocks");
+            t.fail_free_at = 0;
+            t.reclaimer_armed = false;
+        }
     }
     std::printf("REAL_CUDA_VRAM_RECLAIM_PASS assertions=%d unified=%d\n", assertions, int(unified));
     return 0;

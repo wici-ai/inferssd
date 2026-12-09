@@ -288,3 +288,19 @@ def test_chat_request_turns_thinking_off_or_takes_the_least_effort():
     assert stream_chat.chat_request(content, muse) == {"messages": [{"role": "user", "content": content}], "reasoning_effort": "low"}
     assert stream_chat.chat_request(content, {"reasoning": {"can_turn_off": False, "efforts": [], "default_effort": None}}) == {
         "messages": [{"role": "user", "content": content}]}
+
+
+@pytest.mark.parametrize(("record", "message"), [
+    (b'{"tokens":[1],"tokens":[2]}', "duplicate JSON field: tokens"),
+    (b'{"timings":{"prompt_ms":1e400}}', "non-finite JSON value"),
+    (b'{"timings":{"prompt_ms":-1e400}}', "non-finite JSON value"),
+    (b'{"timings":{"prompt_ms":NaN}}', "non-finite JSON value"),
+])
+def test_benchmark_json_rejects_ambiguous_records(record, message):
+    with pytest.raises(ValueError, match=message):
+        stream_chat.decode_json(record)
+
+
+def test_benchmark_json_retains_finite_numeric_types():
+    assert stream_chat.decode_json(b'{"tokens":[1,2],"timings":{"prompt_ms":1.2e2}}') == {
+        "tokens": [1, 2], "timings": {"prompt_ms": 120.0}}

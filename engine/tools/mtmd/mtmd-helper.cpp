@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "llama.h"
+#include "llama-ssd.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -363,7 +364,12 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
 
         LOG_INF("encoding %s slice...\n", name);
 
+        constexpr size_t k_reclaim_step = 256ULL << 20;
         ret = mtmd_encode_chunk(ctx, chunk);
+        while (ret == 2 && lctx != nullptr && llama_ssd_reclaim_device_homes(lctx, k_reclaim_step)) {
+            LOG_WRN("retrying %s slice encode after reclaiming elastic device weights\n", name);
+            ret = mtmd_encode_chunk(ctx, chunk);
+        }
         if (ret != 0) {
             LOG_ERR("failed to encode %s slice\n", name);
             llama_batch_free(text_batch);

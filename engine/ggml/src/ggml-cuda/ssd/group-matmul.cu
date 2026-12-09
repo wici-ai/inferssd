@@ -5,10 +5,10 @@
 // Muse's chain on an RTX 5060 Ti was faster with it only at 1-2 routes, and 1.85x slower at 8); otherwise the vector
 // kernels (MMVF, MMVQ) up to 8 columns and a cuBLAS GEMM on half-precision copies above (the weights dequantized into a
 // scratch of one matrix, as ggml_cuda_op_mul_mat_cublas does, with FP32 accumulation). So every type
-// ggml_cuda_moe_stream_mmvq_supports serves in decode has a grouped kernel. MMQ loads a row's blocks a whole iteration
-// (MMQ_ITER_K values) at a time, so it reads past the row's end when the row is not a whole number of iterations. ggml
-// pads every quantized tensor for that (ggml_backend_cuda_buffer_type_get_alloc_size); an expert's roles sit in tier
-// slots, arenas and ring buffers without that padding, so such rows do not take MMQ.
+// ggml_cuda_moe_stream_mmvq_supports serves in decode has a grouped kernel. Expert roles sit in tier slots, arenas and
+// ring buffers without MATRIX_ROW_PADDING; MMQ bounds-checks its tail K-iteration when ncols is not a whole multiple of
+// its iteration width (load_tiles_tail in mmq.cuh), so unpadded quantized matrices take MMQ directly at any block-aligned
+// row length.
 //
 // The activation operand is made apart from the product, so that up and gate share one quantization: quantize gathers
 // the columns' rows (by device row ids, or in order) into the representation the product of that column count reads.
@@ -93,14 +93,8 @@ bool supported(int type) {
     return ggml_cuda_moe_stream_mmvq_supports(type);
 }
 
-// MMQ's loads stay inside a row of ncols values: the row is a whole number of its iterations (get_iter_k in mmq.cuh).
-bool mmq_rows_whole(const moe_stream_mm & mm, ggml_type type, int64_t ncols) {
-    const int64_t iter_k = blackwell_mma_available(mm.cc) && type == GGML_TYPE_MXFP4 ? MMQ_ITER_K_MXFP4_FP4 : MMQ_ITER_K;
-    return ncols % iter_k == 0;
-}
-
-moe_stream_mm_kernel kernel_for(const moe_stream_mm & mm, ggml_type type, int64_t ncols, int64_t n) {
-    if (!is_float(type) && mmq_rows_whole(mm, type, ncols) && ggml_cuda_should_use_mmq(type, mm.cc, n, /*n_experts=*/0)) {
+moe_stream_mm_kernel kernel_for(const moe_stream_mm & mm, ggml_type type, int64_t /*ncols*/, int64_t n) {
+    if (!is_float(type) && ggml_cuda_should_use_mmq(type, mm.cc, n, /*n_experts=*/0)) {
         return blackwell_mma_available(mm.cc) && type == GGML_TYPE_MXFP4 ? MOE_STREAM_MM_MMQ_FP4 : MOE_STREAM_MM_MMQ;
     }
     if (n <= (is_float(type) ? MMVF_MAX_BATCH_SIZE : MMVQ_MAX_BATCH_SIZE)) {

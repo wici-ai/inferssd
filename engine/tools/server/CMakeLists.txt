@@ -11,6 +11,8 @@ add_library(${TARGET} STATIC
     server-task.h
     inferssd/prompt-cache.cpp
     inferssd/prompt-cache.h
+    inferssd/adaptive-prefill.cpp
+    inferssd/adaptive-prefill.h
     inferssd/app-versions.cpp
     inferssd/app-versions.h
     inferssd/code-mode.cpp
@@ -18,6 +20,8 @@ add_library(${TARGET} STATIC
     inferssd/checkpoint.h
     inferssd/decode-probe.cpp
     inferssd/decode-probe.h
+    inferssd/fast-title.cpp
+    inferssd/fast-title.h
     inferssd/identifiers.cpp
     inferssd/identifiers.h
     inferssd/runtime.h
@@ -34,6 +38,17 @@ add_library(${TARGET} STATIC
     server-tools.h
     ${PROJECT_SOURCE_DIR}/examples/gguf-hash/deps/sha256/sha256.c
 )
+
+# the texts of the apps' tools and skills (inferssd/app-versions.h) as an array of bytes
+set(APP_TEXTS_INPUT  "${CMAKE_CURRENT_SOURCE_DIR}/inferssd/app-texts.json")
+set(APP_TEXTS_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/app-texts.json.hpp")
+add_custom_command(
+    DEPENDS "${APP_TEXTS_INPUT}"
+    OUTPUT "${APP_TEXTS_OUTPUT}"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${APP_TEXTS_INPUT}" "-DOUTPUT=${APP_TEXTS_OUTPUT}" -P "${PROJECT_SOURCE_DIR}/scripts/xxd.cmake"
+)
+set_source_files_properties(${APP_TEXTS_OUTPUT} PROPERTIES GENERATED TRUE)
+target_sources(${TARGET} PRIVATE ${APP_TEXTS_OUTPUT})
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)

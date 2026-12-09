@@ -65,15 +65,21 @@ int main() {
     GGML_ASSERT(creates == initial);
 
     fail_create = true;
+    // Even without a registered OOM reclaimer (e.g. when all expert layers are natively homed),
+    // pool_hold must prepare cuBLAS during graph_reserve so OOM returns false cleanly instead of aborting.
+    GGML_ASSERT(ggml_cuda_oom_reclaimer_unregister(0, cannot_reclaim, &reclaims));
     GGML_ASSERT(!backend->iface.graph_reserve(backend, &matrix_graph, 1));
-    GGML_ASSERT(creates == initial + 1 && reclaims == 1);
+    GGML_ASSERT(creates == initial + 1 && reclaims == 0);
+    GGML_ASSERT(ggml_cuda_oom_reclaimer_register(0, cannot_reclaim, &reclaims));
+    GGML_ASSERT(!backend->iface.graph_reserve(backend, &matrix_graph, 1));
+    GGML_ASSERT(creates == initial + 2 && reclaims == 1);
     fail_create = false;
     GGML_ASSERT(backend->iface.graph_reserve(backend, &matrix_graph, 1));
-    GGML_ASSERT(creates == initial + 2);
+    GGML_ASSERT(creates == initial + 3);
     GGML_ASSERT(backend->iface.graph_reserve(backend, &matrix_graph, 1));
     GGML_ASSERT(ggml_backend_graph_compute(backend, matrix_graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(backend);
-    GGML_ASSERT(creates == initial + 2 && reclaims == 1);
+    GGML_ASSERT(creates == initial + 3 && reclaims == 1);
 
     GGML_ASSERT(ggml_cuda_oom_reclaimer_unregister(0, cannot_reclaim, &reclaims));
     ggml_backend_buffer_free(buffer);

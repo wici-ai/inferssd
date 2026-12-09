@@ -1,9 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app-versions.h"
 
+// app-texts.json as an array of bytes, app_texts_json (scripts/xxd.cmake)
+#include "app-texts.json.hpp"
+
+extern "C" {
+#include "sha256/sha256.h"
+}
+
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -63,28 +82,6 @@ struct required_list {
 // From the requests of Claude Code 2.1.328 on macOS and on Windows (from) and of 2.1.332 on Windows (to).
 const required_list claude_code_required[] = {
     { "ToolSearch", R"(["query", "max_results"])", R"(["query"])" },
-};
-
-// The description of a parameter of a tool that one version of an app sends, and the description a later version
-// sends on Windows and on macOS (no request from Linux was captured; it goes there as on macOS).
-struct parameter_description {
-    const char * tool;
-    const char * parameter;
-    const char * from;
-    const char * windows;
-    const char * others;
-};
-
-// From the requests of Codex 0.160 on macOS, of 0.170 and the ChatGPT desktop app's 0.169 on Windows (from), and of
-// 0.172 on Windows and on macOS.
-const parameter_description codex_descriptions[] = {
-    {
-        "exec_command", "login",
-        "True runs the shell with -l/-i semantics; false disables them. Defaults to true.",
-        "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, "
-        "even unattended. Omit to inherit.",
-        "Request login-shell startup. Omit to inherit.",
-    },
 };
 
 // A section at the end of the description of a tool in a namespace that one request of an app has and another lacks,
@@ -1193,79 +1190,6 @@ const namespace_definition codex_common_namespaces[] = {
     },
 };
 
-// The description of a tool that one version of an app sends, and the description the server renders for it.
-struct tool_description {
-    const char * tool;
-    const char * from;
-    const char * to;
-};
-
-// From the requests of the Claude desktop app's agent 2.1.331 on macOS (app 7.37095.0; from) and 2.1.330 (to): 2.1.331
-// adds sentences on tasks that moved to the cloud (movedToCloud), which a Claude account offers and the third-party
-// gateway profile the WiCi app sets up does not.
-const tool_description claude_desktop_descriptions[] = {
-    {
-        "mcp__scheduled-tasks__list_scheduled_tasks",
-        "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before "
-        "updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule "
-        "(human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO "
-        "timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the "
-        "cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the "
-        "user. `movedToCloud`, where present, says that the entry is the copy on this computer of a task that moved "
-        "to the cloud. Switching a paused copy on can make the task run in both places, so do that only if the user "
-        "asks. update_scheduled_task may refuse it, and its error then says why. A copy that is already on may be "
-        "running in both places, and `movedToCloud` then says what to tell the user. `waiting`, where present, means "
-        "that a run is due and has not started, and names what holds it where that is known; nextRunAt is then the "
-        "run after it. Two exceptions: \"last run failed; will be retried automatically\", or words that end in "
-        "\"retry of a failed run\", mean that the run started and failed, and that the app will start it again by "
-        "itself once nothing holds it; `not_available` alone, on a task that runs on an SSH host or in WSL, says "
-        "only that this app can't start runs there right now, whether or not one is due; `not_available, run_due` "
-        "means that one is. Each entry also includes a `path` to the task's SKILL.md " "\xe2\x80\x94"
-        " Read it to see the current prompt. `model`, where present, is the model the task asks for.",
-        "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before "
-        "updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule "
-        "(human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO "
-        "timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the "
-        "cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the "
-        "user. `waiting`, where present, means that a run is due and has not started, and names what holds it where "
-        "that is known; nextRunAt is then the run after it. Two exceptions: \"last run failed; will be retried "
-        "automatically\", or words that end in \"retry of a failed run\", mean that the run started and failed, and "
-        "that the app will start it again by itself once nothing holds it; `not_available` alone, on a task that "
-        "runs on an SSH host or in WSL, says only that this app can't start runs there right now, whether or not one "
-        "is due; `not_available, run_due` means that one is. Each entry also includes a `path` to the task's "
-        "SKILL.md " "\xe2\x80\x94"
-        " Read it to see the current prompt. `model`, where present, is the model the task asks for.",
-    },
-    {
-        "mcp__scheduled-tasks__update_scheduled_task",
-        "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current "
-        "prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates "
-        "\xe2\x80\x94"
-        " only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any "
-        "characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude "
-        "executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: "
-        "Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time "
-        "fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). "
-        "Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to "
-        "resume them (may be refused for a `movedToCloud` copy)\n- notifyOnCompletion: Pass true to receive a "
-        "notification each time the task finishes a run; pass false to stop\n\n**Note on timing:** Recurring tasks "
-        "apply a small deterministic delay of several minutes at dispatch time to balance server load. One-time "
-        "tasks fire without delay.",
-        "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current "
-        "prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates "
-        "\xe2\x80\x94"
-        " only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any "
-        "characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude "
-        "executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: "
-        "Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time "
-        "fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). "
-        "Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to "
-        "resume them\n- notifyOnCompletion: Pass true to receive a notification each time the task finishes a run; "
-        "pass false to stop\n\n**Note on timing:** Recurring tasks apply a small deterministic delay of several "
-        "minutes at dispatch time to balance server load. One-time tasks fire without delay.",
-    },
-};
-
 // The value at a path of keys in a JSON object, or nullptr.
 json * at_path(json & value, std::initializer_list<const char *> keys) {
     json * at = &value;
@@ -1276,6 +1200,51 @@ json * at_path(json & value, std::initializer_list<const char *> keys) {
         at = &at->at(key);
     }
     return at;
+}
+
+// Only the computer's own host in each list of the hosts the ChatGPT desktop app's handoff_thread (namespace
+// mcp__codex_app) can move a thread to, as the description of its parameter destinationHostId gives them
+// ("Available hosts: Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).") and, in the JavaScript API that the app's exec
+// lists, as the TypeScript type on the next line ("destinationHostId?: \"local\" | \"remote-wsl:Ubuntu\";"). The app
+// lists every WSL distribution and remote it knows on the computer, so the lists differ from one computer to the next;
+// local is on every one. A list without local, or not written so, stays as it is.
+void keep_local_host(std::string & text) {
+    static const std::string lead = "Available hosts: ", param = "destinationHostId?: ";
+    for (size_t at = text.find(lead); at != std::string::npos; at = text.find(lead, at + 1)) {
+        const size_t begin = at + lead.size();
+        const size_t end   = text.find(").", begin);
+        if (end == std::string::npos) {
+            return;
+        }
+        // the hosts, "<label> (<id>)" each, one after another with ", "
+        std::string local;
+        bool        written_so = true;
+        for (size_t p = begin; p <= end && written_so;) {
+            const size_t close = text.find(')', p);
+            const size_t open  = text.rfind(" (", close);
+            written_so = open != std::string::npos && open > p && close <= end &&
+                         (close == end || text.compare(close + 1, 2, ", ") == 0);
+            if (written_so && text.compare(open + 2, close - open - 2, "local") == 0) {
+                local = text.substr(p, close + 1 - p);
+            }
+            p = close + 3;
+        }
+        if (!written_so || local.empty()) {
+            continue;
+        }
+        text.replace(begin, end + 1 - begin, local);
+        // the type on the next line, in the JavaScript API
+        const size_t next = text.find('\n', begin + local.size());
+        const size_t name = next == std::string::npos ? next : text.find_first_not_of(' ', next + 1);
+        if (name != std::string::npos && next == begin + local.size() + 1 && text.compare(name, param.size(), param) == 0) {
+            const size_t type = name + param.size();
+            const size_t semi = text.find(";\n", type);
+            if (semi != std::string::npos && text.find('\n', type) == semi + 1 &&
+                text.substr(type, semi - type).find("\"local\"") != std::string::npos) {
+                text.replace(type, semi - type, "\"local\"");
+            }
+        }
+    }
 }
 
 // Puts the passage between its lines if the text has them next to each other, at the start of a line, and lacks it.
@@ -1377,18 +1346,24 @@ void server_unify_codex_tool(json & tool, bool windows) {
                 description += json::parse(windows ? d.windows : d.others).get<std::string>();
             }
         }
-        return;
-    }
-    if (tool.at("type") != "function") {
-        return;
-    }
-    for (const parameter_description & d : codex_descriptions) {
-        if (tool.at("name") != d.tool) {
-            continue;
-        }
-        json * description = at_path(tool, { "parameters", "properties", d.parameter, "description" });
-        if (description != nullptr && *description == d.from) {
-            *description = windows ? d.windows : d.others;
+        // the hosts handoff_thread offers, as a function of mcp__codex_app and in the JavaScript API exec lists
+        for (json & t : tools) {
+            const bool handoff = tool.at("name") == "mcp__codex_app" && t.is_object() && t.contains("name") &&
+                                 t.at("name") == "handoff_thread";
+            const bool exec = tool.at("name") == "functions" && t.is_object() && t.contains("type") &&
+                              t.at("type") == "custom" && t.contains("name") && t.at("name") == "exec";
+            json * description = handoff ? at_path(t, { "parameters", "properties", "destinationHostId", "description" }) :
+                                 exec    ? at_path(t, { "description" }) : nullptr;
+            if (description == nullptr || !description->is_string()) {
+                continue;
+            }
+            const std::string before = description->get<std::string>();
+            keep_local_host(description->get_ref<std::string &>());
+            json * values = handoff ? at_path(t, { "parameters", "properties", "destinationHostId", "enum" }) : nullptr;
+            if (values != nullptr && *description != before && values->is_array() &&
+                std::find(values->begin(), values->end(), "local") != values->end()) {
+                *values = json::array({ "local" });
+            }
         }
     }
 }
@@ -1434,17 +1409,6 @@ bool server_mcp_server_every_user_has(const std::string & ns) {
                        [&](const namespace_definition & d) { return ns == d.name; });
 }
 
-void server_unify_claude_desktop_tool(json & tool) {
-    if (!tool.is_object() || !tool.contains("name") || !tool.contains("description")) {
-        return;
-    }
-    for (const tool_description & d : claude_desktop_descriptions) {
-        if (tool.at("name") == d.tool && tool.at("description") == d.from) {
-            tool["description"] = d.to;
-        }
-    }
-}
-
 bool server_claude_mcp_server_app_has(const std::string & server) {
     // the servers the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
     static const char * const own[] = { "cowork", "plugins", "scheduled-tasks", "session_info",
@@ -1461,4 +1425,435 @@ bool server_claude_code_skill_app_has(const std::string & name) {
     // and those of the Claude desktop app's own plugin, which its Code mode (agent 2.1.330) lists before them
     return name.rfind("anthropic-skills:", 0) == 0 ||
            std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
+}
+
+struct app_tool_texts {
+    std::string                        schema_sha256; // empty for namespace-level entries ("<ns>::")
+    std::optional<std::string>         description;
+    std::map<std::string, std::string> parameters;    // JSON pointer -> description
+    std::optional<std::vector<long>>   max_version;   // optional per-tool upper-bound cap
+};
+
+struct server_app_texts {
+    std::map<std::string, app_tool_texts> tools;      // by tool name (or "<ns>::" for namespaces)
+    std::map<std::string, std::string>    skills;     // by skill name
+    std::vector<std::string>              tool_order; // canonical rendered tool order
+};
+
+namespace {
+
+// An app entry of an inferssd-app-profile table: User-Agent regex whose first group is the version, lower bound
+// min_version, optional upper bound max_version (open when unset), and texts on macOS ([0]) and Windows ([1]).
+struct app_texts_app {
+    std::regex                              user_agent;
+    std::vector<long>                       min_version;
+    std::optional<std::vector<long>>        max_version;
+    std::shared_ptr<const server_app_texts> texts[2];
+    bool                                    external = false;
+};
+
+std::vector<long> version_numbers(const std::string & version) {
+    std::vector<long> numbers;
+    for (size_t at = 0; at <= version.size();) {
+        const size_t dot = std::min(version.find('.', at), version.size());
+        numbers.push_back(std::strtol(version.substr(at, dot - at).c_str(), nullptr, 10));
+        at = dot + 1;
+    }
+    return numbers;
+}
+
+// A text of app-texts.json on one system: a string is the text of both, an object has one per system ("macos",
+// "windows"), and a system it lacks has none.
+const json * text_on(const json & value, bool windows) {
+    if (value.is_string()) {
+        return &value;
+    }
+    const char * system = windows ? "windows" : "macos";
+    return value.is_object() && value.contains(system) && value.at(system).is_string() ? &value.at(system) : nullptr;
+}
+
+// A tool_order value on one system: an array is shared by both, an object holds per-system arrays.
+const json * order_on(const json & value, bool windows) {
+    if (value.is_array()) {
+        return &value;
+    }
+    const char * system = windows ? "windows" : "macos";
+    return value.is_object() && value.contains(system) && value.at(system).is_array() ? &value.at(system) : nullptr;
+}
+
+// Canonical description-stripped JSON schema with sorted object keys and sorted "required" arrays (matches
+// strip_schema_descriptions in scripts/app-texts.py).
+nlohmann::json strip_schema_descriptions(const json & value) {
+    if (value.is_object()) {
+        nlohmann::json out = nlohmann::json::object();
+        for (const auto & [key, val] : value.items()) {
+            if (key == "description" && val.is_string()) {
+                continue;
+            }
+            if (key == "required" && val.is_array() &&
+                std::all_of(val.begin(), val.end(), [](const json & item) { return item.is_string(); })) {
+                std::vector<std::string> req;
+                req.reserve(val.size());
+                for (const json & item : val) {
+                    req.push_back(item.get<std::string>());
+                }
+                std::sort(req.begin(), req.end());
+                out[key] = std::move(req);
+            } else {
+                out[key] = strip_schema_descriptions(val);
+            }
+        }
+        return out;
+    }
+    if (value.is_array()) {
+        nlohmann::json out = nlohmann::json::array();
+        for (const json & item : value) {
+            out.push_back(strip_schema_descriptions(item));
+        }
+        return out;
+    }
+    if (value.is_null()) {
+        return nullptr;
+    }
+    if (value.is_boolean()) {
+        return value.get<bool>();
+    }
+    if (value.is_number_integer()) {
+        return value.get<int64_t>();
+    }
+    if (value.is_number_unsigned()) {
+        return value.get<uint64_t>();
+    }
+    if (value.is_number_float()) {
+        return value.get<double>();
+    }
+    if (value.is_string()) {
+        return value.get<std::string>();
+    }
+    return nullptr;
+}
+
+std::vector<app_texts_app> parse_app_profile_table(const json & table, bool external) {
+    std::vector<app_texts_app> out;
+    if (!table.is_object() || !table.contains("apps") || !table.at("apps").is_array()) {
+        return out;
+    }
+    for (const json & app : table.at("apps")) {
+        if (!app.is_object() || !app.contains("user_agent") || !app.at("user_agent").is_string()) {
+            continue;
+        }
+        app_texts_app a;
+        a.external   = external;
+        try {
+            a.user_agent = std::regex(app.at("user_agent").get<std::string>());
+        } catch (const std::regex_error &) {
+            continue;
+        }
+        if (app.contains("min_version") && app.at("min_version").is_string()) {
+            a.min_version = version_numbers(app.at("min_version").get<std::string>());
+            if (app.contains("max_version") && app.at("max_version").is_string()) {
+                a.max_version = version_numbers(app.at("max_version").get<std::string>());
+            }
+        } else if (app.contains("versions") && app.at("versions").is_array() && app.at("versions").size() == 2) {
+            a.min_version = version_numbers(app.at("versions").at(0).get<std::string>());
+            a.max_version = version_numbers(app.at("versions").at(1).get<std::string>());
+        } else {
+            continue;
+        }
+        for (const bool windows : { false, true }) {
+            auto texts = std::make_shared<server_app_texts>();
+            if (app.contains("tool_order")) {
+                if (const json * order = order_on(app.at("tool_order"), windows)) {
+                    for (const json & item : *order) {
+                        if (item.is_string()) {
+                            texts->tool_order.push_back(item.get<std::string>());
+                        }
+                    }
+                }
+            }
+            if (app.contains("tools") && app.at("tools").is_object()) {
+                for (const auto & [name, tool] : app.at("tools").items()) {
+                    if (!tool.is_object()) {
+                        continue;
+                    }
+                    app_tool_texts entry;
+                    bool           has_any = false;
+                    if (tool.contains("schema_sha256")) {
+                        if (const json * digest = text_on(tool.at("schema_sha256"), windows)) {
+                            entry.schema_sha256 = digest->get<std::string>();
+                            has_any             = true;
+                        }
+                    }
+                    if (tool.contains("description")) {
+                        if (const json * text = text_on(tool.at("description"), windows)) {
+                            entry.description = text->get<std::string>();
+                            has_any           = true;
+                        }
+                    }
+                    if (tool.contains("parameters") && tool.at("parameters").is_object()) {
+                        for (const auto & [key, value] : tool.at("parameters").items()) {
+                            if (const json * text = text_on(value, windows)) {
+                                entry.parameters[key] = text->get<std::string>();
+                                has_any               = true;
+                            }
+                        }
+                    }
+                    if (tool.contains("max_version") && tool.at("max_version").is_string()) {
+                        entry.max_version = version_numbers(tool.at("max_version").get<std::string>());
+                    }
+                    if (has_any) {
+                        texts->tools[name] = std::move(entry);
+                    }
+                }
+            }
+            if (app.contains("skills") && app.at("skills").is_object()) {
+                for (const auto & [name, value] : app.at("skills").items()) {
+                    if (const json * text = text_on(value, windows)) {
+                        texts->skills[name] = text->get<std::string>();
+                    }
+                }
+            }
+            if (!texts->tools.empty() || !texts->skills.empty() || !texts->tool_order.empty()) {
+                a.texts[windows ? 1 : 0] = std::move(texts);
+            }
+        }
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+const std::shared_ptr<const std::vector<app_texts_app>> & embedded_app_texts() {
+    static const std::shared_ptr<const std::vector<app_texts_app>> apps = std::make_shared<std::vector<app_texts_app>>(
+        parse_app_profile_table(json::parse(app_texts_json, app_texts_json + app_texts_json_len), false));
+    return apps;
+}
+
+bool is_profile_file_name(const std::string & filename) {
+    static const std::string ext = ".json";
+    if (filename.size() <= ext.size() || filename.compare(filename.size() - ext.size(), ext.size(), ext) != 0) {
+        return false;
+    }
+    return filename.rfind("profile-", 0) == 0 || filename.rfind("prefix-profile-", 0) == 0;
+}
+
+int64_t directory_mtime_ns(const std::string & dir, bool & exists) {
+    std::error_code ec;
+    const auto      wt = std::filesystem::last_write_time(std::filesystem::u8path(dir), ec);
+    if (ec) {
+        exists = false;
+        return -1;
+    }
+    exists = true;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(wt.time_since_epoch()).count();
+}
+
+struct app_profile_store {
+    std::mutex                                        mutex;
+    std::string                                       dir;
+    int64_t                                           dir_mtime = -1;
+    std::shared_ptr<const std::vector<app_texts_app>> active    = embedded_app_texts();
+
+    void reload_locked(bool force) {
+        if (dir.empty()) {
+            active    = embedded_app_texts();
+            dir_mtime = -1;
+            return;
+        }
+        bool          exists = false;
+        const int64_t mtime  = directory_mtime_ns(dir, exists);
+        if (!force && exists && mtime == dir_mtime) {
+            return;
+        }
+        auto merged = std::make_shared<std::vector<app_texts_app>>();
+        if (exists) {
+            std::vector<std::filesystem::path> paths;
+            std::error_code                    ec;
+            for (const auto & entry : std::filesystem::directory_iterator(std::filesystem::u8path(dir), ec)) {
+                if (ec) {
+                    break;
+                }
+                if (entry.is_regular_file(ec) && is_profile_file_name(entry.path().filename().u8string())) {
+                    paths.push_back(entry.path());
+                }
+            }
+            std::sort(paths.begin(), paths.end());
+            for (const auto & path : paths) {
+                try {
+                    std::ifstream in(path, std::ios::binary);
+                    if (!in.good()) {
+                        continue;
+                    }
+                    std::ostringstream buf;
+                    buf << in.rdbuf();
+                    const json table = json::parse(buf.str());
+                    if (!table.is_object() || table.value("schema", std::string()) != "inferssd-app-profile 1") {
+                        continue;
+                    }
+                    auto parsed = parse_app_profile_table(table, true);
+                    merged->insert(merged->end(), std::make_move_iterator(parsed.begin()),
+                                   std::make_move_iterator(parsed.end()));
+                } catch (const std::exception &) {
+                    // ignore unreadable or malformed external profile files
+                }
+            }
+        }
+        const auto & built_in = *embedded_app_texts();
+        merged->insert(merged->end(), built_in.begin(), built_in.end());
+        active    = std::move(merged);
+        dir_mtime = exists ? mtime : -1;
+    }
+
+    std::shared_ptr<const std::vector<app_texts_app>> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!dir.empty()) {
+            reload_locked(false);
+        }
+        return active;
+    }
+};
+
+app_profile_store & profile_store() {
+    static app_profile_store * store = new app_profile_store();
+    return *store;
+}
+
+} // namespace
+
+void server_app_profiles_use_dir(const std::string & dir) {
+    auto &                      store = profile_store();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.dir       = dir;
+    store.dir_mtime = -1;
+    store.reload_locked(true);
+}
+
+std::string server_app_schema_sha256(const json & schema) {
+    const nlohmann::json canonical = strip_schema_descriptions(schema.is_object() ? schema : json::object());
+    const std::string    raw       = canonical.dump(-1, ' ', false);
+    unsigned char        digest[SHA256_DIGEST_SIZE];
+    sha256_hash(digest, reinterpret_cast<const unsigned char *>(raw.data()), raw.size());
+    char hex[17];
+    for (int i = 0; i < 8; ++i) {
+        std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    return std::string(hex, 16);
+}
+
+server_app_match server_app_texts_of(const std::string & user_agent, bool windows) {
+    if (user_agent.empty()) {
+        return {};
+    }
+    const auto apps = profile_store().snapshot();
+    // If any external profile declares this app's User-Agent pattern (regardless of version), external profiles are
+    // authoritative for this app so an external max_version cap cleanly blocks fallback to the built-in default table.
+    bool external_owns_app = false;
+    for (const app_texts_app & app : *apps) {
+        if (!app.external) {
+            continue;
+        }
+        std::smatch match;
+        if (std::regex_search(user_agent, match, app.user_agent) && match.size() >= 2) {
+            external_owns_app = true;
+            break;
+        }
+    }
+    server_app_match          best;
+    const std::vector<long> * best_min = nullptr;
+    for (const app_texts_app & app : *apps) {
+        if (external_owns_app && !app.external) {
+            continue;
+        }
+        std::smatch match;
+        if (!std::regex_search(user_agent, match, app.user_agent) || match.size() < 2) {
+            continue;
+        }
+        const std::vector<long> version = version_numbers(match[1].str());
+        if (version < app.min_version) {
+            continue;
+        }
+        if (app.max_version && *app.max_version < version) {
+            continue;
+        }
+        const auto & texts = app.texts[windows ? 1 : 0];
+        if (!texts) {
+            continue;
+        }
+        if (best_min == nullptr || *best_min < app.min_version) {
+            best.texts   = texts;
+            best.version = version;
+            best_min     = &app.min_version;
+        }
+    }
+    return best;
+}
+
+bool server_app_texts_tool(const server_app_match & match, json & tool) {
+    if (!match || !tool.is_object() || !tool.contains("name") || !tool.at("name").is_string()) {
+        return false;
+    }
+    const std::string name = tool.at("name").get<std::string>();
+    const auto        it   = match.texts->tools.find(name);
+    if (it == match.texts->tools.end()) {
+        return false;
+    }
+    const app_tool_texts & entry = it->second;
+    if (entry.max_version && *entry.max_version < match.version) {
+        return false;
+    }
+    const char * schema_key = tool.contains("input_schema") ? "input_schema" : "parameters";
+    if (!entry.schema_sha256.empty()) {
+        static const json empty_schema = json::object();
+        const json &      schema =
+            tool.contains(schema_key) && tool.at(schema_key).is_object() ? tool.at(schema_key) : empty_schema;
+        if (server_app_schema_sha256(schema) != entry.schema_sha256) {
+            return false;
+        }
+    }
+    if (entry.description && tool.contains("description") && tool.at("description").is_string()) {
+        tool["description"] = *entry.description;
+    }
+    if (!entry.parameters.empty() && tool.contains(schema_key) && tool.at(schema_key).is_object()) {
+        json & schema = tool.at(schema_key);
+        for (const auto & [pointer, text] : entry.parameters) {
+            try {
+                const json::json_pointer at(pointer);
+                if (schema.contains(at) && schema.at(at).is_string()) {
+                    schema.at(at) = text;
+                }
+            } catch (const json::exception &) {
+                // a place the schema cannot have: it stays as sent
+            }
+        }
+    }
+    return true;
+}
+
+void server_app_texts_namespace(const server_app_match & match, const std::string & ns, std::string & description) {
+    if (!match || ns.empty()) {
+        return;
+    }
+    const auto it = match.texts->tools.find(ns + "::");
+    if (it == match.texts->tools.end()) {
+        return;
+    }
+    const app_tool_texts & entry = it->second;
+    if (entry.max_version && *entry.max_version < match.version) {
+        return;
+    }
+    if (entry.description) {
+        description = *entry.description;
+    }
+}
+
+const std::vector<std::string> & server_app_texts_tool_order(const server_app_match & match) {
+    static const std::vector<std::string> empty;
+    return match ? match.texts->tool_order : empty;
+}
+
+const std::string * server_app_texts_skill(const server_app_match & match, const std::string & name) {
+    if (!match) {
+        return nullptr;
+    }
+    const auto it = match.texts->skills.find(name);
+    return it == match.texts->skills.end() ? nullptr : &it->second;
 }

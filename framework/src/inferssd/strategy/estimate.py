@@ -263,6 +263,32 @@ def tier_gpu(
     return gpu, room, gpu.get("decode_compute", [])
 
 
+def _unified_gpu(
+    c: Characteristics, runtime: RuntimeFacts, host_room: int, gpu_work_bytes: int
+) -> tuple[Optional[GPU], int, list[ComputeRow]]:
+    """The one unified/integrated GPU with measured one-token matvec rows and its usable
+    working-set room (bounded by both host memory and the device's reported capacity);
+    (None, 0, []) otherwise."""
+    gpu = single_gpu(c, runtime)
+    if not gpu or not (c["memory"]["unified"] or gpu["integrated"]):
+        return None, 0, []
+    rows = gpu.get("decode_compute", [])
+    if not rows:
+        return None, 0, []
+    usable = tier_gpus(runtime, c)
+    free = usable[0].free_bytes if usable else None
+    reserve_bytes = gpu_reserve_mib(usable) << 20
+    vram_total = gpu["vram_total_bytes"]
+    device_cap = host_room
+    if free is not None and vram_total > 0:
+        device_cap = min(device_cap, max(0, min(free, vram_total) - reserve_bytes - gpu_work_bytes))
+    elif free is not None:
+        device_cap = min(device_cap, max(0, free - reserve_bytes - gpu_work_bytes))
+    elif vram_total > 0:
+        device_cap = min(device_cap, max(0, vram_total - reserve_bytes - gpu_work_bytes))
+    return gpu, device_cap, rows
+
+
 def moved_fraction(
     used: int, hit: float, slots: int, cpu_s: float, gpu_s: float, copy_s: float
 ) -> float:
@@ -306,6 +332,7 @@ def decode_estimate(
     observed_hits: Optional[tuple[float, float]] = None,
     graph_weights: Optional[DenseWeights] = None,
     measured_dense_ms: Optional[float] = None,
+    measured_includes_experts: bool = False,
 ) -> Estimate:
     """Estimate default placement, optionally reserving known KV/graph working memory.
 
@@ -315,7 +342,9 @@ def decode_estimate(
     fraction of routes hitting VRAM and the fraction missing both VRAM and the host cache,
     replace the routing prior in the reference, for checking the prior against a measured run.
     MEASURED_DENSE_MS, the dense time of a one-row decode step the engine measured on this
-    machine (inferssd.engine.decode_steps), replaces the dense time priced from bytes.
+    machine (inferssd.engine.decode_steps), replaces the dense time priced from bytes; when
+    MEASURED_INCLUDES_EXPERTS is true (a GPU-homed probe with sink_ms == 0) and the model
+    remains resident under this budget, routed experts are already included in MEASURED_DENSE_MS.
     """
     if min(host_work_bytes, gpu_work_bytes, dense_read_bytes) < 0:
         raise ValueError("memory sizes must be nonnegative")
@@ -353,6 +382,10 @@ def decode_estimate(
         - shared_gpu_bytes(characteristics, runtime, gpu_work_bytes),
     )
     gpu, gpu_room, rows = tier_gpu(characteristics, runtime, gpu_work_bytes)
+    unified_gpu, unified_room, unified_rows = (
+        (None, 0, []) if gpu else _unified_gpu(characteristics, runtime, room, gpu_work_bytes)
+    )
+    gpu_rows = rows if gpu else unified_rows
     assumptions = [
         "Warmed cache hits come from a shared 1/rank routing assumption, capped at one selection "
         "per expert per token; hits are not observed on this machine.",
@@ -375,7 +408,7 @@ def decode_estimate(
         )
     # Dense quantization is not retained by ModelFacts. Q8_0 is an explicit proxy;
     # never substitute a GPU's peak bandwidth for measured quantized computation.
-    dense_rate = matvec_rate(rows, "Q8_0", 4096, 4096)
+    dense_rate = matvec_rate(gpu_rows, "Q8_0", 4096, 4096)
     gpu_expert_s = 0.0
     gpu_fast_s = 0.0
     gpu_slow_s = 0.0
@@ -384,30 +417,39 @@ def decode_estimate(
     cpu_proxies = format_proxies(
         [row for row in characteristics["compute"]["cpu"] if not row.get("cpus")], names
     )
-    gpu_proxies = format_proxies(rows, names)
+    gpu_proxies = format_proxies(gpu_rows, names)
     for role in experts.roles:
         for name, layers, size in role.formats:
             used = gpu_proxies.get(name.upper(), name)
-            rate = matvec_rate(rows, used, role.rows, role.cols)
+            rate = matvec_rate(gpu_rows, used, role.rows, role.cols)
             if rate is None:
                 missing.append(name)
             else:
                 weight = layers * size / experts.layers
                 for_median = (
-                    matvec_rate(rows, used, role.rows, role.cols, target_bytes=size) or rate
+                    matvec_rate(gpu_rows, used, role.rows, role.cols, target_bytes=size) or rate
                 )
-                fast = matvec_rate(rows, used, role.rows, role.cols, "q1", target_bytes=size)
-                slow = matvec_rate(rows, used, role.rows, role.cols, "q3", target_bytes=size)
+                fast = matvec_rate(gpu_rows, used, role.rows, role.cols, "q1", target_bytes=size)
+                slow = matvec_rate(gpu_rows, used, role.rows, role.cols, "q3", target_bytes=size)
                 gpu_expert_s += weight / for_median
                 gpu_fast_s += weight / (fast or for_median)
                 gpu_slow_s += weight / (slow or for_median)
     placement_bytes = graph_weights.placement_bytes if graph_weights else dense_read_bytes
     if graph_weights:
         assumptions.extend(graph_weights.graph_assumptions())
+    routed = experts.routed_bytes
+    total_slots = experts.layers * experts.count
+    host_slot_bytes, gpu_slot_bytes = cache_slot_bytes(experts)
     use_gpu = bool(gpu and gpu_room >= placement_bytes and dense_rate and not missing)
+    # Under elastic GPU homing (llama_expert_homes), a unified-memory GPU holds every routed
+    # layer natively when the full dense + routed working set fits within unified room.
+    unified_homed = bool(
+        unified_gpu and unified_room >= placement_bytes + routed and dense_rate and not missing
+    )
+    gpu_compute = use_gpu or unified_homed
     for note in (
         proxy_note("CPU", cpu_proxies),
-        proxy_note("GPU", gpu_proxies) if use_gpu else None,
+        proxy_note("GPU", gpu_proxies) if gpu_compute else None,
     ):
         if note:
             assumptions.append(note)
@@ -423,6 +465,19 @@ def decode_estimate(
         assumptions.append(
             "Dense weights on one GPU; dense Q8_0 matvec proxy (actual types unknown)."
         )
+        host_slots = min(total_slots, cache // host_slot_bytes)
+        gpu_slots = min(total_slots, gpu_cache // gpu_slot_bytes)
+    elif unified_homed:
+        resident = dense_read_bytes
+        cache = max(0, room - placement_bytes)
+        gpu_cache = 0
+        dense_s = dense_read_bytes / (dense_rate or 1)
+        assumptions.append(
+            "Dense weights and all routed experts fit in unified GPU memory "
+            "(elastic GPU homing); dense Q8_0 matvec proxy (actual types unknown)."
+        )
+        host_slots = min(total_slots, cache // host_slot_bytes)
+        gpu_slots = total_slots
     else:
         if graph_weights:
             resident = dense_read_bytes - graph_weights.host_spill_bytes(room)
@@ -430,12 +485,9 @@ def decode_estimate(
             resident = min(dense_read_bytes, room)
         cache = max(0, room - placement_bytes)
         gpu_cache = 0
-    routed = experts.routed_bytes
-    total_slots = experts.layers * experts.count
-    host_slot_bytes, gpu_slot_bytes = cache_slot_bytes(experts)
-    host_slots = min(total_slots, cache // host_slot_bytes)
-    gpu_slots = min(total_slots, gpu_cache // gpu_slot_bytes)
-    if not use_gpu and memory_Bps <= 0:
+        host_slots = min(total_slots, cache // host_slot_bytes)
+        gpu_slots = 0
+    if not gpu_compute and memory_Bps <= 0:
         return Estimate(None, "no memory read rate in the profile")
     cpu_time, cpu_reason = cpu_decode_seconds(
         characteristics, experts, threads.decode or 1, small_matrix_cost=True
@@ -444,23 +496,23 @@ def decode_estimate(
         gpu_slots < total_slots or (observed_hits is not None and observed_hits[0] < 1)
     ):
         return Estimate(None, cpu_reason)
-    # For full VRAM residency every route executes on the GPU.
+    # For full GPU residency (discrete VRAM or unified homing) every route executes on the GPU.
     cpu_expert_s = cpu_time or 0.0
     inclusive_slots = max(host_slots, gpu_slots)
     disjoint_slots = min(total_slots, host_slots + gpu_slots)
-    spill = 0 if use_gpu else dense_read_bytes - resident
+    spill = 0 if gpu_compute else dense_read_bytes - resident
     if drive_gbps is None and (
         spill or inclusive_slots < total_slots or (observed_hits and observed_hits[1] > 0)
     ):
         return Estimate(None, drive_reason)
-    if observed_hits is not None and observed_hits[0] > 0 and not use_gpu:
+    if observed_hits is not None and observed_hits[0] > 0 and not gpu_compute:
         return Estimate(
             None, "observed VRAM hits require a GPU placement with measured matvec rates"
         )
     drive_Bps = (drive_gbps or 0.0) * GB
     if not drive_Bps:
         assumptions.append("The dense weights and routed store fit; no drive timing is needed.")
-    if not use_gpu:
+    if not gpu_compute:
         dense_s = resident / memory_Bps + (spill / drive_Bps if spill else 0)
     top_k = experts.used
     routes = experts.layers * top_k
@@ -498,28 +550,47 @@ def decode_estimate(
     cpu_slow, _ = cpu_decode_seconds(
         characteristics, experts, threads.decode or 1, "q3", small_matrix_cost=True
     )
-    if use_gpu:
+    if gpu_compute:
         dense_fast = dense_read_bytes / (
-            matvec_rate(rows, "Q8_0", 4096, 4096, "q1") or dense_rate or 1
+            matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q1") or dense_rate or 1
         )
         dense_slow = dense_read_bytes / (
-            matvec_rate(rows, "Q8_0", 4096, 4096, "q3") or dense_rate or 1
+            matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q3") or dense_rate or 1
         )
     else:
         dense_fast = resident / memory_Bps + (spill / io_high if spill else 0)
         dense_slow = resident / memory_Bps + (spill / io_low if spill else 0)
-    if measured_dense_ms is not None:
-        dense_s = dense_fast = dense_slow = measured_dense_ms / 1e3
-        assumptions.append(
-            "The dense time is the engine's measurement of a one-row decode step on this machine "
-            "and engine, with the model's draft head loaded, in place of the time priced from "
-            "the dense bytes."
-        )
     cases: list[tuple[str, float, float, dict[str, object]]] = []
     hits = rank_hit_curve(experts.count, experts.used)
     gpu_hit = hit_at_slots(hits, gpu_slots / experts.layers)
     shared_slots = (inclusive_slots + disjoint_slots) / 2
     disk_miss = 1 - hit_at_slots(hits, shared_slots / experts.layers)
+    measured_full_gpu_step = False
+    if measured_dense_ms is not None:
+        if not measured_includes_experts:
+            dense_s = dense_fast = dense_slow = measured_dense_ms / 1e3
+            assumptions.append(
+                "The dense time is the engine's measurement of a one-row decode step on this "
+                "machine and engine, with the model's draft head loaded, in place of the time "
+                "priced from the dense bytes."
+            )
+        elif spill == 0 and disk_miss == 0 and observed_hits is None:
+            measured_full_gpu_step = True
+            dense_s = dense_fast = dense_slow = measured_dense_ms / 1e3
+            gpu_hit = 1.0
+            assumptions.append(
+                "The step time is the engine's measurement of a one-row decode step on this "
+                "machine with all routed experts homed natively on GPU; routed experts are "
+                "already included in dense_ms."
+            )
+        else:
+            assumptions.append(
+                "A kept GPU-homed decode probe was not applied because the model does not stay "
+                "fully resident under this estimate's memory budget."
+                if observed_hits is None
+                else "A kept GPU-homed decode probe was not applied alongside explicit "
+                "observed_hits."
+            )
     for name, slots in (
         ("rank", shared_slots),
         ("rank_inclusive", inclusive_slots),
@@ -529,11 +600,11 @@ def decode_estimate(
             (
                 name,
                 gpu_hit,
-                1 - hit_at_slots(hits, slots / experts.layers),
+                0.0 if measured_full_gpu_step else 1 - hit_at_slots(hits, slots / experts.layers),
                 {
-                    "gpu_slots": gpu_slots,
+                    "gpu_slots": total_slots if measured_full_gpu_step else gpu_slots,
                     "host_slots": host_slots,
-                    "distinct_slots": slots,
+                    "distinct_slots": total_slots if measured_full_gpu_step else slots,
                 },
             )
         )
@@ -552,18 +623,23 @@ def decode_estimate(
     details: list[dict[str, object]] = []
     lows, highs = [], []
     for name, gh, miss, parameters in cases:
-        ct, gt, it, copy_s, executed = terms(gh, miss)
-        no_overlap = 1 / (dense_s + ct + gt + copy_s + it)
-        # Only half of the smaller I/O/compute service time is hidden in this
-        # intermediate scenario; the optimistic endpoint allows full overlap.
-        partial = 1 / (dense_s + ct + gt + copy_s + it - 0.5 * min(it, ct + gt + copy_s))
-        slow_io = it * drive_Bps / io_low if it else 0.0
-        fast_io = it * drive_Bps / io_high if it else 0.0
-        slow_cpu = routes * (cpu_slow or cpu_expert_s) * (1 - executed)
-        fast_cpu = routes * (cpu_fast or cpu_expert_s) * (1 - executed)
-        slow_gpu, fast_gpu = routes * gpu_slow_s * executed, routes * gpu_fast_s * executed
-        low = min(no_overlap, 1 / (dense_slow + slow_cpu + slow_gpu + copy_s + slow_io))
-        high = max(no_overlap, 1 / (dense_fast + max(fast_cpu, fast_gpu + copy_s, fast_io)))
+        if measured_full_gpu_step:
+            ct = gt = it = copy_s = 0.0
+            executed = 1.0
+            no_overlap = partial = low = high = 1 / dense_s
+        else:
+            ct, gt, it, copy_s, executed = terms(gh, miss)
+            no_overlap = 1 / (dense_s + ct + gt + copy_s + it)
+            # Only half of the smaller I/O/compute service time is hidden in this
+            # intermediate scenario; the optimistic endpoint allows full overlap.
+            partial = 1 / (dense_s + ct + gt + copy_s + it - 0.5 * min(it, ct + gt + copy_s))
+            slow_io = it * drive_Bps / io_low if it else 0.0
+            fast_io = it * drive_Bps / io_high if it else 0.0
+            slow_cpu = routes * (cpu_slow or cpu_expert_s) * (1 - executed)
+            fast_cpu = routes * (cpu_fast or cpu_expert_s) * (1 - executed)
+            slow_gpu, fast_gpu = routes * gpu_slow_s * executed, routes * gpu_fast_s * executed
+            low = min(no_overlap, 1 / (dense_slow + slow_cpu + slow_gpu + copy_s + slow_io))
+            high = max(no_overlap, 1 / (dense_fast + max(fast_cpu, fast_gpu + copy_s, fast_io)))
         scenarios[name + "_serial"] = no_overlap
         details.append(
             {
@@ -584,16 +660,26 @@ def decode_estimate(
         )
         lows.append(low)
         highs.append(high)
-    cpu_s, gpu_s, drive_s, copy_s, executed = terms(gpu_hit, disk_miss)
+    if measured_full_gpu_step:
+        cpu_s = gpu_s = drive_s = copy_s = 0.0
+        executed = 1.0
+    else:
+        cpu_s, gpu_s, drive_s, copy_s, executed = terms(gpu_hit, disk_miss)
     seconds = dense_s + cpu_s + gpu_s + copy_s + drive_s
     drive_detail = (
         f"{disk_miss:.0%} from the drive at {drive_gbps:.2f} GB/s {drive_s * 1e3:.0f} ms"
         if drive_gbps is not None
         else "fully resident; 0 ms from the drive"
     )
+    dense_note = (
+        " (includes GPU-homed routed experts)"
+        if measured_full_gpu_step
+        else f" ({spill / GB:.1f} GB of it from the drive)"
+        if spill
+        else ""
+    )
     detail = (
-        f"{seconds * 1e3:.0f} ms a token: dense {dense_s * 1e3:.0f} ms"
-        + (f" ({spill / GB:.1f} GB of it from the drive)" if spill else "")
+        f"{seconds * 1e3:.0f} ms a token: dense {dense_s * 1e3:.0f} ms{dense_note}"
         + f", CPU experts {cpu_s * 1e3:.0f} ms, GPU experts {gpu_s * 1e3:.0f} ms, "
         f"H2D {copy_s * 1e3:.0f} ms, {drive_detail} "
         f"(a {cache / GB:.1f} GB cache of {routed / GB:.0f} GB of experts); "
@@ -621,6 +707,7 @@ def decode_estimate(
             "drive_iqr_low_Bps": io_low,
             "drive_iqr_high_Bps": io_high,
             "drive_repetitions": float(io_samples),
+            **({"measured_includes_experts": 1.0} if measured_full_gpu_step else {}),
             **(graph_weights.graph_components() if graph_weights else {}),
         },
         tuple(details),
@@ -841,11 +928,23 @@ def dense_decode_estimate(
     gpu, gpu_room, rows = tier_gpu(characteristics, runtime, gpu_work_bytes)
     formats = model.layer_format_bytes if model else ()
     devices = tier_gpus(runtime, characteristics)
+    placement_bytes = weights.placement_bytes if weights else dense_read_bytes
+    unified_dense = False
+    if not gpu:
+        u_gpu, u_room, u_rows = _unified_gpu(characteristics, runtime, host_room, gpu_work_bytes)
+        if u_gpu and u_room >= placement_bytes:
+            gpu, gpu_room, rows = u_gpu, u_room, u_rows
+            unified_dense = True
     compute, notes = _dense_compute_times(rows, formats, dense_read_bytes, weights=weights)
-    if not gpu or not compute or not devices or devices[0].free_bytes is None:
+    if (
+        not gpu
+        or not compute
+        or not devices
+        or (not unified_dense and devices[0].free_bytes is None)
+    ):
         if devices and len(devices) > 1:
             assumptions.append("Multiple GPUs are visible; the per-device layer split is unknown.")
-        elif gpu and devices and devices[0].free_bytes is None:
+        elif gpu and devices and not unified_dense and devices[0].free_bytes is None:
             assumptions.append("Free VRAM is unknown for dense layer placement.")
         elif gpu and not compute:
             assumptions.append("GPU matvec timing unavailable; run profile --estimate-compute.")
@@ -869,7 +968,6 @@ def dense_decode_estimate(
     )
     if weights is not None:
         layer_bytes = weights.layer_matrix_bytes
-    placement_bytes = weights.placement_bytes if weights else dense_read_bytes
     # The native loader enables bit-reversed layer streaming only for models with n_expert=0.
     # A packed ordinary-graph MoE needs its entire expert tensor to fit the execution device.
     fixed = (

@@ -396,7 +396,10 @@ def darwin_commands():
         ("sysctl", "-n", "hw.memsize"): ok("17179869184\n"),
         ("sysctl", "-n", "hw.logicalcpu"): ok("10\n"),
         ("sysctl", "-n", "hw.physicalcpu"): ok("10\n"),
+        ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+        ("sysctl", "-n", "hw.perflevel0.name"): ok("Super\n"),
         ("sysctl", "-n", "hw.perflevel0.logicalcpu"): ok("4\n"),
+        ("sysctl", "-n", "hw.perflevel1.name"): ok("Efficiency\n"),
         ("sysctl", "-n", "hw.perflevel1.logicalcpu"): ok("6\n"),
         ("sw_vers",): ok(
             "ProductName:\t\tmacOS\nProductVersion:\t\t26.4\nBuildVersion:\t\t25E246\n"

@@ -35,5 +35,6 @@ void argsort_f32_i32_cuda_bitonic_large(ggml_cuda_pool & pool,
                                         ggml_sort_order  order,
                                         cudaStream_t     stream);
 
+size_t argsort_f32_i32_cuda_bitonic_large_row_bytes(const int ncols);
 size_t argsort_f32_i32_cuda_bitonic_large_pool_size(const int ncols, const int nrows);
 #endif  // GGML_CUDA_USE_CUB

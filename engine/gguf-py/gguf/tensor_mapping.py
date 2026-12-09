@@ -1357,7 +1357,56 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FC: (
-            "model.fc", # dflash
+            "model.fc",   # dflash
+            "encoder.fc", # dflash
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: (
+            "model.layers.{bid}.attention_conv.base_kernel",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ: (
+            "model.layers.{bid}.attention_conv.kernel_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_FFN_CONV_BASE: (
+            "model.layers.{bid}.mlp_conv.base_kernel",
+        ),
+
+        MODEL_TENSOR.DFLASH_FFN_CONV_PROJ: (
+            "model.layers.{bid}.mlp_conv.kernel_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_PREV: (
+            "model.candidate_selector.predecessor_codebook",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_NEXT: (
+            "model.candidate_selector.successor_codebook",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN: (
+            "model.candidate_selector.hidden_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_CTX_MIX: (
+            "model.layers.{bid}.ctx_mix",
+        ),
+
+        MODEL_TENSOR.DFLASH_CTX_NORM: (
+            "model.layers.{bid}.ctx_norm",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX: (
+            "model.layers.{bid}.self_attn.k_ctx_proj",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_V_CTX: (
+            "model.layers.{bid}.self_attn.v_ctx_proj",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM: (
+            "model.layers.{bid}.self_attn.k_ctx_norm",
         ),
 
         MODEL_TENSOR.DSPARK_MARKOV_W1: (
@@ -1372,11 +1421,30 @@ class TensorNameMap:
             "model.confidence_head.proj", # dspark
         ),
 
+        MODEL_TENSOR.DSPARK_MASK_EMBD: (
+            "model.mask_embd", # dspark
+            "model.mask_embedding",
+        ),
+
+        MODEL_TENSOR.DSPARK_JOINT_PROJ: (
+            "model.markov_head.joint_proj", # dspark
+        ),
+
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX: (
+            "model.markov_ctx_mix", # dspark
+        ),
+
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM: (
+            "model.markov_ctx_norm", # dspark
+        ),
+
         ############################################################################
         # TODO: these do not belong to block_mappings_cfg - move them to mappings_cfg
         MODEL_TENSOR.ENC_OUTPUT_NORM: (
             "encoder.final_layer_norm", # t5
             "layer_norm",               # neobert
+            "model.hidden_norm",        # dflash
+            "encoder.output_norm_enc",  # dflash
         ),
 
         MODEL_TENSOR.CLS: (
