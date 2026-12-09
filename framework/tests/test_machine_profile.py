@@ -20,9 +20,11 @@ from inferssd.machine.identity import Command, Drive
 from inferssd.machine.probes import Completed, Probes
 from inferssd.machine.profile import (
     ModelDrive,
+    darwin_topology,
     linux_topology,
     model_files,
     models_drive,
+    probe_threads,
     profile,
     split_fastest,
 )
@@ -548,6 +550,112 @@ def test_darwin_profile_end_to_end(tmp_path):
     (drive,) = value["storage"]
     assert drive["drive_key"].startswith("darwin:apple:APPLE SSD AP0512Z:")
     assert (drive["reader"], drive["qd_cap"], drive["alignment_bytes"]) == ("pool", 8, 16384)
+
+
+@pytest.mark.parametrize(
+    "total,levels,expected,expected_threads",
+    [
+        # M1-M4: Performance + Efficiency
+        (
+            12,
+            [("Performance", 8), ("Efficiency", 4)],
+            [("performance", 8), ("efficiency", 4)],
+            [1, 2, 4, 8, 11, 12],
+        ),
+        # M5 base: Super + Efficiency
+        (
+            10,
+            [("Super", 4), ("Efficiency", 6)],
+            [("performance", 4), ("efficiency", 6)],
+            [1, 2, 4, 8, 9, 10],
+        ),
+        # M5 Pro / Max: Super + Performance (no efficiency cores) -> single uniform cluster
+        (18, [("Super", 6), ("Performance", 12)], [("uniform", 18)], [1, 2, 4, 8, 16, 17, 18]),
+        # Hypothetical 3-level chip: Super + Performance + Efficiency
+        (
+            22,
+            [("Super", 6), ("Performance", 12), ("Efficiency", 4)],
+            [("performance", 18), ("efficiency", 4)],
+            [1, 2, 4, 8, 16, 18, 21, 22],
+        ),
+        # Future renamed fast tier + High Efficiency
+        (
+            16,
+            [("ULTRA", 4), ("super", 8), ("High Efficiency", 4)],
+            [("performance", 12), ("efficiency", 4)],
+            [1, 2, 4, 8, 12, 15, 16],
+        ),
+        # Single performance level
+        (8, [("Performance", 8)], [("uniform", 8)], [1, 2, 4, 7, 8]),
+        # Disabled zero-core efficiency level
+        (6, [("Super", 6), ("Efficiency", 0)], [("uniform", 6)], [1, 2, 4, 5, 6]),
+    ],
+)
+def test_darwin_topology_uses_perflevel_names(tmp_path, total, levels, expected, expected_threads):
+    commands = {
+        ("sysctl", "-n", "hw.logicalcpu"): ok(f"{total}\n"),
+        ("sysctl", "-n", "hw.physicalcpu"): ok(f"{total}\n"),
+        ("sysctl", "-n", "hw.nperflevels"): ok(f"{len(levels)}\n"),
+    }
+    for index, (name, count) in enumerate(levels):
+        commands[("sysctl", "-n", f"hw.perflevel{index}.name")] = ok(f"{name}\n")
+        commands[("sysctl", "-n", f"hw.perflevel{index}.logicalcpu")] = ok(f"{count}\n")
+    cpu = darwin_topology(FakeHost(tmp_path, "darwin", "arm64", commands))
+    assert [(row["kind"], len(row["cpus"])) for row in cpu["clusters"]] == expected
+    if len(expected) == 1:
+        assert all(row["cluster"] == 0 for row in cpu["logical"])
+    else:
+        fast_count = expected[0][1]
+        assert [row["cluster"] for row in cpu["logical"]] == [
+            0 if i < fast_count else 1 for i in range(total)
+        ]
+    assert probe_threads(cpu) == expected_threads
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # Legacy macOS without hw.nperflevels
+        {},
+        # Missing level name on second level
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Super\n"),
+        },
+        # Empty level name
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("   \n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Performance\n"),
+        },
+        # Level counts do not sum to hw.logicalcpu
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Super\n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Performance\n"),
+            ("sysctl", "-n", "hw.perflevel1.logicalcpu"): ok("1\n"),
+        },
+        # Malformed all-efficiency names
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Efficiency\n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Efficiency\n"),
+        },
+    ],
+)
+def test_darwin_topology_falls_back_to_perflevel0(tmp_path, extra):
+    commands = {
+        ("sysctl", "-n", "hw.logicalcpu"): ok("10\n"),
+        ("sysctl", "-n", "hw.physicalcpu"): ok("10\n"),
+        ("sysctl", "-n", "hw.perflevel0.logicalcpu"): ok("4\n"),
+        ("sysctl", "-n", "hw.perflevel1.logicalcpu"): ok("6\n"),
+    }
+    commands.update(extra)
+    cpu = darwin_topology(FakeHost(tmp_path, "darwin", "arm64", commands))
+    assert [(row["kind"], len(row["cpus"])) for row in cpu["clusters"]] == [
+        ("performance", 4),
+        ("efficiency", 6),
+    ]
 
 
 class PinnedRunner(FakeRunner):

@@ -58,8 +58,32 @@ static void test_ple_args() {
 #endif
 }
 
+static void test_apple_perf_cores() {
+    printf("test-arg-parser: test Apple perflevel core counting\n\n");
+    // Older Apple silicon: Performance + Efficiency.
+    assert(common_cpu_count_apple_perf_cores({{"Performance", 8}, {"Efficiency", 4}}) == 8);
+    // M5 base: Super + Efficiency.
+    assert(common_cpu_count_apple_perf_cores({{"Super", 4}, {"Efficiency", 6}}) == 4);
+    // M5 Pro / Max: Super + Performance with no efficiency level.
+    assert(common_cpu_count_apple_perf_cores({{"Super", 6}, {"Performance", 12}}) == 18);
+    // Hypothetical 3-level chip: Super + Performance + Efficiency.
+    assert(common_cpu_count_apple_perf_cores({{"Super", 6}, {"Performance", 12}, {"Efficiency", 4}}) == 18);
+    // Single level, case insensitivity, future non-efficiency name, and High Efficiency.
+    assert(common_cpu_count_apple_perf_cores({{"Performance", 10}}) == 10);
+    assert(common_cpu_count_apple_perf_cores({{"ULTRA", 4}, {"super", 8}, {"High Efficiency", 4}}) == 12);
+    // Disabled zero-core efficiency tier still keeps the active fast cores.
+    assert(common_cpu_count_apple_perf_cores({{"Super", 6}, {"Efficiency", 0}}) == 6);
+    // Invalid / incomplete inputs return 0 so caller falls back to hw.perflevel0.physicalcpu.
+    assert(common_cpu_count_apple_perf_cores({}) == 0);
+    assert(common_cpu_count_apple_perf_cores({{"", 6}, {"Performance", 12}}) == 0);
+    assert(common_cpu_count_apple_perf_cores({{"   ", 6}}) == 0);
+    assert(common_cpu_count_apple_perf_cores({{"Super", -1}, {"Performance", 12}}) == 0);
+    assert(common_cpu_count_apple_perf_cores({{"Efficiency", 6}}) == 0);
+}
+
 int main(int argc, char ** args) {
     test_ple_args();
+    test_apple_perf_cores();
     if (argc == 2 && std::string(args[1]) == "--ple-only") {
         return 0;
     }

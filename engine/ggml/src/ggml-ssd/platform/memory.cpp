@@ -125,6 +125,21 @@ bool arena_discard(void * p, size_t bytes) {
     // before it takes them.
     return mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
         MAP_FAILED;
+#elif defined(__linux__)
+    // Replacing the mapping tears down the VMA (MMU_NOTIFY_UNMAP) instead of only zapping PTEs
+    // (MMU_NOTIFY_CLEAR). On Linux GPU drivers with deferred MMU-notifier userptr cleanup, MADV_DONTNEED
+    // returns 0 and clears residency transiently before the driver's restore worker asynchronously re-faults
+    // zero pages back into the intact VMA. Reapplying MADV_NOHUGEPAGE merges the VMA back with adjacent slots.
+    const size_t page = page_size();
+    if (reinterpret_cast<uintptr_t>(p) % page != 0 || bytes % page != 0) {
+        return madvise(p, bytes, MADV_DONTNEED) == 0;
+    }
+    if (mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
+            MAP_FAILED) {
+        return false;
+    }
+    (void) madvise(p, bytes, MADV_NOHUGEPAGE);
+    return true;
 #else
     return madvise(p, bytes, MADV_DONTNEED) == 0;
 #endif

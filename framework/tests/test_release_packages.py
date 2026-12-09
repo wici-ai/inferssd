@@ -264,18 +264,40 @@ def test_every_published_package_is_a_release_of_main():
         (ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader
     )
     assert set(workflow["on"]) == {"workflow_dispatch"}
-    # The version is main's head's own: a run's one input says whether a GitHub release is made.
+    # The version is that of main's head, or of the earlier commit of main that revision names;
+    # github_release says whether a GitHub release is made, and inherit_prefix_caches carries
+    # forward compatible prefix-cache.json entries (skipping exclude_prefix_cache_models).
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"github_release"}
+    assert set(inputs) == {
+        "github_release",
+        "revision",
+        "inherit_prefix_caches",
+        "exclude_prefix_cache_models",
+        "platforms",
+        "fast_check",
+        "include_docker",
+    }
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
+    assert inputs["revision"]["type"] == "string"
+    assert inputs["revision"]["default"] == ""
+    assert inputs["inherit_prefix_caches"]["type"] == "boolean"
+    assert inputs["inherit_prefix_caches"]["default"] == "true"
+    assert inputs["exclude_prefix_cache_models"]["type"] == "string"
+    assert inputs["exclude_prefix_cache_models"]["default"] == ""
+    assert inputs["platforms"]["type"] == "choice"
+    assert inputs["platforms"]["default"] == "all"
+    assert inputs["fast_check"]["type"] == "boolean"
+    assert inputs["fast_check"]["default"] == "false"
+    assert inputs["include_docker"]["type"] == "boolean"
+    assert inputs["include_docker"]["default"] == "true"
     jobs = workflow["jobs"]
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
         "release_tag": "${{ needs.validate.outputs.tag }}",
     }
     assert jobs["macos"]["uses"] == "./.github/workflows/package-macos.yml"
-    assert jobs["macos"]["with"] == release_with
+    assert jobs["macos"]["with"] == {**release_with, "fast_check": "${{ inputs.fast_check }}"}
     # Each Windows package in a call of its own, so one does not wait for the other.
     for backend in ("vulkan", "cuda"):
         call = jobs[f"windows-{backend}"]
@@ -295,9 +317,17 @@ def test_every_published_package_is_a_release_of_main():
         assert jobs[f"windows-{backend}"]["secrets"] == {
             name: f"${{{{ secrets.{name} }}}}" for name in declared
         }
-    choice = next(s["run"] for s in jobs["validate"]["steps"] if s.get("id") == "version")
+    version = next(s for s in jobs["validate"]["steps"] if s.get("id") == "version")
+    assert version["env"] == {
+        "REVISION": "${{ inputs.revision }}",
+        "GITHUB_RELEASE": "${{ inputs.github_release }}",
+        "PLATFORMS": "${{ inputs.platforms }}",
+    }
+    choice = version["run"]
     assert "refs/heads/main" in choice
-    assert "--date=format-local:%y%m%d HEAD).$(git rev-list --count HEAD)" in choice
+    # The commit named must be main's head or in its history.
+    assert 'git merge-base --is-ancestor "$revision" HEAD' in choice
+    assert '--date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")' in choice
     # A version that is already a tag stops the run before anything is built or published.
     assert 'git rev-parse -q --verify "refs/tags/$tag"' in choice
     # Each package reaches the CDN and its package list once its own package checks pass, not
@@ -312,14 +342,26 @@ def test_every_published_package_is_a_release_of_main():
         "publish-windows-cuda": ("windows-cuda", "package-windows-x64-cuda", "dist/windows-cuda"),
     }
     for job, (package, artifact, dist) in published.items():
+        assert jobs[job]["runs-on"] == "ubuntu-24.04"
         assert set(jobs[job]["needs"]) == {"validate", package}
         steps = jobs[job]["steps"]
         assert any(s.get("with", {}).get("name") == artifact for s in steps)
         run = next(s["run"] for s in steps if "Publish the" in s.get("name", ""))
         assert run.rstrip().endswith(f"scripts/publish-package.py {dist}")
-    # The GitHub release comes last, once every package is published, and only when asked for.
+    # Published releases carry forward compatible prefix caches in prefix-cache.json.
+    reg_prefix = jobs["register-prefix-caches"]
+    assert set(reg_prefix["needs"]) == {"validate", *published}
+    assert "inputs.inherit_prefix_caches" in reg_prefix["if"]
+    reg_run = next(
+        s["run"] for s in reg_prefix["steps"] if "prefix-cache.json" in s.get("name", "")
+    )
+    assert "scripts/publish-prefix-caches.py" in reg_run
+    assert "--register-engine" in reg_run and "--from-engine auto" in reg_run
+    # The GitHub release comes last, once every package is published, and only when asked for with
+    # all platforms.
     release = jobs["release"]
-    assert release["if"] == "inputs.github_release"
+    assert release["runs-on"] == "ubuntu-24.04"
+    assert release["if"] == "inputs.github_release && inputs.platforms == 'all'"
     assert set(release["needs"]) == {"validate", *(p for p, _, _ in published.values()), *published}
     preparation = next(s["run"] for s in release["steps"] if "Prepare both" in s.get("name", ""))
     assert "--signed-install-ps1 dist/install-windows/install.ps1" in preparation
@@ -337,15 +379,30 @@ def test_every_published_package_is_a_release_of_main():
     for job in ("build", "sign", "check"):
         assert windows["jobs"][job]["strategy"]["matrix"]["backend"] == every
     assert "inputs.backends" in windows["concurrency"]["group"]
-    # The CUDA build takes the organization's larger runner; signing and checking stay on the
-    # standard one.
+    assert windows["jobs"]["check"]["strategy"]["matrix"]["phase"] == ["Relocate", "Install"]
+    # Package builds route CUDA and Vulkan to dedicated build runners when configured,
+    # falling back to the larger hosted runner; checks keep using windows-2025.
     build_on = windows["jobs"]["build"]["runs-on"]
     assert build_on == (
-        "${{ matrix.backend == 'cuda' && 'release-packaging-runner-windows' || 'windows-2025' }}"
+        "${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER"
+        " || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows')"
+        " || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER"
+        " || 'release-packaging-runner-windows') }}"
     )
-    assert (
-        windows["jobs"]["sign"]["runs-on"] == windows["jobs"]["check"]["runs-on"] == "windows-2025"
+    win_build_step = next(
+        s for s in windows["jobs"]["build"]["steps"] if "relocatable engine" in s.get("name", "")
     )
+    assert "INFERSSD_CUDA_COMPILER_LAUNCHER" not in win_build_step["env"]
+    win_check_step = next(
+        s
+        for s in windows["jobs"]["check"]["steps"]
+        if "without developer tools" in s.get("name", "")
+    )
+    assert "Parameters.ContainsKey('Phase')" in win_check_step["run"]
+    assert windows["jobs"]["sign"]["runs-on"] == (
+        "${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}"
+    )
+    assert windows["jobs"]["check"]["runs-on"] == "windows-2025"
     sign = windows["jobs"]["sign"]
     assert sign["concurrency"] == {"group": "windows-signing", "cancel-in-progress": "false"}
     installer = [
@@ -363,4 +420,195 @@ def test_every_published_package_is_a_release_of_main():
         )
         assert set(package_workflow["on"]) == {"workflow_call", "workflow_dispatch"}
         assert "publish" not in package_workflow["jobs"]
-        assert "inputs" not in (package_workflow["on"]["workflow_dispatch"] or {})
+        dispatch_inputs = (package_workflow["on"]["workflow_dispatch"] or {}).get("inputs") or {}
+        assert set(dispatch_inputs) <= {"backends", "fast_check"}
+        # Release calls via workflow_call inherit github.event_name == 'workflow_dispatch' from
+        # release.yml, so inline fast_check must gate on inputs.release_tag instead.
+        check_if = package_workflow["jobs"]["check"]["if"]
+        assert "inputs.release_tag" in check_if
+        assert "github.event_name" not in check_if
+        inline_step = next(
+            s for s in package_workflow["jobs"]["build"]["steps"] if "inline" in s.get("name", "")
+        )
+        assert "!inputs.release_tag" in inline_step["if"]
+        assert "github.event_name" not in inline_step["if"]
+
+
+def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
+    mod_spec = importlib.util.spec_from_file_location(
+        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+    )
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+
+    tests = [
+        {"name": "test-kv-cache-grow-deepseek41"},
+        {"name": "test-kv-cache-grow-qwen35moe"},
+        {"name": "test-dsv41-engram-layouts"},
+        *({"name": f"case_{i}"} for i in range(12)),
+    ]
+    shards = [mod.partition(tests, s, 8) for s in range(1, 9)]
+    assert [t["name"] for t in shards[0]] == ["test-kv-cache-grow-deepseek41"]
+    seen = [t["name"] for group in shards for t in group]
+    assert len(seen) == len(tests) and set(seen) == {t["name"] for t in tests}
+    assert mod.estimate("test-dsv41-engram-layouts") < mod.estimate("test-kv-cache-grow-qwen35moe")
+    with pytest.raises(SystemExit):
+        mod.partition([{"name": "dup"}, {"name": "dup"}], 1, 1)
+
+
+def test_native_build_directory_hashes_cmakelists_and_configure_flags():
+    text = (ROOT / ".github/actions/native-build-directory/action.yml").read_text(encoding="utf-8")
+    assert "CMakeLists.txt" in text
+    assert "engine/**/CMakeLists.txt" in text
+    assert "engine/ggml/cmake/**" in text
+    assert "engine/ggml/src/ggml-cpu/cmake/**" in text
+    assert "configure-flags:" in text
+    assert "$CONFIGURE_FLAGS" in text
+    win_cache = (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "SCCACHE_SERVER_PORT=" in win_cache
+
+
+def test_ci_macos_shards_stay_within_org_concurrency_budget():
+    yaml = pytest.importorskip("yaml")
+    ci = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
+    assert 1 <= len(shards) <= 4
+    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
+    assert "needs" not in ci["jobs"]["macos"]
+    assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
+    assert ci["jobs"]["windows"]["needs"] == "windows-build"
+    assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
+    assert "cpu-smoke" not in ci["jobs"]
+    assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
+    assert ci["jobs"]["linux-build"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
+        "main",
+    ]
+    assert ci["jobs"]["windows-build"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
+        "main",
+    ]
+    cuda = yaml.load(
+        (ROOT / ".github/workflows/cuda.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert cuda["jobs"]["accelerator"]["uses"].split("@") == [
+        "wici-ai/inferssd/.github/workflows/accelerator-build.yml",
+        "main",
+    ]
+
+
+def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
+    mod_spec = importlib.util.spec_from_file_location(
+        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+    )
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+
+    build_dir = tmp_path / "b"
+    src_dir = tmp_path / "s"
+    (build_dir / "bin").mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    ok_script = src_dir / "ok.py"
+    ok_script.write_text("import sys; print('ok', sys.argv[1])\n", encoding="utf-8")
+
+    rel_cmd = mod._relativize(
+        str(build_dir / "bin" / "test-a"),
+        mod._path_variants(build_dir),
+        mod._path_variants(src_dir),
+    )
+    assert rel_cmd == "@BUILD@/bin/test-a"
+
+    manifest = tmp_path / "ci-tests-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tests": [
+                    {
+                        "name": "portable_a",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "a"],
+                        "labels": ["ci"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                    {
+                        "name": "device_b",
+                        "command": ["@PYTHON@", "@SRC@/ok.py", "b"],
+                        "labels": ["ci", "device", "envelope"],
+                        "working_directory": "@BUILD@/engine/tests",
+                        "environment": [],
+                        "timeout": 30,
+                        "skip_return_code": 77,
+                    },
+                ],
+                "extra_files": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = mod.run_manifest(manifest, build_dir, src_dir, 1, 1, 2, True)
+    assert rc == 0
+    assert mod._needs_serial({"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-dspark"]}, True)
+    assert mod._needs_serial(
+        {"labels": ["ci"], "run_serial": True, "command": ["@BUILD@/bin/test-graph-lane"]}, False
+    )
+    assert mod._needs_serial(
+        {"name": "ssd_cpu_sink_cache_t2_fixed0", "labels": ["ci", "device", "cgroup"]}, False
+    )
+    assert mod._needs_serial({"name": "ssd_cpu_prefill", "labels": ["ci", "device"]}, False)
+    assert mod._needs_serial(
+        {"name": "ssd_cpu_sink_early_cache", "labels": ["ci", "device", "envelope"]}, False
+    )
+    assert not mod._needs_serial(
+        {"name": "ssd_cpu_sink_activation_t16_d8_ready0", "labels": ["ci", "device", "envelope"]},
+        True,
+    )
+    assert mod._needs_serial(
+        {
+            "name": "ssd_cpu_sink_swiglu_workspace_q8_0_model_ready",
+            "labels": ["ci", "device"],
+        },
+        False,
+    )
+    assert not mod._needs_serial(
+        {"name": "ssd_cpu_sink_swiglu_q2", "labels": ["ci", "device"]}, True
+    )
+    assert not mod._needs_serial(
+        {"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-tokenizer"]}, True
+    )
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["absent[.]gguf: "]}, 1, "absent.gguf: missing"
+    ) == (True, False)
+    assert mod._evaluate_outcome(
+        {"pass_regex": ["ok"], "fail_regex": ["unexpected backend"]}, 0, "ok unexpected backend"
+    ) == (False, False)
+    assert mod._evaluate_outcome({"will_fail": True}, 1, "err") == (True, False)
+    (build_dir / "build.ninja").write_text(
+        "build test-alpha: phony bin/test-alpha\n"
+        "build test-beta: phony bin/test-beta\n"
+        "build inferssd-server: phony bin/inferssd-server\n",
+        encoding="utf-8",
+    )
+    (build_dir / "CTestTestfile.cmake").write_text(
+        f'add_test([=[beta]=] "{build_dir.as_posix()}/bin/test-beta" "--flag")\n',
+        encoding="utf-8",
+    )
+    tgt_tests = [
+        {"name": "alpha", "command": [f"{build_dir.as_posix()}/bin/test-alpha"], "properties": []},
+        {"name": "beta", "properties": []},
+        {"name": "server_x", "command": ["python3", "x.py"], "properties": []},
+    ]
+    assert mod._targets_for_tests(build_dir, tgt_tests, 1, 1) == [
+        "inferssd-server",
+        "test-alpha",
+        "test-beta",
+    ]

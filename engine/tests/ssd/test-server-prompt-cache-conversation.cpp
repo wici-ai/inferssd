@@ -538,10 +538,10 @@ static void test_claude_desktop_code_user_part() {
             {{"role", "system"}, {"content", env(folder, own)}},
         })}});
     };
-    const std::string shared = open + "# Environment\n" + lead + " - Platform: win32\n - Shell: bash" + close + "\n\n" +
+    const std::string shared = open + "# Environment\n" + lead + " - Platform: win32" + close + "\n\n" +
                                open + "You are powered by the model named Sonnet 5." + close + "\n\n" + open + skills +
                                app_skills + close + "\n\n";
-    const std::string user_part = open + lead + " - Primary working directory: C:\\work\\webapp\n - Is a git repository: true\n\n" +
+    const std::string user_part = open + lead + " - Primary working directory: C:\\work\\webapp\n - Is a git repository: true\n - Shell: bash\n\n" +
                                   skills + "- release-notes: Write release notes.\nGroup them by area." + close + "\n\n" +
                                   git_status.substr(0, git_status.size() - 1) + "\n\n";
     const json own = convert("C:\\work\\webapp", true);
@@ -556,7 +556,7 @@ static void test_claude_desktop_code_user_part() {
     const json other = convert("C:\\work\\other", false);
     require(json_value(other, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size() &&
                 other.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind(
-                    shared + open + lead + " - Primary working directory: C:\\work\\other\n - Is a git repository: false" +
+                    shared + open + lead + " - Primary working directory: C:\\work\\other\n - Is a git repository: false\n - Shell: bash" +
                     close + "\n\n" + open + "Today's date", 0) == 0,
             "a user in another folder without parts of their own shares the block up to there: " +
                 other.at("messages").at(1).dump());
@@ -657,15 +657,36 @@ static void test_chat_request_reports_branch_points() {
             "the app's tools come first, then each MCP server's in the order of their names: " +
                 params.at("prompt").get<std::string>());
     const std::vector<std::string> tools_points = points(params);
-    require(tools_points.size() == 3, "a point where each group of tools ends");
+    require(tools_points.size() == 4, "a point where the tools start and where each group of tools ends");
     require(context_points(params).empty(), "none of them in the user's context");
     // where the renders part, here one byte into the next tag; the server keeps the state of the whole tokens before
-    require(tools_points[0] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[0]);
-    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
-            "after the first server's: " + tools_points[1]);
-    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
+    require(tools_points[0] == system + "<", "where the tools start, after the instructions: " + tools_points[0]);
+    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[1]);
+    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
+            "after the first server's: " + tools_points[2]);
+    require(tools_points[3] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
                 "<tool>mcp__web::fetch</tool><tool>mcp__web::open</tool><",
-            "after the last tool, where another would go: " + tools_points[2]);
+            "after the last tool, where another would go: " + tools_points[3]);
+
+    // the app's own tools and the custom ones in sets, as the ChatGPT desktop app offers them: namespaces, then tools
+    // of no set; the custom tools the code-mode exec declares, the app's own, then those of its MCP server mcp__app.
+    // A point where each run of one set ends, the order as sent.
+    json with_sets = body;
+    with_sets["tools"] = json::array({tool("functions::wait"), tool("functions::ask"), tool("collaboration::spawn"),
+                                      tool("read"), tool("patch"), tool("clock__now"), tool("mcp__app__open"),
+                                      tool("mcp__app__close")});
+    with_sets[SERVER_CUSTOM_TOOLS] = json::array({"patch", "clock__now", "mcp__app__open", "mcp__app__close"});
+    const json sets_params = parse(with_sets);
+    const std::string own_sets = system + "<tool>functions::wait</tool><tool>functions::ask</tool>";
+    require(points(sets_params) ==
+                std::vector<std::string>({ system + "<", own_sets + "<", own_sets + "<tool>collaboration::spawn</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><tool>mcp__app__open</tool>"
+                                                      "<tool>mcp__app__close</tool><" }),
+            "a point where each set's tools end: " + json(points(sets_params)).dump());
 
     // the custom tools that the conversion of a Responses request names (SERVER_CUSTOM_TOOLS) come last, after the
     // MCP servers' tools, so a state is kept before them; the field stays in the request
@@ -676,7 +697,7 @@ static void test_chat_request_reports_branch_points() {
     const std::string own_and_web = system + "<tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>";
     require(custom_params.at("prompt").get<std::string>().rfind(own_and_web + "<tool>functions::exec</tool><|im_end|>\n", 0) == 0,
             "the custom tools come after the MCP servers' tools: " + custom_params.at("prompt").get<std::string>());
-    require(points(custom_params) == std::vector<std::string>({ system + "<tool>read</tool><tool>write</tool><",
+    require(points(custom_params) == std::vector<std::string>({ system + "<", system + "<tool>read</tool><tool>write</tool><",
                                                                 own_and_web + "<", own_and_web + "<tool>functions::exec</tool><" }),
             "a point where the MCP servers' tools end, before the custom tools: " + json(points(custom_params)).dump());
     require(custom_params.at(SERVER_CUSTOM_TOOLS) == json::array({"functions::exec"}), "the field is passed on");
@@ -684,6 +705,24 @@ static void test_chat_request_reports_branch_points() {
     require(parse(with_custom).at("prompt").get<std::string>().rfind(
                 system + "<tool>functions::exec</tool><tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>", 0) == 0,
             "without the field the tool is one of the app's own");
+
+    // Large contiguous runs of one tool set (e.g. mcp__codex_app or Claude built-in tools) get intermediate branch
+    // points so a change late in the run does not drop the entire group.
+    {
+        json large_tools = json::array();
+        const std::string filler(3500, 'x');
+        for (int i = 0; i < 12; ++i) {
+            large_tools.push_back({{"type", "function"}, {"function", {{"name", "mcp__big__t" + std::to_string(i)},
+                                                                       {"description", filler},
+                                                                       {"parameters", {{"type", "object"}}}}}});
+        }
+        const json large = parse({
+            {"messages", json::array({{{"role", "system"}, {"content", "App."}}, {{"role", "user"}, {"content", "Hi."}}})},
+            {"tools", large_tools},
+        });
+        const auto pts = points(large);
+        require(pts.size() >= 3, "large contiguous tool group gets intermediate branch points: " + std::to_string(pts.size()));
+    }
 
     // a Responses request's user context with the approved commands at its end
     const std::string data = "\n\n## Approved command prefixes\n- [\"git\", \"status\"]";
@@ -923,17 +962,27 @@ static void test_responses_environment_date_at_end() {
 
     const std::string folder = "/work/project";
     const json chat = convert(parts({ env(folder, "2026-12-01", "Asia/Shanghai") }));
-    const std::string moved = "<environment_context>\n  <cwd>" + folder + "</cwd>\n  <shell>zsh</shell>\n  <filesystem>"
+    const std::string moved = "<environment_context>\n  <cwd>" + folder + "</cwd>\n  <filesystem>"
                               "<permission_profile type=\"managed\"><entry access=\"write\"><path>" + folder +
                               "</path></entry></permission_profile></filesystem>\n";
-    const std::string date_lines = "  <current_date>2026-12-01</current_date>\n  <timezone>Asia/Shanghai</timezone>\n</environment_context>";
+    const std::string date_lines = "  <shell>zsh</shell>\n  <current_date>2026-12-01</current_date>\n  <timezone>Asia/Shanghai</timezone>\n</environment_context>";
     require(text_of(chat.at("messages").at(2)) == moved + date_lines,
-            "the date and the time zone go to the end of the environment: " + text_of(chat.at("messages").at(2)));
+            "the shell, date and time zone go to the end of the environment: " + text_of(chat.at("messages").at(2)));
     require(json_value(chat, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == moved.size(),
             "the request says where they start");
     const json & words = chat.at("messages").at(3).at("content");
     require((words.is_string() ? words.get<std::string>() : text_of(chat.at("messages").at(3))) == "hi",
             "the user's words stay as sent: " + words.dump());
+
+    // A different shell (<shell>fish</shell> vs <shell>zsh</shell>) shares the exact same prefix before <shell>.
+    {
+        std::string fish_env = env(folder, "2026-12-02", "America/New_York");
+        fish_env.replace(fish_env.find("<shell>zsh</shell>"), 18, "<shell>fish</shell>");
+        const json fish_chat = convert(parts({ fish_env }));
+        require(json_value(fish_chat, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == moved.size() &&
+                    text_of(fish_chat.at("messages").at(2)).compare(0, moved.size(), moved) == 0,
+                "different shell shares the environment prefix up to <shell>: " + text_of(fish_chat.at("messages").at(2)));
+    }
 
     // after the user's instructions in the same message, the point counts them
     const std::string agents = "# AGENTS.md instructions for /work/project\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>";
@@ -986,6 +1035,68 @@ static void test_responses_environment_date_at_end() {
         ++common;
     }
     require(common > context_end && common < at, "another folder parts inside the environment");
+
+    // When the user's developer context also carries user-owned data (e.g. installed skills, deferred tools) AND the
+    // first user message carries <environment_context>, a branch point is also emitted right at the system/user
+    // boundary (after user data, before <environment_context>). Changing <cwd> then keeps the entire user-data prefix
+    // on both ChatML/Qwen-like and Gemma-like templates instead of falling back before the user's skills.
+    const std::string skills =
+        "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n### Skill roots\n"
+        "- `r0` = `/Users/infer/.codex/skills/.system`\n"
+        "- `r1` = `/Users/infer/.agents/skills`\n"
+        "### Available skills\n"
+        "- skill-creator: Create skills. (file: r0/skill-creator/SKILL.md)\n"
+        "- custom-skill: Custom user skill with long instructions. (file: r1/custom-skill/SKILL.md)\n"
+        "</skills_instructions>";
+    const auto convert_with_skills = [&](const std::string & cwd) {
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", skills}}})}},
+                {{"role", "user"},      {"content", json::array({{{"type", "input_text"}, {"text", env(cwd, "2026-12-01", "Asia/Shanghai")}}})}},
+                {{"role", "user"},      {"content", "hi"}},
+            })},
+        });
+    };
+    for (const std::pair<std::string, std::string> & tmpl_case : {
+             std::make_pair(
+                 std::string("{% for message in messages %}<|im_start|>{{ message.role }}\n"
+                             "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                             "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"),
+                 std::string("<|im_start|>user\n")),
+             std::make_pair(
+                 std::string("{% for message in messages %}<|turn>{{ message.role }}\n"
+                             "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                             "<turn|>\n{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}"),
+                 std::string("<|turn>user\n")),
+         }) {
+        server_chat_params t_opt{};
+        t_opt.use_jinja          = true;
+        t_opt.prefill_assistant  = true;
+        t_opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+        t_opt.force_pure_content = true;
+        t_opt.tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_case.first);
+        std::vector<raw_buffer> f1, f2;
+        json c1 = convert_with_skills("/work/proj-a");
+        json c2 = convert_with_skills("/work/proj-b");
+        const json p1 = oaicompat_chat_params_parse(c1, t_opt, f1);
+        const json p2 = oaicompat_chat_params_parse(c2, t_opt, f2);
+        const std::string s1 = p1.at("prompt").get<std::string>();
+        const std::string s2 = p2.at("prompt").get<std::string>();
+        const size_t user_turn = s1.find(tmpl_case.second);
+        const size_t custom_skill_pos = s1.find("custom-skill");
+        require(user_turn != std::string::npos && custom_skill_pos != std::string::npos && custom_skill_pos < user_turn,
+                "user skill appears before user turn");
+        const json cb = json_value(p1, "context_branch_points_chars", json::array());
+        const json br = json_value(p1, "branch_points_chars", json::array());
+        require(cb.size() >= 2 && cb.back().get<size_t>() == user_turn,
+                "system-end boundary is emitted as a context branch point after user skills: " + p1.dump());
+        require(std::find(br.begin(), br.end(), json(user_turn)) != br.end(),
+                "system-end boundary is also in branch_points_chars: " + p1.dump());
+        require(s1.compare(0, user_turn, s2, 0, user_turn) == 0,
+                "conversations in different folders share the full prompt up to the system-end branch point");
+    }
 }
 
 // A ChatGPT chat in a project and one outside a project, trimmed from what the app sends: the one outside has the
@@ -1051,9 +1162,9 @@ static void test_chatgpt_project_shares_the_context() {
             "and they part there: " + prompt_outside.substr(at_outside, 80) + " | " + prompt_project.substr(at_project, 80));
 }
 
-// Codex's skills: the user's own skill roots and their skills go to the end of the user's context, so a user with
-// skills of their own shares the context with one without up to there; Codex's system skills and the OpenAI plugins
-// the apps bundle stay, numbered as for a user without skills of their own.
+// Codex's skills: every skill root but Codex's system skills, the user's own and the plugins', goes with its skills to
+// the end of the user's context, so users with other skills and plugins share the context up to there; the system
+// skills stay, numbered as for a user with nothing else.
 static void test_responses_user_skills_move() {
     const std::string head = "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n";
     const auto skills = [&](const std::vector<std::pair<std::string, std::string>> & roots,
@@ -1106,20 +1217,43 @@ static void test_responses_user_skills_move() {
                 context_of(chat_with));
     require(data_of(chat_with) == moved.size() + 2, "they are data");
 
-    // Windows with the ChatGPT desktop app: its OpenAI plugins stay with the system skills
+    // Windows with the ChatGPT desktop app: its plugins go too, after the user's own root
     const std::string wsys = "C:/Users/infer/.codex/skills/.system", bundled = "C:/Users/infer/.codex/plugins/cache/openai-bundled";
     const std::string wown = "C:/Users/infer/.codex/skills";
     const json chat_win = convert(skills({ { "r0", wown }, { "r1", wsys }, { "r2", bundled } },
                                          { "- imagegen: Images. (file: r1/imagegen/SKILL.md)",
                                            "- pdf:pdf: PDFs. (file: r2/pdf/1.0.0/skills/pdf/SKILL.md)",
                                            "- notes: Notes. (file: r0/notes/SKILL.md)" }));
-    const std::string win_kept = skills({ { "r0", wsys }, { "r1", bundled } },
-                                        { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
-                                          "- pdf:pdf: PDFs. (file: r1/pdf/1.0.0/skills/pdf/SKILL.md)" });
+    const std::string win_kept = skills({ { "r0", wsys } }, { "- imagegen: Images. (file: r0/imagegen/SKILL.md)" });
     require(context_of(chat_win).rfind(win_kept + "\n\n" + permissions + "\n\n<skills_instructions>", 0) == 0 &&
-                context_of(chat_win).find("- `r2` = `" + wown + "`\n### Available skills\n- notes: Notes. (file: r2/notes/SKILL.md)\n") !=
-                    std::string::npos,
-            "the plugins stay, the user's root is r2: " + context_of(chat_win));
+                context_of(chat_win).find("- `r1` = `" + wown + "`\n- `r2` = `" + bundled + "`\n### Available skills\n"
+                                          "- pdf:pdf: PDFs. (file: r2/pdf/1.0.0/skills/pdf/SKILL.md)\n"
+                                          "- notes: Notes. (file: r1/notes/SKILL.md)\n") != std::string::npos,
+            "the system skills stay, the user's root and the plugin's follow in the order sent: " + context_of(chat_win));
+
+    // the plugins of two users' apps: one with the app's own, one whose account adds plugins and replaces the app's
+    // visualize with its own; they share the context up to the moved skills, as a Codex CLI user without plugins does
+    const std::string curated = "C:/Users/infer/.codex/plugins/cache/openai-curated-remote";
+    const std::string runtime = "C:/Users/infer/.codex/plugins/cache/openai-primary-runtime";
+    const json chat_app = convert(skills({ { "r0", wsys }, { "r1", bundled }, { "r2", runtime } },
+                                         { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                           "- computer-use:computer-use: Apps. (file: r1/computer-use/0.0.0/skills/computer-use/SKILL.md)",
+                                           "- pdf:pdf: PDFs. (file: r2/pdf/0.0.0/skills/pdf/SKILL.md)",
+                                           "- visualize:visualize: Charts. (file: r1/visualize/0.0.0/skills/visualize/SKILL.md)" }));
+    const json chat_account = convert(skills({ { "r0", wsys }, { "r1", bundled }, { "r2", curated + "/google-drive/0.0.0/skills" },
+                                               { "r3", curated }, { "r4", runtime } },
+                                             { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                               "- computer-use:computer-use: Apps. (file: r1/computer-use/0.0.0/skills/computer-use/SKILL.md)",
+                                               "- google-drive:google-docs: Docs. (file: r2/google-docs/SKILL.md)",
+                                               "- pdf:pdf: PDFs. (file: r4/pdf/0.0.0/skills/pdf/SKILL.md)",
+                                               "- visualize:visualize: Charts, newer. (file: r3/visualize/0.0.0/skills/visualize/SKILL.md)" }));
+    const std::string shared = win_kept + "\n\n" + permissions + "\n\n<skills_instructions>\n## More skills\n";
+    require(context_of(chat_app).rfind(shared, 0) == 0 && context_of(chat_account).rfind(shared, 0) == 0,
+            "the app's plugins and the account's go to the end alike: " + context_of(chat_app) + " | " + context_of(chat_account));
+    require(context_of(chat_app).find("- `r1` = `" + bundled + "`\n- `r2` = `" + runtime + "`\n") != std::string::npos &&
+                context_of(chat_app).find("- visualize:visualize: Charts. (file: r1/visualize/") != std::string::npos,
+            "numbered after the system skills' root, in the order sent: " + context_of(chat_app));
+    require(context_of(convert(win_kept)) == win_kept + "\n\n" + permissions, "only the system skills: as sent");
 
     // only the user's own roots, or a table Codex does not write so: as sent
     const std::string only_own = skills({ { "r0", own } }, { "- notes: Notes. (file: r0/notes/SKILL.md)" });
@@ -1127,6 +1261,168 @@ static void test_responses_user_skills_move() {
     std::string odd = with;
     odd.replace(odd.find("- `r0`"), 6, "* `r0`");
     require(context_of(convert(odd)) == odd + "\n\n" + permissions, "another layout: as sent");
+}
+
+static void test_prompt_only_fast_path() {
+    auto verify = [](const std::string & src, const common_chat_templates_inputs & base) {
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, src));
+        common_chat_templates_inputs full_in = base;
+        full_in.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls.get(), full_in);
+
+        common_chat_templates_inputs probe_in = base;
+        probe_in.prompt_only = true;
+        const auto probe = common_chat_templates_apply(tmpls.get(), probe_in);
+
+        require(probe.prompt == full.prompt, "prompt_only prompt diverged from full render");
+        require(probe.prompt_input_spans.size() == full.prompt_input_spans.size(),
+                "prompt_only span count diverged from full render");
+        for (size_t i = 0; i < full.prompt_input_spans.size(); ++i) {
+            require(probe.prompt_input_spans[i].offset == full.prompt_input_spans[i].offset &&
+                    probe.prompt_input_spans[i].length == full.prompt_input_spans[i].length,
+                    "prompt_only input spans diverged from full render");
+        }
+        require(probe.parser.empty() && probe.grammar.empty(),
+                "prompt_only fast path unexpectedly constructed parser or grammar");
+    };
+
+    common_chat_msg sys;
+    sys.role = "system";
+    sys.content = "System instructions.";
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hello";
+
+    common_chat_tool tool;
+    tool.name = "lookup";
+    tool.description = "Look up a key.";
+    tool.parameters = R"({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]})";
+
+    // Autoparser (ChatML/Qwen-like) template
+    const std::string chatml =
+        "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    for (bool add_gen : { false, true }) {
+        common_chat_templates_inputs in;
+        in.messages = { sys, user };
+        in.tools = { tool };
+        in.use_jinja = true;
+        in.add_generation_prompt = add_gen;
+        verify(chatml, in);
+    }
+
+    // Gemma 4 template with <turn|>\n -> <|turn>model\n completion on add_generation_prompt
+    const std::string gemma4 =
+        "{#- OpenAI Chat Completions: test -#}"
+        "{%- for m in messages -%}<|turn>{{ m['role'] }}\n{{ m['content'] }}<turn|>\n{%- endfor -%}"
+        "{%- if tools -%}{# <|call: #}{%- endif -%}";
+    for (bool add_gen : { false, true }) {
+        common_chat_templates_inputs in;
+        in.messages = { sys, user };
+        in.tools = { tool };
+        in.use_jinja = true;
+        in.add_generation_prompt = add_gen;
+        verify(gemma4, in);
+    }
+}
+
+// ChatGPT desktop app 26.1123+ appends a per-account <recommended_plugins> block listing curated plugins not yet
+// installed. Moving it into the user-owned context data tail keeps the preceding developer context (including
+// <multi_agent_role>, <multi_agent_mode>, and Prose detail-mode sections) identical across accounts and compatible
+// with caches built without <recommended_plugins>.
+static void test_responses_recommended_plugins_move() {
+    const std::string app_ctx =
+        "<app-context>\n# Codex desktop context\n- Desktop app.\n\n"
+        "### Non-technical UI\n- The user has requested a non-technical UI.\n\n"
+        "### Inline Code Comments\n- Tight ranges.\n</app-context>";
+    const std::string permissions = "<permissions instructions>\nApproval policy is `never`.\n</permissions instructions>";
+    const std::string deferred    = "<tools>\nDeferred tool namespaces:\n- mcp__node_repl\n</tools>";
+    const std::string multi_role  = "<multi_agent_role>Primary agent.</multi_agent_role>";
+    const std::string multi_mode  = "<multi_agent_mode>Mode rules.</multi_agent_mode>";
+    const std::string rec_a =
+        "<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n"
+        "- Alpha (alpha-plugin)\n- Beta (beta-plugin)\n</recommended_plugins>";
+    const std::string rec_b =
+        "<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n"
+        "- Gamma (gamma-plugin)\n</recommended_plugins>";
+
+    const auto convert = [&](const std::string & rec) {
+        json dev_parts = json::array({
+            {{"type", "input_text"}, {"text", app_ctx}},
+            {{"type", "input_text"}, {"text", permissions}},
+            {{"type", "input_text"}, {"text", deferred}},
+        });
+        if (!rec.empty()) {
+            dev_parts.push_back({{"type", "input_text"}, {"text", rec}});
+        }
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", dev_parts}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", multi_role}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", multi_mode}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        });
+    };
+
+    const json none = convert("");
+    const json with_a = convert(rec_a);
+    const json with_b = convert(rec_b);
+    const std::string ctx_a = with_a.at("messages").at(1).at("content").get<std::string>();
+    require(ctx_a.find(multi_mode) < ctx_a.find("<recommended_plugins>"),
+            "recommended_plugins moves after multi_agent_mode: " + ctx_a);
+    require(ctx_a.find("Non-technical UI") < ctx_a.find("<recommended_plugins>"),
+            "recommended_plugins moves after Prose detail-mode section: " + ctx_a);
+
+    for (const std::string & tmpl : {
+             std::string("{% for message in messages %}<|im_start|>{{ message.role }}\n"
+                         "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                         "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"),
+             std::string("{% for message in messages %}<|turn>{{ message.role }}\n"
+                         "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                         "<turn|>\n{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}"),
+         }) {
+        server_chat_params opt{};
+        opt.use_jinja          = true;
+        opt.prefill_assistant  = true;
+        opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.force_pure_content = true;
+        opt.tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl);
+        const auto parse = [&](json chat) {
+            std::vector<raw_buffer> files;
+            return oaicompat_chat_params_parse(chat, opt, files);
+        };
+        const json p_none = parse(none);
+        const json p_a    = parse(with_a);
+        const json p_b    = parse(with_b);
+        const json pts_none = json_value(p_none, "context_branch_points_chars", json::array());
+        const json pts_a    = json_value(p_a, "context_branch_points_chars", json::array());
+        const json pts_b    = json_value(p_b, "context_branch_points_chars", json::array());
+        require(pts_none.size() == 2 && pts_a == pts_none && pts_b == pts_none,
+                "context branch points match across none / rec_a / rec_b: " + pts_none.dump() + " | " + pts_a.dump());
+        const size_t at = pts_none.at(1).get<size_t>();
+        const std::string s_none = p_none.at("prompt").get<std::string>();
+        const std::string s_a    = p_a.at("prompt").get<std::string>();
+        const std::string s_b    = p_b.at("prompt").get<std::string>();
+        require(s_a.compare(0, at, s_none, 0, at) == 0 && s_b.compare(0, at, s_none, 0, at) == 0,
+                "prompts with/without/different recommended_plugins match up to user-data branch point");
+    }
+
+    // Also starts the user-context system message when <recommended_plugins> is the only user-context developer part.
+    const json rec_only = server_chat_convert_responses_to_chatcmpl({
+        {"model", "m"},
+        {"input", json::array({
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", rec_a}}})}},
+            {{"role", "user"}, {"content", "hi"}},
+        })},
+    });
+    require(rec_only.at("messages").size() == 3 &&
+                rec_only.at("messages").at(0).at("content") == "You are Codex." &&
+                rec_only.at("messages").at(1).at("content") == rec_a,
+            "recommended_plugins alone splits into user context: " + rec_only.dump());
 }
 
 int main() {
@@ -1146,6 +1442,8 @@ int main() {
         test_chatgpt_project_shares_the_context();
         test_responses_environment_date_at_end();
         test_responses_user_skills_move();
+        test_responses_recommended_plugins_move();
+        test_prompt_only_fast_path();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

@@ -2,6 +2,7 @@
 
 #include "ggml-cpu/ssd/cpu-sink.h"
 #include "cpu-prefill.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -83,6 +84,7 @@ struct llama_ssd_cpu_sink_runtime {
     uint64_t vram_budget = 0;
     int cache_max_per_layer = 8;
     std::vector<int32_t> layer_priority;
+    std::vector<int32_t> homed_layers;
     decltype(&ssd_cpu_sink_prefetch_hint) prefetch_hint = nullptr; // optional
     decltype(&ssd_cpu_sink_run_rows) run_rows = nullptr;
     decltype(&ssd_cpu_sink_prefill_hint) prefill_hint = nullptr;
@@ -103,14 +105,14 @@ struct llama_ssd_cpu_sink_runtime {
     llama_ssd_cpu_sink_runtime(uint64_t context_epoch,
             const std::vector<ssd::store::expert_layout::routed_layer> & routed,
             const ssd::settings::snapshot & configured, const ssd::runtime_services & runtime_services,
-            const ssd::store::source_view & source)
+            const ssd::store::source_view & source, bool probe_mode = false)
         : settings(configured), services(runtime_services), layout(ssd::store::expert_layout::build(routed, source)),
           epoch(context_epoch) {
         // Supported v0.1 profile: resource-sized RAM cache, model-order priority,
         // fixed eight-expert read ring.
         cache_budget = std::numeric_limits<uint64_t>::max();
         cache_keep_across_requests = true;
-        vram_budget = settings.vram_budget()->tier_bytes(services.gpu != nullptr);
+        vram_budget = probe_mode ? 0 : settings.vram_budget()->tier_bytes(services.gpu != nullptr);
         const ssd_expert_layout & experts = *layout.abi();
         cache_max_per_layer = int(std::min<int64_t>(experts.experts, 896));
         for (int i = 0; i < experts.n_layers; ++i) { layer_priority.push_back(experts.layers[i].id); }
@@ -184,6 +186,12 @@ struct llama_ssd_cpu_sink_runtime {
                 static_cast<int>(layer_priority.size()), cache_max_per_layer, error, sizeof(error))) {
             throw std::runtime_error(std::string("CPU sink cache configuration failed: ") + error + "; no fallback");
         }
+        if (!homed_layers.empty()) {
+            if (!cache_configure(sink, 0, homed_layers.data(),
+                    static_cast<int>(homed_layers.size()), std::numeric_limits<int>::min(), error, sizeof(error))) {
+                throw std::runtime_error(std::string("CPU sink homed-layer configuration failed: ") + error + "; no fallback");
+            }
+        }
         GGML_LOG_INFO(
             "[ssd_cpu_sink] enabled ring_experts=%d n_tokens=1 expert_h2d_bytes=0"
             " cache_budget=%" PRIu64 " cache_max_experts_per_layer=%d epoch=%" PRIu64
@@ -196,6 +204,95 @@ struct llama_ssd_cpu_sink_runtime {
     void prepare_graph(ggml_backend_reg_t registry) {
         std::lock_guard<std::mutex> lock(mutex);
         initialize(registry);
+    }
+
+    bool has_active_sink() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return sink != nullptr;
+    }
+
+    uint64_t cache_committed_bytes() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cache_get_stats) { return 0; }
+        ssd_cpu_sink_cache_stats stats = {};
+        cache_get_stats(sink, &stats);
+        return stats.committed_bytes;
+    }
+
+    uint64_t tier_device_bytes() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cpu_api || !cpu_api->vram_device_bytes) { return 0; }
+        return cpu_api->vram_device_bytes(sink);
+    }
+
+    bool release_tier() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cpu_api || !cpu_api->vram_release) { return true; }
+        char error[512] = {};
+        if (!cpu_api->vram_release(sink, error, sizeof(error))) {
+            GGML_LOG_INFO("[ssd_vram_tier] event=release_tier status=skip reason=%s\n", error);
+            return false;
+        }
+        return true;
+    }
+
+    // Reorder cache layer priority before the sink initializes (for example, to prioritize
+    // unheld tail layers ahead of layers already homed natively on the GPU).
+    void set_layer_priority(const std::vector<int32_t> & preferred) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sink || preferred.empty()) { return; }
+        std::vector<int32_t> ordered;
+        ordered.reserve(layer_priority.size());
+        for (int32_t id : preferred) {
+            if (std::find(layer_priority.begin(), layer_priority.end(), id) != layer_priority.end() &&
+                    std::find(ordered.begin(), ordered.end(), id) == ordered.end()) {
+                ordered.push_back(id);
+            }
+        }
+        for (int32_t id : layer_priority) {
+            if (std::find(ordered.begin(), ordered.end(), id) == ordered.end()) {
+                ordered.push_back(id);
+            }
+        }
+        layer_priority = std::move(ordered);
+    }
+
+    // Synchronize the set of GPU-homed layers excluded from RAM cache capacity so 100% of remaining
+    // cache budget concentrates on unheld layers, and re-enables layers evicted back to the SSD sink.
+    void set_homed_layers(const std::vector<int32_t> & homed) {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::vector<int32_t> local;
+        local.reserve(homed.size());
+        const ssd_expert_layout & experts = *layout.abi();
+        for (int32_t id : homed) {
+            for (int i = 0; i < experts.n_layers; ++i) {
+                if (experts.layers[i].id == id) {
+                    if (std::find(local.begin(), local.end(), id) == local.end()) {
+                        local.push_back(id);
+                    }
+                    break;
+                }
+            }
+        }
+        std::sort(local.begin(), local.end());
+        if (local == homed_layers) { return; }
+        homed_layers = std::move(local);
+        if (sink && cache_configure) {
+            char error[512] = {};
+            if (!cache_configure(sink, 0, homed_layers.empty() ? nullptr : homed_layers.data(),
+                    static_cast<int>(homed_layers.size()), std::numeric_limits<int>::min(), error, sizeof(error))) {
+                GGML_LOG_INFO("[ssd_cpu_sink_cache] homed_layers update failed: %s\n", error);
+            }
+        }
+    }
+
+    // Explicitly release idle RAM-cache host imports during prefill_refit() or device working-set
+    // refusal, reclaiming GPU working-set footprint without evicting RAM cache slots.
+    void release_host_imports() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cpu_api || !cpu_api->vram_reserve_pass) { return; }
+        char error[512] = {};
+        (void) cpu_api->vram_reserve_pass(sink, 0, error, sizeof(error));
     }
 
     // The threads of the decode pool (`pool`) a decode graph with sink nodes runs on, after prepare_graph: the pool
@@ -349,6 +446,14 @@ struct llama_ssd_cpu_sink_runtime {
         return true;
     }
 
+    // Release any GPU working memory held for a prompt pass (for example between prefill_refit probes or on failure).
+    void release_pass() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !vram_budget) { return; }
+        char error[512] = {};
+        (void) cpu_api->vram_reserve_pass(sink, 0, error, sizeof(error));
+    }
+
     // A prompt graph of `tokens` tokens that has its memory: the CPU workspace its routed layers need, held at that
     // size (ssd_cpu_prefill_reserve), as the pass's first layer would take it. False refuses the graph.
     bool reserve_workspace(uint32_t tokens, const llama_ssd_prefill_pass & pass) {
@@ -359,6 +464,7 @@ struct llama_ssd_cpu_sink_runtime {
         uint64_t held = 0;
         if (!prefill.reserve(prefill.context, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))),
                 pass.slots, pass.swiglu, pass.post_exp_norm, &held, error, sizeof(error))) {
+            prefill_workspace = 0;
             GGML_LOG_INFO("[ssd_cpu_prefill] a pass of %u tokens cannot have its workspace: %s\n", tokens, error);
             return false;
         }
@@ -368,6 +474,18 @@ struct llama_ssd_cpu_sink_runtime {
             prefill_workspace = held;
         }
         return true;
+    }
+
+    // Release any CPU prefill workspace held for a prompt pass back to the OS immediately.
+    void release_workspace() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (prefill.context && prefill.release) {
+            prefill.release(prefill.context);
+        }
+        if (prefill_workspace != 0) {
+            GGML_LOG_INFO("[ssd_cpu_prefill] event=workspace_release bytes=%" PRIu64 "\n", prefill_workspace);
+            prefill_workspace = 0;
+        }
     }
 
     bool phase_complete(bool decode) {
@@ -391,8 +509,8 @@ struct llama_ssd_executor_group {
     std::vector<llama_ssd_cpu_sink_runtime *> by_layer;
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
-            const ssd::runtime_services & services, const ssd::store::source_view & sources) {
-        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(epoch, routed, settings, services, sources);
+            const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false) {
+        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(epoch, routed, settings, services, sources, probe_mode);
         if (!executors.empty()) {
             const auto & first = *primary().layout.abi();
             const auto & next = *executor->layout.abi();
@@ -413,6 +531,24 @@ struct llama_ssd_executor_group {
     }
 
     bool has_cache() const { return primary().cache_budget || primary().vram_budget; }
+
+    bool has_gpu_residency_provider() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->services.gpu && executor->services.gpu->residency) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool uses_gpu_residency_tier() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->vram_budget && executor->services.gpu && executor->services.gpu->residency) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // the wall time the executors' calls took, in microseconds, as each sums its calls' rows
     double total_us() const {
@@ -443,8 +579,17 @@ struct llama_ssd_executor_group {
     }
 
     bool reserve_pass(uint32_t tokens) {
-        for (auto & executor : executors) { if (!executor->reserve_pass(tokens)) { return false; } }
+        for (auto & executor : executors) {
+            if (!executor->reserve_pass(tokens)) {
+                release_pass();
+                return false;
+            }
+        }
         return true;
+    }
+
+    void release_pass() {
+        for (auto & executor : executors) { executor->release_pass(); }
     }
 
     // A prompt graph's CPU workspace (llama_ssd_cpu_sink_runtime::reserve_workspace): each executor's, for the sink
@@ -459,13 +604,74 @@ struct llama_ssd_executor_group {
                 pass.swiglu = pass.swiglu || node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
-            if (!executor->reserve_workspace(tokens, pass)) { return false; }
+            if (!executor->reserve_workspace(tokens, pass)) {
+                release_workspace();
+                return false;
+            }
         }
         return true;
     }
 
+    void release_workspace() {
+        for (auto & executor : executors) { executor->release_workspace(); }
+    }
+
     void reserve_tier(ggml_backend_reg_t registry, int experts_used) {
         for (auto & executor : executors) { executor->reserve_tier(registry, experts_used); }
+    }
+
+    bool has_active_sink() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->has_active_sink()) { return true; }
+        }
+        return false;
+    }
+
+    uint64_t cache_committed_bytes() const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            if (executor) { total += executor->cache_committed_bytes(); }
+        }
+        return total;
+    }
+
+    uint64_t tier_device_bytes_for(const ssd::runtime_services * target) const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            if (executor && (!target || &executor->services == target)) {
+                const uint64_t b = executor->tier_device_bytes();
+                total = b > UINT64_MAX - total ? UINT64_MAX : total + b;
+            }
+        }
+        return total;
+    }
+
+    bool release_tier(const ssd::runtime_services * target = nullptr) {
+        bool ok = true;
+        for (auto & executor : executors) {
+            if (executor && (!target || &executor->services == target)) {
+                if (!executor->release_tier()) { ok = false; }
+            }
+        }
+        return ok;
+    }
+
+    void set_layer_priority(const std::vector<int32_t> & preferred) {
+        for (auto & executor : executors) {
+            if (executor) { executor->set_layer_priority(preferred); }
+        }
+    }
+
+    void set_homed_layers(const std::vector<int32_t> & homed) {
+        for (auto & executor : executors) {
+            if (executor) { executor->set_homed_layers(homed); }
+        }
+    }
+
+    void release_host_imports() {
+        for (auto & executor : executors) {
+            if (executor) { executor->release_host_imports(); }
+        }
     }
 
     void prepare_graph(ggml_backend_reg_t registry) {

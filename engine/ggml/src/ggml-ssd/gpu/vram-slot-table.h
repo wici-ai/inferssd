@@ -43,6 +43,9 @@ public:
     std::vector<int> pool_layers;
     std::vector<int> hits, admissions;
     std::vector<ssd_vram_request> requests;
+    // Aligned with admissions: evicted valid entry displaced by prepare() before its bytes are overwritten.
+    std::vector<ssd_vram_request> evicted;
+    std::vector<uint8_t> has_evicted;
     bool count_decay = true;
     double minimum_count = 0;
     bool global_pool = false;
@@ -62,7 +65,27 @@ public:
     // exceeds the victim's count x that saving. Both counts cover the same memory, so the rule needs no horizon. A
     // free slot takes any expert the tier saves time on: a deferred upload is off the decode's critical path.
     double candidate_saving = -1, ram_saving = -1, drive_saving = -1;
+    static constexpr double admission_margin = 1.10;
+    static constexpr double warm_seed_hysteresis = 1.5;
+    static constexpr double warm_seed_min_rel = 1.25;
+    static constexpr double max_prefill_seed_heat = 4.0;
+    static constexpr double max_prefill_unseeded_heat = 2.5;
+    static constexpr uint64_t min_prefill_heat_routes = 32;
+    static constexpr uint64_t min_prefill_warm_decay_routes = 128;
     bool priced() const { return count_decay && candidate_saving >= 0; }
+    double ram_saving_clamped() const { return ram_saving > 0.0 ? ram_saving : 0.0; }
+    double drive_saving_clamped() const { return drive_saving > 0.0 ? drive_saving : 0.0; }
+    bool prefer_evict_ram_on_tie() const { return !priced() || ram_saving_clamped() <= drive_saving_clamped(); }
+    double effective_value(const entry & e, bool has_ram) const {
+        const double s = score(e);
+        return priced() ? s * (has_ram ? ram_saving_clamped() : drive_saving_clamped()) : s;
+    }
+    double effective_value(const entry & e) const { return effective_value(e, ram_copy(e.key)); }
+    // Require at least a 2nd recent hit before evicting an occupied slot under priced admission
+    // (1-hit misses still fill empty and preloaded slots immediately when candidate_saving > 0).
+    double min_occupied_count(bool victim_ram) const {
+        return (!victim_ram && half_life >= 4.0) ? 1.75 : 1.5;
+    }
     // The sink's RAM cache: whether it keeps a copy of an expert (none without one).
     int (*ram_holds)(void *, int32_t layer, int32_t expert) = nullptr;
     void * ram_holds_arg = nullptr;
@@ -179,30 +202,59 @@ public:
     }
     // A shrink to `keep` slots gives up the least valuable entries, not whatever the slots past `keep` hold: the moves
     // (a slot past keep, a slot below it) that bring the most valuable of those entries into empty slots first, then
-    // into the slots of entries worth less. An entry is worth its selection count (score): one a decode request has
-    // not used since a prefill seeded or the load filled it holds none. Live slots (locked, uploading, natively
-    // referenced) neither move nor take a move. The caller copies each move's bytes, then records it (move_entry).
+    // into the slots of entries worth less. Value is cost-weighted effective_value when priced(), breaking ties toward
+    // evicting redundant RAM-backed entries before unique VRAM-only ones, then lower raw score, then older touch.
+    // Live slots (locked, uploading, natively referenced) neither move nor take a move.
     std::vector<std::pair<size_t,size_t>> compaction(size_t keep) const {
         std::vector<std::pair<size_t,size_t>> moves;
         if (keep >= slots.size()) return moves;
         const auto live = [](const entry & e) { return e.locked || e.uploading || e.native_refs; };
+        struct compact_item {
+            bool valid = false;
+            double value = -1.0;
+            bool ram = false;
+            double raw = 0.0;
+            uint64_t touched = 0;
+            size_t slot = 0;
+        };
+        const bool evict_ram_tie = prefer_evict_ram_on_tie();
+        const auto colder_value = [&](const compact_item & a, const compact_item & b) {
+            if (a.valid != b.valid) return !a.valid;
+            if (a.value != b.value) return a.value < b.value;
+            if (a.ram != b.ram) return evict_ram_tie ? a.ram : !a.ram;
+            return a.raw < b.raw;
+        };
+        const auto make_item = [&](size_t i) {
+            const entry & e = slots[i];
+            if (!e.valid) return compact_item{false, -1.0, false, 0.0, 0, i};
+            const bool has_ram = ram_copy(e.key);
+            const double raw = score(e);
+            const double val = priced() ? raw * (has_ram ? ram_saving_clamped() : drive_saving_clamped()) : raw;
+            return compact_item{true, val, has_ram, raw, e.touched, i};
+        };
         // an entry moves into a slot of its own class only: a slot holds experts of one size
         uint8_t n_classes = 1;
         for (size_t i = 0; i < slots.size(); ++i) n_classes = std::max<uint8_t>(n_classes, uint8_t(slot_class(i) + 1));
         for (uint8_t c = 0; c < n_classes; ++c) {
-            std::vector<std::pair<double,size_t>> from, to;
+            std::vector<compact_item> from, to;
             for (size_t i = keep; i < slots.size(); ++i) {
-                if (slot_class(i) == c && slots[i].valid && !live(slots[i])) from.push_back({score(slots[i]), i});
+                if (slot_class(i) == c && slots[i].valid && !live(slots[i])) from.push_back(make_item(i));
             }
             for (size_t i = 0; i < keep; ++i) {
-                if (slot_class(i) == c && !live(slots[i])) to.push_back({slots[i].valid ? score(slots[i]) : -1.0, i});
+                if (slot_class(i) == c && !live(slots[i])) to.push_back(make_item(i));
             }
-            std::sort(from.begin(), from.end(), [&](const auto & a, const auto & b) {
-                return a.first > b.first || (a.first == b.first && slots[a.second].touched > slots[b.second].touched); });
-            std::sort(to.begin(), to.end(), [&](const auto & a, const auto & b) {
-                return a.first < b.first || (a.first == b.first && slots[a.second].touched < slots[b.second].touched); });
-            for (size_t k = 0; k < from.size() && k < to.size() && to[k].first < from[k].first; ++k) {
-                moves.push_back({from[k].second, to[k].second});
+            std::sort(from.begin(), from.end(), [&](const compact_item & a, const compact_item & b) {
+                if (colder_value(b, a)) return true;
+                if (colder_value(a, b)) return false;
+                return a.touched > b.touched;
+            });
+            std::sort(to.begin(), to.end(), [&](const compact_item & a, const compact_item & b) {
+                if (colder_value(a, b)) return true;
+                if (colder_value(b, a)) return false;
+                return a.touched < b.touched;
+            });
+            for (size_t k = 0; k < from.size() && k < to.size() && colder_value(to[k], from[k]); ++k) {
+                moves.push_back({from[k].slot, to[k].slot});
             }
         }
         return moves;
@@ -289,17 +341,19 @@ public:
             for(auto & v:l.keyed)v.clear();
             l.observed=l.score_step=0;l.score_factor=1;
         }
-        hits.clear();admissions.clear();requests.clear();step=clock=0;
+        hits.clear();admissions.clear();requests.clear();evicted.clear();has_evicted.clear();step=clock=0;
     }
     void next_token() { if(in_flight || lease_generation || native_pinned())throw std::runtime_error("token with live VRAM slots");++step; }
     double score(const entry & e) const {
         if (!count_decay) return 0;
         const auto & l=layers[e.key.layer];
         if (!global_pool) return l.counts[e.key.expert];
-        // A victim can belong to a layer not visited yet in this token. Bring
-        // its score to this token without training its selection history.
+        // Layers not yet visited in the current token (observed == step - 1) belong to the same active step;
+        // only decay across genuinely skipped tokens (lag > 1) so early layers do not steal slots from deeper ones.
         if (l.score_step!=step) {
-            l.score_factor=std::exp2(-double(step-l.observed)/half_life);
+            const uint64_t lag=step>l.observed?step-l.observed:0;
+            const uint64_t age=lag>1?lag-1:0;
+            l.score_factor=age?std::exp2(-double(age)/half_life):1.0;
             l.score_step=step;
         }
         return l.counts[e.key.expert]*l.score_factor;
@@ -311,7 +365,7 @@ public:
         if(in_flight || lease_generation || !step || n>256)throw std::runtime_error("invalid VRAM prepare phase");
         const auto demand=[&](size_t j){return j>=32 || (demand_mask>>j&1u);};
         if(n)requests.assign(input,input+n);else requests.clear();
-        hits.assign(n,-1);admissions.assign(n,-1);
+        hits.assign(n,-1);admissions.assign(n,-1);evicted.assign(n,{});has_evicted.assign(n,0);
         if(n==0){in_flight=true;return;}
         const int id=requests[0].layer;
         if(id<first_layer || size_t(id)>=layers.size())throw std::runtime_error("VRAM layer out of range");
@@ -341,22 +395,68 @@ public:
         std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
             return count_decay && l.counts[requests[a].expert]>l.counts[requests[b].expert];
         });
+        const bool is_priced=priced();
+        const double ram_s=is_priced?ram_saving_clamped():1.0;
+        const double drv_s=is_priced?drive_saving_clamped():1.0;
+        const double min_s=std::min(ram_s,drv_s);
+        const bool evict_ram_tie=prefer_evict_ram_on_tie();
+        std::vector<int8_t> ram_cache;
+        auto query_ram=[&](size_t slot,const ssd_vram_request & key) -> bool {
+            if(!ram_holds)return false;
+            if(ram_cache.empty())ram_cache.assign(slots.size(),int8_t(-1));
+            int8_t & cached=ram_cache[slot];
+            if(cached<0)cached=ram_copy(key)?int8_t(1):int8_t(0);
+            return cached!=0;
+        };
         for(size_t j:order) {
             const double count=l.counts[requests[j].expert];
-            if(count_decay && (priced()?!(candidate_saving>0):count<minimum_count))continue;
+            if(count_decay && (is_priced?!(candidate_saving>0):count<minimum_count))continue;
             if(find(requests[j],[](const entry & e){return e.locked || e.native_refs || e.uploading;})>=0)continue;
-            int victim=-1;
+            int empty_victim=-1,preloaded_victim=-1,occupied_victim=-1;
+            double best_val=0.0,best_raw=0.0;
+            bool best_ram=false;
+            uint64_t best_touched=0;
             for(size_t i=l.begin;i<l.begin+l.count;++i) {
                 const auto & e=slots[i];if(e.locked || e.native_refs || e.uploading || !fits(i,id))continue;
-                if(!e.valid || e.preloaded){victim=int(i);break;}
-                if(victim<0 || score(e)<score(slots[victim]) ||
-                   (score(e)==score(slots[victim]) && e.touched<slots[victim].touched))victim=int(i);
+                if(!e.valid){empty_victim=int(i);break;}
+                if(e.preloaded){
+                    if(preloaded_victim<0)preloaded_victim=int(i);
+                    continue;
+                }
+                if(preloaded_victim>=0)continue;
+                const double s=score(e);
+                if(occupied_victim>=0 && is_priced){
+                    const double lb=s*min_s;
+                    if(lb>best_val)continue;
+                    if(lb==best_val && best_val==0.0 && best_ram==evict_ram_tie && best_raw==0.0 &&
+                            s==0.0 && e.touched>=best_touched)continue;
+                }
+                const bool has_ram=is_priced?query_ram(i,e.key):false;
+                const double val=is_priced?s*(has_ram?ram_s:drv_s):s;
+                bool better=occupied_victim<0;
+                if(!better){
+                    if(val!=best_val)better=val<best_val;
+                    else if(has_ram!=best_ram)better=evict_ram_tie?has_ram:!has_ram;
+                    else if(s!=best_raw)better=s<best_raw;
+                    else better=e.touched<best_touched;
+                }
+                if(better){
+                    occupied_victim=int(i);best_val=val;best_ram=has_ram;best_raw=s;best_touched=e.touched;
+                }
             }
+            const int victim=empty_victim>=0?empty_victim:(preloaded_victim>=0?preloaded_victim:occupied_victim);
             if(victim<0)continue;
-            auto & e=slots[victim];
+            auto & e=slots[size_t(victim)];
             const bool occupied=e.valid && !e.preloaded;
-            if(occupied && count_decay && (priced()?count*candidate_saving<=score(e)*(ram_copy(e.key)?ram_saving:drive_saving):
-                                                   count<score(e)))continue;
+            if(occupied && count_decay){
+                if(is_priced){
+                    if(count<min_occupied_count(best_ram))continue;
+                    if(count*candidate_saving<=best_val*admission_margin)continue;
+                }else if(count<best_raw){
+                    continue;
+                }
+            }
+            if(e.valid){evicted[j]=e.key;has_evicted[j]=1;}
             change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
             admissions[j]=victim;
         }
@@ -399,13 +499,199 @@ public:
     // Cold prefill fills only available slots. It deliberately does not call
     // prepare(), increment counts, or evict an existing decode entry.
     // A seeded entry therefore has score zero until decode actually requests
-    // it, making unused prompt heat the first victim of later decode misses.
-    int reserve_cold_prefill(const ssd_vram_request & request) {
-        return reserve_unrequested(request,request.layer,true);
+    // it (unless the caller explicitly seeds prompt heat via seed_prefill_heat).
+    int reserve_cold_prefill(const ssd_vram_request & request,
+            ssd_vram_request * evicted_out = nullptr, bool * has_evicted_out = nullptr) {
+        return reserve_unrequested(request,request.layer,true,evicted_out,has_evicted_out);
     }
     // At load: an empty slot for an expert no request has named yet, its copy to follow (publish_cold_prefill).
     int reserve_preload(const ssd_vram_request & request) {
         return reserve_unrequested(request,first_layer-1,false);
+    }
+    // Splits free_slots(id) into un-adopted preloaded slots belonging specifically to layer `id` (which belong to
+    // this layer directly rather than being divided across all remaining layers) and shared empty/earlier-layer slots.
+    void free_slot_counts(int id, size_t & own_preloaded, size_t & shared_free) const {
+        own_preloaded=shared_free=0;
+        if(id<first_layer || size_t(id)>=layers.size())return;
+        const auto & l=layers[size_t(id)];
+        for(size_t i=l.begin;i<l.begin+l.count;++i){
+            const auto & e=slots[i];
+            if(!available(e,id) || !fits(i,id))continue;
+            if(e.valid && e.preloaded && e.key.layer==id)++own_preloaded;
+            else ++shared_free;
+        }
+    }
+    size_t class_slot_count(int id) const {
+        if(id<first_layer || size_t(id)>=layers.size())return 0;
+        const auto & l=layers[size_t(id)];
+        size_t n=0;
+        for(size_t i=l.begin;i<l.begin+l.count;++i)n+=fits(i,id);
+        return n;
+    }
+    static double prefill_route_rel(int32_t route_count, uint64_t total_routes, int n_experts) {
+        if(route_count<=0 || total_routes==0 || n_experts<=0)return 0.0;
+        return double(route_count)*double(n_experts)/double(total_routes);
+    }
+    static double prefill_route_heat(int32_t route_count, uint64_t total_routes, int n_experts) {
+        const double rel=prefill_route_rel(route_count,total_routes,n_experts);
+        return rel>0.0?std::min(max_prefill_seed_heat,0.5+rel):0.0;
+    }
+    // Brings layer `id`'s counts up to `step`, gently eases stale previous-prompt heat on warm multi-token prompts,
+    // and seeds bounded prompt heat onto already-resident prompt experts before warm topic-shift swap selection.
+    void prepare_prefill_heat(int id, const ssd_vram_request * input, const int32_t * routes, size_t n,
+            uint64_t total_routes, int32_t max_route, bool warm_prompt) {
+        if(!count_decay || !n || !input || !routes || id<first_layer || size_t(id)>=layers.size())return;
+        if(total_routes<min_prefill_heat_routes || max_route<2)return;
+        auto & l=layers[size_t(id)];
+        if(step>l.observed){
+            const double factor=std::exp2(-double(step-l.observed)/half_life);
+            for(auto & v:l.counts)v*=factor;
+            l.observed=step;l.score_step=step;l.score_factor=1.0;
+        }
+        if(warm_prompt && total_routes>=min_prefill_warm_decay_routes){
+            const double ease=std::exp2(-0.5);
+            for(auto & v:l.counts)v*=ease;
+        }
+        for(size_t j=0;j<n;++j){
+            if(routes[j]<=0 || input[j].layer!=id || input[j].expert<0 || input[j].expert>=experts)continue;
+            if(find(input[j],[](const entry & e){return e.valid;})<0)continue;
+            const double heat=prefill_route_heat(routes[j],total_routes,experts);
+            auto & c=l.counts[size_t(input[j].expert)];
+            if(heat>c)c=heat;
+        }
+    }
+    // Records bounded prompt heat after prefill seed planning: newly seeded experts get full bounded heat so 1-hit
+    // decode churn cannot evict them immediately; un-seeded above-average prompt experts get a smaller boost.
+    void finish_prefill_heat(int id, const ssd_vram_request * input, const int32_t * routes,
+            const int * seed_slots, size_t n, uint64_t total_routes, int32_t max_route) {
+        if(!count_decay || !n || !input || !routes || id<first_layer || size_t(id)>=layers.size())return;
+        if(total_routes<min_prefill_heat_routes || max_route<2)return;
+        auto & l=layers[size_t(id)];
+        for(size_t j=0;j<n;++j){
+            if(routes[j]<=0 || input[j].layer!=id || input[j].expert<0 || input[j].expert>=experts)continue;
+            auto & c=l.counts[size_t(input[j].expert)];
+            if(seed_slots && seed_slots[j]>=0){
+                const double heat=prefill_route_heat(routes[j],total_routes,experts);
+                if(heat>c)c=heat;
+            }else if(find(input[j],[](const entry & e){return e.valid;})<0){
+                const double rel=prefill_route_rel(routes[j],total_routes,experts);
+                if(rel>=1.0){
+                    const double heat=std::min(max_prefill_unseeded_heat,0.5*rel);
+                    if(heat>c)c=heat;
+                }
+            }
+        }
+    }
+    // Warm-prompt topic-shift re-seeding: swaps a hot non-VRAM prompt expert into the coldest redundant RAM-backed
+    // (ram_copy == true) non-seed slot when cand_heat strictly exceeds score(victim) * hysteresis (zero SSD loss).
+    int reserve_warm_prefill(const ssd_vram_request & request, double cand_heat,
+            double hysteresis = warm_seed_hysteresis) {
+        if(in_flight || lease_generation || native_pinned() || request.layer<first_layer ||
+                size_t(request.layer)>=layers.size() || request.expert<0 || request.expert>=experts) {
+            throw std::runtime_error("invalid warm-prefill VRAM reservation phase");
+        }
+        if(!count_decay || !ram_holds || !(cand_heat>0.0) || !(hysteresis>=1.0))return -1;
+        if(find(request,[](const entry & e){return e.valid || e.uploading;})>=0)return -1;
+        const auto & l=layers[size_t(request.layer)];
+        int victim=-1;
+        double best_score=0.0;
+        uint64_t best_touched=0;
+        for(size_t i=l.begin;i<l.begin+l.count;++i){
+            const auto & e=slots[i];
+            if(e.locked || e.native_refs || e.uploading || !e.valid || e.preloaded || e.seed || !fits(i,request.layer))continue;
+            const double s=score(e);
+            if(cand_heat<=s*hysteresis)continue;
+            if(victim>=0 && (s>best_score || (s==best_score && e.touched>=best_touched)))continue;
+            if(!ram_copy(e.key))continue;
+            victim=int(i);best_score=s;best_touched=e.touched;
+        }
+        if(victim<0)return -1;
+        change(slots[size_t(victim)],[&](entry & x){
+            evictions+=x.valid;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.seed=true;x.preloaded=false;
+        });
+        return victim;
+    }
+    struct seed_reservation {
+        int request_index = -1;
+        int slot = -1;
+        bool swapped = false;
+        bool has_evicted = false;
+        ssd_vram_request evicted = {};
+    };
+    static constexpr uint64_t default_seed_swap_budget_bytes = uint64_t(1280) << 20; // 1.25 GiB per prompt
+    // Shared prefill seed planner (CUDA/ROCm/Vulkan):
+    // 1. Updates bounded prompt heat for already-resident experts (easing stale heat on warm multi-token prompts).
+    // 2. Allocates free quota = layer's own un-adopted preloaded slots + shared empty/earlier-layer slots / remaining_class_layers.
+    // 3. On multi-token prompts with a RAM cache, swaps a bounded H2D budget of hot non-VRAM experts into cold
+    //    redundant RAM-backed (ram_copy == true) non-seed VRAM entries (zero SSD loss).
+    // 4. Seeds bounded prompt heat on newly reserved seeds and hot un-seeded prompt experts.
+    std::vector<seed_reservation> plan_layer_seeds(
+            const ssd_vram_request * input, const int32_t * routes, size_t n,
+            size_t remaining_class_layers, size_t total_class_layers,
+            bool warm_prompt, uint64_t slot_transfer_bytes,
+            uint64_t & swap_bytes_used, uint64_t swap_budget_bytes = default_seed_swap_budget_bytes) {
+        std::vector<seed_reservation> out;
+        if(!n || !input || !routes)return out;
+        const int layer_id=input[0].layer;
+        if(layer_id<first_layer || size_t(layer_id)>=layers.size())return out;
+        uint64_t total_routes=0;
+        int32_t max_route=0;
+        std::vector<int> order;
+        order.reserve(n);
+        for(size_t j=0;j<n;++j){
+            if(routes[j]>0){
+                total_routes+=uint64_t(routes[j]);
+                if(routes[j]>max_route)max_route=routes[j];
+                order.push_back(int(j));
+            }
+        }
+        prepare_prefill_heat(layer_id,input,routes,n,total_routes,max_route,warm_prompt);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return routes[size_t(a)]>routes[size_t(b)];});
+        const size_t left=std::max<size_t>(remaining_class_layers,1);
+        size_t own_preloaded=0,shared_free=0;
+        free_slot_counts(layer_id,own_preloaded,shared_free);
+        const size_t free_quota=own_preloaded+shared_free/left;
+        std::vector<int> assigned(n,-1);
+        size_t cold_taken=0;
+        for(int j:order){
+            if(cold_taken==free_quota)break;
+            if(find(input[j],[](const entry & e){return e.valid || e.uploading;})>=0)continue;
+            ssd_vram_request evicted_key={};
+            bool was_valid=false;
+            const int slot=reserve_cold_prefill(input[j],&evicted_key,&was_valid);
+            if(slot<0)break;
+            assigned[size_t(j)]=slot;
+            out.push_back({j,slot,false,was_valid,evicted_key});
+            ++cold_taken;
+        }
+        if(count_decay && ram_holds && total_routes>=min_prefill_heat_routes && max_route>=2 &&
+                slot_transfer_bytes>0 && swap_bytes_used<swap_budget_bytes){
+            const uint64_t rem_bytes=swap_budget_bytes-swap_bytes_used;
+            const size_t rem_slots=size_t(rem_bytes/slot_transfer_bytes);
+            if(rem_slots>0){
+                const size_t layer_share=class_slot_count(layer_id)/std::max<size_t>(total_class_layers,1);
+                const size_t layer_cap=std::max<size_t>(4,layer_share/8);
+                const size_t budget_share=std::max<size_t>(1,rem_slots/left);
+                const size_t swap_quota=std::min(layer_cap,budget_share);
+                size_t swapped=0;
+                for(int j:order){
+                    if(swapped==swap_quota)break;
+                    if(assigned[size_t(j)]>=0)continue;
+                    const double rel=prefill_route_rel(routes[size_t(j)],total_routes,experts);
+                    if(rel<warm_seed_min_rel)break;
+                    if(find(input[j],[](const entry & e){return e.valid || e.uploading;})>=0)continue;
+                    const double cand_heat=prefill_route_heat(routes[size_t(j)],total_routes,experts);
+                    const int slot=reserve_warm_prefill(input[j],cand_heat);
+                    if(slot<0)break;
+                    assigned[size_t(j)]=slot;
+                    out.push_back({j,slot,true,false,{}});
+                    ++swapped;
+                    swap_bytes_used+=slot_transfer_bytes;
+                }
+            }
+        }
+        finish_prefill_heat(layer_id,input,routes,assigned.data(),n,total_routes,max_route);
+        return out;
     }
     // Slots no entry holds (all of them in a global pool's layer ranges): what a preload may fill.
     size_t empty_slots() const {
@@ -440,20 +726,34 @@ public:
     }
     // A reservation of a slot no request asked for: a seed (seed) or a preload. `layer`: the latest layer whose
     // preloaded entries it may take (available); below first_layer, only an empty slot.
-    int reserve_unrequested(const ssd_vram_request & request,int layer,bool seed) {
+    // Prefers truly empty slots first, then redundant RAM-backed preloaded slots, then this layer's own preloaded
+    // slots, then leftover earlier-layer preloaded slots.
+    int reserve_unrequested(const ssd_vram_request & request,int layer,bool seed,
+            ssd_vram_request * evicted_out = nullptr, bool * has_evicted_out = nullptr) {
+        if(has_evicted_out)*has_evicted_out=false;
         if(in_flight || lease_generation || native_pinned() || request.layer<first_layer ||
                 size_t(request.layer)>=layers.size() || request.expert<0 || request.expert>=experts) {
             throw std::runtime_error("invalid unrequested VRAM reservation phase");
         }
         if(find(request,[](const entry & e){return e.valid || e.uploading;})>=0)return -1;
         const auto & l=layers[request.layer];
+        int chosen=-1,chosen_rank=4;
         for(size_t i=l.begin;i<l.begin+l.count;++i) {
-            auto & e=slots[i];
+            const auto & e=slots[i];
             if(!available(e,layer) || !fits(i,request.layer))continue;
-            change(e,[&](entry & x){evictions+=x.valid;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.seed=seed;x.preloaded=!seed;});
-            return int(i);
+            if(!e.valid){chosen=int(i);break;}
+            int rank=e.key.layer==request.layer?2:3;
+            if(chosen_rank>1 && ram_copy(e.key))rank=1;
+            if(chosen<0 || rank<chosen_rank){chosen=int(i);chosen_rank=rank;}
         }
-        return -1;
+        if(chosen<0)return -1;
+        auto & e=slots[size_t(chosen)];
+        if(e.valid){
+            if(evicted_out)*evicted_out=e.key;
+            if(has_evicted_out)*has_evicted_out=true;
+        }
+        change(e,[&](entry & x){evictions+=x.valid;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.seed=seed;x.preloaded=!seed;});
+        return chosen;
     }
     // Drops a reservation whose copy did not complete: a seed's, or a deferred upload's in a block given back.
     void cancel_upload(size_t slot,const ssd_vram_request & request) {

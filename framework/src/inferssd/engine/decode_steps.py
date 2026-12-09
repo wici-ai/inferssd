@@ -31,6 +31,7 @@ from inferssd.machine.characteristics import (
     POSITIVE,
     TEXT,
     array,
+    flag,
     integer,
     nullable,
     record,
@@ -50,13 +51,22 @@ SCHEMA = "inferssd-decode-steps/1"
 VOLATILE = ("--port", "--ssd-telemetry")
 
 STEP = {"ms": NUMBER, "sink_ms": NUMBER, "dense_ms": NUMBER}
+HOMES = record(
+    {
+        "held": COUNT,
+        "target": COUNT,
+        "total": COUNT,
+        "plain_target_fits": flag,
+    }
+)
 MEASUREMENT = record(
     {
         "version": integer(VERSION),
         "steps": POSITIVE,
         "rows": array(record({"rows": POSITIVE, **STEP}), minimum=1),
         "draft": nullable(record(STEP)),
-    }
+    },
+    optional={"homes": HOMES},
 )
 
 
@@ -73,7 +83,7 @@ ENTRY = record(
         "server_sha256": TEXT,
         "characteristics_sha256": TEXT,
         "model": array(_file, minimum=1),
-        "head": _file,
+        "head": nullable(_file),
         "arguments": array(TEXT, minimum=1),
         "measured_utc": utc,
         "measurement": MEASUREMENT,
@@ -119,7 +129,7 @@ class Request:
     characteristics_sha256: str  # the machine characteristics the launch was derived from
     settings_sha256: str  # the content of the settings file the command names
     model: tuple[str, ...]  # the model's files
-    head: str  # the MTP head file the command drafts with
+    head: str  # the MTP head file the command drafts with, or "" for an embedded NextN block
     argv: tuple[str, ...]  # the server command, FLAG among its arguments
 
     def arguments(self) -> tuple[str, ...]:
@@ -175,7 +185,7 @@ def identity(request: Request) -> dict[str, Any]:
         "server_sha256": file_sha256(request.argv[0]),
         "characteristics_sha256": request.characteristics_sha256,
         "model": [[path, os.path.getsize(path)] for path in request.model],
-        "head": [request.head, os.path.getsize(request.head)],
+        "head": [request.head, os.path.getsize(request.head)] if request.head else None,
         "arguments": request.stable_arguments(),
     }
     key = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
@@ -229,14 +239,16 @@ def probe(request: Request, path: Path, run: Run) -> Union[dict[str, Any], str]:
     return measured
 
 
-def dense_ms(
+def step_measurement(
     entries: Sequence[Mapping[str, Any]],
     server_sha256: str,
     characteristics_sha256: str,
     model: Sequence[str],
-) -> Optional[float]:
-    """The dense time of a one-row step of MODEL (its files, by name) measured with this server
-    on this machine, by any launch arguments: the latest such measurement's, None without one."""
+) -> Optional[tuple[float, bool]]:
+    """The one-row step time of MODEL (its files, by name) measured with this server on this
+    machine, by any launch arguments: ``(dense_ms, includes_experts)`` for the latest matching
+    measurement, where ``includes_experts`` is true when ``sink_ms == 0`` (all routed layers
+    homed natively on GPU). None without a matching measurement."""
     names = sorted(os.path.basename(path) for path in model)
     matching = [
         entry
@@ -248,4 +260,17 @@ def dense_ms(
     if not matching:
         return None
     latest = max(matching, key=lambda entry: cast(str, entry["measured_utc"]))
-    return cast(float, latest["measurement"]["rows"][0]["dense_ms"])
+    row0 = latest["measurement"]["rows"][0]
+    return cast(float, row0["dense_ms"]), cast(float, row0["sink_ms"]) == 0.0
+
+
+def dense_ms(
+    entries: Sequence[Mapping[str, Any]],
+    server_sha256: str,
+    characteristics_sha256: str,
+    model: Sequence[str],
+) -> Optional[float]:
+    """The dense time of a one-row step of MODEL (its files, by name) measured with this server
+    on this machine, by any launch arguments: the latest such measurement's, None without one."""
+    found = step_measurement(entries, server_sha256, characteristics_sha256, model)
+    return None if found is None else found[0]

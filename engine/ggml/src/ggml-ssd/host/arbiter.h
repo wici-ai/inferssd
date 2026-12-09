@@ -56,12 +56,17 @@ struct actions {
 // process's own limits do, with the reserve kept beside them for the growth
 // nobody accounts while the pass runs, and a refusal gives the prompt a smaller
 // pass.
-enum class requester { outside, ram_cache, gpu_tier, pass };
+// A full-fit promotion of elastic homed GPU expert layers (`homes`) reclaims the
+// executor's dynamic GPU tier and RAM cache (since 0 layers remain on the sink once
+// every routed layer is homed), never runs `homes_reclaimer`, and enforces both
+// terms strictly.
+enum class requester { outside, ram_cache, gpu_tier, pass, homes };
 
 struct snapshot {
     bool configured = false, unified = false, reclaimable_file = false;
     uint64_t client_id = 0, reserve = 0, margin = 0, explicit_reserve = 0, floor = 0;
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
+    uint64_t page_cache_held = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     uint64_t granted = 0, margin_updates = 0, overlap_skips = 0;
     std::string cgroup;
@@ -134,6 +139,13 @@ class context_client {
     // GPU tier and the RAM cache share it. The owner publishes its total before it commits an allocation's ticket and
     // after it frees. Off unified memory device memory is not this DRAM and the value is ignored.
     [[nodiscard]] result<void> set_device_held(uint64_t) noexcept;
+    // Unified memory: device memory held by elastic homed GPU expert layers on this context,
+    // tracked independently from the executor's GPU tier so neither overwrites the other.
+    [[nodiscard]] result<void> set_homes_device_held(uint64_t) noexcept;
+    // Lowest-priority warm file page-cache tier (e.g. background PLE warming), tracked on both
+    // unified and discrete hosts. Not deducted from fits()/surplus() so it never blocks expert
+    // caches, homed layers, KV growth, or fit_context; proactively trimmed when surplus dips below it.
+    [[nodiscard]] result<void> set_page_cache_held(uint64_t) noexcept;
     // A GPU this context allocates device memory on, by ggml's device id (its PCI bus id, "domain:bus:device.function";
     // null when the backend reports none), before the context's first admission. The ledger reads the video memory of
     // the discrete GPUs every context of the process named, and of every discrete GPU when one named has no id
@@ -149,6 +161,17 @@ class context_client {
     // executor must not hold anything they wait for.
     [[nodiscard]] result<void> set_reclaimer(const actions &) noexcept;
     void clear_reclaimer() noexcept;
+    // Unified memory: optional reclaimer for elastic homed GPU expert layers. Runs on
+    // outside/pass admissions after the executor's caches (and even before an executor
+    // registers set_reclaimer). Clearing waits for in-flight runs on other threads.
+    [[nodiscard]] result<void> set_homes_reclaimer(std::function<bool(uint64_t bytes)>) noexcept;
+    void clear_homes_reclaimer() noexcept;
+    // Lowest-priority page-cache reclaimer (both unified and discrete hosts). Runs FIRST
+    // before GPU tier, RAM expert cache, and homed layers for every requester, and is also
+    // invoked proactively when a fitting admission's remaining surplus dips below page_cache_held.
+    // Clearing waits for in-flight runs on other threads.
+    [[nodiscard]] result<void> set_page_cache_reclaimer(std::function<bool(uint64_t bytes)>) noexcept;
+    void clear_page_cache_reclaimer() noexcept;
     // Observation/reclaim compatibility seam for an allocation outside the
     // caches: the reclaimer runs as take() runs it, and the room's limits
     // (room::within_limits) answer. It does not reserve a future allocation.

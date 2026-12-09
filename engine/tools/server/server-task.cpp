@@ -484,6 +484,11 @@ task_params server_task::params_from_json_cmpl(
     params.sampling.n_probs            = json_value(data, "n_probs",             defaults.sampling.n_probs);
     params.sampling.min_keep           = json_value(data, "min_keep",            defaults.sampling.min_keep);
     params.sampling.backend_sampling   = json_value(data, "backend_sampling",    defaults.sampling.backend_sampling);
+    if (data.contains("backend_sampling") && data.at("backend_sampling").is_boolean()) {
+        params.sampling.backend_sampling_disabled = !params.sampling.backend_sampling;
+    } else {
+        params.sampling.backend_sampling_disabled = defaults.sampling.backend_sampling_disabled;
+    }
     params.post_sampling_probs         = json_value(data, "post_sampling_probs", defaults.post_sampling_probs);
 
     params.speculative = defaults.speculative;
@@ -491,7 +496,15 @@ task_params server_task::params_from_json_cmpl(
     // TODO: for now, be able to adjust only the draft-model based speculative parameters
     params.speculative.draft.n_min = json_value(data, "speculative.n_min", defaults.speculative.draft.n_min);
     params.speculative.draft.n_max = json_value(data, "speculative.n_max", defaults.speculative.draft.n_max);
-    params.speculative.draft.p_min = json_value(data, "speculative.p_min", defaults.speculative.draft.p_min);
+    if (data.contains("speculative.p_min") && !data.at("speculative.p_min").is_null()) {
+        try {
+            params.speculative.draft.p_min = data.at("speculative.p_min").get<float>();
+            params.speculative.draft.p_min_explicit = true;
+        } catch (NLOHMANN_JSON_NAMESPACE::detail::type_error const & err) {
+            LOG_WRN("Wrong type supplied for parameter 'speculative.p_min'. Expected '%s', using default value: %s\n",
+                    json(defaults.speculative.draft.p_min).type_name(), err.what());
+        }
+    }
 
     params.speculative.draft.n_min = std::min(params.speculative.draft.n_max, params.speculative.draft.n_min);
     params.speculative.draft.n_min = std::max(params.speculative.draft.n_min, 0);

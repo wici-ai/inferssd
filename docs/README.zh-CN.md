@@ -21,7 +21,7 @@
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。它可以运行多种量化版本的 **DeepSeek-V4.1-Flash-1017** 和 **Qwen3.8 Flash Next**，以及 **Muse-Spark-Open**、**Qwen3.6-35B-A3B** 和 **Gemma4 E4B**。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。它可以运行多种量化版本的 **DeepSeek-V4.1-Flash-1017** 和 **Qwen3.8 Flash Next**，以及 **Muse-Spark-Open**、**Qwen3.6-35B-A3B**、**Qwen4-35B-A3B** 和 **Gemma4 E4B**。
 
 ## 模型
 
@@ -30,6 +30,7 @@
 | DeepSeek-V4.1-Flash-1017 | 总参数 763B / 激活参数 8–16B |
 | Muse-Spark-Open | 总参数 816B / 激活参数 42B |
 | Qwen3.8 Flash Next | 总参数 177B / A3B |
+| Qwen4-35B-A3B | 主模型 35B / 激活参数 3B，另有 20B n-gram 嵌入表 |
 | Qwen3.6-35B-A3B | 总参数 35B / 激活参数 3B |
 | Gemma4 E4B | 总参数 7.46B / E4B |
 
@@ -67,7 +68,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。英文 README 的 [Models](../README.md#models) 中的其他文件，请把它的所有文件下载到同一个文件夹，再用 `-m` 指定第一个文件：
+`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。英文 README 的 [Models](../README.md#models) 中的其他文件，请把它的所有文件下载到同一个文件夹，再用 `-m` 指定第一个文件：
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek

@@ -340,7 +340,7 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    auto attn_out = keeps_planes() ?
+    auto attn_out = (inp->keep < 0 && keeps_planes()) ?
         build_delta_net_planes(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il) :
         build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
 

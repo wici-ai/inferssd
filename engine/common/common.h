@@ -9,10 +9,12 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 
@@ -65,6 +67,7 @@ struct common_cpu_params {
     uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
 };
 
+int32_t common_cpu_count_apple_perf_cores(const std::vector<std::pair<std::string, int32_t>> & levels);
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
 
@@ -168,6 +171,10 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // the draft head published with the model (MTP), in the target's context
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // block diffusion from a separate draft KV cache
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, // block diffusion with a token-transition selector
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // block diffusion with a semi-autoregressive Markov head
+    COMMON_SPECULATIVE_TYPE_SUFFIX,        // incremental 4-gram suffix drafter with consensus & EWMA guard
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -281,7 +288,8 @@ struct common_params_sampling {
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
     std::string              reasoning_budget_suffix;          // suffix injected after end tag when budget exhausted
 
-    bool backend_sampling = false;
+    bool backend_sampling          = false;
+    bool backend_sampling_disabled = false;
 
     bool has_logit_bias() const {
         return !logit_bias.empty();
@@ -298,15 +306,24 @@ struct common_params_model {
     std::string hf_file     = ""; // HF file                                                // NOLINT
     std::string docker_repo = ""; // Docker repo                                            // NOLINT
     std::string name        = ""; // in format <user>/<model>[:<tag>] (tag is optional)     // NOLINT
+    std::string mtp_path    = ""; // optional MTP head file loaded as an extra shard        // NOLINT
 
     std::vector<std::string> shards;
 
-    std::vector<std::string> get_paths() const {
+    std::vector<std::string> get_base_paths() const {
         std::vector<std::string> paths = { path };
         for (const auto & shard : shards) {
             if (std::find(paths.begin(), paths.end(), shard) == paths.end()) {
                 paths.push_back(shard);
             }
+        }
+        return paths;
+    }
+
+    std::vector<std::string> get_paths() const {
+        std::vector<std::string> paths = get_base_paths();
+        if (!mtp_path.empty() && std::find(paths.begin(), paths.end(), mtp_path) == paths.end()) {
+            paths.push_back(mtp_path);
         }
         return paths;
     }
@@ -321,6 +338,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f;  // speculative decoding split probability
     float p_min   = 0.75f; // minimum speculative decoding probability (greedy)
+    bool  p_min_explicit = false; // true when --spec-draft-p-min or request speculative.p_min was explicitly set
 
     common_params_model mparams;
 
@@ -528,6 +546,8 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    // Hash of the applied control vector data and layer range (set by common_init_from_params).
+    std::string control_vector_identity;
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -619,6 +639,7 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_every_nt = 8192;  // make a checkpoint every n tokens during prefill
+    bool    checkpoint_branch_points = false; // stop prompt batches at the prompt's branch points too, for checkpoints there
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     std::string cache_disk      = "";    // keep the prompt cache in this directory instead of in memory // NOLINT
     int32_t cache_disk_mib      = 16384; // size limit of the prompt cache on disk, 0 = no limit
@@ -873,9 +894,13 @@ bool tty_can_use_colors();
 
 struct common_sampler;
 
+// Optional hook run after model and LoRA adapters are loaded and before llama_init_from_model().
+// Returning false aborts context creation while leaving the loaded model owned by common_init_result.
+using common_before_context_fn = std::function<bool(struct llama_model *)>;
+
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
-    common_init_result(common_params & params);
+    common_init_result(common_params & params, const common_before_context_fn & before_context = {});
     ~common_init_result();
 
     llama_model * model();
@@ -893,7 +918,9 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
-common_init_result_ptr common_init_from_params(common_params & params);
+common_init_result_ptr common_init_from_params(
+    common_params & params,
+    const common_before_context_fn & before_context = {});
 
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);

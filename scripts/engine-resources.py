@@ -72,6 +72,7 @@ value = {
     "version": version, "tag": tag, "build": build, "date": date, "branch": branch,
     "capabilities": {
         "settings": "inferssd-settings 1", "telemetry": 1, "platform": platform,
+        "vision_prompt_cache": True,
         "gpu_backends": list(cmake_gpu_backends(
             (args.build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace"))),
     },

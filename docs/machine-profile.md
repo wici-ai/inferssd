@@ -168,8 +168,11 @@ The CPU probe runs with one thread, the size of the performance cluster and
 all logical CPUs. Clusters follow the engine's own rule: on Linux each CPU's
 `cpu_capacity` (or, without it, `cpuinfo_max_freq`) is sorted in descending
 order and split once at the largest relative drop above 10%; a CPU with
-neither value makes the whole machine one cluster. On macOS the
-`hw.perflevel0.logicalcpu` CPUs form the performance cluster and the rest the
+neither value makes the whole machine one cluster. On macOS each level reported
+by `hw.nperflevels` counts as efficiency only when `hw.perflevel{i}.name` names
+an efficiency tier (so chips with `Super` and `Performance` levels and no
+efficiency cores form one uniform cluster); when level names are unavailable,
+`hw.perflevel0.logicalcpu` forms the performance cluster and the rest the
 efficiency cluster. macOS has no thread affinity, so its CPU numbers only count
 CPUs. On Windows, a CPU number is 64 times its processor group plus its index in
 that group. This also keeps core and SMT sibling records from different groups

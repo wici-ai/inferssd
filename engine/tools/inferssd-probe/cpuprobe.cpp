@@ -47,7 +47,7 @@
 namespace {
 
 const char * const USAGE =
-    "usage: inferssd-cpuprobe [--threads 1,8,16] [--formats Q8_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16]\n"
+    "usage: inferssd-cpuprobe [--threads 1,8,16] [--formats Q8_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16,BF16]\n"
     "                         [--rows 4096] [--cols 4096] [--tokens 1,32,512] [--min-seconds 0.5]\n"
     "                         [--cpus 0,1,2]\n"
     "\n"
@@ -598,7 +598,7 @@ struct options {
 
 options parse_args(int argc, char ** argv) {
     options o;
-    std::string formats = "Q8_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16";
+    std::string formats = "Q8_0,Q4_K,Q5_K,Q6_K,Q2_K,MXFP4,F16,BF16";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {

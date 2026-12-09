@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The texts in which versions or variants of an agent app differ, rendered as one text
-// (tools/server/inferssd/app-versions.h). The fixtures are trimmed from requests the apps sent.
+// (tools/server/inferssd/app-versions.h). The fixtures are trimmed from requests the apps sent; the texts of the apps'
+// versions are those of tools/server/inferssd/app-texts.json.
 
 #include "server-chat.h"
 #include "server-common.h"
@@ -9,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -197,6 +199,7 @@ static const std::string LOGIN_0_172_WINDOWS =
     "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even "
     "unattended. Omit to inherit.";
 
+// Codex's exec_command tool with its full 0.172 parameter schema (required for contract matching).
 static json exec_command(const std::string & login) {
     return {
         {"type", "function"},
@@ -207,7 +210,16 @@ static json exec_command(const std::string & login) {
             {"type", "object"},
             {"properties", {
                 {"cmd", {{"type", "string"}, {"description", "Shell command to execute."}}},
+                {"justification", {{"type", "string"}, {"description", "Approval question."}}},
                 {"login", {{"type", "boolean"}, {"description", login}}},
+                {"max_output_tokens", {{"type", "number"}, {"description", "Output token budget."}}},
+                {"prefix_rule", {{"type", "array"}, {"description", "Approval prefix."}, {"items", {{"type", "string"}}}}},
+                {"sandbox_permissions", {{"type", "string"}, {"description", "Sandbox override."},
+                                         {"enum", json::array({"use_default", "require_escalated"})}}},
+                {"shell", {{"type", "string"}, {"description", "Shell binary."}}},
+                {"tty", {{"type", "boolean"}, {"description", "Allocate PTY."}}},
+                {"workdir", {{"type", "string"}, {"description", "Working directory."}}},
+                {"yield_time_ms", {{"type", "number"}, {"description", "Wait before yielding."}}},
             }},
             {"required", json::array({"cmd"})},
             {"additionalProperties", false},
@@ -219,34 +231,111 @@ static std::string login_of(const json & tool) {
     return tool.at("parameters").at("properties").at("login").at("description").get<std::string>();
 }
 
+// User-Agent headers of the apps, as they send them
+static const std::string CODEX_0_160 = "codex-tui/0.160.0 (Mac OS 26.4.0; arm64) xterm-256color (codex-tui; 0.160.0)";
+static std::string codex_agent(const std::string & version) {
+    return "codex-tui/" + version + " (Windows 10.0.26200; x86_64) unknown (codex-tui; " + version + ")";
+}
+static std::string chatgpt_agent(const std::string & version) {
+    return "Codex Desktop/0.171.0-alpha.13.2 (Mac OS 26.7.3; arm64) unknown (Codex Desktop; " + version + ")";
+}
+static const std::string CLAUDE_CODE_2_1_328 = "claude-cli/2.1.328 (external, cli)";
+static const std::string CLAUDE_AGENT_2_1_331 = "claude-cli/2.1.331 (external, local-agent, agent-sdk/0.3.331)";
+
+static void test_app_texts_follow_the_user_agent() {
+    for (const bool windows : {false, true}) {
+        // Forward-open: versions >= min_version match (including future minor/major updates, gated per tool by schema).
+        for (const std::string & in : {std::string("0.160.0"), std::string("0.170.0"), std::string("0.172.0"),
+                                       std::string("0.173.0"), std::string("1.0.0")}) {
+            require(bool(server_app_texts_of(codex_agent(in), windows)), "Codex " + in + " has texts");
+        }
+        require(!server_app_texts_of(codex_agent("0.159.9"), windows), "Codex 0.159.9 is below min_version");
+        require(bool(server_app_texts_of(chatgpt_agent("26.1120.41243"), windows)) &&
+                    bool(server_app_texts_of(chatgpt_agent("26.1120.50957"), windows)) &&
+                    bool(server_app_texts_of(chatgpt_agent("26.1125.10000"), windows)) &&
+                    !server_app_texts_of(chatgpt_agent("26.1111.71704"), windows),
+                "the ChatGPT desktop app's lower bound and forward-open upper bound");
+        require(bool(server_app_texts_of(CLAUDE_CODE_2_1_328, windows)) &&
+                    bool(server_app_texts_of("claude-cli/2.1.333 (external, cli)", windows)) &&
+                    !server_app_texts_of("claude-cli/2.1.327 (external, cli)", windows) &&
+                    bool(server_app_texts_of("claude-cli/2.1.330 (external, claude-desktop-3p, agent-sdk/0.3.330)",
+                                             windows)) &&
+                    bool(server_app_texts_of("claude-cli/2.1.330 (external, claude-desktop-3p)", windows)),
+                "Claude Code's and the Claude desktop app's bounds and UA variants");
+        require(!server_app_texts_of("", windows) && !server_app_texts_of("curl/8.7.1", windows) &&
+                    !server_app_texts_of("codex_exec/0.172.0 (Mac OS 26.4.0; arm64)", windows),
+                "no texts for other clients");
+        require(server_app_texts_of(codex_agent("0.172.0"), windows).texts !=
+                    server_app_texts_of(CLAUDE_CODE_2_1_328, windows).texts,
+                "each app has its own");
+    }
+    // the Claude desktop app's Claude mode was captured on macOS only
+    require(bool(server_app_texts_of(CLAUDE_AGENT_2_1_331, false)) &&
+                !server_app_texts_of(CLAUDE_AGENT_2_1_331, true),
+            "texts of one system only");
+}
+
 static void test_codex_login_parameter_renders_as_in_0_172() {
     for (const bool windows : {false, true}) {
         const std::string now = windows ? LOGIN_0_172_WINDOWS : LOGIN_0_172_MACOS;
-        json tool = exec_command(LOGIN_BEFORE_0_172);
-        server_unify_codex_tool(tool, windows);
-        require(tool == exec_command(now), "the earlier description becomes 0.172's: " + login_of(tool));
-        for (const std::string & sent : {LOGIN_0_172_MACOS, LOGIN_0_172_WINDOWS, std::string("Use a login shell.")}) {
-            tool = exec_command(sent);
-            server_unify_codex_tool(tool, windows);
-            require(login_of(tool) == sent, "another description stays: " + sent);
+        for (const std::string & version : {std::string("0.160.0"), std::string("0.173.0")}) {
+            const server_app_match texts = server_app_texts_of(codex_agent(version), windows);
+            for (const std::string & sent : {LOGIN_BEFORE_0_172, LOGIN_0_172_MACOS, LOGIN_0_172_WINDOWS,
+                                             std::string("Use a login shell.")}) {
+                json tool = exec_command(sent);
+                tool["description"] = "Runs a command, as another version describes it.";
+                const bool matched = server_app_texts_tool(texts, tool);
+                require(matched, "matching schema unifies descriptions for " + version);
+                require(login_of(tool) == now, "any description becomes 0.172's: " + login_of(tool));
+                require(tool.at("description").get<std::string>().rfind("Runs a command in a PTY", 0) == 0,
+                        "the tool's description is 0.172's: " + tool.at("description").dump());
+                require(tool.at("parameters").at("required") == json::array({"cmd"}) && tool.at("strict") == false &&
+                            tool.at("parameters").at("properties").at("login").at("type") == "boolean",
+                        "the parameters stay as sent: " + tool.dump());
+            }
+            // A schema change (added parameter, changed type, or changed required list) fails the contract check and
+            // leaves the tool untouched so the model never sees an outdated description for a new parameter.
+            json added_param = exec_command(LOGIN_BEFORE_0_172);
+            added_param["parameters"]["properties"]["extra"] = {{"type", "string"}, {"description", "New param."}};
+            const json added_before = added_param;
+            require(!server_app_texts_tool(texts, added_param) && added_param == added_before,
+                    "added parameter fails schema contract check and stays as sent");
+
+            json changed_type = exec_command(LOGIN_BEFORE_0_172);
+            changed_type["parameters"]["properties"]["login"]["type"] = "string";
+            const json changed_before = changed_type;
+            require(!server_app_texts_tool(texts, changed_type) && changed_type == changed_before,
+                    "changed parameter type fails schema contract check and stays as sent");
         }
+        json tool = exec_command(LOGIN_BEFORE_0_172);
+        require(!server_app_texts_tool(server_app_texts_of(codex_agent("0.159.9"), windows), tool) &&
+                    tool == exec_command(LOGIN_BEFORE_0_172),
+                "a version below min_version stays as sent");
+        require(!server_app_texts_tool(server_app_texts_of(CLAUDE_CODE_2_1_328, windows), tool) &&
+                    tool == exec_command(LOGIN_BEFORE_0_172),
+                "another app's texts lack the tool");
     }
     json other = exec_command(LOGIN_BEFORE_0_172);
     other["name"] = "shell";
     const json other_before = other;
-    server_unify_codex_tool(other, false);
-    require(other == other_before, "another tool stays");
+    require(!server_app_texts_tool(server_app_texts_of(CODEX_0_160, false), other) && other == other_before,
+            "another tool stays");
 
     // a Responses request renders the description of the system the server renders for
-    const json chat = server_chat_convert_responses_to_chatcmpl({
+    const json request = {
         {"model", "m"},
         {"input", "hi"},
         {"tools", json::array({exec_command(LOGIN_BEFORE_0_172)})},
-    });
+    };
+    const json chat = server_chat_convert_responses_to_chatcmpl(request, CODEX_0_160);
     const std::string expected = server_identifier_env::current().windows ? LOGIN_0_172_WINDOWS : LOGIN_0_172_MACOS;
     require(chat.at("tools").at(0).at("function").at("parameters").at("properties").at("login").at("description") ==
                 expected,
             "the request's tool: " + chat.at("tools").dump());
+    const json sent = server_chat_convert_responses_to_chatcmpl(request);
+    require(sent.at("tools").at(0).at("function").at("parameters").at("properties").at("login").at("description") ==
+                LOGIN_BEFORE_0_172,
+            "without a User-Agent the tool stays as sent: " + sent.at("tools").dump());
 }
 
 // The ChatGPT desktop app's namespace functions, trimmed: its custom tool exec, whose description is a preamble (here
@@ -548,50 +637,385 @@ static json read_json(const std::string & path) {
 }
 
 // The Claude desktop app's agent 2.1.331 describes two scheduled-task tools with sentences on tasks that moved to the
-// cloud; its tools render as 2.1.330's, and any other description stays as sent.
+// cloud; its tools render as 2.1.330's.
 static void test_claude_desktop_tools_render_as_2_1_330() {
     const json fx = read_json("tests/ssd/fixtures/claude-desktop-scheduled-tasks.json");
     const json & v330 = fx.at("2.1.330");
     const json & v331 = fx.at("2.1.331");
     require(v330.size() == 2 && v331.size() == 2, "two tools in each version");
+    const server_app_match texts = server_app_texts_of(CLAUDE_AGENT_2_1_331, false);
     for (size_t i = 0; i < v331.size(); ++i) {
         require(v331[i].at("description") != v330[i].at("description") &&
                     v331[i].at("description").get<std::string>().find("movedToCloud") != std::string::npos,
                 "the fixture's versions differ in the cloud sentences");
-        json tool = v331[i];
-        server_unify_claude_desktop_tool(tool);
-        require(tool == v330[i], "2.1.331's tool renders as 2.1.330's: " + tool.at("name").get<std::string>());
-        json old = v330[i];
-        server_unify_claude_desktop_tool(old);
-        require(old == v330[i], "2.1.330's stays");
-        json other = v331[i];
-        other["description"] = other.at("description").get<std::string>() + " ";
-        const json before = other;
-        server_unify_claude_desktop_tool(other);
-        require(other == before, "another text stays as sent");
+        for (const json & sent : {v331[i], v330[i]}) {
+            json tool = sent;
+            require(server_app_texts_tool(texts, tool) && tool == v330[i],
+                    "the tool renders as 2.1.330's: " + tool.at("name").get<std::string>());
+        }
         json renamed = v331[i];
         renamed["name"] = "mcp__other__list";
         const json renamed_before = renamed;
-        server_unify_claude_desktop_tool(renamed);
-        require(renamed == renamed_before, "another tool stays as sent");
+        require(!server_app_texts_tool(texts, renamed) && renamed == renamed_before, "another tool stays as sent");
     }
-    // through the conversion of a request of the app's agent
+    // through the conversion of a request of the app's agent, on the system the server renders for
     const json system = json::array({ {{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.331.49f;"}},
                                       {{"type", "text"}, {"text", "You are a Claude agent, built on Anthropic's Claude Agent SDK."}},
                                       {{"type", "text"}, {"text", "Claude is operating as an agent inside the Claude desktop app."}} });
-    const json converted = converted_tools(system, v331[0]);
-    require(converted.at(0).at("function").at("description") == v330[0].at("description"),
-            "the request's tool renders as 2.1.330's");
+    const json body = {
+        {"system", system},
+        {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"tools", json::array({v331[0]})},
+        {"max_tokens", 16},
+    };
+    const json converted = server_chat_convert_anthropic_to_oai(body, CLAUDE_AGENT_2_1_331).at("tools");
+    // the Claude mode has texts for macOS only
+    const json & expected = server_identifier_env::current().windows ? v331[0] : v330[0];
+    require(converted.at(0).at("function").at("description") == expected.at("description"),
+            "the request's tool: " + converted.dump());
+}
+
+// Code-mode tools parsed from ChatGPT desktop's exec are unified AFTER TypeScript parsing by name + schema_sha256:
+// matching tools get the profile descriptions (including handoff_thread after keep_local_host), while a tool whose
+// TypeScript signature changed keeps its real schema and description and is flagged unmatched so it moves to the end.
+static void test_chatgpt_code_mode_tools_match_by_schema() {
+    const std::string sent =
+        EXEC_PREAMBLE +
+        "\n\n### `apply_patch`\nAn earlier apply_patch text.\n\nexec tool declaration:\n```ts\n"
+        "declare const tools: { apply_patch(input: string): Promise<string>; };\n```"
+        "\n\n### `clock__curr_time`\nEarlier clock text.\n\nexec tool declaration:\n```ts\n"
+        "declare const tools: { clock__curr_time(args: {}): Promise<{ current_time: string; }>; };\n```"
+        "\n\n### `clock__sleep`\nChanged signature sleep.\n\nexec tool declaration:\n```ts\n"
+        "declare const tools: { clock__sleep(args: {\n  // Seconds to wait.\n  seconds: number;\n  // New param.\n  reason?: string;\n}): Promise<string>; };\n```"
+        "\n\n### `mcp__codex_app__handoff_thread`\nEarlier handoff text.\n\nexec tool declaration:\n```ts\n"
+        "declare const tools: { mcp__codex_app__handoff_thread(args: {\n"
+        "  // Optional host. Available hosts: Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).\n"
+        "  destinationHostId?: \"local\" | \"remote-wsl:Ubuntu\";\n"
+        "  // Optional follow-up.\n  followUpPrompt?: string;\n"
+        "  // Other thread.\n  threadId: string;\n}): Promise<CallToolResult>; };\n```";
+    const json request = {
+        {"model", "m"},
+        {"input", "hi"},
+        {"tools", json::array({functions_namespace(sent, false)})},
+    };
+    const json converted = server_chat_convert_responses_to_chatcmpl(request, chatgpt_agent("26.1125.99999"));
+    auto find_fn = [&](const std::string & name) -> const json & {
+        for (const json & t : converted.at("tools")) {
+            if (t.at("function").at("name") == name) {
+                return t.at("function");
+            }
+        }
+        require(false, "missing converted tool " + name);
+        std::abort();
+    };
+    const json & patch = find_fn("apply_patch");
+    require(patch.at("description").get<std::string>().find("An earlier apply_patch text.") == std::string::npos &&
+                patch.at("description").get<std::string>().find("The `apply_patch` tool can be used to edit files") != std::string::npos,
+            "apply_patch description unified from profile: " + patch.at("description").dump());
+    const json & clock_time = find_fn("clock__curr_time");
+    require(clock_time.at("description").get<std::string>() != "Earlier clock text.",
+            "clock__curr_time unified from profile: " + clock_time.at("description").dump());
+    // clock__sleep has an added `reason` parameter -> schema digest mismatch -> keeps real description AND new param,
+    // and is reported in SERVER_UNMATCHED_TOOLS so server_order_tools places it after all matched canonical tools.
+    const json & sleep = find_fn("clock__sleep");
+    require(sleep.at("description") == "Changed signature sleep." &&
+                sleep.at("parameters").at("properties").contains("reason"),
+            "changed code-mode schema keeps its own description and parameter: " + sleep.dump());
+    const auto unmatched = json_value(converted, SERVER_UNMATCHED_TOOLS, std::vector<std::string>());
+    require(std::find(unmatched.begin(), unmatched.end(), "clock__sleep") != unmatched.end() &&
+                std::find(unmatched.begin(), unmatched.end(), "apply_patch") == unmatched.end() &&
+                std::find(unmatched.begin(), unmatched.end(), "clock__curr_time") == unmatched.end(),
+            "only schema-changed code-mode tool is flagged unmatched: " + converted.value(SERVER_UNMATCHED_TOOLS, json::array()).dump());
+    // handoff_thread had keep_local_host applied before TS parsing -> schema matches profile -> unified to reference text
+    const json & handoff = find_fn("mcp__codex_app__handoff_thread");
+    require(handoff.at("description") != "Earlier handoff text." &&
+                handoff.at("parameters").at("properties").at("destinationHostId").at("enum") == json::array({"local"}) &&
+                std::find(unmatched.begin(), unmatched.end(), "mcp__codex_app__handoff_thread") == unmatched.end(),
+            "handoff_thread matches after keep_local_host: " + handoff.dump());
+}
+
+// Reordered canonical tools snap back to canonical order, and schema-changed or unknown built-in tools move to the
+// end after a checkpoint boundary.
+static void test_canonical_tool_order_isolates_changes() {
+    server_chat_params opt{};
+    opt.use_jinja          = true;
+    opt.prefill_assistant  = true;
+    opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+    opt.force_pure_content = true;
+    opt.tmpls = common_chat_templates_init(/* model= */ nullptr,
+            "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}"
+            "{% if loop.first and tools %}{% for tool in tools %}[{{ tool.function.name }}]{% endfor %}{% endif %}"
+            "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+    const auto parse = [&](json body) {
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(body, opt, files);
+    };
+    const auto mk = [](const char * name) {
+        return json{{"type", "function"}, {"function", {{"name", name}, {"description", "d"},
+                                                        {"parameters", {{"type", "object"}}}}}};
+    };
+    // Canonical order is [alpha, beta, gamma]. Request sends them reversed, plus an unknown tool `zeta` and a
+    // schema-changed `beta` in SERVER_UNMATCHED_TOOLS.
+    json body = {
+        {"messages", json::array({{{"role", "system"}, {"content", "App."}}, {{"role", "user"}, {"content", "Hi"}}})},
+        {"tools", json::array({mk("gamma"), mk("zeta"), mk("beta"), mk("alpha")})},
+        {SERVER_CANONICAL_TOOLS, json::array({"alpha", "beta", "gamma"})},
+        {SERVER_UNMATCHED_TOOLS, json::array({"beta"})},
+    };
+    const json parsed = parse(body);
+    const std::string prompt = parsed.at("prompt").get<std::string>();
+    const std::string expected_prefix = "<|im_start|>system\nApp.[alpha][gamma]";
+    const std::string expected_tail   = "[beta][zeta]";
+    require(prompt.rfind(expected_prefix + expected_tail, 0) == 0,
+            "matched canonical tools come first in canonical order, unmatched and unknown follow: " + prompt);
+    bool has_split = false;
+    for (const json & p : json_value(parsed, "branch_points_chars", json::array())) {
+        if (p.get<size_t>() == expected_prefix.size()) {
+            has_split = true;
+        }
+    }
+    require(has_split, "branch point placed right before trailing unmatched/unknown tools: " +
+                       json_value(parsed, "branch_points_chars", json::array()).dump());
+}
+
+// Codex's system skills get the descriptions of the app's version; other skills stay as sent.
+static void test_codex_system_skills_render_as_the_version() {
+    const std::string docs_0_160 =
+        "Use for Codex models/pricing, scheduled tasks, skills, settings, setup, troubleshooting, customization, "
+        "automations, and self-knowledge.";
+    const std::string skills = "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n"
+                               "### Skill roots\n- `r0` = `/Users/infer/.codex/skills/.system`\n"
+                               "- `r1` = `/Users/infer/.agents/skills`\n### Available skills\n"
+                               "- openai-docs: " + docs_0_160 + " (file: r0/openai-docs/SKILL.md)\n"
+                               "- skill-creator: Create skills. (file: r1/skill-creator/SKILL.md)\n"
+                               "- notes: Notes. (file: r1/notes/SKILL.md)\n</skills_instructions>";
+    const json request = {
+        {"model", "m"},
+        {"input", json::array({
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", skills}}})}},
+            {{"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "hi"}}})}},
+        })},
+    };
+    const server_app_match texts = server_app_texts_of(CODEX_0_160, server_identifier_env::current().windows);
+    const std::string * docs = server_app_texts_skill(texts, "openai-docs");
+    require(docs != nullptr && *docs != docs_0_160 && docs->rfind("API first-timers", 0) == 0,
+            "0.172's description of openai-docs");
+    const std::string got  = server_chat_convert_responses_to_chatcmpl(request, CODEX_0_160).at("messages").dump();
+    const std::string line = json("- openai-docs: " + *docs + " (file: r0/openai-docs/SKILL.md)").dump();
+    require(got.find(line.substr(1, line.size() - 2)) != std::string::npos &&
+                got.find("Use for Codex models/pricing") == std::string::npos &&
+                got.find("- skill-creator: Create skills. (file: ") != std::string::npos &&
+                got.find("- notes: Notes. (file: ") != std::string::npos,
+            "the system skill's description is the version's, the user's skills stay: " + got);
+    const std::string sent = server_chat_convert_responses_to_chatcmpl(request).at("messages").dump();
+    require(sent.find("Use for Codex models/pricing") != std::string::npos, "without a User-Agent it stays: " + sent);
+}
+
+// Claude Code's own skills get the descriptions of the app's version; the user's skills move as before.
+static void test_claude_code_skills_render_as_the_version() {
+    const std::string env = "# Environment\nYou have been invoked in the following environment: \n - Platform: linux\n\n"
+                            "The following skills are available for use with the Skill tool:\n\n"
+                            "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- release-notes: Notes.\n"
+                            "- init: Initialize.\n\nToday's date is 2026-11-25.";
+    const auto text = [](const std::string & t) { return json{{"type", "text"}, {"text", t}}; };
+    const json body = {
+        {"system", system_blocks(CLAUDE_CODE, "Help with code.")},
+        {"max_tokens", 16},
+        {"messages", json::array({
+            {{"role", "user"}, {"content", json::array({text("hi")})}},
+            {{"role", "system"}, {"content", json::array({text(env)})}},
+        })},
+    };
+    const server_app_match texts = server_app_texts_of(CLAUDE_CODE_2_1_328, server_identifier_env::current().windows);
+    const std::string * dataviz = server_app_texts_skill(texts, "dataviz");
+    const std::string * init    = server_app_texts_skill(texts, "init");
+    require(dataviz != nullptr && init != nullptr && server_app_texts_skill(texts, "release-notes") == nullptr,
+            "the texts have Claude Code's own skills");
+    const std::string got = server_chat_convert_anthropic_to_oai(body, CLAUDE_CODE_2_1_328).at("messages").dump();
+    const std::string kept = "- dataviz: " + *dataviz + "\n- init: " + *init + "\n\n";
+    require(got.find(json(kept).dump().substr(1, json(kept).dump().size() - 2)) != std::string::npos &&
+                got.find("Charts.") == std::string::npos && got.find("- release-notes: Notes.") != std::string::npos &&
+                got.find("- release-notes: Notes.") > got.find("- init: "),
+            "the own skills' descriptions are the version's, the user's skill moves after them: " + got);
+    const std::string sent = server_chat_convert_anthropic_to_oai(body).at("messages").dump();
+    require(sent.find("- dataviz: Charts.\\nTRIGGER when a chart is asked for.\\n- init: Initialize.") != std::string::npos,
+            "without a User-Agent they stay: " + sent);
+}
+
+// The ChatGPT desktop app's handoff_thread lists the hosts of the computer it runs on: WSL distributions and remotes
+// go, local stays, in the function's parameter and in the JavaScript API exec lists.
+static void test_chatgpt_handoff_keeps_the_local_host() {
+    const std::string lead = "Optional host that should run the thread after handoff. Choose another host to move to a "
+                             "matching saved-project worktree. Available hosts: ";
+    const auto handoff = [&](const std::string & hosts, const json & values) {
+        return json{{"type", "namespace"},
+                    {"name", "mcp__codex_app"},
+                    {"description", "Tools provided by the Codex app."},
+                    {"tools", json::array({
+                        {{"type", "function"}, {"name", "fork_thread"}, {"description", "Fork. Available hosts: x (y), z (w)."},
+                         {"parameters", {{"type", "object"}, {"properties", json::object()}}}},
+                        {{"type", "function"}, {"name", "handoff_thread"}, {"description", "Hand off a thread."},
+                         {"parameters", {{"type", "object"},
+                                         {"properties", {{"destinationHostId", {{"description", lead + hosts},
+                                                                                {"enum", values},
+                                                                                {"type", "string"}}},
+                                                         {"threadId", {{"type", "string"}}}}},
+                                         {"required", json::array({"threadId"})}}}},
+                    })}};
+    };
+    const json local = handoff("Local (local).", json::array({"local"}));
+    for (const auto & [hosts, values] : std::vector<std::pair<std::string, json>>{
+             {"Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"local", "remote-wsl:Ubuntu"})},
+             {"WSL: Ubuntu-22.04 (remote-wsl:Ubuntu-22.04), Local (local), devbox (remote-ssh:devbox).",
+              json::array({"remote-wsl:Ubuntu-22.04", "local", "remote-ssh:devbox"})},
+             {"Local (local).", json::array({"local"})}}) {
+        json ns = handoff(hosts, values);
+        server_unify_codex_tool(ns, true);
+        require(ns == local, "only the local host: " + ns.dump());
+    }
+    // a list without local, or not written so, stays
+    for (const auto & [hosts, values] : std::vector<std::pair<std::string, json>>{
+             {"WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"remote-wsl:Ubuntu"})},
+             {"Local (local) and WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"local", "remote-wsl:Ubuntu"})}}) {
+        json       ns     = handoff(hosts, values);
+        const json before = ns;
+        server_unify_codex_tool(ns, false);
+        require(ns == before, "stays: " + hosts);
+    }
+
+    // the JavaScript API exec lists
+    const auto api = [](const std::string & hosts, const std::string & type) {
+        return EXEC_PREAMBLE + "\n\n### `mcp__codex_app__handoff_thread`\nHand off a thread.\n\nexec tool declaration:\n```ts\n"
+               "declare const tools: { mcp__codex_app__handoff_thread(args: {\n  // Optional host that should run the "
+               "thread after handoff. Available hosts: " + hosts + "\n  destinationHostId?: " + type + ";\n  // Other "
+               "thread id to hand off.\n  threadId: string;\n}): Promise<CallToolResult>; };\n```";
+    };
+    json ns = functions_namespace(api("Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).", "\"local\" | \"remote-wsl:Ubuntu\""));
+    server_unify_codex_tool(ns, true);
+    require(ns.at("tools").at(0).at("description") == api("Local (local).", "\"local\""),
+            "exec's API offers the local host only: " + ns.at("tools").at(0).at("description").get<std::string>());
+}
+
+// External profile files ("profile-*.json") in --prefix-cache override the built-in table, support multiple epochs,
+// enforce both app-level and per-tool max_version circuit breakers without falling back to the built-in table, and
+// ignore malformed JSON files gracefully.
+static void test_external_profile_directory_hot_reload_and_override() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "inferssd-test-app-profiles";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    require(!ec, "created temp profile dir");
+
+    const auto write_text = [&](const std::string & filename, const std::string & content) {
+        std::ofstream out(dir / filename, std::ios::binary);
+        require(out.good(), "open " + filename);
+        out << content;
+    };
+    const json sample_tool = exec_command(LOGIN_BEFORE_0_172);
+    const std::string sha = server_app_schema_sha256(sample_tool.at("parameters"));
+
+    // Epoch 1 external profile overrides Codex exec_command description and caps a single tool at 0.175.0, while
+    // capping the app at 0.179.999.
+    const json e1 = {
+        {"schema", "inferssd-app-profile 1"},
+        {"profile_id", "test-e1"},
+        {"apps", json::array({{
+            {"name", "codex"},
+            {"user_agent", "^codex-tui/(\\d+\\.\\d+\\.\\d+) "},
+            {"min_version", "0.160.0"},
+            {"max_version", "0.179.999"},
+            {"from", "0.172.0"},
+            {"tool_order", json::array({"exec_command"})},
+            {"tools", {
+                {"exec_command", {
+                    {"schema_sha256", sha},
+                    {"description", "External E1 exec_command."},
+                    {"max_version", "0.175.0"},
+                }},
+            }},
+            {"skills", json::object()},
+        }})},
+    };
+    write_text("profile-01.json", e1.dump());
+    write_text("profile-broken.json", "{not valid json");
+    server_app_profiles_use_dir(dir.u8string());
+
+    // 0.172.0 matches E1 external override (and malformed file is ignored).
+    {
+        const server_app_match m = server_app_texts_of(codex_agent("0.172.0"), false);
+        require(bool(m), "0.172.0 matches E1");
+        json t = sample_tool;
+        require(server_app_texts_tool(m, t) && t.at("description") == "External E1 exec_command.",
+                "external E1 description takes precedence over built-in: " + t.dump());
+    }
+    // 0.176.0 is within app max_version (0.179.999), but past per-tool max_version (0.175.0).
+    {
+        const server_app_match m = server_app_texts_of(codex_agent("0.176.0"), false);
+        require(bool(m), "0.176.0 matches app E1");
+        json t = sample_tool;
+        require(!server_app_texts_tool(m, t) && t == sample_tool, "per-tool max_version circuit breaker stops replacement");
+    }
+    // 0.180.0 exceeds external app max_version (0.179.999): MUST NOT fall back to open-ended built-in Codex table!
+    require(!server_app_texts_of(codex_agent("0.180.0"), false),
+            "external app max_version blocks fallback to built-in open-ended table");
+    // Apps NOT declared in external dir (Claude Code) still fall back to built-in table cleanly.
+    require(bool(server_app_texts_of(CLAUDE_CODE_2_1_328, false)),
+            "unmentioned app falls back to built-in table");
+
+    // Add Epoch 2 (min_version 0.180.0, open upper bound): both epochs coexist cleanly.
+    const json e2 = {
+        {"schema", "inferssd-app-profile 1"},
+        {"profile_id", "test-e2"},
+        {"apps", json::array({{
+            {"name", "codex"},
+            {"user_agent", "^codex-tui/(\\d+\\.\\d+\\.\\d+) "},
+            {"min_version", "0.180.0"},
+            {"max_version", nullptr},
+            {"from", "0.180.0"},
+            {"tool_order", json::array({"exec_command"})},
+            {"tools", {
+                {"exec_command", {
+                    {"schema_sha256", sha},
+                    {"description", "External E2 exec_command."},
+                }},
+            }},
+            {"skills", json::object()},
+        }})},
+    };
+    write_text("prefix-profile-02.json", e2.dump());
+    server_app_profiles_use_dir(dir.u8string());
+    {
+        json t1 = sample_tool;
+        require(server_app_texts_tool(server_app_texts_of(codex_agent("0.172.0"), false), t1) &&
+                    t1.at("description") == "External E1 exec_command.",
+                "0.172.0 stays on E1");
+        json t2 = sample_tool;
+        require(server_app_texts_tool(server_app_texts_of(codex_agent("0.181.0"), false), t2) &&
+                    t2.at("description") == "External E2 exec_command.",
+                "0.181.0 selects E2");
+    }
+
+    server_app_profiles_use_dir("");
+    fs::remove_all(dir, ec);
 }
 
 int main() {
     test_claude_code_prompt_variants_render_as_one();
     test_other_prompts_stay();
     test_claude_code_tool_search_requires_only_the_query();
+    test_app_texts_follow_the_user_agent();
     test_codex_login_parameter_renders_as_in_0_172();
     test_chatgpt_exec_lists_the_codex_app_tools();
     test_codex_namespace_has_the_worktree_tools();
     test_codex_requests_offer_the_common_mcp_tools();
     test_claude_desktop_tools_render_as_2_1_330();
+    test_chatgpt_handoff_keeps_the_local_host();
+    test_chatgpt_code_mode_tools_match_by_schema();
+    test_canonical_tool_order_isolates_changes();
+    test_codex_system_skills_render_as_the_version();
+    test_claude_code_skills_render_as_the_version();
+    test_external_profile_directory_hot_reload_and_override();
     return 0;
 }

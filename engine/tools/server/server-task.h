@@ -11,6 +11,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "inferssd/adaptive-prefill.h"
 #include "inferssd/identifiers.h"
 #include "inferssd/prompt-cache.h"
 #include "inferssd/usage.h"
@@ -186,6 +187,15 @@ struct task_result_state {
         const common_chat_output_source * source = nullptr);
 };
 
+// The effective token sequence, cache boundaries and optional reply syntax expressed in its coordinates.
+struct server_task_prompt {
+    server_tokens tokens;
+    server_prompt_points points;
+    int64_t n_conversation_prefix = 0;
+    std::optional<task_params> params;
+    bool trimmed = false;
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -215,6 +225,12 @@ struct server_task {
     // which every user of the app shares, and the end of all of them, which the users with the same context share;
     // and the places inside them where a prompt of another user or setup is likely to part from this one
     server_prompt_points points;
+    bool prewarm = false; // idle-only, stops after evaluating the prefix
+    std::string published_prefix; // SHA-256 digest in the published prefix index
+    server_adaptive_prefill adaptive;
+    std::optional<task_params> adaptive_trimmed_params; // shown-only reply syntax when context tools are dropped
+    std::optional<server_task_prompt> adaptive_prompt; // selected candidate awaiting ordinary admission
+    bool sent_prompt_start = false;
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
     // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them
@@ -245,6 +261,15 @@ struct server_task {
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
+
+    void swap_prompt(server_task_prompt & other) {
+        std::swap(tokens, other.tokens);
+        std::swap(points, other.points);
+        std::swap(n_conversation_prefix, other.n_conversation_prefix);
+        if (other.params) {
+            std::swap(params, *other.params);
+        }
+    }
 
     int32_t n_tokens() const {
         return tokens.size();
@@ -633,6 +658,12 @@ struct server_task_result_slot_save_load : server_task_result {
     double t_ms;
 
     virtual json to_json() override;
+};
+
+struct server_task_result_prewarm : server_task_result {
+    int cached = 0;
+    int evaluated = 0;
+    json to_json() override { return {{"cached_tokens", cached}, {"evaluated_tokens", evaluated}}; }
 };
 
 struct server_task_result_slot_erase : server_task_result {
