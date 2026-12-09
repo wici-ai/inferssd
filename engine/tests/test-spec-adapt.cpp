@@ -581,6 +581,20 @@ int main() {
         }
         require(a.best(0, 3) == 0, "cost-dominated rows immediately identify plain decode best");
     }
+    // SSD-streamed MoE cliff (n=2 beats n=3 with healthy acceptance, but n=1 is dramatically faster):
+    // warm-up must NOT exit early after {3, 2} when r_2 > r_3, and must immediately discover n=1.
+    {
+        common_speculative_adapt a;
+        for (int i = 0; i < 4 * common_speculative_adapt::burst; ++i) {
+            const int n = a.choose(0, 3);
+            require(n == 3 - i / common_speculative_adapt::burst, "r_2 > r_3 warms down through n=1 and n=0");
+            if (n == 3)      { a.on_block(3, 1, 500.0); } // 2 tok / 500 ms = 4.0 tok/s
+            else if (n == 2) { a.on_block(2, 2, 535.0); } // 3 tok / 535 ms = 5.6 tok/s (healthy acc, beats n=3)
+            else if (n == 1) { a.on_block(1, 1, 220.0); } // 2 tok / 220 ms = 9.1 tok/s (optimal!)
+            else             { a.on_plain(158.0); }       // 1 tok / 158 ms = 6.3 tok/s
+        }
+        require(a.choose(0, 3) == 1, "SSD-streamed cliff immediately settles on n=1 instead of locking onto n=2");
+    }
     // nothing to draft
     {
         common_speculative_adapt a;

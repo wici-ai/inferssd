@@ -465,6 +465,54 @@ static void test_anthropic_claude_cli_and_desktop() {
                 "INFERSSD_DISABLE_FAST_TITLE=1 disables desktop fast title");
         set_env_var("INFERSSD_DISABLE_FAST_TITLE", nullptr);
     }
+
+    // 7. Claude Code 2.1.2xx "generate a concise, sentence-case title" phrasing (plain text, <session>, and JSON schema)
+    {
+        json plain_req = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 64},
+            {"system", json::array({
+                {{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.207.abc; cc_entrypoint=cli;"}},
+                {{"type", "text"}, {"text", "Generate a concise, sentence-case title (3-6 words) for this conversation based on the user's message. Reply with only the title."}},
+            })},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "hello good afternoon"}},
+            })},
+        };
+        const auto res = server_anthropic_fast_title(plain_req, "fallback");
+        require(res.has_value() && !res->stream, "matches Claude Code 2.1.2xx plain-text sentence-case title");
+        const std::string text = res->payload.at("content").at(0).at("text").get<std::string>();
+        require(text == "Hello good afternoon", "sentence-case plain title: " + text);
+
+        json json_req = plain_req;
+        json_req["stream"] = true;
+        json_req["messages"][0]["content"] = "<session>\nfix windows working set trim\n</session>\n\nWrite the title in English.";
+        json_req["output_config"] = {
+            {"format", {
+                {"type", "json_schema"},
+                {"schema", {
+                    {"type", "object"},
+                    {"properties", {{"title", {{"type", "string"}, {"maxLength", 40}}}}},
+                    {"required", json::array({"title"})},
+                    {"additionalProperties", false},
+                }},
+            }},
+        };
+        const auto jres = server_anthropic_fast_title(json_req, "fallback");
+        require(jres.has_value() && jres->stream, "matches Claude Code 2.1.2xx JSON-schema title");
+        const json obj = json::parse(jres->payload.at(2).at("data").at("delta").at("text").get<std::string>());
+        require(obj.size() == 1 && obj.at("title") == "Fix windows working set trim",
+                "2.1.2xx json title: " + obj.dump());
+
+        // Negative: 2.1.2xx phrasing with tools or extra schema property must NOT match
+        json bad_tools = plain_req;
+        bad_tools["tools"] = json::array({{{"name", "Bash"}, {"input_schema", {{"type", "object"}}}}});
+        require(!server_anthropic_fast_title(bad_tools).has_value(), "2.1.2xx with tools rejected");
+        json bad_schema = json_req;
+        bad_schema["output_config"]["format"]["schema"]["properties"]["summary"] = {{"type", "string"}};
+        require(!server_anthropic_fast_title(bad_schema).has_value(), "2.1.2xx with extra schema field rejected");
+    }
 }
 
 int main() {

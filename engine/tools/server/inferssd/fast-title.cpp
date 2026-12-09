@@ -893,6 +893,56 @@ std::optional<server_fast_title_result> server_anthropic_fast_title(
             title = truncate_utf8("New chat", title_max_units);
         }
         content_text = json({ { "title", title } }).dump();
+    } else if (contains_icase(lower_sys, "generate a concise, sentence-case title")) {
+        // Claude Code CLI 2.1.2xx ai-title ("Generate a concise, sentence-case title...")
+        size_t title_max_units = 60;
+        if (out_fmt != nullptr && !parse_title_only_json_schema(*out_fmt, title_max_units)) {
+            return std::nullopt;
+        }
+        static constexpr std::string_view sess_open  = "<session>";
+        static constexpr std::string_view sess_close = "</session>";
+        static constexpr std::string_view desc_open  = "<description>";
+        static constexpr std::string_view desc_close = "</description>";
+        const std::string_view trimmed_user = trim_ascii_ws(user_text);
+        std::string_view raw_prompt = trimmed_user;
+        if (trimmed_user.size() >= sess_open.size() + sess_close.size() &&
+            trimmed_user.substr(0, sess_open.size()) == sess_open) {
+            const size_t close_pos = trimmed_user.rfind(sess_close);
+            if (close_pos == std::string_view::npos || close_pos < sess_open.size()) {
+                return std::nullopt;
+            }
+            const std::string_view trailing = trim_ascii_ws(trimmed_user.substr(close_pos + sess_close.size()));
+            if (!trailing.empty() && !contains_icase(ascii_lower(trailing), "write the title in ")) {
+                return std::nullopt;
+            }
+            raw_prompt = trimmed_user.substr(sess_open.size(), close_pos - sess_open.size());
+        } else {
+            const size_t d_open  = trimmed_user.find(desc_open);
+            const size_t d_close = trimmed_user.rfind(desc_close);
+            if (d_open != std::string_view::npos && d_close != std::string_view::npos &&
+                d_close >= d_open + desc_open.size()) {
+                raw_prompt = trimmed_user.substr(d_open + desc_open.size(), d_close - (d_open + desc_open.size()));
+            } else {
+                const std::string lower_user = ascii_lower(trimmed_user);
+                for (const std::string_view marker : { std::string_view("user prompt:"),
+                                                       std::string_view("user message:") }) {
+                    const size_t pos = lower_user.find(marker);
+                    if (pos != std::string::npos) {
+                        raw_prompt = trim_ascii_ws(trimmed_user.substr(pos + marker.size()));
+                        break;
+                    }
+                }
+            }
+        }
+        title = truncate_utf8(pick_title_source(raw_prompt), title_max_units);
+        if (title.empty()) {
+            title = truncate_utf8("New chat", title_max_units);
+        } else if (title[0] >= 'a' && title[0] <= 'z') {
+            title[0] = static_cast<char>(title[0] - 'a' + 'A');
+        }
+        const bool want_json = out_fmt != nullptr ||
+            (contains_icase(lower_sys, "json") && contains_icase(lower_sys, "\"title\""));
+        content_text = want_json ? json({ { "title", title } }).dump() : title;
     } else {
         return std::nullopt;
     }

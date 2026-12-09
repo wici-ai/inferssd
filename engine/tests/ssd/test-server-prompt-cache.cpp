@@ -1178,6 +1178,29 @@ static void test_prompt_batches_stop_at_end_toggle() {
             "prompts with n_end < 64 must not split before the last 4 tokens");
     require(prompt_batches(0, 68, shared_at(0), 512) == std::vector<int64_t>({ 64, 4 }),
             "prompts with n_end == 64 still split when stop_at_end = true");
+
+    // SSD-streamed models pass min_checkpoint_tokens=1024 so short prompts (< 1024 tokens) stay in 1 pass
+    // instead of splitting into 2 full SSD weight passes.
+    auto batches_ssd = [&](int64_t start, int64_t n_prompt, const server_prompt_points & pts, int32_t n_batch) {
+        std::vector<int64_t> out;
+        for (int64_t done = start; done < n_prompt;) {
+            int64_t cur = 0;
+            while (done < n_prompt && cur < n_batch) {
+                ++done;
+                ++cur;
+                if (server_prompt_batch_stops(done, n_prompt, pts, n_batch, false, /*stop_at_end=*/true,
+                                              /*min_checkpoint_tokens=*/1024)) {
+                    break;
+                }
+            }
+            out.push_back(cur);
+        }
+        return out;
+    };
+    require(batches_ssd(0, 375, shared_at(307), 2048) == std::vector<int64_t>({ 375 }),
+            "SSD min_checkpoint_tokens=1024 keeps a 375-token prompt in a single pass");
+    require(batches_ssd(0, 2048, shared_at(1500), 4096) == std::vector<int64_t>({ 1500, 544, 4 }),
+            "SSD min_checkpoint_tokens=1024 still checkpoints prompts >= 1024 tokens");
 }
 
 static void test_state_bytes_relaxed_reuse_and_cow_buffer() {
