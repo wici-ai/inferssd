@@ -2344,7 +2344,8 @@ void llama_context::sched_reserve() {
         return;
     }
 
-    sched_need_reserve = false;
+    sched_need_reserve       = false;
+    sampler_reserve_deferred = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -2675,7 +2676,8 @@ void llama_context::sched_reserve() {
     if (memory) {
         memory_generation_reserved = memory->get_generation();
     }
-    sched_need_reserve = false;
+    sched_need_reserve       = false;
+    sampler_reserve_deferred = false;
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
@@ -3306,7 +3308,8 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                     cpu_sink_runtime->release_pass();
                 }
                 make_scheduler(prompt_nodes);
-                sched_need_reserve = false;
+                sched_need_reserve       = false;
+                sampler_reserve_deferred = false;
             } else {
                 synchronize();
                 dense_graph_cache_end_phase();
@@ -3383,7 +3386,8 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             cpu_prefill_reserve_pending = false;
             cpu_prefill_selected_ubatch = 0;
             cpu_prefill_compute_retained = true;
-            sched_need_reserve = false;
+            sched_need_reserve       = false;
+            sampler_reserve_deferred = false;
             dense_graph_cache_end_phase();
             dense_graph_cache_begin_phase(2);
             const bool vram_complete = complete_vram_phase(true);
@@ -3431,7 +3435,8 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                     cpu_prefill_reserve_pending = false;
                     cpu_prefill_selected_ubatch = 0;
                     cpu_prefill_compute_retained = true;
-                    sched_need_reserve = false;
+                    sched_need_reserve       = false;
+                    sampler_reserve_deferred = false;
                     const bool vram_complete = complete_vram_phase(true);
                     LLAMA_LOG_INFO(
                         "[ssd_cpu_prefill_graph] event=release selected_ubatch=%u decode_graph_restored=1 "
@@ -3491,7 +3496,8 @@ void llama_context::make_scheduler(size_t max_nodes) {
 }
 
 void llama_context::drop_scheduler(bool keep_kv_stage) {
-    kv_pinned_probe_armed = false;
+    kv_pinned_probe_armed    = false;
+    sampler_reserve_deferred = false;
     const bool had_sched = sched != nullptr;
     if (sched) {
         synchronize();
@@ -4178,6 +4184,28 @@ void llama_context::set_warmup(bool value) {
     //sched_need_reserve = true;
 }
 
+static bool samplers_are_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    if (samplers.empty()) {
+        return false;
+    }
+    for (const auto & entry : samplers) {
+        llama_sampler * smpl = entry.second;
+        if (!smpl || llama_sampler_chain_n(smpl) != 1) {
+            return false;
+        }
+        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
+        const char * name = elem ? llama_sampler_name(elem) : nullptr;
+        if (!name || std::strcmp(name, "+greedy") != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool samplers_are_empty_or_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    return samplers.empty() || samplers_are_token_only(samplers);
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     const auto existing = sampling.samplers.find(seq_id);
     if (!sampler && existing == sampling.samplers.end()) {
@@ -4188,6 +4216,36 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+
+    const bool was_light = samplers_are_empty_or_token_only(sampling.samplers);
+    auto mark_sampler_changed = [&]() {
+        const bool now_light = samplers_are_empty_or_token_only(sampling.samplers);
+        const size_t extra_nodes = 4 * sampling.samplers.size();
+        const size_t base_nodes = gf_res_prev && gf_res_prev->get_gf()
+            ? static_cast<size_t>(std::max(0, ggml_graph_n_nodes(gf_res_prev->get_gf())))
+            : 0;
+        const bool fits_nodes = extra_nodes <= sched_max_nodes && base_nodes <= sched_max_nodes - extra_nodes;
+        if (cpu_sink_runtime && sched && !sched_need_reserve && !cparams.auto_fa && !cparams.auto_fgdn &&
+                was_light && now_light && fits_nodes) {
+            // Empty <-> token-only (+greedy) transitions add or remove only a view and an I32 argmax
+            // per sequence (4 B output and negligible backend scratch). The managed scheduler already
+            // runs reserve_compute_graph() on the real graph in process_ubatch(), so avoid paying an
+            // extra upfront sched_reserve() pass; drop cached graphs so no stale sampler pointers stay
+            // referenced, and let decode() fall back to reserve_with_tier() on ALLOC_FAILED.
+            synchronize();
+            if (gf_res_prev) {
+                gf_res_prev->reset();
+            }
+            clear_gf_cache();
+            gf_res_prev_n_tokens = 0;
+            if (sched && !sched_need_reserve) {
+                sampler_reserve_deferred = true;
+                return;
+            }
+        }
+        sampler_reserve_deferred = false;
+        sched_need_reserve = true;
+    };
 
     const bool can_offload =
         sampler &&
@@ -4202,7 +4260,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        mark_sampler_changed();
 
         return true;
     }
@@ -4210,18 +4268,17 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        const bool had_entry = sampling.samplers.erase(seq_id) > 0;
+        if (had_entry) {
+            mark_sampler_changed();
         }
-
-        sampling.samplers.erase(seq_id);
 
         return false;
     }
 
     sampling.samplers.erase(seq_id);
 
-    sched_need_reserve = true;
+    mark_sampler_changed();
 
     return true;
 }
@@ -5030,6 +5087,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
     update_ssd_kv_page_cache_policy(/*force=*/cells_grow || (!prefill_phase_active && batch_inp.n_tokens > 1));
     const bool had_tuner_flip = kv_pinned_tuner_flip_pending;
+    const bool had_deferred_sampler_reserve = sampler_reserve_deferred && n_outputs_all > 0 && !sched_need_reserve;
+    if (had_deferred_sampler_reserve) {
+        sampler_reserve_deferred = false;
+    }
+    bool sampler_reserve_retried = false;
     const uint32_t pre_tuner_spilled = kv_spilled_layers;
     if (kv_pinned_tuner_flip_pending) {
         kv_pinned_tuner_flip_pending = false;
@@ -5273,6 +5335,30 @@ int llama_context::decode(const llama_batch & batch_inp) {
                             }
                         }
                     }
+                }
+
+                if (status == GGML_STATUS_ALLOC_FAILED && restored && n_tokens_prev == 0 &&
+                        had_deferred_sampler_reserve && !sampler_reserve_retried) {
+                    sampler_reserve_retried = true;
+                    mctx.reset();
+                    if (gf_res_prev) { gf_res_prev->reset(); }
+                    clear_gf_cache();
+                    clear_decode_gpu_nodes();
+                    sched_need_reserve = true;
+                    const bool grow_phase = cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+                        cpu_sink_runtime->has_cache();
+                    const int     saved_queued = n_queued_tokens;
+                    const int64_t saved_start  = t_compute_start_us;
+                    n_queued_tokens = 0;
+                    const bool ok_res = reserve_with_tier(cpu_sink_non_decode_phase || grow_phase, grow_phase, 0);
+                    n_queued_tokens    = saved_queued;
+                    t_compute_start_us = saved_start;
+                    if (!ok_res) {
+                        LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after deferred sampler reserve\n", __func__);
+                        return -1;
+                    }
+                    refit = true;
+                    break;
                 }
 
                 if (status == GGML_STATUS_ALLOC_FAILED && restored && n_tokens_prev == 0 &&
@@ -5560,24 +5646,6 @@ int llama_context::decode(const llama_batch & batch_inp) {
 //
 // output
 //
-
-static bool samplers_are_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
-    if (samplers.empty()) {
-        return false;
-    }
-    for (const auto & entry : samplers) {
-        llama_sampler * smpl = entry.second;
-        if (!smpl || llama_sampler_chain_n(smpl) != 1) {
-            return false;
-        }
-        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
-        const char * name = elem ? llama_sampler_name(elem) : nullptr;
-        if (!name || std::strcmp(name, "+greedy") != 0) {
-            return false;
-        }
-    }
-    return true;
-}
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;

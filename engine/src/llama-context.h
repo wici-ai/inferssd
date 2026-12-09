@@ -635,7 +635,8 @@ private:
     std::unique_ptr<ggml_backend_kv_stage_cache, kv_stage_cache_deleter> kv_stage_cache;
     ggml_backend_sched_ptr sched;
 
-    bool sched_need_reserve = true;
+    bool sched_need_reserve       = true;
+    bool sampler_reserve_deferred = false;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
