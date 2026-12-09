@@ -229,7 +229,8 @@ def test_compare_rejects_different_protocol_and_reports_first_divergence():
 @pytest.mark.parametrize("field", ["prompt_sha256", "rendered_prompt_sha256"])
 def test_compare_requires_actual_sha256_fingerprints(field):
     result = summary(fixture(8), 8)
-    result.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64)
+    result.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64, prompt_ids=[7, 8, 9])
+    assert compare_outputs.compare(result, result)["exact"]
     result[field] = None
     with pytest.raises(ValueError, match=f"invalid {field}"):
         compare_outputs.compare(result, result)
