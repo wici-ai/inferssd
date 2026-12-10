@@ -2075,6 +2075,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            {
+                ggml_compute_forward_lightning_indexer_select(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2256,6 +2260,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
             {
                 n_tasks = n_threads;
             } break;
@@ -3012,6 +3017,19 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                    } break;
+                case GGML_OP_LIGHTNING_INDEXER_SELECT:
+                    {
+                        const int64_t idx_dim   = node->src[0]->ne[0];
+                        const int64_t n_pool    = node->src[1]->ne[2];
+                        const int32_t n_top     = ggml_get_op_params_i32(node, 0);
+                        const bool    need_mask = node->src[3]->type == GGML_TYPE_I32;
+                        const size_t  mask_row  = need_mask ? GGML_PAD(ggml_row_size(GGML_TYPE_F16, n_pool), 64) : 0;
+                        const size_t  score_row = GGML_PAD(ggml_row_size(GGML_TYPE_F32, n_pool), 64);
+                        const size_t  topk_row  = GGML_PAD(ggml_row_size(GGML_TYPE_I32, n_top), 64);
+                        const size_t  elem_max  = (size_t) (idx_dim > n_pool ? idx_dim : n_pool);
+                        const size_t  stage_row = GGML_PAD(elem_max * sizeof(float) + 256, 64);
+                        cur = 256 + (size_t) n_tasks * (mask_row + score_row + topk_row + stage_row);
                     } break;
                 case GGML_OP_COUNT:
                     {

@@ -472,12 +472,52 @@ int64_t llama_qwen4exp_qsa_tile_tokens(int64_t n_pool, int64_t n_idx_h, int64_t 
     return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit / 64 * 64));
 }
 
+static bool qwen4exp_probe_tiled_select(
+        ggml_backend_dev_t dev,
+        int64_t            idx_dim,
+        int64_t            n_idx_h,
+        int64_t            n_tokens,
+        int64_t            n_pool,
+        ggml_type          type_k_idx,
+        int64_t            kpool,
+        int64_t            n_top_pool,
+        int64_t            n_tail,
+        int64_t            n_kv,
+        int64_t            n_tile,
+        bool               use_visible) {
+    if (!dev || n_tokens <= 0 || n_pool <= 0 || n_top_pool <= 0 || n_top_pool > n_pool || n_tile <= 0 ||
+            n_tokens > INT32_MAX || n_kv < 0 || n_kv > INT32_MAX || n_top_pool > INT32_MAX || n_tile > INT32_MAX) {
+        return false;
+    }
+    alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+    ggml_init_params p = { sizeof(buf), buf, true };
+    ggml_context * pctx = ggml_init(p);
+    ggml_tensor * pq  = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_tokens);
+    ggml_tensor * pk  = ggml_new_tensor_3d(pctx, type_k_idx, idx_dim, 1, n_pool);
+    ggml_tensor * pw  = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_idx_h, std::min<int64_t>(n_tile, n_tokens));
+    ggml_tensor * pm  = use_visible
+            ? ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_tokens)
+            : ggml_new_tensor_2d(pctx, GGML_TYPE_F16, n_pool, n_tokens);
+    ggml_tensor * pb  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, kpool, n_pool);
+    ggml_tensor * pe  = n_tail > 0 ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_tail, n_tokens) : nullptr;
+    ggml_tensor * pop = ggml_lightning_indexer_select(
+            pctx, pq, pk, pw, pm, pb, pe,
+            (int32_t) n_top_pool, (int32_t) n_kv, 0,
+            GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, (int32_t) n_tile);
+    const bool ok = ggml_backend_dev_supports_op(dev, pop);
+    ggml_free(pctx);
+    return ok;
+}
+
 uint32_t llama_qwen4exp_qsa_extra_nodes(
         const llama_model   & model,
         const llama_cparams & cparams,
         uint32_t              n_tokens,
         uint64_t              n_kv,
-        ggml_type             type_k_idx) {
+        ggml_type             type_k_idx,
+        ggml_type             type_k_attn,
+        ggml_type             type_v_attn,
+        ggml_backend_t        backend_cpu) {
     const auto & hparams = model.hparams;
     if (n_tokens == 0 || hparams.indexer_kpool == 0 || hparams.indexer_n_head == 0 || hparams.indexer_head_size == 0) {
         return 0;
@@ -502,6 +542,35 @@ uint32_t llama_qwen4exp_qsa_extra_nodes(
         const int64_t  n_tile_fused = llama_qwen4exp_qsa_tile_tokens(n_pool_tile, n_idx_h, n_tokens, /*fused=*/true);
 
         ggml_backend_dev_t dev = model.dev_layer(il);
+        const int64_t n_top_pool_probe = std::min<int64_t>(n_pool, int64_t(hparams.indexer_top_k / uint32_t(kpool)));
+        const int64_t n_tail_probe     = kpool - 1;
+        const int64_t n_sel_probe      = kpool * n_top_pool_probe + n_tail_probe;
+        if (dev && n_kv_eff <= INT32_MAX) {
+            bool fa_sparse_ok = llm_graph_context::can_use_fa_sparse_idx(
+                    hparams, cparams, dev, backend_cpu,
+                    hparams.n_embd_head_k(), hparams.n_embd_head_v(),
+                    int64_t(n_tokens), int64_t(n_kv_eff),
+                    hparams.n_head(il), hparams.n_head_kv(il), 1,
+                    n_sel_probe, type_k_attn, type_v_attn, false);
+            if (fa_sparse_ok && n_seq_max > 1 && !cparams.kv_unified) {
+                fa_sparse_ok = (uint64_t(n_tokens) % n_seq_max == 0) &&
+                        llm_graph_context::can_use_fa_sparse_idx(
+                                hparams, cparams, dev, backend_cpu,
+                                hparams.n_embd_head_k(), hparams.n_embd_head_v(),
+                                int64_t(uint64_t(n_tokens) / n_seq_max), int64_t(n_kv_eff),
+                                hparams.n_head(il), hparams.n_head_kv(il), int64_t(n_seq_max),
+                                n_sel_probe, type_k_attn, type_v_attn, false);
+            }
+            if (fa_sparse_ok &&
+                    qwen4exp_probe_tiled_select(dev, idx_dim, n_idx_h, n_tokens, n_pool, type_k_idx,
+                            kpool, n_top_pool_probe, n_tail_probe, int64_t(n_kv_eff), n_tile_fused, /*use_visible=*/true) &&
+                    (n_seq_max <= 1 ||
+                     qwen4exp_probe_tiled_select(dev, idx_dim, n_idx_h, n_tokens, n_pool, type_k_idx,
+                            kpool, n_top_pool_probe, n_tail_probe, int64_t(n_kv_eff), n_tile_fused, /*use_visible=*/false))) {
+                // build_qsa_sel() emits a single internally tiled GGML_OP_LIGHTNING_INDEXER_SELECT node (O(1)).
+                continue;
+            }
+        }
         bool fused_indexer = false;
         if (dev) {
             alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
@@ -739,6 +808,23 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     const float kq_scale = 1.0f/sqrtf((float) idx_dim);
+
+    ggml_tensor * mask_or_vis = inp_kpool->pool_visible ? inp_kpool->pool_visible : inp_kpool->pool_mask;
+    ggml_tensor * tail_opt    = n_tail > 0 ? inp_kpool->tail_idxs : nullptr;
+    if (use_sparse_idx && q->type == GGML_TYPE_F32 && mask_or_vis != nullptr &&
+            (mask_or_vis->type == GGML_TYPE_I32 || mask_or_vis->type == GGML_TYPE_F16) &&
+            qwen4exp_probe_tiled_select(model.dev_layer(il), idx_dim, n_idx_h, n_tokens, n_pool, pooled->type,
+                    kpool, n_top_pool, n_tail, n_kv, n_tile_fused, mask_or_vis->type == GGML_TYPE_I32)) {
+        const int64_t n_w = std::min<int64_t>(n_tile_fused, n_tokens);
+        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_w), kq_scale);
+        ggml_tensor * sel = ggml_lightning_indexer_select(
+                ctx0, q, pooled, weights, mask_or_vis, inp_kpool->pool_idxs, tail_opt,
+                (int32_t) n_top_pool, (int32_t) n_kv, 0,
+                GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, (int32_t) n_tile_fused);
+        cb(sel, "indexer_sel", il);
+        ggml_build_forward_expand(gf, sel);
+        return sel;
+    }
     ggml_tensor * keep = (!use_sparse_idx && use_fused_mask)
             ? ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_kv), 0.0f)
             : nullptr;

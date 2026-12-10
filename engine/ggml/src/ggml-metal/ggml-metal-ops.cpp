@@ -820,6 +820,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_lightning_indexer(ctx, idx);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            {
+                n_fuse = ggml_metal_op_lightning_indexer_select(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 n_fuse = ggml_metal_op_dsv4_hc_comb(ctx, idx);
@@ -5821,8 +5825,9 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_row_mask(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+static int ggml_metal_encode_top_k(ggml_metal_op_t ctx, ggml_tensor * op);
+
+static int ggml_metal_encode_row_mask(ggml_metal_op_t ctx, ggml_tensor * op) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -5852,8 +5857,11 @@ int ggml_metal_op_row_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+int ggml_metal_op_row_mask(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_encode_row_mask(ctx, ctx->node(idx));
+}
+
+static int ggml_metal_encode_top_k_mask(ggml_metal_op_t ctx, ggml_tensor * op) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -5931,8 +5939,11 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_encode_top_k_mask(ctx, ctx->node(idx));
+}
+
+static int ggml_metal_encode_lightning_indexer(ggml_metal_op_t ctx, ggml_tensor * op) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -5994,6 +6005,196 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         const int max_nsg = std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) / 32);
         const int nsg = std::min(max_nsg, n_head >= 16 ? 4 : 1);
         ggml_metal_encoder_dispatch_threadgroups(enc, n_kv, n_tokens, n_stream, 32 * nsg, 1, 1);
+    }
+
+    return 1;
+}
+
+int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_encode_lightning_indexer(ctx, ctx->node(idx));
+}
+
+static bool ggml_metal_add_aligned(size_t & cur, size_t bytes, size_t align, size_t & out_off) {
+    const size_t rem = cur % align;
+    const size_t pad = rem == 0 ? 0 : (align - rem);
+    if (pad > std::numeric_limits<size_t>::max() - cur) {
+        return false;
+    }
+    out_off = cur + pad;
+    if (bytes > std::numeric_limits<size_t>::max() - out_off) {
+        return false;
+    }
+    cur = out_off + bytes;
+    return true;
+}
+
+static bool ggml_metal_lightning_indexer_select_layout(
+        const ggml_tensor * op,
+        size_t            & off_mask,
+        size_t            & off_score,
+        size_t            & off_topk,
+        size_t            & total_size) {
+    off_mask = off_score = off_topk = total_size = 0;
+    if (!op || !op->src[0] || !op->src[1] || !op->src[2] || !op->src[3]) {
+        return false;
+    }
+    const int64_t n_tokens = op->src[0]->ne[2];
+    const int64_t n_pool   = op->src[1]->ne[2];
+    const int32_t n_top    = ggml_get_op_params_i32(op, 0);
+    const int32_t n_tile   = ggml_get_op_params_i32(op, 4);
+    if (n_tokens <= 0 || n_pool <= 0 || n_top <= 0 || n_tile <= 0) {
+        return false;
+    }
+    const size_t tile_cap  = (size_t) std::min<int64_t>(n_tile, n_tokens);
+    const bool   need_mask = op->src[3]->type == GGML_TYPE_I32;
+
+    auto mul_ok = [](size_t a, size_t b, size_t & out) -> bool {
+        if (b != 0 && a > std::numeric_limits<size_t>::max() / b) {
+            return false;
+        }
+        out = a * b;
+        return true;
+    };
+
+    size_t cur = ggml_nbytes(op);
+    size_t bytes = 0;
+    if (need_mask) {
+        if (!mul_ok(ggml_row_size(GGML_TYPE_F16, n_pool), tile_cap, bytes) ||
+            !ggml_metal_add_aligned(cur, bytes, 256, off_mask)) {
+            return false;
+        }
+    }
+    if (!mul_ok(ggml_row_size(GGML_TYPE_F32, n_pool), tile_cap, bytes) ||
+        !ggml_metal_add_aligned(cur, bytes, 256, off_score)) {
+        return false;
+    }
+    size_t pool_elems = 0;
+    if (!mul_ok((size_t) n_pool, tile_cap, pool_elems) ||
+        !mul_ok(2 * sizeof(int32_t), pool_elems, bytes) ||
+        !ggml_metal_add_aligned(cur, bytes, 256, off_topk)) {
+        return false;
+    }
+    total_size = cur;
+    return true;
+}
+
+size_t ggml_metal_op_lightning_indexer_select_alloc_size(const ggml_tensor * op) {
+    size_t off_mask = 0, off_score = 0, off_topk = 0, total_size = 0;
+    return ggml_metal_lightning_indexer_select_layout(op, off_mask, off_score, off_topk, total_size) ? total_size : 0;
+}
+
+static ggml_tensor ggml_metal_slice_dim(const ggml_tensor * t, int dim, int64_t r0, int64_t rows) {
+    ggml_tensor s = *t;
+    const size_t offset = (size_t) r0 * t->nb[dim];
+    s.ne[dim] = rows;
+    s.data = (char *) t->data + offset;
+    if (t->view_src) {
+        s.view_offs += offset;
+    }
+    return s;
+}
+
+static ggml_tensor ggml_metal_scratch_2d(ggml_type type, int64_t ne0, int64_t ne1, ggml_backend_buffer_t buffer, void * data) {
+    ggml_tensor t = {};
+    const size_t row_bytes = ggml_row_size(type, ne0);
+    t.type   = type;
+    t.buffer = buffer;
+    t.ne[0]  = ne0;
+    t.ne[1]  = ne1;
+    t.ne[2]  = 1;
+    t.ne[3]  = 1;
+    t.nb[0]  = ggml_type_size(type);
+    t.nb[1]  = row_bytes;
+    t.nb[2]  = row_bytes * (size_t) ne1;
+    t.nb[3]  = t.nb[2];
+    t.data   = data;
+    return t;
+}
+
+int ggml_metal_op_lightning_indexer_select(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * dst = ctx->node(idx);
+
+    const ggml_tensor * q           = dst->src[0];
+    ggml_tensor       * k           = dst->src[1];
+    const ggml_tensor * w           = dst->src[2];
+    const ggml_tensor * mask_or_vis = dst->src[3];
+    ggml_tensor       * blocks      = dst->src[4];
+    const ggml_tensor * extra       = dst->src[5];
+
+    const int64_t n_tokens   = q->ne[2];
+    const int64_t n_pool     = k->ne[2];
+    const int32_t n_top      = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_kv       = ggml_get_op_params_i32(dst, 1);
+    const int32_t idx_offset = ggml_get_op_params_i32(dst, 2);
+    const int32_t flags      = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_tile     = ggml_get_op_params_i32(dst, 4);
+
+    if (n_tokens == 0) {
+        return 1;
+    }
+
+    size_t off_mask = 0, off_score = 0, off_topk = 0, total_size = 0;
+    const bool layout_ok = ggml_metal_lightning_indexer_select_layout(dst, off_mask, off_score, off_topk, total_size);
+    GGML_ASSERT(layout_ok);
+    GGML_UNUSED(total_size);
+
+    const int64_t tile_cap  = std::min<int64_t>(n_tile, n_tokens);
+    const bool    uniform_w = (tile_cap < n_tokens) && (w->ne[1] == tile_cap);
+    const bool    need_mask = mask_or_vis->type == GGML_TYPE_I32;
+    const bool    use_score = (flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) != 0;
+
+    char * dst_base = (char *) dst->data;
+    for (int64_t row0 = 0; row0 < n_tokens; row0 += tile_cap) {
+        const int64_t n = std::min<int64_t>(tile_cap, n_tokens - row0);
+        if (row0 > 0) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+
+        ggml_tensor vis_r;
+        ggml_tensor mask_t;
+        if (need_mask) {
+            vis_r  = ggml_metal_slice_dim(mask_or_vis, 0, row0, n);
+            mask_t = ggml_metal_scratch_2d(GGML_TYPE_F16, n_pool, n, dst->buffer, dst_base + off_mask);
+            mask_t.op     = GGML_OP_ROW_MASK;
+            mask_t.src[0] = &vis_r;
+            ggml_metal_encode_row_mask(ctx, &mask_t);
+            ggml_metal_op_concurrency_reset(ctx);
+        } else {
+            mask_t = ggml_metal_slice_dim(mask_or_vis, 1, row0, n);
+        }
+
+        ggml_tensor q_r = ggml_metal_slice_dim(q, 2, row0, n);
+        ggml_tensor w_r = ggml_metal_slice_dim(w, 1, uniform_w ? 0 : row0, n);
+
+        ggml_tensor score_t = ggml_metal_scratch_2d(GGML_TYPE_F32, n_pool, n, dst->buffer, dst_base + off_score);
+        score_t.op     = GGML_OP_LIGHTNING_INDEXER;
+        score_t.src[0] = &q_r;
+        score_t.src[1] = k;
+        score_t.src[2] = &w_r;
+        score_t.src[3] = &mask_t;
+        ggml_metal_encode_lightning_indexer(ctx, &score_t);
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_tensor topk_t = ggml_metal_scratch_2d(GGML_TYPE_I32, n_top, n, dst->buffer, dst_base + off_topk);
+        topk_t.op     = GGML_OP_TOP_K;
+        topk_t.src[0] = &score_t;
+        ggml_metal_encode_top_k(ctx, &topk_t);
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_tensor extra_r;
+        if (extra) {
+            extra_r = ggml_metal_slice_dim(extra, 1, row0, n);
+        }
+        ggml_tensor dst_t = ggml_metal_slice_dim(dst, 1, row0, n);
+        dst_t.op     = GGML_OP_TOP_K_MASK;
+        dst_t.src[0] = &topk_t;
+        dst_t.src[1] = use_score ? nullptr : &mask_t;
+        dst_t.src[2] = use_score ? &score_t : nullptr;
+        dst_t.src[3] = blocks;
+        dst_t.src[4] = extra ? &extra_r : nullptr;
+        ggml_set_op_params_i32(&dst_t, 0, n_kv);
+        ggml_set_op_params_i32(&dst_t, 1, idx_offset);
+        ggml_metal_encode_top_k_mask(ctx, &dst_t);
     }
 
     return 1;
@@ -6278,8 +6479,7 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+static int ggml_metal_encode_top_k(ggml_metal_op_t ctx, ggml_tensor * op) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -6445,6 +6645,10 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     }
 
     return 1;
+}
+
+int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_encode_top_k(ctx, ctx->node(idx));
 }
 
 int ggml_metal_op_tri(ggml_metal_op_t ctx, int idx) {

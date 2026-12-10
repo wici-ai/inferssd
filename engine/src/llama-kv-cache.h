@@ -271,6 +271,7 @@ public:
 
     // the whole K tensor [n_embd_k_gqa, kv_size, n_stream] backing layer il
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     //
     // graph_build API

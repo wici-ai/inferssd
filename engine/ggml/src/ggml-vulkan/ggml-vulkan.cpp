@@ -7684,6 +7684,7 @@ static uint64_t ggml_vk_node_flops(const ggml_tensor * node) {
                       (uint64_t) (node->src[1]->ne[0] + node->src[2]->ne[0]);
     }
     case GGML_OP_LIGHTNING_INDEXER:
+    case GGML_OP_LIGHTNING_INDEXER_SELECT:
         return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
                       (uint64_t) node->src[0]->ne[2] * (uint64_t) node->src[0]->ne[3] *
                       (uint64_t) node->src[1]->ne[2];
@@ -13352,6 +13353,187 @@ static void ggml_vk_argsort_impl(ggml_backend_vk_context * ctx, vk_context& subc
     }
 }
 
+static void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
+
+static bool ggml_vk_add_aligned(size_t & cur, size_t bytes, size_t align, size_t & out_off) {
+    const size_t rem = cur % align;
+    const size_t pad = rem == 0 ? 0 : (align - rem);
+    if (pad > std::numeric_limits<size_t>::max() - cur) {
+        return false;
+    }
+    out_off = cur + pad;
+    if (bytes > std::numeric_limits<size_t>::max() - out_off) {
+        return false;
+    }
+    cur = out_off + bytes;
+    return true;
+}
+
+static bool ggml_vk_lightning_indexer_select_layout(
+        const ggml_tensor * op,
+        size_t              min_align,
+        size_t            & off_mask,
+        size_t            & off_score,
+        size_t            & off_topk,
+        size_t            & total_size) {
+    off_mask = off_score = off_topk = total_size = 0;
+    if (!op || !op->src[0] || !op->src[1] || !op->src[2] || !op->src[3]) {
+        return false;
+    }
+    const int64_t n_tokens = op->src[0]->ne[2];
+    const int64_t n_pool   = op->src[1]->ne[2];
+    const int32_t n_top    = ggml_get_op_params_i32(op, 0);
+    const int32_t n_tile   = ggml_get_op_params_i32(op, 4);
+    if (n_tokens <= 0 || n_pool <= 0 || n_top <= 0 || n_tile <= 0) {
+        return false;
+    }
+    const size_t tile_cap  = (size_t) std::min<int64_t>(n_tile, n_tokens);
+    const size_t align     = std::max<size_t>(256, min_align);
+    const bool   need_mask = op->src[3]->type == GGML_TYPE_I32;
+
+    size_t cur = ggml_nbytes(op);
+    auto mul_ok = [](size_t a, size_t b, size_t & out) -> bool {
+        if (b != 0 && a > std::numeric_limits<size_t>::max() / b) {
+            return false;
+        }
+        out = a * b;
+        return true;
+    };
+
+    size_t bytes = 0;
+    if (need_mask) {
+        if (!mul_ok(ggml_row_size(GGML_TYPE_F16, n_pool), tile_cap, bytes) ||
+            !ggml_vk_add_aligned(cur, bytes, align, off_mask)) {
+            return false;
+        }
+    }
+    if (!mul_ok(ggml_row_size(GGML_TYPE_F32, n_pool), tile_cap, bytes) ||
+        !ggml_vk_add_aligned(cur, bytes, align, off_score)) {
+        return false;
+    }
+    if (!mul_ok(ggml_row_size(GGML_TYPE_I32, n_top), tile_cap, bytes) ||
+        !ggml_vk_add_aligned(cur, bytes, align, off_topk)) {
+        return false;
+    }
+    total_size = cur;
+    return true;
+}
+
+static ggml_tensor ggml_vk_scratch_2d(ggml_type type, int64_t ne0, int64_t ne1, ggml_backend_buffer_t buffer, void * data) {
+    ggml_tensor t = {};
+    const size_t row_bytes = ggml_row_size(type, ne0);
+    t.type   = type;
+    t.buffer = buffer;
+    t.ne[0]  = ne0;
+    t.ne[1]  = ne1;
+    t.ne[2]  = 1;
+    t.ne[3]  = 1;
+    t.nb[0]  = ggml_type_size(type);
+    t.nb[1]  = row_bytes;
+    t.nb[2]  = row_bytes * (size_t) ne1;
+    t.nb[3]  = t.nb[2];
+    t.data   = data;
+    return t;
+}
+
+static void ggml_vk_lightning_indexer_select(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * q           = dst->src[0];
+    ggml_tensor       * k           = dst->src[1];
+    const ggml_tensor * w           = dst->src[2];
+    const ggml_tensor * mask_or_vis = dst->src[3];
+    ggml_tensor       * blocks      = dst->src[4];
+    const ggml_tensor * extra       = dst->src[5];
+
+    const int64_t n_tokens   = q->ne[2];
+    const int64_t n_pool     = k->ne[2];
+    const int32_t n_top      = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_kv       = ggml_get_op_params_i32(dst, 1);
+    const int32_t idx_offset = ggml_get_op_params_i32(dst, 2);
+    const int32_t flags      = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_tile     = ggml_get_op_params_i32(dst, 4);
+
+    if (n_tokens == 0) {
+        return;
+    }
+
+    size_t off_mask = 0, off_score = 0, off_topk = 0, total_size = 0;
+    const size_t raw_align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const bool layout_ok = ggml_vk_lightning_indexer_select_layout(dst, raw_align, off_mask, off_score, off_topk, total_size);
+    GGML_ASSERT(layout_ok);
+    UNUSED(total_size);
+
+    const int64_t  tile_cap      = std::min<int64_t>(n_tile, n_tokens);
+    const bool     uniform_w     = (tile_cap < n_tokens) && (w->ne[1] == tile_cap);
+    const bool     need_mask     = mask_or_vis->type == GGML_TYPE_I32;
+    const bool     use_score     = (flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) != 0;
+    const uint64_t max_flops     = ctx->device->max_flops_per_submit;
+    const uint64_t flops_per_tok = 2ULL * (uint64_t) q->ne[0] * (uint64_t) q->ne[1] * (uint64_t) n_pool;
+    uint64_t       accum_flops   = 0;
+
+    char * dst_base = (char *) dst->data;
+    for (int64_t row0 = 0; row0 < n_tokens; row0 += tile_cap) {
+        const int64_t n = std::min<int64_t>(tile_cap, n_tokens - row0);
+        if (row0 > 0) {
+            if (!vk_perf_logger_enabled && max_flops > 0 && accum_flops >= max_flops) {
+                ggml_vk_flush_compute_paced(ctx, subctx);
+                accum_flops = 0;
+            }
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        // Stack views reuse the same addresses across tiles; invalidate cached pointer keys.
+        ctx->prealloc_y_last_tensor_used = nullptr;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+
+        ggml_tensor vis_r;
+        ggml_tensor mask_t;
+        if (need_mask) {
+            vis_r  = ggml_vk_row_range(mask_or_vis, 0, row0, n);
+            mask_t = ggml_vk_scratch_2d(GGML_TYPE_F16, n_pool, n, dst->buffer, dst_base + off_mask);
+            mask_t.op     = GGML_OP_ROW_MASK;
+            mask_t.src[0] = &vis_r;
+            ggml_vk_row_mask(ctx, subctx, &vis_r, &mask_t);
+            ggml_vk_sync_buffers(ctx, subctx);
+        } else {
+            mask_t = ggml_vk_row_range(mask_or_vis, 1, row0, n);
+        }
+
+        ggml_tensor q_r = ggml_vk_row_range(q, 2, row0, n);
+        ggml_tensor w_r = ggml_vk_row_range(w, 1, uniform_w ? 0 : row0, n);
+
+        ggml_tensor score_t = ggml_vk_scratch_2d(GGML_TYPE_F32, n_pool, n, dst->buffer, dst_base + off_score);
+        score_t.op     = GGML_OP_LIGHTNING_INDEXER;
+        score_t.src[0] = &q_r;
+        score_t.src[1] = k;
+        score_t.src[2] = &w_r;
+        score_t.src[3] = &mask_t;
+        ggml_vk_lightning_indexer(ctx, subctx, &score_t);
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        ggml_tensor topk_t = ggml_vk_scratch_2d(GGML_TYPE_I32, n_top, n, dst->buffer, dst_base + off_topk);
+        topk_t.op     = GGML_OP_TOP_K;
+        topk_t.src[0] = &score_t;
+        ggml_vk_topk(ctx, subctx, &score_t, &topk_t);
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        ggml_tensor extra_r;
+        if (extra) {
+            extra_r = ggml_vk_row_range(extra, 1, row0, n);
+        }
+        ggml_tensor dst_t = ggml_vk_row_range(dst, 1, row0, n);
+        dst_t.op     = GGML_OP_TOP_K_MASK;
+        dst_t.src[0] = &topk_t;
+        dst_t.src[1] = use_score ? nullptr : &mask_t;
+        dst_t.src[2] = use_score ? &score_t : nullptr;
+        dst_t.src[3] = blocks;
+        dst_t.src[4] = extra ? &extra_r : nullptr;
+        ggml_set_op_params_i32(&dst_t, 0, n_kv);
+        ggml_set_op_params_i32(&dst_t, 1, idx_offset);
+        ggml_vk_top_k_mask(ctx, subctx, &dst_t);
+
+        accum_flops += flops_per_tok * (uint64_t) n;
+    }
+}
+
 static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     const uint32_t * op_params = (const uint32_t *)dst->op_params;
     ggml_vk_argsort_impl(ctx, subctx, src0, dst, op_params[0], (uint32_t)dst->ne[0]);
@@ -15118,6 +15300,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         ggml_vk_lightning_indexer(ctx, compute_ctx, node);
 
         break;
+    case GGML_OP_LIGHTNING_INDEXER_SELECT:
+        ggml_vk_lightning_indexer_select(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_SOFT_MAX:
         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
@@ -15660,9 +15846,15 @@ static size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_
 }
 
 static size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    if (tensor->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+        ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+        const size_t raw_align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+        size_t off_mask = 0, off_score = 0, off_topk = 0, total_size = 0;
+        const bool ok = ggml_vk_lightning_indexer_select_layout(tensor, raw_align, off_mask, off_score, off_topk, total_size);
+        GGML_ASSERT(ok);
+        return total_size;
+    }
     return ggml_nbytes(tensor);
-
-    UNUSED(buft);
 }
 
 static ggml_backend_buffer_t ggml_backend_vk_buffer_type_growable_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -18083,6 +18275,99 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                        tensor_ok(op) && tensor_ok(mask) && tensor_ok(top_k) &&
                        tensor_ok(score) && tensor_ok(blocks) && tensor_ok(extra);
             }
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            {
+                if (op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op)) {
+                    return false;
+                }
+                const ggml_tensor * q           = op->src[0];
+                ggml_tensor       * k           = op->src[1];
+                const ggml_tensor * w           = op->src[2];
+                const ggml_tensor * mask_or_vis = op->src[3];
+                ggml_tensor       * blocks      = op->src[4];
+                const ggml_tensor * extra       = op->src[5];
+                if (!q || !k || !w || !mask_or_vis) {
+                    return false;
+                }
+                const size_t raw_align = device->properties.limits.minStorageBufferOffsetAlignment;
+                size_t off_mask = 0, off_score = 0, off_topk = 0, total_size = 0;
+                if (!ggml_vk_lightning_indexer_select_layout(op, raw_align, off_mask, off_score, off_topk, total_size)) {
+                    return false;
+                }
+                if (total_size > device->suballocation_block_size || total_size > device->max_buffer_size) {
+                    return false;
+                }
+                const int64_t n_tokens   = q->ne[2];
+                const int64_t n_pool     = k->ne[2];
+                const int32_t n_top      = ggml_get_op_params_i32(op, 0);
+                const int32_t n_kv       = ggml_get_op_params_i32(op, 1);
+                const int32_t idx_offset = ggml_get_op_params_i32(op, 2);
+                const int32_t flags      = ggml_get_op_params_i32(op, 3);
+                const int32_t n_tile     = ggml_get_op_params_i32(op, 4);
+                const int64_t tile_cap   = std::min<int64_t>(n_tile, n_tokens);
+                const bool    need_mask  = mask_or_vis->type == GGML_TYPE_I32;
+                const bool    use_score  = (flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) != 0;
+
+                if (need_mask) {
+                    // ggml_vk_row_mask binds n_visible with allow_misalign = false.
+                    if (((size_t) mask_or_vis->view_offs % raw_align) != 0) {
+                        return false;
+                    }
+                    if (tile_cap < n_tokens && (((size_t) tile_cap * sizeof(int32_t)) % raw_align) != 0) {
+                        return false;
+                    }
+                } else if (mask_or_vis->type != GGML_TYPE_F16) {
+                    return false;
+                }
+
+                ggml_tensor vis_r;
+                ggml_tensor mask_t;
+                if (need_mask) {
+                    vis_r  = ggml_vk_row_range(mask_or_vis, 0, 0, tile_cap);
+                    mask_t = ggml_vk_scratch_2d(GGML_TYPE_F16, n_pool, tile_cap, nullptr, nullptr);
+                    mask_t.op     = GGML_OP_ROW_MASK;
+                    mask_t.src[0] = &vis_r;
+                    if (!ggml_backend_vk_device_supports_op(dev, &mask_t)) {
+                        return false;
+                    }
+                } else {
+                    mask_t = ggml_vk_row_range(mask_or_vis, 1, 0, tile_cap);
+                }
+
+                ggml_tensor q_r     = ggml_vk_row_range(q, 2, 0, tile_cap);
+                ggml_tensor w_r     = ggml_vk_row_range(w, 1, 0, tile_cap);
+                ggml_tensor score_t = ggml_vk_scratch_2d(GGML_TYPE_F32, n_pool, tile_cap, nullptr, nullptr);
+                score_t.op     = GGML_OP_LIGHTNING_INDEXER;
+                score_t.src[0] = &q_r;
+                score_t.src[1] = k;
+                score_t.src[2] = &w_r;
+                score_t.src[3] = &mask_t;
+                if (!ggml_backend_vk_device_supports_op(dev, &score_t)) {
+                    return false;
+                }
+
+                ggml_tensor topk_t = ggml_vk_scratch_2d(GGML_TYPE_I32, n_top, tile_cap, nullptr, nullptr);
+                topk_t.op     = GGML_OP_TOP_K;
+                topk_t.src[0] = &score_t;
+                if (!ggml_backend_vk_device_supports_op(dev, &topk_t)) {
+                    return false;
+                }
+
+                ggml_tensor extra_r;
+                if (extra) {
+                    extra_r = ggml_vk_row_range(extra, 1, 0, tile_cap);
+                }
+                ggml_tensor dst_t = ggml_vk_row_range(op, 1, 0, tile_cap);
+                dst_t.op     = GGML_OP_TOP_K_MASK;
+                dst_t.src[0] = &topk_t;
+                dst_t.src[1] = use_score ? nullptr : &mask_t;
+                dst_t.src[2] = use_score ? &score_t : nullptr;
+                dst_t.src[3] = blocks;
+                dst_t.src[4] = extra ? &extra_r : nullptr;
+                ggml_set_op_params_i32(&dst_t, 0, n_kv);
+                ggml_set_op_params_i32(&dst_t, 1, idx_offset);
+                return ggml_backend_vk_device_supports_op(dev, &dst_t);
+            }
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 const ggml_tensor * q = op->src[0];
@@ -19994,6 +20279,10 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             }
         } else if (tensor->op == GGML_OP_LIGHTNING_INDEXER) {
             tensor_clone = ggml_lightning_indexer(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3]);
+        } else if (tensor->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+            tensor_clone = ggml_lightning_indexer_select(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], src_clone[4], src_clone[5],
+                    ggml_get_op_params_i32(tensor, 0), ggml_get_op_params_i32(tensor, 1), ggml_get_op_params_i32(tensor, 2),
+                    ggml_get_op_params_i32(tensor, 3), ggml_get_op_params_i32(tensor, 4));
         } else if (tensor->op == GGML_OP_ROPE || tensor->op == GGML_OP_ROPE_BACK) {
             const int n_dims      = ((int32_t *) tensor->op_params)[1];
             const int mode        = ((int32_t *) tensor->op_params)[2];

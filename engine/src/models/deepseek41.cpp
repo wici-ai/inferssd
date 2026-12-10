@@ -959,6 +959,50 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
     ggml_tensor * raw_idxs = use_sparse_idx ? inp_dsv4->get_raw()->get_kq_raw_idxs() : nullptr;
     const int32_t n_raw    = (int32_t) inp_dsv4->get_raw()->mctx->get_n_kv();
 
+    ggml_tensor * mask_or_vis = inp_comp.kq_visible ? inp_comp.kq_visible : inp_comp.kq_mask;
+    const bool mask_or_vis_ok = mask_or_vis != nullptr &&
+            ((mask_or_vis->type == GGML_TYPE_I32 && ggml_is_vector(mask_or_vis) &&
+              ggml_is_contiguous(mask_or_vis) && mask_or_vis->ne[0] == nt) ||
+             (mask_or_vis->type == GGML_TYPE_F16 && mask_or_vis->ne[0] == n_comp &&
+              mask_or_vis->ne[1] == nt && mask_or_vis->ne[2] == 1 && mask_or_vis->ne[3] == 1));
+    if (!candidate && use_sparse_idx && n_stream == 1 && fused_indexer && raw_idxs != nullptr &&
+            mask_or_vis_ok &&
+            idx_q->type == GGML_TYPE_F32 && idx_w->type == GGML_TYPE_F32 &&
+            idx_q->ne[3] == 1 && idx_k->ne[1] == 1 && idx_k->ne[3] == 1 &&
+            idx_w->ne[1] == nt && idx_w->ne[2] == 1 && idx_w->ne[3] == 1 &&
+            raw_idxs->ne[0] > 0 && raw_idxs->ne[1] == nt && raw_idxs->ne[2] == 1 && raw_idxs->ne[3] == 1 &&
+            n_top_k > 0 && n_top_k <= n_comp && n_raw >= 0 && n_tile_fused > 0 &&
+            nt <= INT32_MAX && n_comp <= INT32_MAX && n_top_k <= INT32_MAX && n_tile_fused <= INT32_MAX) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        bool use_tiled_select = false;
+        if (dev) {
+            alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+            ggml_init_params p = { sizeof(buf), buf, true };
+            ggml_context * pctx = ggml_init(p);
+            ggml_tensor * pq  = ggml_new_tensor_3d(pctx, idx_q->type, idx_q->ne[0], idx_q->ne[1], nt);
+            ggml_tensor * pk  = ggml_new_tensor_3d(pctx, idx_k->type, idx_k->ne[0], 1, n_comp);
+            ggml_tensor * pw  = ggml_new_tensor_2d(pctx, idx_w->type, idx_w->ne[0], nt);
+            ggml_tensor * pm  = mask_or_vis->type == GGML_TYPE_I32
+                    ? ggml_new_tensor_1d(pctx, GGML_TYPE_I32, nt)
+                    : ggml_new_tensor_2d(pctx, GGML_TYPE_F16, n_comp, nt);
+            ggml_tensor * pe  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, raw_idxs->ne[0], nt);
+            ggml_tensor * pop = ggml_lightning_indexer_select(
+                    pctx, pq, pk, pw, pm, nullptr, pe,
+                    (int32_t) n_top_k, (int32_t) n_comp, n_raw,
+                    0, (int32_t) n_tile_fused);
+            use_tiled_select = ggml_backend_dev_supports_op(dev, pop);
+            ggml_free(pctx);
+        }
+        if (use_tiled_select) {
+            ggml_tensor * result = ggml_lightning_indexer_select(
+                    ctx0, idx_q, idx_k, idx_w, mask_or_vis, nullptr, raw_idxs,
+                    (int32_t) n_top_k, (int32_t) n_comp, n_raw,
+                    0, (int32_t) n_tile_fused);
+            cb(result, "comp_top_k_idx", il);
+            return result;
+        }
+    }
+
     if (n_tile >= nt) {
         ggml_tensor * top_k = score_top_k(idx_q, idx_w, inp_comp.kq_mask, 0);
         ggml_tensor * result = nullptr;

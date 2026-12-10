@@ -242,6 +242,11 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res = 2*sizeof(int32_t)*ggml_nelements(tensor->src[0]);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            {
+                res = ggml_metal_op_lightning_indexer_select_alloc_size(tensor);
+                GGML_ASSERT(res > 0);
+            } break;
         default:
             break;
     }

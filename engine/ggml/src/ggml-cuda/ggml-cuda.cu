@@ -77,6 +77,7 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/lightning-indexer-select.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3995,6 +3996,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_op_lightning_indexer(ctx, dst);
             break;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            ggml_cuda_op_lightning_indexer_select(ctx, dst);
+            break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
@@ -6539,6 +6543,8 @@ static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tenso
             return ggml_cuda_op_argsort_pool_size(node);
         case GGML_OP_TOP_K:
             return ggml_cuda_op_top_k_pool_size(node);
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            return ggml_cuda_op_lightning_indexer_select_pool_size(node);
         case GGML_OP_ARGMAX:
             return ggml_cuda_argmax_pool_size(node);
         default:
@@ -7390,6 +7396,25 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_F32;
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_I32;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            return op->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(op) &&
+                op->src[0] != nullptr && op->src[1] != nullptr &&
+                op->src[2] != nullptr && op->src[3] != nullptr &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 &&
+                (op->src[1]->type == GGML_TYPE_F32 ||
+                 op->src[1]->type == GGML_TYPE_F16 ||
+                 op->src[1]->type == GGML_TYPE_BF16 ||
+                 op->src[1]->type == GGML_TYPE_Q8_0) &&
+                op->src[1]->ne[2] > 0 && op->src[1]->ne[2] <= (1LL << 29) &&
+                ((op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3])) ||
+                 (op->src[3]->type == GGML_TYPE_F16 && op->src[3]->nb[0] == ggml_type_size(GGML_TYPE_F16))) &&
+                (op->src[4] == nullptr || (op->src[4]->type == GGML_TYPE_I32 && op->src[4]->nb[0] == sizeof(int32_t))) &&
+                (op->src[5] == nullptr || (op->src[5]->type == GGML_TYPE_I32 && op->src[5]->nb[0] == sizeof(int32_t))) &&
+                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+                op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
+                op->src[2]->nb[0] == ggml_type_size(op->src[2]->type);
         case GGML_OP_LIGHTNING_INDEXER:
             return op->type == GGML_TYPE_F32 &&
                 op->src[0]->type == GGML_TYPE_F32 &&

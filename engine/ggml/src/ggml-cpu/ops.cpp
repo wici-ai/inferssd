@@ -13019,3 +13019,172 @@ void ggml_compute_forward_opt_step_sgd(const ggml_compute_params * params, ggml_
             }
     }
 }
+
+static ggml_tensor ggml_cpu_slice_dim(const ggml_tensor * t, int dim, int64_t r0, int64_t rows) {
+    ggml_tensor s = *t;
+    const size_t offset = (size_t) r0 * t->nb[dim];
+    s.ne[dim] = rows;
+    s.data = (char *) t->data + offset;
+    if (t->view_src) {
+        s.view_offs += offset;
+    }
+    return s;
+}
+
+static ggml_tensor ggml_cpu_scratch_2d(ggml_type type, int64_t ne0, int64_t ne1, void * data) {
+    ggml_tensor t = {};
+    const size_t row_bytes = ggml_row_size(type, ne0);
+    t.type  = type;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = 1;
+    t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(type);
+    t.nb[1] = row_bytes;
+    t.nb[2] = row_bytes * (size_t) ne1;
+    t.nb[3] = t.nb[2];
+    t.data  = data;
+    return t;
+}
+
+void ggml_compute_forward_lightning_indexer_select(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q           = dst->src[0];
+    ggml_tensor       * k           = dst->src[1];
+    const ggml_tensor * w           = dst->src[2];
+    const ggml_tensor * mask_or_vis = dst->src[3];
+    ggml_tensor       * blocks      = dst->src[4];
+    const ggml_tensor * extra       = dst->src[5];
+
+    const int64_t idx_dim    = q->ne[0];
+    const int64_t n_tokens   = q->ne[2];
+    const int64_t n_pool     = k->ne[2];
+    const int32_t n_top      = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_kv       = ggml_get_op_params_i32(dst, 1);
+    const int32_t idx_offset = ggml_get_op_params_i32(dst, 2);
+    const int32_t flags      = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_tile     = ggml_get_op_params_i32(dst, 4);
+
+    if (n_tokens == 0) {
+        return;
+    }
+
+    const int64_t tile_cap  = std::min<int64_t>(n_tile, n_tokens);
+    const bool    uniform_w = (tile_cap < n_tokens) && (w->ne[1] == tile_cap);
+    const bool    need_mask = mask_or_vis->type == GGML_TYPE_I32;
+    const bool    use_score = (flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) != 0;
+
+    const size_t mask_row  = need_mask ? GGML_PAD(ggml_row_size(GGML_TYPE_F16, n_pool), 64) : 0;
+    const size_t score_row = GGML_PAD(ggml_row_size(GGML_TYPE_F32, n_pool), 64);
+    const size_t topk_row  = GGML_PAD(ggml_row_size(GGML_TYPE_I32, n_top), 64);
+    const size_t elem_max  = (size_t) std::max(idx_dim, n_pool);
+    static_assert(CACHE_LINE_SIZE_F32 * sizeof(float) <= 256, "CACHE_LINE_SIZE_F32 exceeds 256 bytes");
+    const size_t stage_row = GGML_PAD(elem_max * sizeof(float) + 256, 64);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const uintptr_t raw_base = (uintptr_t) params->wdata;
+    const uintptr_t aligned  = (raw_base + 63u) & ~uintptr_t(63u);
+    char * base = (char *) aligned;
+
+    auto run_range = [&](const ggml_compute_params & sub, int64_t row0, int64_t n, int64_t w_row0,
+                         void * mask_ptr, void * score_ptr, void * topk_ptr, bool sync_stages) {
+        ggml_tensor vis_r;
+        ggml_tensor mask_t;
+        if (need_mask) {
+            vis_r  = ggml_cpu_slice_dim(mask_or_vis, 0, row0, n);
+            mask_t = ggml_cpu_scratch_2d(GGML_TYPE_F16, n_pool, n, mask_ptr);
+            mask_t.op     = GGML_OP_ROW_MASK;
+            mask_t.src[0] = &vis_r;
+            ggml_compute_forward_row_mask(&sub, &mask_t);
+            if (sync_stages) {
+                ggml_barrier(params->threadpool);
+            }
+        } else {
+            mask_t = ggml_cpu_slice_dim(mask_or_vis, 1, row0, n);
+        }
+
+        ggml_tensor q_r = ggml_cpu_slice_dim(q, 2, row0, n);
+        ggml_tensor w_r = ggml_cpu_slice_dim(w, 1, w_row0, n);
+
+        ggml_tensor score_t = ggml_cpu_scratch_2d(GGML_TYPE_F32, n_pool, n, score_ptr);
+        score_t.op     = GGML_OP_LIGHTNING_INDEXER;
+        score_t.src[0] = &q_r;
+        score_t.src[1] = k;
+        score_t.src[2] = &w_r;
+        score_t.src[3] = &mask_t;
+        ggml_compute_forward_lightning_indexer(&sub, &score_t);
+        if (sync_stages) {
+            ggml_barrier(params->threadpool);
+        }
+
+        ggml_tensor topk_t = ggml_cpu_scratch_2d(GGML_TYPE_I32, n_top, n, topk_ptr);
+        topk_t.op     = GGML_OP_TOP_K;
+        topk_t.src[0] = &score_t;
+        ggml_compute_forward_top_k(&sub, &topk_t);
+        if (sync_stages) {
+            ggml_barrier(params->threadpool);
+        }
+
+        ggml_tensor extra_r;
+        if (extra) {
+            extra_r = ggml_cpu_slice_dim(extra, 1, row0, n);
+        }
+        ggml_tensor dst_t = ggml_cpu_slice_dim(dst, 1, row0, n);
+        dst_t.op     = GGML_OP_TOP_K_MASK;
+        dst_t.src[0] = &topk_t;
+        dst_t.src[1] = use_score ? nullptr : &mask_t;
+        dst_t.src[2] = use_score ? &score_t : nullptr;
+        dst_t.src[3] = blocks;
+        dst_t.src[4] = extra ? &extra_r : nullptr;
+        ggml_set_op_params_i32(&dst_t, 0, n_kv);
+        ggml_set_op_params_i32(&dst_t, 1, idx_offset);
+        ggml_compute_forward_top_k_mask(&sub, &dst_t);
+    };
+
+    if (n_tokens >= nth || nth == 1) {
+        const size_t stride = mask_row + score_row + topk_row + stage_row;
+        GGML_ASSERT((aligned - raw_base) + (size_t) nth * stride <= params->wsize);
+        char * slot      = base + (size_t) ith * stride;
+        void * mask_ptr  = need_mask ? slot : nullptr;
+        void * score_ptr = slot + mask_row;
+        void * topk_ptr  = slot + mask_row + score_row;
+        void * stage_ptr = slot + mask_row + score_row + topk_row;
+
+        ggml_compute_params sub = *params;
+        sub.ith   = 0;
+        sub.nth   = 1;
+        sub.wdata = stage_ptr;
+        sub.wsize = stage_row;
+
+        for (int64_t row = ith; row < n_tokens; row += nth) {
+            const int64_t w_row = uniform_w ? (row % tile_cap) : row;
+            run_range(sub, row, 1, w_row, mask_ptr, score_ptr, topk_ptr, /*sync_stages=*/false);
+        }
+    } else {
+        const size_t mask_bytes  = need_mask ? GGML_PAD(ggml_row_size(GGML_TYPE_F16, n_pool) * (size_t) tile_cap, 64) : 0;
+        const size_t score_bytes = GGML_PAD(ggml_row_size(GGML_TYPE_F32, n_pool) * (size_t) tile_cap, 64);
+        const size_t topk_bytes  = GGML_PAD(ggml_row_size(GGML_TYPE_I32, n_top)  * (size_t) tile_cap, 64);
+        const size_t stage_bytes = (size_t) nth * stage_row;
+        GGML_ASSERT((aligned - raw_base) + mask_bytes + score_bytes + topk_bytes + stage_bytes <= params->wsize);
+
+        void * mask_ptr  = need_mask ? base : nullptr;
+        void * score_ptr = base + mask_bytes;
+        void * topk_ptr  = base + mask_bytes + score_bytes;
+        void * stage_ptr = base + mask_bytes + score_bytes + topk_bytes;
+
+        ggml_compute_params sub = *params;
+        sub.wdata = stage_ptr;
+        sub.wsize = stage_bytes;
+
+        for (int64_t row0 = 0; row0 < n_tokens; row0 += tile_cap) {
+            if (row0 > 0) {
+                ggml_barrier(params->threadpool);
+            }
+            const int64_t n = std::min<int64_t>(tile_cap, n_tokens - row0);
+            run_range(sub, row0, n, uniform_w ? 0 : row0, mask_ptr, score_ptr, topk_ptr, /*sync_stages=*/true);
+        }
+    }
+}

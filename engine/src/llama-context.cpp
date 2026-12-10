@@ -5984,25 +5984,40 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         uint64_t total = base;
         if (model.arch == LLM_ARCH_QWEN4EXP) {
             // QSA indexer query tiling unrolls O(n_tokens / n_tile) tensors per QSA layer even when GDN is fused.
-            uint64_t  n_kv       = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
-            ggml_type type_k_idx = GGML_TYPE_F16;
+            uint64_t  n_kv        = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
+            ggml_type type_k_idx  = GGML_TYPE_F16;
+            ggml_type type_k_attn = GGML_TYPE_F16;
+            ggml_type type_v_attn = GGML_TYPE_F16;
             if (const auto * mem_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
-                if (const auto * kv_idx = mem_idx->get_mem_idx()) {
+                const auto * kv_idx  = mem_idx->get_mem_idx();
+                const auto * kv_attn = mem_idx->get_mem_attn();
+                if (kv_idx) {
                     n_kv = std::max<uint64_t>(n_kv, kv_idx->get_size());
-                    for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
-                        if (!model.hparams.is_recurrent(il) && model.hparams.dsv4_compress_ratios[il] > 0) {
+                }
+                for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+                    if (!model.hparams.is_recurrent(il) && model.hparams.dsv4_compress_ratios[il] > 0) {
+                        if (kv_idx) {
                             if (const ggml_tensor * ks = kv_idx->get_k_storage(il)) {
                                 type_k_idx = ks->type;
                             }
-                            break;
                         }
+                        if (kv_attn) {
+                            if (const ggml_tensor * ka = kv_attn->get_k_storage(il)) {
+                                type_k_attn = ka->type;
+                            }
+                            if (const ggml_tensor * va = kv_attn->get_v_storage(il)) {
+                                type_v_attn = va->type;
+                            }
+                        }
+                        break;
                     }
                 }
             }
             if (sched_reserve_n_ctx > 0 && n_kv < cparams.n_ctx) {
                 n_kv = std::min<uint64_t>(cparams.n_ctx, GGML_PAD(n_kv, uint64_t(llama_kv_cache::n_grow_default)));
             }
-            total += llama_qwen4exp_qsa_extra_nodes(model, cparams, n_tokens, n_kv, type_k_idx);
+            total += llama_qwen4exp_qsa_extra_nodes(
+                    model, cparams, n_tokens, n_kv, type_k_idx, type_k_attn, type_v_attn, backend_cpu);
         }
         return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
     }

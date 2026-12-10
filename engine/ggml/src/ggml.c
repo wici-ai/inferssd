@@ -1123,9 +1123,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "ROW_MASK",
+    "LIGHTNING_INDEXER_SELECT",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1240,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "row_mask(n_visible)",
+    "lightning_indexer_select(q, k, weights, mask_or_vis, blocks, extra)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6728,6 +6730,92 @@ struct ggml_tensor * ggml_top_k_idx(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_lightning_indexer_select
+
+struct ggml_tensor * ggml_lightning_indexer_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask_or_vis,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_top,
+        int32_t               n_kv,
+        int32_t               idx_offset,
+        int32_t               flags,
+        int32_t               n_tile) {
+    GGML_ASSERT(q != NULL && k != NULL && weights != NULL && mask_or_vis != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
+    GGML_ASSERT(k->nb[0] == ggml_type_size(k->type));
+    GGML_ASSERT(weights->nb[0] == ggml_type_size(weights->type));
+    GGML_ASSERT(q->ne[0] > 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] == 1);
+    GGML_ASSERT(k->ne[0] == q->ne[0] && k->ne[1] == 1 && k->ne[2] > 0 && k->ne[3] == 1);
+    GGML_ASSERT(n_tile > 0);
+    GGML_ASSERT(n_top > 0 && (int64_t) n_top <= k->ne[2]);
+    GGML_ASSERT(n_kv >= 0 && idx_offset >= 0);
+    GGML_ASSERT((flags & ~GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0);
+
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_pool   = k->ne[2];
+    const int64_t tile_cap = (int64_t) n_tile < n_tokens ? (int64_t) n_tile : n_tokens;
+
+    GGML_ASSERT(weights->ne[0] == q->ne[1]);
+    GGML_ASSERT(weights->ne[1] == n_tokens || weights->ne[1] == tile_cap);
+    GGML_ASSERT(weights->ne[2] == 1 && weights->ne[3] == 1);
+
+    if (mask_or_vis->type == GGML_TYPE_I32) {
+        GGML_ASSERT(ggml_is_vector(mask_or_vis) && ggml_is_contiguous(mask_or_vis));
+        GGML_ASSERT(mask_or_vis->ne[0] == n_tokens);
+    } else {
+        GGML_ASSERT(mask_or_vis->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask_or_vis->nb[0] == ggml_type_size(GGML_TYPE_F16));
+        GGML_ASSERT(mask_or_vis->ne[0] == n_pool && mask_or_vis->ne[1] == n_tokens &&
+                    mask_or_vis->ne[2] == 1 && mask_or_vis->ne[3] == 1);
+    }
+
+    if ((flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0) {
+        GGML_ASSERT((int64_t) n_kv == n_pool);
+    }
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[0] > 0 && blocks->ne[1] == n_pool &&
+                    blocks->ne[2] == 1 && blocks->ne[3] == 1);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[0] > 0 && extra->ne[1] == n_tokens &&
+                    extra->ne[2] == 1 && extra->ne[3] == 1);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t n_out   = (int64_t) n_top * n_blk + n_extra;
+    GGML_ASSERT(n_out > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_out, n_tokens, 1, 1);
+
+    ggml_set_op_params_i32(result, 0, n_top);
+    ggml_set_op_params_i32(result, 1, n_kv);
+    ggml_set_op_params_i32(result, 2, idx_offset);
+    ggml_set_op_params_i32(result, 3, flags);
+    ggml_set_op_params_i32(result, 4, n_tile);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER_SELECT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = mask_or_vis;
+    result->src[4] = blocks;
+    result->src[5] = extra;
 
     return result;
 }

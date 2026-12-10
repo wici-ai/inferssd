@@ -2870,6 +2870,27 @@ bool llm_graph_context::can_use_fa_sparse_idx(
         ggml_type type_k,
         ggml_type type_v,
         bool      has_sinks) const {
+    return can_use_fa_sparse_idx(
+            hparams, cparams, dev, backend_cpu,
+            dk, dv, n_q, n_kv, n_h, n_h_kv, n_stream, n_idx, type_k, type_v, has_sinks);
+}
+
+bool llm_graph_context::can_use_fa_sparse_idx(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        ggml_backend_dev_t    dev,
+        ggml_backend_t        backend_cpu,
+        int64_t   dk,
+        int64_t   dv,
+        int64_t   n_q,
+        int64_t   n_kv,
+        int64_t   n_h,
+        int64_t   n_h_kv,
+        int64_t   n_stream,
+        int64_t   n_idx,
+        ggml_type type_k,
+        ggml_type type_v,
+        bool      has_sinks) {
     if (!llama_fa_sparse_idx_enabled() || !cparams.flash_attn || hparams.f_max_alibi_bias != 0.0f) {
         return false;
     }

@@ -1139,6 +1139,23 @@ struct llm_graph_context {
                     int   il) const;
 
     // true when the layer's attention device supports GGML_FLASH_ATTN_MASK_SPARSE_IDX for the given shapes/types
+    static bool can_use_fa_sparse_idx(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            ggml_backend_dev_t    dev,
+            ggml_backend_t        backend_cpu,
+            int64_t   dk,
+            int64_t   dv,
+            int64_t   n_q,
+            int64_t   n_kv,
+            int64_t   n_h,
+            int64_t   n_h_kv,
+            int64_t   n_stream,
+            int64_t   n_idx,
+            ggml_type type_k,
+            ggml_type type_v,
+            bool      has_sinks);
+
     bool can_use_fa_sparse_idx(
             ggml_backend_dev_t dev,
             int64_t   dk,
@@ -1335,7 +1352,10 @@ uint32_t llama_qwen4exp_qsa_extra_nodes(
         const llama_cparams & cparams,
         uint32_t              n_tokens,
         uint64_t              n_kv,
-        ggml_type             type_k_idx);
+        ggml_type             type_k_idx,
+        ggml_type             type_k_attn = GGML_TYPE_F16,
+        ggml_type             type_v_attn = GGML_TYPE_F16,
+        ggml_backend_t        backend_cpu = nullptr);
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);

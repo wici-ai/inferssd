@@ -6705,6 +6705,300 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+
+// GGML_OP_LIGHTNING_INDEXER_SELECT
+struct test_lightning_indexer_select : public test_case {
+    const int64_t   hsk;
+    const int64_t   nh;
+    const int64_t   n_pool;
+    const int64_t   nb;
+    const int32_t   n_top;
+    const int64_t   n_blk;      // 0: no blocks tensor (effective block width 1)
+    const int64_t   n_extra;    // 0: no extra tensor
+    const int32_t   n_kv;
+    const int32_t   idx_offset;
+    const bool      use_score;
+    const bool      use_vis;
+    const bool      uniform_w;
+    const int32_t   n_tile;
+    const ggml_type type_K;
+
+    std::vector<float> ref_scores;
+
+    std::string vars() override {
+        return "hsk=" + std::to_string(hsk) +
+               ",nh=" + std::to_string(nh) +
+               ",n_pool=" + std::to_string(n_pool) +
+               ",nb=" + std::to_string(nb) +
+               ",n_top=" + std::to_string(n_top) +
+               ",n_blk=" + std::to_string(n_blk) +
+               ",n_extra=" + std::to_string(n_extra) +
+               ",use_score=" + std::to_string(use_score) +
+               ",use_vis=" + std::to_string(use_vis) +
+               ",uniform_w=" + std::to_string(uniform_w) +
+               ",n_tile=" + std::to_string(n_tile) +
+               ",type_K=" + ggml_type_name(type_K);
+    }
+
+    bool require_deterministic() override { return true; }
+
+    using test_case::max_err;
+    double max_err() override { return 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const int64_t eff_blk = n_blk > 0 ? n_blk : 1;
+        const int64_t n_pick_out = (int64_t) n_top * eff_blk;
+        const int64_t n_out = n_pick_out + n_extra;
+        if (n != (size_t) (nb * n_out)) {
+            double diff = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                diff += std::fabs((double) a[i] - (double) b[i]);
+            }
+            return diff;
+        }
+        auto sort_blocks = [&](const float * row) {
+            std::vector<std::vector<int32_t>> blks(n_top, std::vector<int32_t>(eff_blk));
+            for (int32_t j = 0; j < n_top; ++j) {
+                for (int64_t c = 0; c < eff_blk; ++c) {
+                    blks[j][c] = (int32_t) row[j * eff_blk + c];
+                }
+            }
+            std::sort(blks.begin(), blks.end());
+            return blks;
+        };
+        double diff = 0.0;
+        for (int64_t r = 0; r < nb; ++r) {
+            const float * ra = a + r * n_out;
+            const float * rb = b + r * n_out;
+            for (int64_t i = 0; i < n_out; ++i) {
+                diff += std::fabs((double) ra[i] - (double) (int32_t) ra[i]);
+                diff += std::fabs((double) rb[i] - (double) (int32_t) rb[i]);
+            }
+            // Extra tail/raw slots must match verbatim and in order.
+            for (int64_t i = n_pick_out; i < n_out; ++i) {
+                if ((int32_t) ra[i] != (int32_t) rb[i]) {
+                    diff += 1.0;
+                }
+            }
+            auto ba = sort_blocks(ra);
+            auto bb = sort_blocks(rb);
+            if (ba != bb) {
+                // Allow cross-backend tie breaks only when the pool scores match closely.
+                std::vector<float> sa;
+                std::vector<float> sb;
+                const float * srow = ref_scores.data() + r * n_pool;
+                auto gather_scores = [&](const std::vector<std::vector<int32_t>> & blks, std::vector<float> & out) -> bool {
+                    for (const auto & blk : blks) {
+                        const int32_t v0 = blk[0];
+                        if (v0 == -1) {
+                            for (int32_t v : blk) {
+                                if (v != -1) {
+                                    return false;
+                                }
+                            }
+                            out.push_back(-1e30f);
+                        } else {
+                            const int32_t p = (v0 - idx_offset) / (int32_t) eff_blk;
+                            if (p < 0 || p >= n_pool) {
+                                return false;
+                            }
+                            for (int64_t c = 0; c < eff_blk; ++c) {
+                                const int32_t expected = idx_offset + p * (int32_t) eff_blk + (int32_t) c;
+                                if (blk[c] != (expected < idx_offset + n_kv ? expected : -1)) {
+                                    return false;
+                                }
+                            }
+                            out.push_back(srow[p]);
+                        }
+                    }
+                    std::sort(out.begin(), out.end());
+                    return true;
+                };
+                if (!gather_scores(ba, sa) || !gather_scores(bb, sb) || sa.size() != sb.size()) {
+                    diff += 1.0;
+                } else {
+                    for (size_t i = 0; i < sa.size(); ++i) {
+                        const float tol = std::max(5e-2f, 2e-2f * std::max(std::fabs(sa[i]), std::fabs(sb[i])));
+                        if (std::fabs(sa[i] - sb[i]) > tol) {
+                            diff += 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        return diff;
+    }
+
+    test_lightning_indexer_select(
+            int64_t   hsk        = 128,
+            int64_t   nh         = 4,
+            int64_t   n_pool     = 64,
+            int64_t   nb         = 135,
+            int32_t   n_top      = 8,
+            int64_t   n_blk      = 4,
+            int64_t   n_extra    = 3,
+            int32_t   n_kv       = 256,
+            int32_t   idx_offset = 0,
+            bool      use_score  = true,
+            bool      use_vis    = true,
+            bool      uniform_w  = true,
+            int32_t   n_tile     = 64,
+            ggml_type type_K     = GGML_TYPE_F16)
+        : hsk(hsk), nh(nh), n_pool(n_pool), nb(nb), n_top(n_top), n_blk(n_blk),
+          n_extra(n_extra), n_kv(n_kv), idx_offset(idx_offset), use_score(use_score),
+          use_vis(use_vis), uniform_w(uniform_w), n_tile(n_tile), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t tile_cap = std::min<int64_t>(n_tile, nb);
+        const int64_t n_w      = uniform_w ? tile_cap : nb;
+
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_K, hsk, 1, n_pool);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, n_w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * mv = use_vis
+                ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb)
+                : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, nb);
+        ggml_set_name(mv, "mv");
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pool);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+            ggml_set_name(extra, "extra");
+        }
+
+        const int32_t flags = use_score ? GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE : 0;
+        ggml_tensor * out = ggml_lightning_indexer_select(
+                ctx, q, k, w, mv, blocks, extra, n_top, n_kv, idx_offset, flags, n_tile);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x51A7);
+        std::uniform_real_distribution<float> dis(-0.75f, 0.75f);
+
+        const int64_t tile_cap = std::min<int64_t>(n_tile, nb);
+        const int64_t n_w      = uniform_w ? tile_cap : nb;
+
+        std::vector<float> q_data((size_t) (hsk * nh * nb));
+        for (float & v : q_data) {
+            v = dis(gen);
+        }
+        std::vector<float> k_f32((size_t) (hsk * n_pool));
+        for (int64_t p = 0; p < n_pool; ++p) {
+            const float bias = 0.05f * (float) p;
+            for (int64_t d = 0; d < hsk; ++d) {
+                k_f32[(size_t) (p * hsk + d)] = dis(gen) + (d == (p % hsk) ? bias : 0.0f);
+            }
+        }
+        std::vector<float> w_data((size_t) (nh * n_w));
+        for (int64_t t = 0; t < n_w; ++t) {
+            for (int64_t h = 0; h < nh; ++h) {
+                w_data[(size_t) (t * nh + h)] = uniform_w ? (1.0f / std::sqrt((float) hsk)) : (0.1f + 0.15f * (float) ((h + t) % 5));
+            }
+        }
+        std::vector<int32_t> vis_data((size_t) nb);
+        std::vector<ggml_fp16_t> mask_data((size_t) (n_pool * nb));
+        const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t h_ninf = ggml_fp32_to_fp16(-INFINITY);
+        for (int64_t t = 0; t < nb; ++t) {
+            int32_t vis = 0;
+            if (t == 0 && nb > 1) {
+                vis = 0; // empty visibility edge case
+            } else if (t == 1 && nb > 2) {
+                vis = std::min<int32_t>((int32_t) n_pool, std::max<int32_t>(1, n_top / 2)); // fewer than n_top visible
+            } else {
+                vis = (int32_t) (((t * 17 + 5) % n_pool) + 1);
+            }
+            vis_data[(size_t) t] = vis;
+            for (int64_t p = 0; p < n_pool; ++p) {
+                const bool visible = use_vis ? (p < vis) : (((p + t * 3) % 5) != 0 && p < vis);
+                mask_data[(size_t) (t * n_pool + p)] = visible ? h_zero : h_ninf;
+            }
+        }
+
+        // Convert K through its target storage type so ref_scores reflects quantized K values.
+        std::vector<float> k_deq = k_f32;
+        const size_t k_nbytes = ggml_row_size(type_K, hsk) * (size_t) n_pool;
+        std::vector<uint8_t> k_raw(k_nbytes);
+        if (type_K == GGML_TYPE_F32) {
+            memcpy(k_raw.data(), k_f32.data(), k_nbytes);
+        } else {
+            ggml_quantize_chunk(type_K, k_f32.data(), k_raw.data(), 0, n_pool, hsk, nullptr);
+            ggml_get_type_traits(type_K)->to_float(k_raw.data(), k_deq.data(), hsk * n_pool);
+        }
+
+        ref_scores.assign((size_t) (nb * n_pool), -INFINITY);
+        for (int64_t t = 0; t < nb; ++t) {
+            const int64_t tw = uniform_w ? (t % tile_cap) : t;
+            for (int64_t p = 0; p < n_pool; ++p) {
+                const float mv = ggml_fp16_to_fp32(mask_data[(size_t) (t * n_pool + p)]);
+                if (!std::isfinite(mv)) {
+                    ref_scores[(size_t) (t * n_pool + p)] = -INFINITY;
+                    continue;
+                }
+                float sum = 0.0f;
+                for (int64_t h = 0; h < nh; ++h) {
+                    float dot = 0.0f;
+                    for (int64_t d = 0; d < hsk; ++d) {
+                        dot += q_data[(size_t) ((t * nh + h) * hsk + d)] * k_deq[(size_t) (p * hsk + d)];
+                    }
+                    sum += std::max(dot, 0.0f) * w_data[(size_t) (tw * nh + h)];
+                }
+                ref_scores[(size_t) (t * n_pool + p)] = sum + mv;
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                ggml_backend_tensor_set(t, q_data.data(), 0, q_data.size() * sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                ggml_backend_tensor_set(t, k_raw.data(), 0, k_raw.size());
+            } else if (strcmp(t->name, "w") == 0) {
+                ggml_backend_tensor_set(t, w_data.data(), 0, w_data.size() * sizeof(float));
+            } else if (strcmp(t->name, "mv") == 0) {
+                if (use_vis) {
+                    ggml_backend_tensor_set(t, vis_data.data(), 0, vis_data.size() * sizeof(int32_t));
+                } else {
+                    ggml_backend_tensor_set(t, mask_data.data(), 0, mask_data.size() * sizeof(ggml_fp16_t));
+                }
+            } else if (strcmp(t->name, "blocks") == 0) {
+                std::vector<int32_t> bdata((size_t) (n_blk * n_pool));
+                for (int64_t p = 0; p < n_pool; ++p) {
+                    for (int64_t c = 0; c < n_blk; ++c) {
+                        const int64_t cell = p * n_blk + c;
+                        bdata[(size_t) (p * n_blk + c)] = cell < n_kv ? (int32_t) cell : n_kv;
+                    }
+                }
+                ggml_backend_tensor_set(t, bdata.data(), 0, bdata.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "extra") == 0) {
+                std::vector<int32_t> edata((size_t) (n_extra * nb));
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t c = 0; c < n_extra; ++c) {
+                        const int32_t val = (c == n_extra - 1 && r % 3 == 0) ? (idx_offset + n_kv) : (int32_t) ((r + c) % std::max<int32_t>(1, idx_offset + n_kv));
+                        edata[(size_t) (r * n_extra + c)] = val;
+                    }
+                }
+                ggml_backend_tensor_set(t, edata.data(), 0, edata.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -10263,6 +10557,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lightning_indexer(64,  16, 65, 32, 1, 1, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_lightning_indexer(256, 16, 65,  7, 1, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 65,  7, 2, 1, GGML_TYPE_BF16));
+    // GGML_OP_LIGHTNING_INDEXER_SELECT (internally tiled indexer + top-k + sparse index output)
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+        // Qwen4 QSA layout: USE_SCORE, uniform per-tile weights, blocks + extra, prefix vis, multi-tile with 64-row alignment and uneven tail
+        test_cases.emplace_back(new test_lightning_indexer_select(128, 4, 65, 135, 8, 4, 3, 260, 0, true, true, true, 64, type_K));
+        // Qwen4 QSA decode (single token)
+        test_cases.emplace_back(new test_lightning_indexer_select(128, 4, 64, 1, 8, 4, 3, 256, 0, true, true, true, 64, type_K));
+    }
+    // Qwen4 QSA full F16 mask multi-tile and single-tile
+    test_cases.emplace_back(new test_lightning_indexer_select(128, 4, 64, 131, 8, 4, 3, 256, 0, true, false, true, 64, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_select(128, 4, 64, 19,  8, 4, 3, 256, 0, true, true,  true, 64, GGML_TYPE_F16));
+    // DeepSeek-V4.1 layout: mask-filtered (flags = 0), per-token weights, no blocks, extra raw indices with idx_offset > 0
+    test_cases.emplace_back(new test_lightning_indexer_select(128, 16, 72, 133, 12, 0, 16, 72, 32, false, true,  false, 64, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_select(128, 16, 72, 19,  12, 0, 16, 72, 32, false, false, false, 64, GGML_TYPE_F16));
+    // Small multi-tile batch (exercises shared-row parallel path on CPU when nb < n_threads)
+    test_cases.emplace_back(new test_lightning_indexer_select(64, 4, 33, 5, 4, 2, 1, 66, 0, true, true, true, 2, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer_select(64, 4, 33, 5, 4, 0, 0, 33, 0, false, false, false, 2, GGML_TYPE_F16));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));

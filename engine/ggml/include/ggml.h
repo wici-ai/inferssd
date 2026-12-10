@@ -593,6 +593,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_ROW_MASK,
+        GGML_OP_LIGHTNING_INDEXER_SELECT,
 
         GGML_OP_COUNT,
     };
@@ -2740,6 +2741,33 @@ extern "C" {
     // idx_offset: added to valid picked cells (not to extra cells)
     // res:        [n_top*n_blk + n_extra, ne1, ne2, ne3] i32 (op = GGML_OP_TOP_K_MASK), invalid slots set to -1
     //
+    // flags for ggml_lightning_indexer_select
+    #define GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE (1 << 0)
+
+    // Internally query-tiled lightning indexer + top-k + compact sparse KV index selection.
+    // q:           [idx_dim, n_head, n_tokens] f32
+    // k:           [idx_dim, 1, n_pool]        (backend-supported K type, e.g. f32/f16/bf16/q8_0)
+    // weights:     [n_head, n_w]               f32, n_w == n_tokens or n_w == min(n_tile, n_tokens) (reused per tile)
+    // mask_or_vis: [n_tokens]                  i32 (prefix visible pool count per query) or [n_pool, n_tokens] f16 mask
+    // blocks:      [n_blk, n_pool]             i32, optional pool-to-KV cell map
+    // extra:       [n_extra, n_tokens]         i32, optional fixed KV indices appended per query
+    // flags:       bit 0 (GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE): filter picks by score instead of mask
+    // n_tile:      maximum query rows materialized per internal scratch tile (> 0)
+    // res:         [n_top*n_blk + n_extra, n_tokens] i32 (op = GGML_OP_LIGHTNING_INDEXER_SELECT)
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask_or_vis,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_top,
+            int32_t               n_kv,
+            int32_t               idx_offset,
+            int32_t               flags,
+            int32_t               n_tile);
+
     GGML_API struct ggml_tensor * ggml_top_k_idx(
             struct ggml_context * ctx,
             struct ggml_tensor  * top_k,

@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-ops.h"
 
 #import "ggml-impl.h"
 
@@ -1195,6 +1196,31 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->type == op->type &&
                 op->src[0]->nb[0] == ggml_type_size(op->type) &&
                 op->nb[0] == ggml_type_size(op->type);
+        case GGML_OP_LIGHTNING_INDEXER_SELECT: {
+            if (!has_simdgroup_reduction || op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op)) {
+                return false;
+            }
+            if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3]) {
+                return false;
+            }
+            const size_t alloc_size = ggml_metal_op_lightning_indexer_select_alloc_size(op);
+            if (alloc_size == 0 || (dev->props.max_buffer_size > 0 && alloc_size > dev->props.max_buffer_size)) {
+                return false;
+            }
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 &&
+                (op->src[1]->type == GGML_TYPE_F32 ||
+                 op->src[1]->type == GGML_TYPE_F16 ||
+                 op->src[1]->type == GGML_TYPE_BF16 ||
+                 op->src[1]->type == GGML_TYPE_Q8_0) &&
+                ((op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3])) ||
+                 (op->src[3]->type == GGML_TYPE_F16 && op->src[3]->nb[0] == ggml_type_size(GGML_TYPE_F16))) &&
+                (op->src[4] == NULL || (op->src[4]->type == GGML_TYPE_I32 && op->src[4]->nb[0] == sizeof(int32_t))) &&
+                (op->src[5] == NULL || (op->src[5]->type == GGML_TYPE_I32 && op->src[5]->nb[0] == sizeof(int32_t))) &&
+                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+                op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
+                op->src[2]->nb[0] == ggml_type_size(op->src[2]->type);
+        }
         case GGML_OP_LIGHTNING_INDEXER:
             return has_simdgroup_reduction &&
                 op->type == GGML_TYPE_F32 &&
