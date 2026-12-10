@@ -866,6 +866,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
 
+    if (sigmoid_vec4_device) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(sigmoid_vec4_device));
+    }
+
     if (h2d_stage_base != nullptr) {
         (void) cudaSetDevice(device);
         if (h2d_stage_chunk_used > 0 && h2d_stage_last_stream != nullptr) {
@@ -6041,6 +6047,53 @@ static bool ggml_cuda_graph_set_enabled(
 }
 #endif // USE_CUDA_GRAPH
 
+// Prepare outside capture; the allocation and counters survive every graph replay.
+static void ggml_cuda_sigmoid_vec4_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ctx.sigmoid_vec4_allocation_tried) {
+        return;
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (!ggml_sigmoid_vec4_marked(graph->nodes[i])) {
+            continue;
+        }
+        ctx.sigmoid_vec4_allocation_tried = true;
+        const auto err = cudaMalloc((void **) &ctx.sigmoid_vec4_device, sizeof(ggml_sigmoid_vec4_counts));
+        if (err == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            ctx.sigmoid_vec4_device = nullptr; // scalar fallback, never an execution positive
+            return;
+        }
+        CUDA_CHECK(err);
+        CUDA_CHECK(cudaMemsetAsync(ctx.sigmoid_vec4_device, 0, sizeof(ggml_sigmoid_vec4_counts), ctx.stream()));
+        // Nonblocking compute streams must not race a default-stream memset.
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        return;
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(graph);
+#endif
+}
+
+static bool ggml_cuda_sigmoid_vec4_snapshot(ggml_backend_t backend, ggml_sigmoid_vec4_snapshot * out) {
+    if (!backend || !out || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
+    if (ctx.stream_capturing || cudaSetDevice(ctx.device) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+        return false;
+    }
+    auto result = ctx.sigmoid_vec4_host;
+    if (ctx.sigmoid_vec4_device && cudaMemcpy(&result.device, ctx.sigmoid_vec4_device,
+            sizeof(result.device), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    *out = result; // publish only after successful synchronization and copy
+    return true;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -6049,6 +6102,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (cuda_ctx->abort_callback && cuda_ctx->abort_callback(cuda_ctx->abort_callback_data)) {
         return GGML_STATUS_ABORTED;
     }
+    ggml_cuda_sigmoid_vec4_prepare(*cuda_ctx, cgraph);
 
     cuda_ctx->graph_compute_calls++;
     bool use_cuda_graph             = false;
@@ -8251,6 +8305,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, GGML_SIGMOID_VEC4_SNAPSHOT) == 0) {
+        return (void *) ggml_cuda_sigmoid_vec4_snapshot;
+    }
+#endif
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;
     }

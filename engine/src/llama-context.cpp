@@ -1007,6 +1007,7 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    sigmoid_vec4_request_boundary(false);
     {
         ggml_backend_sched_ssd_copy_stats now = {};
         ggml_backend_sched_ssd_copy_stats_get(sched.get(), &now);
@@ -3098,7 +3099,69 @@ void llama_context::finish_ssd_kv_pass(bool allow_defer) {
     }
 }
 
+void llama_context::sigmoid_vec4_request_boundary(bool begin) {
+    if (model.arch != LLM_ARCH_QWEN4EXP || model.type != LLM_TYPE_35B_A3B) {
+        return;
+    }
+    if (!begin && sigmoid_vec4_request_start.empty()) {
+        return;
+    }
+    // Drain scheduler work as well as device streams before taking a request snapshot.
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    for (const auto & owned : backends) {
+        auto backend = owned.get();
+        auto dev = ggml_backend_get_device(backend);
+        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto snapshot = reg ? reinterpret_cast<ggml_sigmoid_vec4_snapshot_fn>(
+            ggml_backend_reg_get_proc_address(reg, GGML_SIGMOID_VEC4_SNAPSHOT)) : nullptr;
+        if (!snapshot) {
+            continue;
+        }
+        const auto start = sigmoid_vec4_request_start.find(backend);
+        if (!begin && start == sigmoid_vec4_request_start.end()) {
+            continue;
+        }
+        ggml_sigmoid_vec4_snapshot now;
+        if (!snapshot(backend, &now)) {
+            LLAMA_LOG_WARN("[qwen4_scatter_vec4] backend=%s status=snapshot_failed boundary=%s\n",
+                ggml_backend_name(backend), begin ? "begin" : "end");
+            sigmoid_vec4_request_start.erase(backend);
+            continue;
+        }
+        if (start != sigmoid_vec4_request_start.end()) {
+            const auto & before = start->second;
+            LLAMA_LOG_INFO("[qwen4_scatter_vec4] backend=%s synchronized=1 request_executions=%llu "
+                "request_elements=%llu lifetime_min_k=%llu lifetime_max_k=%llu\n",
+                ggml_backend_name(backend), now.device.executions - before.device.executions,
+                now.device.elements - before.device.elements, now.device.min_k, now.device.max_k);
+            static const char * reasons[] = { "eligible", "post_scale", "layout", "size", "alignment", "overlap", "counter" };
+            for (int i = 1; i < static_cast<int>(ggml_sigmoid_vec4_gate::count); ++i) {
+                const auto rejected = now.rejected[i] - before.rejected[i];
+                if (rejected) {
+                    LLAMA_LOG_INFO("[qwen4_scatter_vec4_reject] backend=%s gate=%s host_dispatches=%llu\n",
+                        ggml_backend_name(backend), reasons[i], rejected);
+                }
+            }
+        }
+        if (begin) {
+            sigmoid_vec4_request_start[backend] = now;
+        } else {
+            sigmoid_vec4_request_start.erase(backend);
+        }
+    }
+}
+
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
+    // Existing native boundaries: active -> prefill_done -> request_end. Snapshot
+    // only at request boundaries, not at each token or on host launch attempts.
+    if (active) {
+        sigmoid_vec4_request_boundary(true);
+    } else if (dense_stream.phase && std::strcmp(dense_stream.phase, "decode") == 0) {
+        sigmoid_vec4_request_boundary(false);
+    }
+
     const int64_t transition_start_us = ggml_time_us();
     if (drop_expert_mmap_pages_pending) {
         drop_expert_mmap_pages_pending = false;

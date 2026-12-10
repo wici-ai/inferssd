@@ -10,6 +10,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
+#include "ggml-sigmoid-vec4.h"
 
 #include <atomic>
 #include <functional>
@@ -473,6 +474,9 @@ private:
     bool cpu_sink_enabled = false; // every pass computes the experts on the CPU sink
     bool cpu_prefill_hint = false; // a sink prefill predicts each next layer's routes for its read-ahead
     llama_dense_stream_meter dense_stream;
+    void sigmoid_vec4_request_boundary(bool begin);
+    std::map<ggml_backend_t, ggml_sigmoid_vec4_snapshot> sigmoid_vec4_request_start;
+
     bool cpu_prefill_actual_shape_enabled = false;
     bool cpu_prefill_actual_shape_active = false;
     bool cpu_prefill_compute_retained = false;
