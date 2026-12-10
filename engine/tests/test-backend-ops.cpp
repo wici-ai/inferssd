@@ -1193,6 +1193,8 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+
+    virtual bool require_deterministic() { return false; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
 
     ggml_cgraph * gf = nullptr;
@@ -1434,6 +1436,31 @@ struct test_case {
         const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
+
+        if (ud.ok && cmp_ok && require_deterministic()) {
+            const size_t nbytes = ggml_nbytes(out);
+            std::vector<uint8_t> first(nbytes);
+            std::vector<uint8_t> again(nbytes);
+            if (ggml_backend_graph_compute(backend1, gf) != GGML_STATUS_SUCCESS) {
+                printf("[%s] determinism compute failed ", ggml_op_desc(out));
+                ud.ok = false;
+            } else {
+                ggml_backend_tensor_get(out, first.data(), 0, nbytes);
+                for (int rep = 0; rep < 3; ++rep) {
+                    if (ggml_backend_graph_compute(backend1, gf) != GGML_STATUS_SUCCESS) {
+                        printf("[%s] determinism repeat %d compute failed ", ggml_op_desc(out), rep + 1);
+                        ud.ok = false;
+                        break;
+                    }
+                    ggml_backend_tensor_get(out, again.data(), 0, nbytes);
+                    if (memcmp(first.data(), again.data(), nbytes) != 0) {
+                        printf("[%s] non-deterministic output on repeat %d ", ggml_op_desc(out), rep + 1);
+                        ud.ok = false;
+                        break;
+                    }
+                }
+            }
+        }
 
         ggml_backend_buffer_free(buf);
 
@@ -5984,6 +6011,10 @@ struct test_top_k : public test_case {
     // When there are ties, only validate the final result.
     // The logic in err can't handle the sentinel tensors.
     bool run_whole_graph() override { return ties; }
+
+    // Order-sensitive consumers (such as direct sparse-attention index tensors)
+    // require repeated identical TOP_K launches to emit bitwise-identical indices.
+    bool require_deterministic() override { return true; }
 
     double err(const float * a, const float * b, size_t n) override {
         // When there are no ties, we expect the exact same set of indices,

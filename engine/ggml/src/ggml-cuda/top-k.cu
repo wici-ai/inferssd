@@ -12,43 +12,13 @@
 #include <numeric>
 #include <vector>
 
-#ifdef GGML_CUDA_USE_CUB
-#    include <cub/cub.cuh>
-#    if (CCCL_MAJOR_VERSION >= 3 && CCCL_MINOR_VERSION >= 2)
-#        define CUB_TOP_K_AVAILABLE
-#        include <cuda/iterator>
-#        include <cuda/stream_ref>
-using namespace cub;
-#    endif  // CCCL_MAJOR_VERSION >= 3 && CCCL_MINOR_VERSION >= 2
-#endif      // GGML_CUDA_USE_CUB
-
-#ifdef CUB_TOP_K_AVAILABLE
-
-static void top_k_cub(ggml_cuda_pool & pool,
-                      const float *    src,
-                      int *            dst,
-                      const int        ncols,
-                      const int        k,
-                      cudaStream_t     stream) {
-    auto requirements = cuda::execution::require(cuda::execution::determinism::not_guaranteed,
-                                                 cuda::execution::output_ordering::unsorted);
-    auto stream_env   = cuda::stream_ref{ stream };
-    auto env          = cuda::std::execution::env{ stream_env, requirements };
-
-    auto indexes_in = cuda::make_counting_iterator(0);
-
-    size_t temp_storage_bytes = 0;
-    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, temp_storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k,
-                         env));
-
-    ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(pool, temp_storage_bytes);
-    void *                        d_temp_storage = temp_storage_alloc.get();
-
-    CUDA_CHECK(DeviceTopK::MaxPairs(d_temp_storage, temp_storage_bytes, src, cuda::discard_iterator(), indexes_in, dst,
-                         ncols, k, env));
-}
-
-#else  // !CUB_TOP_K_AVAILABLE
+// Do not dispatch to cub::DeviceTopK::MaxPairs on CCCL >= 3.2: CCCL enforces
+// cuda::execution::determinism::not_guaranteed and output_ordering::unsorted,
+// producing run-to-run non-deterministic index permutations and tie breaks
+// (exposed directly by GGML_FLASH_ATTN_MASK_SPARSE_IDX, which no longer
+// canonicalizes order through a dense mask scatter) while also issuing one
+// serial per-row launch sequence when nrows > 1. Reuse the deterministic
+// row-chunked argsort path below across all CUDA/CCCL versions.
 
 static int next_power_of_2(int x) {
     int n = 1;
@@ -81,7 +51,7 @@ static int64_t top_k_small_chunk_rows(const int64_t ncols, const int64_t nrows) 
     return std::min<int64_t>(nrows, std::min<int64_t>(max_by_mem, max_by_int));
 }
 
-#    ifdef GGML_CUDA_USE_CUB
+#ifdef GGML_CUDA_USE_CUB
 static int64_t top_k_cub_chunk_rows(const int64_t ncols, const int64_t nrows) {
     // tmp_dst (4B) + temp_indices (4B) + temp_keys (4B) + CUB segmented/radix scratch (~12B) per element.
     const size_t  per_row_est = size_t(ncols) * 24;
@@ -89,15 +59,13 @@ static int64_t top_k_cub_chunk_rows(const int64_t ncols, const int64_t nrows) {
     const int64_t max_by_grid = std::min<int64_t>(65535, std::max<int64_t>(1, INT_MAX / ncols));
     return std::min<int64_t>(nrows, std::min<int64_t>(max_by_mem, max_by_grid));
 }
-#    else
+#else
 static int64_t top_k_bitonic_large_chunk_rows(const int64_t ncols, const int64_t nrows) {
     const size_t  row_bytes  = argsort_f32_i32_cuda_bitonic_large_row_bytes((int) ncols);
     const int64_t max_by_mem = std::max<int64_t>(1, (int64_t) (top_k_max_scratch_bytes() / std::max<size_t>(row_bytes, 1)));
     return std::min<int64_t>(nrows, std::min<int64_t>(max_by_mem, INT_MAX));
 }
-#    endif
-
-#endif  // CUB_TOP_K_AVAILABLE
+#endif
 
 template<int ncols>
 static __global__ void top_k_warp_f32_i32(const float * src, int * dst, const int k, const int nrows) {
@@ -322,14 +290,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (top_k_warp(src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
-#ifdef CUB_TOP_K_AVAILABLE
-    // TODO: Switch to `DeviceSegmentedTopK` for multi-row TopK once implemented
-    // https://github.com/NVIDIA/cccl/issues/6391
-    // TODO: investigate if there exists a point where parallelized argsort is faster than sequential top-k
-    for (int64_t i = 0; i < nrows; i++) {
-        top_k_cub(pool, src0_d + i * ncols, dst_d + i * k, (int) ncols, (int) k, stream);
-    }
-#elif defined(GGML_CUDA_USE_CUB)  // CUB_TOP_K_AVAILABLE
+#ifdef GGML_CUDA_USE_CUB
     // Fall back to row-chunked argsort + copy so pool scratch stays bounded.
     const size_t  max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
     const bool    use_cub        = ncols > 1024 || size_t(next_power_of_2((int) ncols)) * sizeof(int) > max_shared_mem;
@@ -384,16 +345,7 @@ size_t ggml_cuda_op_top_k_pool_size(const ggml_tensor * dst) {
     if (top_k_warp(nullptr, nullptr, ncols, nrows, k, cudaStream_t{}, /*launch=*/false)) {
         return 0;
     }
-#ifdef CUB_TOP_K_AVAILABLE
-    GGML_UNUSED(nrows);
-    auto requirements = cuda::execution::require(cuda::execution::determinism::not_guaranteed,
-                                                 cuda::execution::output_ordering::unsorted);
-    auto env          = cuda::std::execution::env{ cuda::stream_ref{ cudaStream_t{} }, requirements };
-    size_t temp_storage_bytes = 0;
-    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, temp_storage_bytes, (const float *) nullptr, cuda::discard_iterator(),
-                         cuda::make_counting_iterator(0), (int *) nullptr, (int) ncols, (int) k, env));
-    return ggml_cuda_pool_alloc_size(temp_storage_bytes);
-#elif defined(GGML_CUDA_USE_CUB)
+#ifdef GGML_CUDA_USE_CUB
     GGML_UNUSED(k);
     const size_t  max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
     const bool    use_cub        = ncols > 1024 || size_t(next_power_of_2((int) ncols)) * sizeof(int) > max_shared_mem;

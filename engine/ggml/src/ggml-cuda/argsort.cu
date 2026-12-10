@@ -62,11 +62,11 @@ static cudaError_t argsort_f32_i32_cub_sort(void *             d_temp_storage,
                 ncols * nrows, nrows,                            // num items, num segments
                 offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream);
         } else {
-            return DeviceSegmentedSort::SortPairs(d_temp_storage, temp_storage_bytes, keys,
-                                                      keys,                  // keys (in-place)
-                                                      indices, dst,          // values (indices)
-                                                      ncols * nrows, nrows,  // num items, num segments
-                                                      offset_iterator, offset_iterator + 1, stream);
+            return DeviceSegmentedSort::StableSortPairs(d_temp_storage, temp_storage_bytes, keys,
+                                                            keys,                  // keys (in-place)
+                                                            indices, dst,          // values (indices)
+                                                            ncols * nrows, nrows,  // num items, num segments
+                                                            offset_iterator, offset_iterator + 1, stream);
         }
     } else {
         if (nrows == 1) {
@@ -79,9 +79,9 @@ static cudaError_t argsort_f32_i32_cub_sort(void *             d_temp_storage,
                 d_temp_storage, temp_storage_bytes, keys, keys, indices, dst, ncols * nrows, nrows,
                 offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream);
         } else {
-            return DeviceSegmentedSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, keys, keys,
-                                                                indices, dst, ncols * nrows, nrows,
-                                                                offset_iterator, offset_iterator + 1, stream);
+            return DeviceSegmentedSort::StableSortPairsDescending(d_temp_storage, temp_storage_bytes, keys, keys,
+                                                                      indices, dst, ncols * nrows, nrows,
+                                                                      offset_iterator, offset_iterator + 1, stream);
         }
     }
 }
