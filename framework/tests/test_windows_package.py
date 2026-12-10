@@ -75,3 +75,34 @@ def test_a_driver_library_must_be_delay_loaded_even_where_the_driver_is(tmp_path
     (package / "ggml-cuda.dll").write_bytes(binary("nvcuda.dll"))
     with pytest.raises(ValueError, match="nvcuda.dll must be delay-loaded"):
         check.audit(package)
+
+
+def test_portable_windows_package_cpu_features_contract():
+    baseline = ["SSE3", "SSSE3", "AVX", "AVX2", "F16C", "FMA", "BMI2"]
+    assert check.verify_cpu_features(baseline) == sorted(baseline)
+    with pytest.raises(ValueError, match="missing required portable AVX2 features"):
+        check.verify_cpu_features([])
+    with pytest.raises(ValueError, match="missing required portable AVX2 features"):
+        check.verify_cpu_features(["SSE3", "SSSE3", "AVX"])
+    with pytest.raises(ValueError, match="non-portable host CPU features"):
+        check.verify_cpu_features([*baseline, "AVX512"])
+    with pytest.raises(ValueError, match="non-portable host CPU features"):
+        check.verify_cpu_features([*baseline, "AVX_VNNI"])
+
+
+def test_windows_toolchain_and_packaging_enable_portable_avx2():
+    toolchain = (ROOT / "engine/cmake/x64-windows-llvm.cmake").read_text(encoding="utf-8")
+    assert "CMAKE_HOST_SYSTEM_NAME" in toolchain
+    for rel in ("scripts/package-windows.ps1", ".github/workflows/package-windows.yml"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        for flag in (
+            "-DGGML_SSE42=ON",
+            "-DGGML_AVX=ON",
+            "-DGGML_AVX2=ON",
+            "-DGGML_FMA=ON",
+            "-DGGML_F16C=ON",
+            "-DGGML_BMI2=ON",
+            "-DGGML_AVX_VNNI=OFF",
+            "-DGGML_AVX512=OFF",
+        ):
+            assert flag in text, f"{flag} missing from {rel}"

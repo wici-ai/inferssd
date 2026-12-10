@@ -52,6 +52,24 @@ def imports(path: Path) -> list[str]:
 # starts where that driver is absent; a normal import would stop every binary that has it.
 DRIVER_LIBRARIES = {"nvcuda.dll"}
 
+# Portable Windows x64 packages target minimum_cpu='avx2' (Haswell/Excavator+): require the full
+# AVX2 baseline and reject non-portable host ISA features that would SIGILL on older AVX2 CPUs.
+REQUIRED_PORTABLE_CPU_FEATURES = frozenset({"SSE3", "SSSE3", "AVX", "AVX2", "F16C", "FMA", "BMI2"})
+FORBIDDEN_PORTABLE_CPU_FEATURES = frozenset({
+    "AVX_VNNI", "AVX512", "AVX512_VBMI", "AVX512_VNNI", "AVX512_BF16", "AMX_INT8",
+})
+
+
+def verify_cpu_features(features: list[str]) -> list[str]:
+    present = set(features)
+    missing = sorted(REQUIRED_PORTABLE_CPU_FEATURES - present)
+    leaked = sorted(FORBIDDEN_PORTABLE_CPU_FEATURES & present)
+    if missing:
+        raise ValueError(f"packaged ggml-cpu is missing required portable AVX2 features: {missing}")
+    if leaked:
+        raise ValueError(f"packaged ggml-cpu contains non-portable host CPU features: {leaked}")
+    return sorted(present)
+
 
 def audit(package: Path) -> dict[str, int]:
     files = [p for p in package.rglob("*") if p.suffix.casefold() in (".exe", ".dll", ".pyd")]
@@ -159,7 +177,8 @@ def main() -> None:
     cpu = parse_probe("cpu", subprocess.check_output([str(package / resources["probes"]["cpu"]),
         "--rows", "64", "--cols", "256", "--tokens", "1,2", "--min-seconds", "0", "--threads", "1"]).decode("utf-8"))
     assert cpu["compute"] and not cpu["skipped"]
-    receipt = {"version": version, "binary_audit": audit(package),
+    cpu_features = verify_cpu_features(cpu["ggml_features"])
+    receipt = {"version": version, "cpu_features": cpu_features, "binary_audit": audit(package),
                "owned_runtime": owned_runtime(package, args.work / "owned run")}
     (args.work / "check-receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     print(json.dumps({"package_check": "passed", "label": version["label"], **receipt["binary_audit"]}))

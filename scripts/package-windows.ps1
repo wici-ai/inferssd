@@ -129,7 +129,9 @@ function Remove-StagedDirectory([string]$Path) {
 }
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
-    '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
+    '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_SSE42=ON', '-DGGML_AVX=ON', '-DGGML_AVX2=ON',
+    '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON', '-DGGML_AVX_VNNI=OFF',
+    '-DGGML_AVX512=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
   $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
@@ -219,6 +221,21 @@ try {
     $version = (& $command --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or !$version.label) { throw 'The packaged command has no valid build label.' }
     Native $command @('serve', '--help')
+    # Verify the portable x64 ggml-cpu.dll was compiled with the declared minimum_cpu='avx2'
+    # baseline and did not leak non-portable host ISA features (e.g. AVX-VNNI / AVX-512).
+    Native $python @('-I', '-c', @"
+import ctypes, os, sys
+from pathlib import Path
+bin_dir = Path(sys.argv[1])
+os.add_dll_directory(str(bin_dir))
+dll = ctypes.CDLL(str(bin_dir / 'ggml-cpu.dll'))
+required = ('sse3', 'ssse3', 'avx', 'avx2', 'fma', 'f16c', 'bmi2')
+forbidden = ('avx_vnni', 'avx512', 'avx512_vbmi', 'avx512_vnni', 'avx512_bf16', 'amx_int8')
+missing = [f for f in required if not getattr(dll, f'ggml_cpu_has_{f}')()]
+leaked = [f for f in forbidden if getattr(dll, f'ggml_cpu_has_{f}')()]
+if missing or leaked:
+    raise SystemExit(f'ggml-cpu.dll portable AVX2 contract failed: missing={missing} leaked={leaked}')
+"@, (Join-Path $package 'bin'))
   } finally { $env:INFERSSD_RESOURCES = $previousResources }
   if ($version.version -notmatch '^[0-9]{6}\.[1-9][0-9]*$') { throw 'The packaged command has no <yymmdd>.<build> version.' }
   $name = 'inferssd-' + $version.version + '-' + $suffix
