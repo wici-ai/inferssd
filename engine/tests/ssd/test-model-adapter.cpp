@@ -425,6 +425,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_DEEPSEEK2OCR,
         LLM_ARCH_DEEPSEEK32,
         LLM_ARCH_DOTS1,
+        LLM_ARCH_DOTS3NOTE,
         LLM_ARCH_ERNIE4_5_MOE,
         LLM_ARCH_EXAONE_MOE,
         LLM_ARCH_GLM4_MOE,
@@ -540,11 +541,9 @@ void standard_silu_moe_admission() {
     // Unsupported activations, non-standard routing/tensor contracts, and embedding/dense-only archs
     // remain explicitly refused.
     const llm_arch excluded[] = {
-        LLM_ARCH_BAILINGMOE3,
         LLM_ARCH_OPENAI_MOE,
         LLM_ARCH_LLAMA4,
         LLM_ARCH_GROVEMOE,
-        LLM_ARCH_STEP35,
         LLM_ARCH_BERT,
         LLM_ARCH_NOMIC_BERT_MOE,
         LLM_ARCH_NEMOTRON_H,
@@ -568,7 +567,15 @@ void optional_swiglu_clamp_admission() {
     in.post_norm = nullptr;
     in.post_norm_eps = 0.0f;
 
-    for (llm_arch arch : { LLM_ARCH_HY_V4, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DEEPSEEK4 }) {
+    const std::pair<llm_arch, llama_ssd::expert_activation> clamp_archs[] = {
+        { LLM_ARCH_HY_V4,       llama_ssd::expert_activation::swiglu_clamp },
+        { LLM_ARCH_HY_V4_FLASH, llama_ssd::expert_activation::swiglu_clamp },
+        { LLM_ARCH_GLM5_NEXT,   llama_ssd::expert_activation::swiglu_clamp },
+        { LLM_ARCH_DEEPSEEK4,   llama_ssd::expert_activation::swiglu_clamp },
+        { LLM_ARCH_BAILINGMOE3, llama_ssd::expert_activation::swiglu_post_clamp },
+        { LLM_ARCH_STEP35,      llama_ssd::expert_activation::swiglu_post_clamp },
+    };
+    for (const auto & [arch, clamped_act] : clamp_archs) {
         llama_hparams unclamped{};
         const auto probe_req = llama_ssd::describe_experts(arch, unclamped, -1);
         CHECK(probe_req.activation == llama_ssd::expert_activation::swiglu && !probe_req.finite_clamp);
@@ -579,7 +586,7 @@ void optional_swiglu_clamp_admission() {
         llama_hparams clamped{};
         clamped.swiglu_clamp_exp[0] = 7.0f;
         const auto layer_clamped = llama_ssd::validate_experts(llama_ssd::describe_experts(arch, clamped, 0), in);
-        CHECK(layer_clamped.accepted() && layer_clamped.execution.activation == llama_ssd::expert_activation::swiglu_clamp &&
+        CHECK(layer_clamped.accepted() && layer_clamped.execution.activation == clamped_act &&
             layer_clamped.execution.clamp == 7.0f);
 
         for (float bad : {INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {

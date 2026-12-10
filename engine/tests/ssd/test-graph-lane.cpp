@@ -2086,6 +2086,7 @@ int main() {
                     else if (kind == SSD_VRAM_ACTIVATION_GEGLU) { h[i] = gelu(g[i]) * u[i]; }
                     else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i]; }
                     else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
+                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) { h[i] = std::min(silu(g[i]), limit) * std::clamp(u[i], -limit, limit); }
                     else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
                 }
                 multiply(GGML_TYPE_Q8_0, down[routes[route]].data(), latent, hidden, h.data(), d, quantize_activations);
@@ -2222,6 +2223,9 @@ int main() {
     options.activation = { SSD_VRAM_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
     if (run(nullptr, output, stats)) { fail(error); }
     compare_with(output, by_hand(SSD_VRAM_ACTIVATION_REGLU), by_hand(SSD_VRAM_ACTIVATION_REGLU, false, true), "reglu");
+    options.activation = { SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, limit };
+    if (run(nullptr, output, stats)) { fail(error); }
+    compare_with(output, by_hand(SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP), by_hand(SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP, false, true), "swiglu_post_clamp");
     options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     {
         // Fill one batch with eight copied experts and all token rows. Spare weight slots in a smaller batch

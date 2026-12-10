@@ -187,7 +187,8 @@ struct generic_engine {
         if (gated == (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR)) {
             throw std::runtime_error("generic VRAM activation does not match the expert format");
         }
-        if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
+        if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
+                activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) {
             if (std::isnan(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("generic VRAM engine invalid SwiGLU clamp");
             }

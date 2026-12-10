@@ -2370,6 +2370,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, execution.clamp };
                 break;
+            case llama_ssd::expert_activation::swiglu_post_clamp:
+                descriptor->activation =
+                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, execution.clamp, nullptr, 0.0f };
+                break;
             case llama_ssd::expert_activation::swiglu:
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };

@@ -3294,6 +3294,12 @@ struct ssd_cpu_sink {
             ggml_vec_geglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
         } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_REGLU) {
             ggml_vec_reglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+        } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP) {
+            const float limit = swiglu_limit;
+            ggml_vec_silu_f32(hidden, w.hidden, w.hidden);
+            for (int row = 0; row < hidden; ++row) {
+                w.hidden[row] = std::min(w.hidden[row], limit) * std::clamp(w.hidden_up[row], -limit, limit);
+            }
         }
         quantize_hidden(w.hidden, w.down_quant, hidden);
     }
@@ -5695,6 +5701,7 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
             return std::isfinite(activation->situ_beta) && activation->situ_beta > 0.0f &&
                 std::isfinite(activation->situ_linear_beta);
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
+        case SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
         case SSD_CPU_SINK_ACTIVATION_GEGLU:

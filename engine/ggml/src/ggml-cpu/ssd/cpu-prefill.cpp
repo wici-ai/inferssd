@@ -39,6 +39,7 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
             return std::isfinite(activation->situ_beta) && activation->situ_beta > 0.0f &&
                 std::isfinite(activation->situ_linear_beta);
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
+        case SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
         case SSD_CPU_SINK_ACTIVATION_GEGLU:
@@ -535,8 +536,15 @@ struct ssd_cpu_prefill {
                     ggml_vec_swiglu_f32(end - begin, gate, gate, up);
                 } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
                     ggml_vec_geglu_f32(end - begin, gate, gate, up);
-                } else {
+                } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_REGLU) {
                     ggml_vec_reglu_f32(end - begin, gate, gate, up);
+                } else {
+                    const float limit = self.activation_config.swiglu_limit;
+                    const int count = end - begin;
+                    ggml_vec_silu_f32(count, gate, gate);
+                    for (int i = 0; i < count; ++i) {
+                        gate[i] = std::min(gate[i], limit) * std::clamp(up[i], -limit, limit);
+                    }
                 }
             }
         }

@@ -78,8 +78,9 @@ enum ssd_vram_activation_kind {
     SSD_VRAM_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_VRAM_ACTIVATION_SWIGLU       = 2,
     SSD_VRAM_ACTIVATION_GEGLU        = 3,
-    SSD_VRAM_ACTIVATION_RELU_SQR     = 4,
-    SSD_VRAM_ACTIVATION_REGLU        = 5,
+    SSD_VRAM_ACTIVATION_RELU_SQR          = 4,
+    SSD_VRAM_ACTIVATION_REGLU             = 5,
+    SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP = 6,
 };
 struct ssd_vram_activation {
     int32_t kind;

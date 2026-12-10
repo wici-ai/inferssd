@@ -79,6 +79,8 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
             h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i];
         } else if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
             h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit);
+        } else if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) {
+            h[i] = std::min(silu(g[i]), limit) * std::clamp(u[i], -limit, limit);
         } else {
             h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) *
                    linear_beta * std::tanh(u[i] / linear_beta);
@@ -344,15 +346,16 @@ int main() {
     for (int i = 0; i < 4; ++i) { if (!held_flags[i]) { fail("expected expert to be held"); } }
     for (int i = 4; i < 6; ++i) { if (held_flags[i]) { fail("expected expert not to be held"); } }
 
-    // Token 2..6: Verify SWIGLU, SWIGLU_CLAMP, SITU, GEGLU, REGLU hits match reference!
-    const int kinds[5] = {
+    // Token 2..7: Verify SWIGLU, SWIGLU_CLAMP, SWIGLU_POST_CLAMP, SITU, GEGLU, REGLU hits match reference!
+    const int kinds[6] = {
         SSD_VRAM_ACTIVATION_SWIGLU,
         SSD_VRAM_ACTIVATION_SWIGLU_CLAMP,
+        SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP,
         SSD_VRAM_ACTIVATION_SITU,
         SSD_VRAM_ACTIVATION_GEGLU,
         SSD_VRAM_ACTIVATION_REGLU,
     };
-    for (int k = 0; k < 5; ++k) {
+    for (int k = 0; k < 6; ++k) {
         if (provider->api->begin(tier, 1, uint64_t(2 + k), 1, err, sizeof(err))) { fail(err); }
         if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
         for (int i = 0; i < 4; ++i) {
@@ -377,7 +380,7 @@ int main() {
     }
 
     // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
-    if (provider->api->begin(tier, 1, 7, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 8, 1, err, sizeof(err))) { fail(err); }
     ssd_vram_request l1_reqs[2] = {
         make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
         make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
@@ -394,7 +397,7 @@ int main() {
     }
     if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
 
-    if (provider->api->begin(tier, 1, 8, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 9, 1, err, sizeof(err))) { fail(err); }
     if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
     if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
     if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
@@ -414,7 +417,7 @@ int main() {
     }
 
     // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
-    if (provider->api->begin(tier, 1, 9, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 10, 1, err, sizeof(err))) { fail(err); }
     int row_slots[4] = {};
     if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
     const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };

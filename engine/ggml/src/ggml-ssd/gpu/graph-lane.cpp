@@ -1225,6 +1225,11 @@ struct lane {
                 ggml_tensor * bounded = ggml_clamp(ctx, gate, -std::numeric_limits<float>::max(), limit);
                 return ggml_mul(ctx, ggml_silu(ctx, bounded), ggml_clamp(ctx, up, -limit, limit));
             }
+            case SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP: {
+                const float limit = act.swiglu_limit;
+                ggml_tensor * gate_act = ggml_clamp(ctx, ggml_silu(ctx, gate), -std::numeric_limits<float>::max(), limit);
+                return ggml_mul(ctx, gate_act, ggml_clamp(ctx, up, -limit, limit));
+            }
             case SSD_VRAM_ACTIVATION_SITU: {
                 const float beta = act.situ_beta, linear = act.situ_linear_beta;
                 // row_bytes() allows four hidden rows: up, gate, its bounded copy and its sigmoid.

@@ -381,7 +381,8 @@ struct group_engine {
         if (ungated != (a.kind == SSD_VRAM_ACTIVATION_RELU_SQR) || (ungated && groups_ > norm_rows)) {
             throw std::runtime_error("grouped VRAM activation does not match the expert format");
         }
-        if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
+        if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
+                a.kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) {
             if (std::isnan(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("grouped VRAM engine invalid SwiGLU clamp");
             }

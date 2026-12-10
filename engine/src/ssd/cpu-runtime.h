@@ -604,7 +604,8 @@ struct llama_ssd_executor_group {
                 pass.swiglu = pass.swiglu ||
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU ||
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_GEGLU ||
-                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_REGLU;
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_REGLU ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
             if (!executor->reserve_workspace(tokens, pass)) {

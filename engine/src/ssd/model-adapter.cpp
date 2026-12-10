@@ -27,10 +27,20 @@ expert_requirements describe_experts(
             [[fallthrough]];
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_HY_V4_FLASH:
             if (layer >= 0) {
                 const float limit = hparams.swiglu_clamp_exp[layer];
                 if (!std::isfinite(limit) || limit > 1e-6f) {
                     return {expert_quantization::executor_checked, expert_activation::swiglu_clamp, limit, true, false};
+                }
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_STEP35:
+            if (layer >= 0) {
+                const float limit = hparams.swiglu_clamp_exp[layer];
+                if (!std::isfinite(limit) || limit > 1e-6f) {
+                    return {expert_quantization::executor_checked, expert_activation::swiglu_post_clamp, limit, true, false};
                 }
             }
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
@@ -52,6 +62,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DOTS1:
+        case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_GLM4_MOE:
