@@ -147,6 +147,9 @@ def _ranked(counts: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
 
 
+ROUTED_TENSOR_ROLES = (*ROLES, "gate_up")
+
+
 def routed_tensor(layer: int, role: str) -> str:
     return f"blk.{layer}.ffn_{role}_exps.weight"
 
@@ -221,7 +224,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             )
             for role in ROLES
         }
-        routed = {routed_tensor(layer, role) for layer, _ in layers for role in ROLES}
+        routed = {routed_tensor(layer, role) for layer, _ in layers for role in ROUTED_TENSOR_ROLES}
         found = Experts(
             layers=len(layers),
             count=experts["count"],

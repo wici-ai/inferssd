@@ -231,8 +231,8 @@ static void ple_table_elsewhere(const std::filesystem::path & directory) {
         "the missing table shard without the table: " + error);
 }
 
-// Merged ffn_gate_up_exps.weight or an incomplete separate triple on any active block suppresses the grouped expert
-// layout instead of advertising a partial layout, while legitimate dense blocks alongside complete routed blocks pass.
+// Valid merged ffn_gate_up_exps.weight layers resolve into matching up/gate half-role entries, while layers combining
+// merged and separate roles, odd merged row counts, mismatched shapes, or incomplete separate triples suppress the layout.
 static void merged_and_partial_experts(const std::filesystem::path & directory) {
     const std::vector<tensor> all_merged = {
         { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
@@ -242,7 +242,15 @@ static void merged_and_partial_experts(const std::filesystem::path & directory) 
         { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
     };
     const std::string merged_path = write(directory / "merged.gguf", all_merged, true, 0, 1, int32_t(all_merged.size()));
-    require(facts(merged_path)["experts"].is_null(), "all-merged gate_up_exps reported a grouped layout");
+    const json merged_experts = facts(merged_path)["experts"];
+    require(merged_experts.is_object() && merged_experts["count"] == 4 && merged_experts["latent"] == 64 &&
+        merged_experts["hidden"] == 32 && merged_experts["layers"] == json::parse("[[0, 0], [1, 0]]"),
+        "all-merged gate_up_exps layout: " + merged_experts.dump());
+    const json expected_fmt = json::parse(R"([
+        {"up": {"type": "q8_0", "bytes": 2176}, "gate": {"type": "q8_0", "bytes": 2176}, "down": {"type": "q8_0", "bytes": 2176}}
+    ])");
+    require(merged_experts["formats"] == expected_fmt && merged_experts["expert_bytes"] == 3 * 2176,
+        "all-merged gate_up_exps format: " + merged_experts.dump());
 
     const std::vector<tensor> mixed = {
         { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
@@ -253,7 +261,18 @@ static void merged_and_partial_experts(const std::filesystem::path & directory) 
         { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
     };
     const std::string mixed_path = write(directory / "mixed.gguf", mixed, true, 0, 1, int32_t(mixed.size()));
-    require(facts(mixed_path)["experts"].is_null(), "mixed separate and gate_up_exps reported a grouped layout");
+    const json mixed_experts = facts(mixed_path)["experts"];
+    require(mixed_experts.is_object() && mixed_experts["layers"] == json::parse("[[0, 0], [1, 0]]") &&
+        mixed_experts["formats"] == expected_fmt,
+        "mixed per-layer separate and gate_up_exps layout: " + mixed_experts.dump());
+
+    const std::vector<tensor> odd_merged = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 63, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string odd_path = write(directory / "odd-merged.gguf", odd_merged, true, 0, 1, int32_t(odd_merged.size()));
+    require(facts(odd_path)["experts"].is_null(), "odd merged gate_up_exps reported a grouped layout");
 
     const std::vector<tensor> both_on_same_layer = {
         { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },

@@ -99,7 +99,12 @@ inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout
 // expert's every role is resolved in once.
 class expert_layout {
 public:
-    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; bool ungated = false; };
+    struct routed_layer {
+        int32_t id;
+        const ggml_tensor * role[SSD_EXPERT_ROLES];
+        bool ungated = false;
+        const ggml_tensor * gate_up = nullptr;
+    };
 
     // Shared by metadata-only fit probes and source-backed expert layouts.
     static const char * describe_role(const ggml_tensor * t, ssd_expert_role & role) {
@@ -115,6 +120,27 @@ public:
         return nullptr;
     }
 
+    // Describes a contiguous non-interleaved merged ffn_gate_up_exps tensor [latent, 2 * hidden, experts],
+    // where rows [0, hidden) are gate and rows [hidden, 2 * hidden) are up (matching build_moe_ffn).
+    static const char * describe_merged_gate_up(const ggml_tensor * t, ssd_expert_role & up_role, ssd_expert_role & gate_role) {
+        if (!t || t->type < 0 || t->type >= GGML_TYPE_COUNT || t->ne[0] <= 0 || t->ne[0] > 16384 ||
+                t->ne[1] <= 0 || (t->ne[1] % 2) != 0 || (t->ne[1] / 2) > 16384 ||
+                t->ne[2] <= 0 || t->ne[2] > 65536 || t->ne[3] != 1 ||
+                ggml_blck_size(t->type) <= 0 || t->ne[0] % ggml_blck_size(t->type) || !ggml_is_contiguous(t)) {
+            return "its merged gate_up experts are not even contiguous halves of whole blocks";
+        }
+        const int64_t hidden = t->ne[1] / 2;
+        const uint64_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+        const uint64_t half_bytes = row_bytes * uint64_t(hidden);
+        if (half_bytes > std::numeric_limits<uint64_t>::max() / 2 || half_bytes * 2 != t->nb[2]) {
+            return "a merged gate_up expert's bytes are not its rows";
+        }
+        const ssd_expert_role half = {int32_t(t->type), int32_t(t->ne[0]), int32_t(hidden), row_bytes, half_bytes};
+        up_role = half;
+        gate_role = half;
+        return nullptr;
+    }
+
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
     // does not hold at a direct-read descriptor.
@@ -123,6 +149,16 @@ public:
         if (!source.resolve) { throw std::runtime_error("routed experts need a source index"); }
         expert_layout out;
         out.layers_.reserve(layers.size());
+        const auto record_extent = [&](const std::string & where, std::vector<ssd_expert_extent> & extents,
+                int32_t e, int r, int fd, uint64_t offset, uint64_t bytes) {
+            const ssd_expert_read read = ssd_expert_read_of(offset, bytes);
+            if (read.bytes > uint64_t(std::numeric_limits<int>::max()) ||
+                    read.offset > uint64_t(std::numeric_limits<int64_t>::max()) - read.bytes) {
+                throw std::runtime_error(where + ": an expert's read is out of range");
+            }
+            out.c_.read_bytes[r] = std::max(out.c_.read_bytes[r], read.bytes);
+            extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = { int32_t(fd), offset };
+        };
         for (size_t i = 0; i < layers.size(); ++i) {
             const routed_layer & in = layers[i];
             const std::string where = "routed layer " + std::to_string(in.id);
@@ -130,23 +166,45 @@ public:
                 throw std::runtime_error(where + ": routed layers must be listed once, in model order");
             }
             ssd_expert_format f = {};
-            for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-                const ggml_tensor * t = in.role[r];
-                if (r == SSD_EXPERT_GATE && in.ungated && !t) {
-                    continue;
+            int64_t expert_count = 0;
+            if (in.gate_up) {
+                if (in.ungated || in.role[SSD_EXPERT_UP] || in.role[SSD_EXPERT_GATE]) {
+                    throw std::runtime_error(where + ": merged gate_up cannot combine with ungated or separate up/gate tensors");
                 }
-                if (const char * error = describe_role(t, f.role[r])) {
+                if (const char * error = describe_merged_gate_up(in.gate_up, f.role[SSD_EXPERT_UP], f.role[SSD_EXPERT_GATE])) {
                     throw std::runtime_error(where + ": " + error);
                 }
+                if (const char * error = describe_role(in.role[SSD_EXPERT_DOWN], f.role[SSD_EXPERT_DOWN])) {
+                    throw std::runtime_error(where + ": " + error);
+                }
+                expert_count = in.gate_up->ne[2];
+                const ggml_tensor * down = in.role[SSD_EXPERT_DOWN];
+                if (down->ne[0] != f.role[SSD_EXPERT_UP].rows || down->ne[1] != f.role[SSD_EXPERT_UP].columns ||
+                        down->ne[2] != expert_count) {
+                    throw std::runtime_error(where + ": merged gate_up and down do not form one expert's shapes");
+                }
+            } else {
+                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                    const ggml_tensor * t = in.role[r];
+                    if (r == SSD_EXPERT_GATE && in.ungated && !t) {
+                        continue;
+                    }
+                    if (const char * error = describe_role(t, f.role[r])) {
+                        throw std::runtime_error(where + ": " + error);
+                    }
+                }
+                const ggml_tensor * up = in.role[SSD_EXPERT_UP], * gate = in.role[SSD_EXPERT_GATE], * down = in.role[SSD_EXPERT_DOWN];
+                if ((gate && !ggml_are_same_shape(up, gate)) ||
+                        down->ne[0] != up->ne[1] || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {
+                    throw std::runtime_error(where + ": up, gate and down do not form one expert's shapes");
+                }
+                expert_count = up->ne[2];
             }
-            const ggml_tensor * up = in.role[SSD_EXPERT_UP], * gate = in.role[SSD_EXPERT_GATE], * down = in.role[SSD_EXPERT_DOWN];
-            if ((gate && !ggml_are_same_shape(up, gate)) ||
-                    down->ne[0] != up->ne[1] || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {
-                throw std::runtime_error(where + ": up, gate and down do not form one expert's shapes");
-            }
+            const int32_t latent = f.role[SSD_EXPERT_UP].columns;
+            const int32_t hidden = f.role[SSD_EXPERT_UP].rows;
             if (i == 0) {
-                out.c_.latent = int32_t(up->ne[0]); out.c_.hidden = int32_t(up->ne[1]); out.c_.experts = int32_t(up->ne[2]);
-            } else if (up->ne[0] != out.c_.latent || up->ne[1] != out.c_.hidden || up->ne[2] != out.c_.experts) {
+                out.c_.latent = latent; out.c_.hidden = hidden; out.c_.experts = int32_t(expert_count);
+            } else if (latent != out.c_.latent || hidden != out.c_.hidden || expert_count != out.c_.experts) {
                 throw std::runtime_error(where + " has another latent, hidden or expert count than routed layer " +
                     std::to_string(layers[0].id));
             }
@@ -156,25 +214,37 @@ public:
 
             std::vector<ssd_expert_extent> extents(size_t(out.c_.experts) * SSD_EXPERT_ROLES);
             for (int32_t e = 0; e < out.c_.experts; ++e) {
-                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                if (in.gate_up) {
+                    const uint64_t half_bytes = f.role[SSD_EXPERT_GATE].bytes;
+                    const uint64_t merged_bytes = half_bytes * 2;
+                    int fd = -1; uint64_t offset = 0; size_t logical = 0;
+                    if (merged_bytes > std::numeric_limits<size_t>::max() ||
+                            !source.resolve(source.userdata, in.gate_up->name, e, size_t(merged_bytes), out.c_.experts,
+                                &fd, &offset, &logical) || logical != merged_bytes || fd < 0) {
+                        throw std::runtime_error(where + ": the source index does not hold expert " + std::to_string(e) +
+                            " of " + in.gate_up->name);
+                    }
+                    if (offset > uint64_t(std::numeric_limits<int64_t>::max()) - half_bytes) {
+                        throw std::runtime_error(where + ": an expert's read is out of range");
+                    }
+                    // build_moe_ffn splits merged gate_up with gate in rows [0, hidden) and up in rows [hidden, 2 * hidden).
+                    record_extent(where, extents, e, SSD_EXPERT_GATE, fd, offset, half_bytes);
+                    record_extent(where, extents, e, SSD_EXPERT_UP, fd, offset + half_bytes, half_bytes);
+                }
+                for (int r = in.gate_up ? SSD_EXPERT_DOWN : 0; r < SSD_EXPERT_ROLES; ++r) {
                     const uint64_t bytes = f.role[r].bytes;
                     if (bytes == 0) {
                         extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = {-1, 0};
                         continue;
                     }
                     int fd = -1; uint64_t offset = 0; size_t logical = 0;
-                    if (!source.resolve(source.userdata, in.role[r]->name, e, size_t(bytes), out.c_.experts,
-                            &fd, &offset, &logical) || logical != bytes || fd < 0) {
+                    if (bytes > std::numeric_limits<size_t>::max() ||
+                            !source.resolve(source.userdata, in.role[r]->name, e, size_t(bytes), out.c_.experts,
+                                &fd, &offset, &logical) || logical != bytes || fd < 0) {
                         throw std::runtime_error(where + ": the source index does not hold expert " + std::to_string(e) +
                             " of " + in.role[r]->name);
                     }
-                    const ssd_expert_read read = ssd_expert_read_of(offset, bytes);
-                    if (read.bytes > uint64_t(std::numeric_limits<int>::max()) ||
-                            read.offset > uint64_t(std::numeric_limits<int64_t>::max()) - read.bytes) {
-                        throw std::runtime_error(where + ": an expert's read is out of range");
-                    }
-                    out.c_.read_bytes[r] = std::max(out.c_.read_bytes[r], read.bytes);
-                    extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = { int32_t(fd), offset };
+                    record_extent(where, extents, e, r, fd, offset, bytes);
                 }
             }
             out.extents_.push_back(std::move(extents));

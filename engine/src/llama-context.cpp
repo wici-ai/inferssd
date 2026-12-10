@@ -421,8 +421,12 @@ llama_context::llama_context(
                     llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
                 for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
                     const auto & layer = model.layers[il];
-                    const bool ungated = arch_ungated && !layer.ffn_gate_exps;
-                    if (layer.ffn_up_exps && (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps) {
+                    const bool merged_gate_up = !arch_ungated && layer.ffn_gate_up_exps &&
+                        !layer.ffn_up_exps && !layer.ffn_gate_exps && layer.ffn_down_exps;
+                    const bool ungated = arch_ungated && !layer.ffn_gate_exps && !layer.ffn_gate_up_exps;
+                    const bool separate = !layer.ffn_gate_up_exps && layer.ffn_up_exps &&
+                        (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps;
+                    if (merged_gate_up || separate) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),
                             [target](const auto & item) { return item.first == target; });
@@ -430,7 +434,11 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }, ungated });
+                        if (merged_gate_up) {
+                            group->second.push_back({ int32_t(il), { nullptr, nullptr, layer.ffn_down_exps }, false, layer.ffn_gate_up_exps });
+                        } else {
+                            group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }, ungated, nullptr });
+                        }
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }
@@ -1559,12 +1567,18 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     std::map<ggml_backend_dev_t, size_t> routed_dev_bytes;
     size_t routed_total_bytes = 0;
     if (cpu_sink_enabled && cpu_sink_runtime) {
+        const bool arch_ungated =
+            llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
         for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
             const auto & layer = model.layers[il];
-            if (layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps) {
+            const bool merged_gate_up = !arch_ungated && layer.ffn_gate_up_exps &&
+                !layer.ffn_up_exps && !layer.ffn_gate_exps && layer.ffn_down_exps;
+            const bool separate = !layer.ffn_gate_up_exps && layer.ffn_up_exps &&
+                (layer.ffn_gate_exps || arch_ungated) && layer.ffn_down_exps;
+            if (merged_gate_up || separate) {
                 const size_t bytes =
-                    ggml_nbytes(layer.ffn_up_exps) +
-                    ggml_nbytes(layer.ffn_gate_exps) +
+                    (merged_gate_up ? ggml_nbytes(layer.ffn_gate_up_exps)
+                        : ggml_nbytes(layer.ffn_up_exps) + (layer.ffn_gate_exps ? ggml_nbytes(layer.ffn_gate_exps) : 0)) +
                     ggml_nbytes(layer.ffn_down_exps);
                 routed_total_bytes += bytes;
                 if (ggml_backend_dev_t dev = model.dev_layer(il)) {

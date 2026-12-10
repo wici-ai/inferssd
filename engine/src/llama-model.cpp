@@ -4169,18 +4169,36 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_WARN("%s: deferred expert loading disabled because tensor validation would fault expert pages eagerly\n", __func__);
         defer_expert_mmap = false;
     }
-    // Dense checkpoints sharing an admitted architecture (n_expert == 0) and files packing merged gate/up expert
-    // weights (rejected by the grouped SSD adapter) stay on the standard placement path.
-    bool has_merged_gate_up_exps = false;
+    // Dense checkpoints sharing an admitted architecture (n_expert == 0) and files with unsupported merged gate/up
+    // shapes (ungated architectures, mixed separate+merged layers, or odd merged row count) stay on standard placement.
+    const auto expert_act = llama_ssd::describe_experts(arch, hparams, -1).activation;
+    const bool arch_ungated = expert_act == llama_ssd::expert_activation::relu_sqr;
+    bool has_unsupported_merged_gate_up = false;
     if (hparams.n_expert > 0) {
         for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
             const std::string gate_up_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
-            const bool found = !ml.files.empty()
-                ? ml.get_weight(gate_up_name.c_str()) != nullptr
-                : (ml.metadata != nullptr && gguf_find_tensor(ml.metadata, gate_up_name.c_str()) != -1);
-            if (found) {
-                has_merged_gate_up_exps = true;
-                break;
+            if (!ml.files.empty()) {
+                const auto * gate_up_w = ml.get_weight(gate_up_name.c_str());
+                if (gate_up_w && gate_up_w->tensor) {
+                    const std::string up_name   = "blk." + std::to_string(il) + ".ffn_up_exps.weight";
+                    const std::string gate_name = "blk." + std::to_string(il) + ".ffn_gate_exps.weight";
+                    const bool has_separate = ml.get_weight(up_name.c_str()) != nullptr ||
+                                              ml.get_weight(gate_name.c_str()) != nullptr;
+                    if (arch_ungated || has_separate || gate_up_w->tensor->ne[1] <= 0 ||
+                            (gate_up_w->tensor->ne[1] % 2) != 0) {
+                        has_unsupported_merged_gate_up = true;
+                        break;
+                    }
+                }
+            } else if (ml.metadata != nullptr && gguf_find_tensor(ml.metadata, gate_up_name.c_str()) != -1) {
+                const std::string up_name   = "blk." + std::to_string(il) + ".ffn_up_exps.weight";
+                const std::string gate_name = "blk." + std::to_string(il) + ".ffn_gate_exps.weight";
+                const bool has_separate = gguf_find_tensor(ml.metadata, up_name.c_str()) != -1 ||
+                                          gguf_find_tensor(ml.metadata, gate_name.c_str()) != -1;
+                if (arch_ungated || has_separate) {
+                    has_unsupported_merged_gate_up = true;
+                    break;
+                }
             }
         }
     }
@@ -4188,9 +4206,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // of every architecture the SSD expert adapter describes, which the SSD executor reads from the drive. A
     // repacked or device copy would hold every expert in memory.
     // The device fitter creates only tensor metadata and disables mmap during its probe.
-    ml.map_deferred_experts = hparams.n_expert > 0 && !has_merged_gate_up_exps &&
+    ml.map_deferred_experts = hparams.n_expert > 0 && !has_unsupported_merged_gate_up &&
         (defer_expert_mmap || (ml.no_alloc && ml.defer_experts)) && (llama_should_map_kimi_experts(arch, name) ||
-        llama_ssd::describe_experts(arch, hparams, -1).activation != llama_ssd::expert_activation::unsupported);
+        expert_act != llama_ssd::expert_activation::unsupported);
     if (ml.map_deferred_experts) {
         LLAMA_LOG_INFO("%s: keeping deferred expert tensors in mapped CPU buffers (arch=%s name='%s')\n",
                 __func__, llm_arch_name(arch), name.c_str());
@@ -5833,6 +5851,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     per_layer_tok_embd   = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {n_embd_altup * n_layer, n_vocab}, 0);
                     per_layer_model_proj = create_tensor(tn(LLM_TENSOR_PER_LAYER_MODEL_PROJ, "weight", 0), {n_embd, n_embd_altup * n_layer}, 0);
                     per_layer_proj_norm  = create_tensor(tn(LLM_TENSOR_PER_LAYER_PROJ_NORM,  "weight", 0), {n_embd_altup}, 0);
+                    // Keep the per-layer token embedding table demand-mapped and eligible for ple_reader direct I/O, matching Gemma 4.
+                    if (ml.use_mmap && !use_mlock && !ml.check_tensors) {
+                        ml.mark_ple_lazy(ml.require_weight(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str().c_str()));
+                    }
 
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
 

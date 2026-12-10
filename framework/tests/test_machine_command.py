@@ -610,7 +610,7 @@ def test_routed_estimate_reserves_vram_for_other_compute_processes(tmp_path):
         ("qwen3moe", None, "no model profile for the GGUF architecture qwen3moe"),
         ("gemma4", None, "no routed SSD executor"),
         ("qwen35moe", "ffn_up_exps.scale", "unsupported per-expert scales"),
-        ("qwen4exp", "ffn_gate_up_exps.weight", "fused gate/up"),
+        ("qwen4exp", "ffn_gate_up_exps.weight", "mixes separate and fused gate/up"),
         ("qwen35moe", None, ""),
     ],
 )
@@ -638,6 +638,39 @@ def test_explicit_target_requires_a_supported_ssd_path(
         assert not row["scenarios"]
     else:
         assert row["decode_tokens_per_second"] == row["scenarios"]["rank_serial"] > 0
+
+
+def test_merged_gate_up_only_target_is_accepted(tmp_path):
+    host, paths, build = machine(tmp_path)
+    model = json.loads(ENGINE_FIXTURE.read_text())
+    model["architecture"] = "qwen4exp"
+    merged = []
+    for layer in (0, 1):
+        up_t = next(t for t in model["tensors"] if t["name"] == f"blk.{layer}.ffn_up_exps.weight")
+        gate_t = next(t for t in model["tensors"] if t["name"] == f"blk.{layer}.ffn_gate_exps.weight")
+        merged.append(
+            {
+                **up_t,
+                "name": f"blk.{layer}.ffn_gate_up_exps.weight",
+                "shape": [up_t["shape"][0], up_t["shape"][1] * 2, up_t["shape"][2]],
+                "bytes": up_t["bytes"] + gate_t["bytes"],
+            }
+        )
+    model["tensors"] = [
+        t for t in model["tensors"] if not t["name"].endswith((".ffn_up_exps.weight", ".ffn_gate_exps.weight"))
+    ] + merged
+    facts = tmp_path / "facts-merged.json"
+    facts.write_text(json.dumps(model))
+    code, out, _ = execute(
+        ["--build", str(build), "--model", paths[0], "--estimate-facts", str(facts), "--json"],
+        host,
+        FakeRunner(replies()),
+        tmp_path,
+    )
+    (row,) = json.loads(out[0])["estimates"]
+    assert code == 0
+    assert row["decode_tokens_per_second"] == row["scenarios"]["rank_serial"] > 0
+
 
 
 @pytest.mark.parametrize(

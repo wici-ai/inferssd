@@ -32,7 +32,7 @@ bool open_data_source(parser_state & state, const char * path, const char * labe
 bool append_sources(parser_state & state, const description & desc,
         std::vector<expert_pack_entry> & entries, source_open_hooks hooks = {});
 // Opens a model's GGUF file as a source and appends an entry for every expert of its routed expert tensors
-// (blk.N.ffn_{up,gate,down}_exps.weight), at that expert's bytes in the file, read from the header with ggml's reader.
+// (blk.N.ffn_{up,gate,gate_up,down}_exps.weight), at that expert's bytes in the file, read from the header with ggml's reader.
 bool append_gguf_source(parser_state & state, const char * path, std::vector<expert_pack_entry> & entries,
         bool direct_required, source_open_hooks hooks = {});
 bool finalize_entries(std::vector<expert_pack_entry> & entries, bool replace_duplicates);

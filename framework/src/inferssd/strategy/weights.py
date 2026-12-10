@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from inferssd.strategy.inputs import ROLES, ModelFacts, routed_tensor
+from inferssd.strategy.inputs import ROUTED_TENSOR_ROLES, ModelFacts, routed_tensor
 
 
 def _lookup_names(model: Mapping[str, Any]) -> set[str]:
@@ -121,7 +121,7 @@ def dense_weights(model: Mapping[str, Any]) -> DenseWeights:
     layout = model.get("experts")
     if layout:
         excluded.update(
-            routed_tensor(layer, role) for layer, _ in layout["layers"] for role in ROLES
+            routed_tensor(layer, role) for layer, _ in layout["layers"] for role in ROUTED_TENSOR_ROLES
         )
     prefix = model.get("architecture", "") + "."
     metadata = model.get("metadata", {})

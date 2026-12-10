@@ -110,3 +110,36 @@ def test_native_ssd_triples_and_ordinary_graph_experts_can_coexist_without_doubl
     assert weights.graph_store_bytes == 32768 and weights.graph_active_bytes == 16384
     assert weights.active_bytes == base.active_bytes + 16384
     assert weights.placement_bytes == base.active_bytes + 32768
+
+
+def test_merged_gate_up_in_native_ssd_layout_is_excluded_from_dense_weights():
+    import json
+
+    from test_strategy_inputs import ENGINE_FIXTURE
+
+    raw = json.loads(ENGINE_FIXTURE.read_text())
+    base_facts = facts_from_engine(raw)
+    base_weights = dense_weights(raw)
+    merged_tensors = []
+    for layer in (0, 1):
+        up_t = next(t for t in raw["tensors"] if t["name"] == f"blk.{layer}.ffn_up_exps.weight")
+        gate_t = next(t for t in raw["tensors"] if t["name"] == f"blk.{layer}.ffn_gate_exps.weight")
+        merged_tensors.append(
+            {
+                **up_t,
+                "name": f"blk.{layer}.ffn_gate_up_exps.weight",
+                "shape": [up_t["shape"][0], up_t["shape"][1] * 2, up_t["shape"][2]],
+                "bytes": up_t["bytes"] + gate_t["bytes"],
+            }
+        )
+    raw["tensors"] = [
+        t
+        for t in raw["tensors"]
+        if not t["name"].endswith((".ffn_up_exps.weight", ".ffn_gate_exps.weight"))
+    ] + merged_tensors
+    merged_facts = facts_from_engine(raw)
+    merged_weights = dense_weights(raw)
+    assert merged_facts.dense_bytes == base_facts.dense_bytes
+    assert merged_facts.cuda_layer_bytes == base_facts.cuda_layer_bytes
+    assert merged_weights.graph_store_bytes == 0
+    assert merged_weights.active_bytes == base_weights.active_bytes

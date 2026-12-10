@@ -20,6 +20,14 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
+        case LLM_ARCH_HY_V4:
+            if (layer >= 0) {
+                const float limit = hparams.swiglu_clamp_exp[layer];
+                if (!std::isfinite(limit) || limit > 1e-6f) {
+                    return {expert_quantization::executor_checked, expert_activation::swiglu_clamp, limit, true, false};
+                }
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
         case LLM_ARCH_AFMOE:
@@ -31,6 +39,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK:
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK2OCR:
+        case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_EXAONE_MOE:
@@ -52,6 +61,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_QWEN2MOE:
@@ -69,8 +79,18 @@ expert_requirements describe_experts(
 
 namespace {
 
-bool separate_contiguous_experts(const expert_inputs & in, bool ungated, bool require_post_norm) noexcept {
-    if (!in.up || !in.down || in.gate_up) { return false; }
+bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_post_norm) noexcept {
+    if (!in.down || !ggml_is_contiguous(in.down) || in.down->ne[3] != 1 || in.down->ne[1] != in.n_embd) {
+        return false;
+    }
+    if (in.gate_up) {
+        if (ungated || in.up || in.gate) { return false; }
+        return ggml_is_contiguous(in.gate_up) && in.gate_up->ne[3] == 1 &&
+            in.gate_up->ne[0] > 0 && in.gate_up->ne[1] > 0 && in.gate_up->ne[2] > 0 &&
+            in.gate_up->ne[0] == in.n_embd && (in.gate_up->ne[1] % 2) == 0 &&
+            in.gate_up->ne[1] / 2 == in.down->ne[0] && in.gate_up->ne[2] == in.down->ne[2];
+    }
+    if (!in.up) { return false; }
     if (ungated) {
         if (in.gate || (require_post_norm && !in.post_norm)) { return false; }
         if (in.post_norm && (in.post_norm->ne[0] != in.n_embd ||
@@ -78,9 +98,8 @@ bool separate_contiguous_experts(const expert_inputs & in, bool ungated, bool re
     } else if (!in.gate || !ggml_is_contiguous(in.gate) || !ggml_are_same_shape(in.up, in.gate)) {
         return false;
     }
-    return ggml_is_contiguous(in.up) && ggml_is_contiguous(in.down) && in.up->ne[3] == 1 &&
-        in.down->ne[3] == 1 && in.down->ne[0] == in.up->ne[1] &&
-        in.down->ne[1] == in.n_embd && in.up->ne[0] == in.n_embd &&
+    return ggml_is_contiguous(in.up) && in.up->ne[3] == 1 &&
+        in.down->ne[0] == in.up->ne[1] && in.up->ne[0] == in.n_embd &&
         in.down->ne[2] == in.up->ne[2];
 }
 
@@ -97,7 +116,7 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
         return expert_refusal::unsupported_model;
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
-    if (!separate_contiguous_experts(in, requirements.activation == expert_activation::relu_sqr,
+    if (!contiguous_experts(in, requirements.activation == expert_activation::relu_sqr,
             requirements.require_post_norm)) { return expert_refusal::layout; }
     if (has_extra_parameters(in)) { return expert_refusal::extra_parameters; }
     if (in.has_lora) { return expert_refusal::lora; }
@@ -124,7 +143,7 @@ std::string describe_refusal(expert_refusal refusal) {
         case expert_refusal::unsupported_model: return "this model architecture has no SSD expert support";
         case expert_refusal::no_executor: return "the CPU backend or the SSD runtime is unavailable";
         case expert_refusal::layout:
-            return "routed experts must be contiguous, separate up, gate and down tensors with matching shapes";
+            return "routed experts must be contiguous separate up/gate/down tensors or merged gate_up/down tensors with matching shapes";
         case expert_refusal::extra_parameters:
             return "routed experts with biases, scales or weights applied before the layer are not supported";
         case expert_refusal::lora: return "LoRA adapters are not supported with SSD experts";

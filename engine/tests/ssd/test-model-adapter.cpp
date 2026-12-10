@@ -162,7 +162,9 @@ void qwen_experts(llm_arch arch, ggml_type up_gate, ggml_type down, int64_t n_em
     const ggml_tensor gate_up = tensor(up_gate, n_embd, 2 * n_ff, n_expert);
     const ggml_tensor scale = tensor(GGML_TYPE_F32, n_expert, 1, 1);
     auto fused = in; fused.up = nullptr; fused.gate = nullptr; fused.gate_up = &gate_up;
-    CHECK(!compare(arch, 0.0f, fused));
+    const auto fused_ok = llama_ssd::validate_experts(llama_ssd::describe_experts(arch, llama_hparams{}, 0), fused);
+    CHECK(fused_ok.accepted() && fused_ok.execution.activation == llama_ssd::expert_activation::swiglu);
+    ++comparisons;
     fused = in; fused.gate_up = &gate_up;
     CHECK(!compare(arch, 0.0f, fused));
     using member = const ggml_tensor * llama_ssd::expert_inputs::*;
@@ -235,6 +237,12 @@ void ungated_relu_sqr_admission() {
     auto with_gate = in;
     with_gate.gate = &f.gate;
     CHECK(llama_ssd::validate_experts(nemotron_req, with_gate).refusal == refusal::layout);
+
+    const ggml_tensor gate_up = tensor(GGML_TYPE_MXFP4, 256, 1024, 4);
+    auto with_gate_up = in;
+    with_gate_up.up = nullptr;
+    with_gate_up.gate_up = &gate_up;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_gate_up).refusal == refusal::layout);
 
     const ggml_tensor scale = tensor(GGML_TYPE_F32, 4, 1, 1);
     auto with_up_scale = in;
@@ -415,6 +423,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_DEEPSEEK,
         LLM_ARCH_DEEPSEEK2,
         LLM_ARCH_DEEPSEEK2OCR,
+        LLM_ARCH_DEEPSEEK32,
         LLM_ARCH_DOTS1,
         LLM_ARCH_ERNIE4_5_MOE,
         LLM_ARCH_EXAONE_MOE,
@@ -436,6 +445,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_MINIMAX_M2,
         LLM_ARCH_MISTRAL3,
         LLM_ARCH_MISTRAL4,
+        LLM_ARCH_MISTRAL_LARGE4,
         LLM_ARCH_OLMOE,
         LLM_ARCH_PHIMOE,
         LLM_ARCH_QWEN2MOE,
@@ -483,11 +493,37 @@ void standard_silu_moe_admission() {
         fused_only.up = nullptr;
         fused_only.gate = nullptr;
         fused_only.gate_up = &gate_up;
-        CHECK(llama_ssd::validate_experts(req, fused_only).refusal == refusal::layout);
+        const auto fused_res = llama_ssd::validate_experts(req, fused_only);
+        CHECK(fused_res.accepted() && fused_res.execution.activation == llama_ssd::expert_activation::swiglu);
+        ++comparisons;
 
         auto fused_extra = base;
         fused_extra.gate_up = &gate_up;
         CHECK(llama_ssd::validate_experts(req, fused_extra).refusal == refusal::layout);
+
+        auto fused_with_up = fused_only;
+        fused_with_up.up = &f.up;
+        CHECK(llama_ssd::validate_experts(req, fused_with_up).refusal == refusal::layout);
+
+        auto fused_with_gate = fused_only;
+        fused_with_gate.gate = &f.gate;
+        CHECK(llama_ssd::validate_experts(req, fused_with_gate).refusal == refusal::layout);
+
+        const ggml_tensor odd_gate_up = tensor(GGML_TYPE_Q4_K, 256, 1025, 8);
+        auto fused_odd = fused_only;
+        fused_odd.gate_up = &odd_gate_up;
+        CHECK(llama_ssd::validate_experts(req, fused_odd).refusal == refusal::layout);
+
+        ggml_tensor noncontig_gate_up = gate_up;
+        noncontig_gate_up.nb[1] *= 2;
+        auto fused_noncontig = fused_only;
+        fused_noncontig.gate_up = &noncontig_gate_up;
+        CHECK(llama_ssd::validate_experts(req, fused_noncontig).refusal == refusal::layout);
+
+        const ggml_tensor bias = tensor(GGML_TYPE_F32, 1024, 8, 1);
+        auto fused_biased = fused_only;
+        fused_biased.gate_up_bias = &bias;
+        CHECK(llama_ssd::validate_experts(req, fused_biased).refusal == refusal::extra_parameters);
 
         using member = const ggml_tensor * llama_ssd::expert_inputs::*;
         for (member field : {&llama_ssd::expert_inputs::up_scale, &llama_ssd::expert_inputs::gate_scale,
@@ -527,6 +563,34 @@ void standard_silu_moe_admission() {
         ++comparisons;
     }
 }
+
+void hy_v4_optional_swiglu_clamp() {
+    using refusal = llama_ssd::expert_refusal;
+    fixture f;
+    auto in = f.inputs();
+    in.post_norm = nullptr;
+    in.post_norm_eps = 0.0f;
+
+    llama_hparams unclamped{};
+    const auto probe_req = llama_ssd::describe_experts(LLM_ARCH_HY_V4, unclamped, -1);
+    CHECK(probe_req.activation == llama_ssd::expert_activation::swiglu && !probe_req.finite_clamp);
+    const auto layer_unclamped = llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_HY_V4, unclamped, 0), in);
+    CHECK(layer_unclamped.accepted() && layer_unclamped.execution.activation == llama_ssd::expert_activation::swiglu &&
+        layer_unclamped.execution.clamp == 0.0f);
+
+    llama_hparams clamped{};
+    clamped.swiglu_clamp_exp[0] = 7.0f;
+    const auto layer_clamped = llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_HY_V4, clamped, 0), in);
+    CHECK(layer_clamped.accepted() && layer_clamped.execution.activation == llama_ssd::expert_activation::swiglu_clamp &&
+        layer_clamped.execution.clamp == 7.0f);
+
+    for (float bad : {INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {
+        llama_hparams invalid{};
+        invalid.swiglu_clamp_exp[0] = bad;
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_HY_V4, invalid, 0), in).refusal == refusal::invalid_clamp);
+    }
+    comparisons += 6;
+}
 } // namespace
 
 int main() {
@@ -536,6 +600,7 @@ int main() {
     kimi_k3_quantized_experts(LLM_ARCH_KIMI_K3);
     kimi_k3_quantized_experts(LLM_ARCH_KIMI_K31);
     ungated_relu_sqr_admission();
+    hy_v4_optional_swiglu_clamp();
     layout_refusals();
     quantization_contract();
     refusal_reasons();

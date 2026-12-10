@@ -124,18 +124,32 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
     const bool arch_ungated =
         llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
+    // gpt-oss / openai-moe packs interleaved gate/up rows instead of split [gate | up] halves.
+    const bool arch_interleaved_gate_up = ml.get_arch() == LLM_ARCH_OPENAI_MOE;
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
-        const std::string gate_up = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
-        if (ml.get_weight(gate_up.c_str()) != nullptr) {
-            out += "null";
-            return;
-        }
+        const std::string gate_up_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
+        const auto * gate_up_weight = ml.get_weight(gate_up_name.c_str());
         ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
+        layer.gate_up = gate_up_weight ? gate_up_weight->tensor : nullptr;
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
             const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
+        }
+        if (layer.gate_up) {
+            ssd_expert_role up_role = {}, gate_role = {};
+            if (arch_ungated || arch_interleaved_gate_up || layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] ||
+                    !layer.role[SSD_EXPERT_DOWN] ||
+                    ssd::store::expert_layout::describe_merged_gate_up(layer.gate_up, up_role, gate_role) != nullptr ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[0] != up_role.rows ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[1] != up_role.columns ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[2] != layer.gate_up->ne[2]) {
+                out += "null";
+                return;
+            }
+            routed.push_back(layer);
+            continue;
         }
         layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
         if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {

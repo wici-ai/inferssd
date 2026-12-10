@@ -267,12 +267,14 @@ def launch_refusal(raw: Mapping[str, Any]) -> Optional[str]:
     if architecture not in SSD_ARCHITECTURES:
         return f"the engine has no routed SSD executor for architecture {architecture}"
     if architecture in ("qwen35moe", "qwen4exp"):
-        # These graph builders prefer fused gate/up and pass per-expert scales
-        # to the adapter. The SSD adapter accepts separate, unscaled roles.
+        # The SSD adapter accepts separate up/gate or merged gate_up roles (not both in the same
+        # layer) without per-expert scales.
         for layer in range(raw["layers"]):
             prefix = f"blk.{layer}.ffn_"
-            if prefix + "gate_up_exps.weight" in names:
-                return f"SSD expert layer {layer} uses fused gate/up weights"
+            if prefix + "gate_up_exps.weight" in names and (
+                prefix + "up_exps.weight" in names or prefix + "gate_exps.weight" in names
+            ):
+                return f"SSD expert layer {layer} mixes separate and fused gate/up weights"
             if any(prefix + role + "_exps.scale" in names for role in ("gate", "up", "down")):
                 return f"SSD expert layer {layer} uses unsupported per-expert scales"
     return expert_format_refusal(layout)
