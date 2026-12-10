@@ -4322,8 +4322,8 @@ void kernel_mul_mv_q1_0_f32_impl(
 
     device const block_q1_0 * ax[nr0];
     for (int row = 0; row < nr0; ++row) {
-        const uint64_t offset0 = (first_row + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
-        ax[row] = (device const block_q1_0 *) ((device char *) src0 + offset0);
+        const uint64_t offset0 = (uint64_t)(first_row + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        ax[row] = first_row + row < args.ne01 ? (device const block_q1_0 *) ((device char *) src0 + offset0) : nullptr;
     }
 
     float yl[16];
@@ -4343,7 +4343,9 @@ void kernel_mul_mv_q1_0_f32_impl(
         }
 
         FOR_UNROLL (short row = 0; row < nr0; row++) {
-            sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
+            if (ax[row]) {
+                sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
+            }
         }
 
         yb += QK1_0 * (N_SIMDWIDTH/8);

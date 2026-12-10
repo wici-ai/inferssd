@@ -1679,7 +1679,20 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
 ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size,
                                               bool resident) {
+    const long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) {
+        return NULL;
+    }
+    const size_t size_page = (size_t) page_sz;
+    const size_t offs = (uintptr_t) ptr % size_page;
+    if ((!ptr && size) || size > SIZE_MAX - offs - (size_page - 1)) {
+        return NULL;
+    }
+
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    if (!res) {
+        return NULL;
+    }
 
     res->dev = dev;
 
@@ -1691,14 +1704,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
     res->n_buffers = 0;
 
-    const size_t size_page = sysconf(_SC_PAGESIZE);
-
     // page-align the data ptr
-    {
-        const uintptr_t offs = (uintptr_t) ptr % size_page;
-        ptr  = (void *) ((char *) ptr - offs);
-        size += offs;
-    }
+    ptr  = (void *) ((uintptr_t) ptr - offs);
+    size += offs;
 
     size_t size_aligned = size;
     if ((size_aligned % size_page) != 0) {
@@ -1718,8 +1726,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
             if (res->buffers[res->n_buffers].metal == nil) {
                 GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
-                free(res);
-                return NULL;
+                goto fail;
             }
         }
 
@@ -1729,12 +1736,20 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
     } else {
         // this overlap between the views will guarantee that the tensor with the maximum size will fully fit into
         // one of the views
-        const size_t size_ovlp = ((max_tensor_size + size_page - 1) / size_page + 1) * size_page; // round-up 2 pages just in case
-        const size_t size_step = props_dev->max_buffer_size - size_ovlp;
         const size_t size_view = props_dev->max_buffer_size;
+        const size_t tensor_pages = max_tensor_size / size_page + (max_tensor_size % size_page != 0);
+        if (tensor_pages + 1 >= size_view / size_page) {
+            goto fail;
+        }
+        const size_t size_step = size_view - (tensor_pages + 1) * size_page;
+        const size_t n_views = 1 + (size - 1) / size_step;
+        if (n_views > GGML_METAL_MAX_BUFFERS) {
+            goto fail;
+        }
 
-        for (size_t i = 0; i < size; i += size_step) {
-            const size_t size_step_aligned = (i + size_view <= size) ? size_view : (size_aligned - i);
+        for (size_t view = 0; view < n_views; ++view) {
+            const size_t i = view * size_step;
+            const size_t size_step_aligned = (size_view <= size - i) ? size_view : (size_aligned - i);
 
             res->buffers[res->n_buffers].data  = (void *) ((uint8_t *) ptr + i);
             res->buffers[res->n_buffers].size  = size_step_aligned;
@@ -1745,14 +1760,13 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
                 if (res->buffers[res->n_buffers].metal == nil) {
                     GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_step_aligned / 1024.0 / 1024.0);
-                    free(res);
-                    return NULL;
+                    goto fail;
                 }
             }
 
             ggml_metal_log_allocated_size(res->dev->mtl_device, size_step_aligned);
 
-            if (i + size_step < size) {
+            if (view + 1 < n_views) {
                 GGML_LOG_INFO("\n");
             }
 
@@ -1764,13 +1778,19 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
-        free(res);
-        return NULL;
+        goto fail;
     }
 
     ggml_metal_device_rsets_add(dev, res->rset);
 
     return res;
+
+fail:
+    for (int j = 0; j < res->n_buffers; ++j) {
+        [res->buffers[j].metal release];
+    }
+    free(res);
+    return NULL;
 }
 
 bool ggml_metal_device_supports_growable(ggml_metal_device_t dev) {
