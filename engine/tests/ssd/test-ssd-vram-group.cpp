@@ -299,8 +299,8 @@ std::vector<float> run_engine(const vram_group_compute_api * api, engine_ptr & e
         }
         return dst.data();
     };
-    layer_activation.up_bias = pack_group_bias(activation.up_bias, hidden, packed_up_bias);
-    layer_activation.gate_bias = pack_group_bias(activation.gate_bias, hidden, packed_gate_bias);
+    layer_activation.up_bias = pack_group_bias(activation.up_bias, f.hidden, packed_up_bias);
+    layer_activation.gate_bias = pack_group_bias(activation.gate_bias, f.hidden, packed_gate_bias);
     layer_activation.down_bias = pack_group_bias(activation.down_bias, latent, packed_down_bias);
     engine.check(api->begin_layer(engine.p, 0, rows, routes.data(), first.data(), int(group_expert.size()), &layer_activation,
         error, sizeof(error)), error);
