@@ -1053,6 +1053,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
     }
 
+    // F8_E4M3 tables stay on CPU (GET_ROWS only); keep non-empty GPU ops from claiming them.
+    if (!ggml_op_is_empty(op->op)) {
+        if (op->type == GGML_TYPE_F8_E4M3) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_F8_E4M3) {
+                return false;
+            }
+        }
+    }
+
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {
             return false;

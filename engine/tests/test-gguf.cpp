@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -117,7 +119,7 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
 
     for (int i = 0; i < 100; ++i) {
         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
-        if (ggml_type_size(type) == 0) {
+        if (ggml_type_size(type) == 0 || type == GGML_TYPE_F8_E4M3) {
             continue;
         }
 
@@ -925,7 +927,7 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t 
         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
         const size_t type_size = ggml_type_size(type);
 
-        if (type_size == 0) {
+        if (type_size == 0 || type == GGML_TYPE_F8_E4M3) {
             continue;
         }
 
@@ -1321,12 +1323,123 @@ static std::pair<int, int> test_gguf_set_kv(ggml_backend_dev_t dev, const unsign
     return std::make_pair(npass, ntest);
 }
 
+static void test_fp8_layouts() {
+    struct test_case {
+        ggml_type type;
+        const char * arch;
+        const char * main_arch;
+    };
+    const test_case cases[] = {
+        { GGML_TYPE_F8_E4M3, "hy_v4_flash", nullptr },
+        { GGML_TYPE_F8_E4M3, nullptr, "hy_v4_flash" },
+        { GGML_TYPE_MXFP8, "deepseek41", nullptr },
+        { GGML_TYPE_MXFP8, nullptr, "deepseek41" },
+        { GGML_TYPE_MXFP8, nullptr, nullptr },
+    };
+    auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu);
+    auto backend = ggml_backend_dev_init(cpu, nullptr);
+    GGML_ASSERT(backend);
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("inferssd-gguf-fp8-" + std::to_string(std::random_device{}()));
+    GGML_ASSERT(std::filesystem::create_directory(directory));
+    const auto path = directory / "table.gguf";
+    for (const auto & item : cases) {
+        FILE * file = ggml_fopen(path.string().c_str(), "w+b");
+        GGML_ASSERT(file);
+        ggml_context * tensors = ggml_init({ggml_tensor_overhead() + 128, nullptr, false});
+        auto * table = ggml_new_tensor_2d(tensors, item.type, 32, 2);
+        ggml_set_name(table, "per_layer_token_embd.weight");
+        auto * bytes = static_cast<uint8_t *>(table->data);
+        std::fill_n(bytes, ggml_nbytes(table), 0);
+        if (item.type == GGML_TYPE_F8_E4M3) {
+            bytes[32] = 0x38; // 1
+            bytes[33] = 0xc4; // -3
+        } else {
+            bytes[33] = 128; // E8M0 scale 2
+            bytes[34] = 0x30; // 0.5
+            bytes[35] = 0xbc; // -1.5
+        }
+
+        gguf_context * header = gguf_init_empty();
+        if (item.arch) {
+            gguf_set_val_str(header, "general.architecture", item.arch);
+        }
+        gguf_add_tensor(header, table);
+        GGML_ASSERT(gguf_write_to_file_ptr(header, file, false));
+        rewind(file);
+
+        ggml_context * loaded = nullptr;
+        gguf_context * parsed = gguf_init_from_file_ptr_with_arch(file, {false, &loaded}, item.main_arch);
+        GGML_ASSERT(parsed && loaded);
+        GGML_ASSERT(gguf_get_tensor_type(parsed, 0) == item.type);
+        ggml_tensor * read = ggml_get_tensor(loaded, table->name);
+        GGML_ASSERT(read && ggml_nbytes(read) == ggml_nbytes(table));
+        ggml_context * compute = ggml_init({2*ggml_tensor_overhead() + ggml_graph_overhead() + 256, nullptr, false});
+        auto * indices = ggml_new_tensor_1d(compute, GGML_TYPE_I32, 1);
+        *static_cast<int32_t *>(indices->data) = 1;
+        auto * row = ggml_get_rows(compute, read, indices);
+        auto * graph = ggml_new_graph(compute);
+        ggml_build_forward_expand(graph, row);
+        GGML_ASSERT(ggml_backend_dev_supports_op(cpu, row));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        const auto * decoded = static_cast<const float *>(row->data);
+        GGML_ASSERT(decoded[0] == 1 && decoded[1] == -3 && decoded[31] == 0);
+        ggml_free(compute);
+        gguf_free(parsed);
+        ggml_free(loaded);
+
+        // Verify raw wire type 44 (internal GGML_TYPE_F8_E4M3) is rejected.
+        if (item.type == GGML_TYPE_F8_E4M3 && item.arch != nullptr) {
+            const uint32_t wire_mxfp8 = GGML_TYPE_MXFP8;
+            const uint32_t wire_invalid = GGML_TYPE_F8_E4M3;
+            GGML_ASSERT(fseek(file, 0, SEEK_END) == 0);
+            const long sz = ftell(file);
+            GGML_ASSERT(sz > 0);
+            std::vector<uint8_t> raw((size_t) sz);
+            rewind(file);
+            GGML_ASSERT(fread(raw.data(), 1, raw.size(), file) == raw.size());
+            const char * tname = "per_layer_token_embd.weight";
+            const size_t tlen = std::strlen(tname);
+            auto it = std::search(raw.begin(), raw.end(), tname, tname + tlen);
+            GGML_ASSERT(it != raw.end());
+            // tensor info layout after name bytes: uint32 n_dims (2), uint64 ne[0], uint64 ne[1], uint32 type
+            const size_t type_off = (size_t) (it - raw.begin()) + tlen + sizeof(uint32_t) + 2 * sizeof(uint64_t);
+            GGML_ASSERT(type_off + sizeof(uint32_t) <= raw.size());
+            uint32_t cur_type = 0;
+            std::memcpy(&cur_type, raw.data() + type_off, sizeof(uint32_t));
+            GGML_ASSERT(cur_type == wire_mxfp8);
+            std::memcpy(raw.data() + type_off, &wire_invalid, sizeof(uint32_t));
+            rewind(file);
+            GGML_ASSERT(fwrite(raw.data(), 1, raw.size(), file) == raw.size());
+            fflush(file);
+            rewind(file);
+            GGML_ASSERT(gguf_init_from_file_ptr_with_arch(file, {true, nullptr}, "hy_v4_flash") == nullptr);
+            rewind(file);
+            GGML_ASSERT(gguf_init_from_file_ptr_with_arch(file, {true, nullptr}, nullptr) == nullptr);
+        }
+
+        gguf_free(header);
+        ggml_free(tensors);
+        fclose(file);
+    }
+    GGML_ASSERT(std::filesystem::remove(path));
+    GGML_ASSERT(std::filesystem::remove(directory));
+    ggml_backend_free(backend);
+    printf("FP8 GGUF layouts and CPU row loads passed (%zu cases)\n", sizeof(cases)/sizeof(cases[0]));
+}
+
 static void print_usage() {
     printf("usage: test-gguf [seed]\n");
     printf("  if no seed is unspecified then a random seed is used\n");
+    printf("       test-gguf --fp8-layouts\n");
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--fp8-layouts") == 0) {
+        test_fp8_layouts();
+        return 0;
+    }
     if (argc > 2) {
         print_usage();
         return 1;
@@ -1338,6 +1451,7 @@ int main(int argc, char ** argv) {
     // Initialize ggml backends early so the prints aren't interleaved with the test results:
     ggml_backend_dev_count();
     fprintf(stderr, "\n");
+    test_fp8_layouts();
 
     int npass = 0;
     int ntest = 0;

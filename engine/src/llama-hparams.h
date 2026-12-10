@@ -69,6 +69,11 @@ struct llama_hparams {
     uint32_t n_embd_head_k_mla_impl = 0;
     uint32_t n_embd_head_v_mla_impl = 0;
 
+    // MLA + SWA geometry (e.g. dots3note)
+    uint32_t n_lora_kv_swa         = 0;
+    uint32_t n_embd_head_k_mla_swa = 0;
+    uint32_t n_embd_head_v_mla_swa = 0;
+
     // for WavTokenizer
     struct llama_hparams_posnet   posnet;
     struct llama_hparams_convnext convnext;
@@ -102,6 +107,7 @@ struct llama_hparams {
     uint32_t n_lora_q           = 0;
     uint32_t n_lora_kv          = 0;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_ergo{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr = {};
     uint32_t n_ff_exp           = 0;
     uint32_t n_ff_shexp         = 0;
     uint32_t n_ff_chexp         = 0;
@@ -165,7 +171,7 @@ struct llama_hparams {
     // if swa_layers[il] == 0, then layer il is dense (i.e. non-SWA)
     // by default, all layers are dense
     // note: using uint32_t type for compatibility reason
-    std::array<uint32_t, LLAMA_MAX_LAYERS> swa_layers;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> swa_layers = {};
 
     // for State Space Models
     uint32_t ssm_d_conv  = 0;
@@ -249,7 +255,7 @@ struct llama_hparams {
     uint32_t indexer_kpool_row         = 2;
     // pools are consecutive cells in sequence order (qwen4exp), not runs of consecutive positions (glm5-next)
     bool     indexer_kpool_by_order    = true;
-    std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl = {};
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.
@@ -287,7 +293,7 @@ struct llama_hparams {
     uint32_t engram_key_length      = 0;
     uint32_t engram_max_ngram_size  = 0;
     bool     engram_e4m3_e8m0_32_row264 = false;
-    std::array<uint32_t, LLAMA_MAX_LAYERS> engram_layer_ids;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> engram_layer_ids = {};
 
     // V4.1 compresses KV on a few source layers and shares each stream with the layers that
     // follow. For every layer these hold the layer that published what it reads, or -1 when it

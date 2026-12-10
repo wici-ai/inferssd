@@ -14,6 +14,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-mmap.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
@@ -91,7 +92,8 @@ static bool want_range_kq_mask(
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
     // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
-        arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4) {
+        arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
+        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH) {
         return false;
     }
     if (!sched_supports_range_kq_mask(sched)) {
@@ -602,10 +604,12 @@ void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    this->mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
-    this->mctx = mctx;
+    return can_reuse_impl(params);
+}
 
+bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -625,7 +629,10 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
-    mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    // leave unallocated when a pooled indexer supplies its own pool_mask instead of self_kq_mask_lid
+    if (self_kq_mask_lid && self_kq_mask_lid->buffer) {
+        mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -644,6 +651,25 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(self_kq_mask_mla, self_n_kv_mla, mctx->get_mla(), params.ubatch, params.cparams, params.arch, params.sched);
     res &= can_reuse_kq_mask(self_kq_mask_lid, self_n_kv_lid, mctx->get_lid(), params.ubatch, params.cparams, params.arch, params.sched, true);
+
+    return res;
+}
+
+void llm_graph_input_attn_k_dsa_iswa::set_input(const llama_ubatch * ubatch) {
+    inp_dsa->set_input(ubatch);
+    inp_swa->set_input(ubatch);
+}
+
+bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx);
+
+    inp_dsa->mctx = mctx->get_dsa();
+    inp_swa->mctx = mctx->get_swa();
+
+    bool res = true;
+
+    res &= inp_dsa->can_reuse_impl(params);
+    res &= inp_swa->can_reuse_impl(params);
 
     return res;
 }
@@ -2497,12 +2523,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1: same limit, computed by the fused swiglu_clamp op (as upstream)
                 if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
-                     arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_GLM5_NEXT) && il >= 0) {
+                     arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH ||
+                     arch == LLM_ARCH_GLM5_NEXT) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
                         if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
-                            arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_GLM5_NEXT) {
+                            arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_GLM5_NEXT) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             ggml_tensor * gate_act = ggml_silu(ctx0, cur);
@@ -3515,6 +3542,25 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
     auto inp = build_attn_inp_k_dsa_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur);
 
     return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa() const {
+    const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
+
+    auto inp_dsa = build_attn_inp_k_dsa_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur->get_dsa());
+
+    // build_attn_inp_k_impl rejects SWA caches, so construct the input directly
+    auto inp_swa = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur->get_swa());
+
+    inp_swa->self_k_idxs      = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
+    inp_swa->self_kq_mask     = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, arch, sched);
+    inp_swa->self_kq_mask_cnv = inp_swa->self_kq_mask;
+    inp_swa->self_n_kv        = mctx_cur->get_swa()->get_n_kv();
+    inp_swa->self_generation  = mctx_cur->get_swa()->get_generation();
+
+    auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
+
+    return (llm_graph_input_attn_k_dsa_iswa *) res->add_input(std::move(inp));
 }
 
 ggml_tensor * llm_graph_context::build_top_k_mask(

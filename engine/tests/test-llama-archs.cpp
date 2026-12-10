@@ -153,6 +153,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head = 4;
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
+            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
@@ -160,12 +161,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_MISTRAL4
             || arch == LLM_ARCH_MISTRAL_LARGE4
-            || arch == LLM_ARCH_HY_V4) {
+            || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_HY_V4_FLASH) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer, and KV sharing layers
+        }
+        if (arch == LLM_ARCH_HY_V4_FLASH) {
+            n_layer = 4; // dense + MoE across both sparse and sliding attention layers
         }
     } else if (arch == LLM_ARCH_GLM5_NEXT) {
         // multiple heads so MLA flash attention exercises GQA > 1
@@ -229,6 +234,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         kv_heads[1] = 0;
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,    n_head);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv_heads);
+    } else if (arch == LLM_ARCH_HY_V4_FLASH) {
+        // odd layers are sliding-window with twice the query heads; all layers use one latent KV head
+        std::vector<uint32_t> n_head_per_layer;
+        n_head_per_layer.reserve(n_block);
+        for (uint32_t il = 0; il < n_block; il++) {
+            n_head_per_layer.push_back(il % 2 ? 2 * n_head : n_head);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,    n_head_per_layer);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
     } else if (arch == LLM_ARCH_GLM5_NEXT) {
         // KDA heads come from the uniform head count; MLA attention layers carry one latent KV head and recurrent layers carry zero.
         std::vector<uint32_t> kv_heads(n_block, 1);
@@ -253,6 +267,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
+            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_GLM5_NEXT
             || arch == LLM_ARCH_KIMI_LINEAR
@@ -261,12 +276,27 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_MISTRAL4
             || arch == LLM_ARCH_MISTRAL_LARGE4
-            || arch == LLM_ARCH_HY_V4) {
+            || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_HY_V4_FLASH) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(512) : uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(0) : uint32_t(64));
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   uint32_t(192));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, uint32_t(128));
+        if (arch == LLM_ARCH_DOTS3NOTE) {
+            ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA,     uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,       uint32_t(576));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,     uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA,   uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, uint32_t(128));
+            ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,             10000.0f);
+            std::vector<uint32_t> indexer_types;
+            indexer_types.reserve(n_block);
+            for (uint32_t il = 0; il < n_block; il++) {
+                indexer_types.push_back(il % 2 ? 0 : 1);
+            }
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, indexer_types);
+        }
     }
     ms.add_kv(LLM_KV_ATTENTION_CLAMP_KQV,              1.0f);
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,          1e-5f);
@@ -286,7 +316,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
         // SWA pattern: every 5th layer is full attention (matches E2B layer_types)
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
-    } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK) {
+    } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 ||
+            arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_block);
         for (uint32_t il = 0; il < n_block; il++) {
@@ -384,10 +415,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
 
     const bool is_dsa_batch2 =
             arch == LLM_ARCH_DEEPSEEK32 ||
+            arch == LLM_ARCH_DOTS3NOTE ||
             arch == LLM_ARCH_DEEPSEEK4 ||
             arch == LLM_ARCH_GLM5_NEXT ||
             arch == LLM_ARCH_MISTRAL_LARGE4 ||
-            arch == LLM_ARCH_HY_V4;
+            arch == LLM_ARCH_HY_V4 ||
+            arch == LLM_ARCH_HY_V4_FLASH;
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, is_dsa_batch2 ? uint32_t(64) : uint32_t(1));
     // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
@@ -429,6 +462,49 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, indexer_types);
     }
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,             uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        uint32_t(96));
+        ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,                uint32_t(64));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,              uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,            1.0e-6f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,          2.0f);
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                    10.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                1.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                 true);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,                  10000.0f);
+        std::vector<uint32_t> indexer_types;
+        indexer_types.reserve(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            indexer_types.push_back(il % 2 ? 0 : 1);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, indexer_types);
+
+        const std::vector<uint64_t> mult = {3, 5, 7};
+        const std::vector<uint64_t> primes = {7, 11, 13, 17};
+        std::vector<uint64_t> offsets;
+        uint64_t base = 0;
+        for (uint64_t p : primes) {
+            offsets.push_back(base);
+            base += p;
+        }
+        std::vector<int32_t> token_map(n_vocab);
+        for (uint32_t t = 0; t < n_vocab; t++) {
+            token_map[t] = (int32_t) t;
+        }
+        const LLM_KV kv(arch);
+        ms.add_kv(LLM_KV_PLE_LAYERS,                 std::vector<uint32_t>({1}));
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,             uint32_t(3));
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        uint32_t(2));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(32));
+        ms.add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID,        uint32_t(1));
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, mult.data(),      mult.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(),      GGUF_TYPE_UINT64, offsets.data(),   offsets.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(),  GGUF_TYPE_UINT64, primes.data(),    primes.size());
+        gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ENGRAM_TOKEN_MAP).c_str(),      GGUF_TYPE_INT32,  token_map.data(), token_map.size());
+    }
     if (arch == LLM_ARCH_MISTRAL_LARGE4) {
         // layer 3 reads the KV cache of layer 2, both are NoPE
         ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,  std::vector<uint32_t>({1, 1, 0, 0}));
@@ -438,6 +514,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
     if (arch == LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 12, 12, 0}));
+    } else if (arch == LLM_ARCH_HY_V4_FLASH) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({12, 10, 10, 0}));
     } else {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
     }
@@ -629,10 +707,12 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_HY_V3:
         case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:

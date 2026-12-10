@@ -1317,6 +1317,18 @@ static void test_string_methods(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "string.format() for a chat template control token",
+        "{% set marker = '<｜hy_start{}｜>'.format(suffix) %}{{ marker }}",
+        {{"suffix", ":6124c78e"}},
+        "<｜hy_start:6124c78e｜>"
+    );
+
+    test_template(t, "string.format() positional fields and escaped braces",
+        "{{ 'a{{{}}}:{}{{}}'.format(word, number) }}",
+        {{"word", "猫"}, {"number", 42}},
+        "a{猫}:42{}"
+    );
+
     test_template(t, "string.startswith() true",
         "{% if s.startswith('hel') %}yes{% endif %}",
         {{"s", "hello"}},

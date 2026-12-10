@@ -26,6 +26,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_EXAONE_MOE:
@@ -219,7 +220,7 @@ void llama_model_saver::add_kv_from_model() {
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
-        if (model->arch == LLM_ARCH_COHERE2MOE) {
+        if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                     std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
         }
@@ -293,8 +294,14 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
     if (model->arch == LLM_ARCH_KIMI_K31 ||
         model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
+        model->arch == LLM_ARCH_DOTS3NOTE ||
         (model->arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0)) {
         add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,       hparams.is_indexer_full_impl, true);
+    }
+    if (model->arch == LLM_ARCH_DOTS3NOTE) {
+        add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA,     hparams.n_lora_kv_swa);
+        add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA,   hparams.n_embd_head_k_mla_swa);
+        add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, hparams.n_embd_head_v_mla_swa);
     }
     if (model->arch == LLM_ARCH_MISTRAL_LARGE4) {
         add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,        hparams.rope_pattern, true);

@@ -149,6 +149,7 @@ enum llm_type {
     LLM_TYPE_2_8T_A50B,
     LLM_TYPE_685B_A37B,
     LLM_TYPE_320B_A18B,
+    LLM_TYPE_288B_A19B, // dots3note
 };
 
 std::string llama_rope_scaling_type_name(llama_rope_scaling_type rope_scaling_type);
@@ -542,8 +543,9 @@ struct llama_layer {
     struct ggml_tensor * attn_ssmax_b     = nullptr;
     struct ggml_tensor * indexer_ssmax_s  = nullptr;
     struct ggml_tensor * indexer_ssmax_b  = nullptr;
-    struct ggml_tensor * indexer_kpool_gate = nullptr;
-    struct ggml_tensor * indexer_kpool_ape  = nullptr;
+    struct ggml_tensor * indexer_kpool_gate  = nullptr;
+    struct ggml_tensor * indexer_kpool_ape   = nullptr;
+    struct ggml_tensor * indexer_kpool_value = nullptr;
 
     // DeepSeek V4
     struct ggml_tensor * attn_kv_latent        = nullptr;
@@ -579,6 +581,10 @@ struct llama_layer {
     struct ggml_tensor * engram_q           = nullptr;
     struct ggml_tensor * engram_k           = nullptr;
     struct ggml_tensor * engram_gate        = nullptr; // engram_q * engram_k, where a file stores their product
+    struct ggml_tensor * engram_kv_b        = nullptr;
+    struct ggml_tensor * engram_lookup_norm = nullptr;
+    struct ggml_tensor * engram_pre_gamma   = nullptr;
+    struct ggml_tensor * engram_hc_scale    = nullptr;
 
     // gemma4 layer output scale
     struct ggml_tensor * out_scale = nullptr;

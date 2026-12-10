@@ -585,7 +585,8 @@ llama_kv_cache::llama_kv_cache(
 
     // always create Hadamard rotation tensors for DeepSeek-style lightning indexers
     if ((model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41 ||
-            model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_MISTRAL_LARGE4) &&
+            model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_MISTRAL_LARGE4 ||
+            model.arch == LLM_ARCH_DOTS3NOTE) &&
             hparams.n_embd_head_k_full == hparams.indexer_head_size) {
         attn_rot_k = true;
     }
@@ -6187,6 +6188,143 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
     }
 }
 
+void llama_kv_cache::set_input_kpool(
+        ggml_tensor * pool_idxs,
+        ggml_tensor * pool_pos,
+        ggml_tensor * pool_mask,
+        ggml_tensor * tail_idxs,
+        const llama_ubatch * ubatch,
+        const slot_info & sinfo,
+        uint32_t kpool,
+        int64_t n_kv) const {
+    GGML_ASSERT(n_stream == 1 && "set_input_kpool requires unified KV cache stream");
+    GGML_ASSERT(kpool >= 2);
+    GGML_ASSERT(ubatch != nullptr && ubatch->n_tokens > 0);
+    GGML_ASSERT(n_kv > 0);
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_idxs->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_pos->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(tail_idxs->buffer));
+    GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(pool_pos->type  == GGML_TYPE_I32);
+    GGML_ASSERT(pool_mask->type == GGML_TYPE_F16 || pool_mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(tail_idxs->type == GGML_TYPE_I32);
+
+    const uint32_t n_tokens       = ubatch->n_tokens;
+    const int64_t  n_pool         = pool_idxs->ne[1];
+    const uint32_t n_pos_per_embd = hparams.n_pos_per_embd();
+    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool);
+    GGML_ASSERT(pool_pos->ne[0]  == n_pool * n_pos_per_embd);
+    GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool && tail_idxs->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(!sinfo.idxs.empty() && sinfo.idxs[0].size() == n_tokens);
+
+    const auto & cells = v_cells[0];
+    const int32_t dummy_cell = (int32_t) sinfo.idxs[0][0];
+    GGML_ASSERT(dummy_cell >= 0 && dummy_cell < n_kv);
+
+    int32_t * pidx = (int32_t *) pool_idxs->data;
+    int32_t * npos = (int32_t *) pool_pos->data;
+    int32_t * tidx = (int32_t *) tail_idxs->data;
+    std::fill(npos, npos + n_pool * n_pos_per_embd, 0);
+
+    std::vector<llama_seq_id> active_seqs;
+    std::unordered_map<llama_seq_id, std::vector<std::pair<llama_pos, uint32_t>>> seq_cells;
+    std::unordered_map<llama_seq_id, std::vector<int32_t>> seq_pool_ids;
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id s = ubatch->seq_id[i][0];
+        if (seq_cells.find(s) == seq_cells.end()) {
+            active_seqs.push_back(s);
+            const auto & sp = cells.seq_pos_get(s);
+            seq_cells.emplace(s, std::vector<std::pair<llama_pos, uint32_t>>(sp.begin(), sp.end()));
+        }
+    }
+
+    // Deduplicate identical complete cell groups shared across sequences (e.g. shared prefix via seq_cp).
+    std::map<std::vector<int32_t>, int32_t> pool_id_map;
+    std::vector<int32_t> key_cells(kpool);
+    int64_t n_pool_real = 0;
+    for (llama_seq_id s : active_seqs) {
+        const auto & sq = seq_cells.at(s);
+        const size_t n_seq_pools = sq.size() / kpool;
+        auto & pids = seq_pool_ids[s];
+        pids.reserve(n_seq_pools);
+        for (size_t pi = 0; pi < n_seq_pools; ++pi) {
+            const size_t base = pi * kpool;
+            for (uint32_t k = 0; k < kpool; ++k) {
+                const int32_t c = (int32_t) sq[base + k].second;
+                GGML_ASSERT(c >= 0 && c < n_kv);
+                key_cells[k] = c;
+            }
+            auto [it, inserted] = pool_id_map.emplace(key_cells, (int32_t) n_pool_real);
+            const int32_t ip = it->second;
+            if (inserted) {
+                GGML_ASSERT(n_pool_real < n_pool);
+                ++n_pool_real;
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    pidx[(size_t) ip * kpool + k] = key_cells[k];
+                }
+                const llama_pos p0 = sq[base].first;
+                const uint32_t  c0 = sq[base].second;
+                npos[ip] = p0;
+                if (n_pos_per_embd == 4) {
+                    const auto & ext = cells.ext_get(c0);
+                    npos[1 * n_pool + ip] = ext.y;
+                    npos[2 * n_pool + ip] = ext.x;
+                    npos[3 * n_pool + ip] = p0;
+                }
+            }
+            pids.push_back(ip);
+        }
+    }
+
+    for (int64_t ip = n_pool_real; ip < n_pool; ++ip) {
+        for (uint32_t k = 0; k < kpool; ++k) {
+            pidx[(size_t) ip * kpool + k] = dummy_cell;
+        }
+    }
+
+    const bool select_tail = hparams.indexer_kpool_select_tail;
+    std::vector<size_t> ranks(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id s = ubatch->seq_id[i][0];
+        const uint32_t cell_i = sinfo.idxs[0][i];
+        GGML_ASSERT((int64_t) cell_i < n_kv);
+        const auto & sq = seq_cells.at(s);
+        auto it = std::lower_bound(sq.begin(), sq.end(), std::make_pair(ubatch->pos[i], cell_i));
+        GGML_ASSERT(it != sq.end() && it->first == ubatch->pos[i] && it->second == cell_i);
+        const size_t rank = (size_t) (it - sq.begin());
+        ranks[i] = rank;
+
+        const size_t p_start = (rank / kpool) * kpool;
+        const size_t n_tail  = (rank % kpool) + 1;
+        for (uint32_t k = 0; k < kpool; ++k) {
+            tidx[(size_t) i * kpool + k] = k < n_tail ? (int32_t) sq[p_start + k].second : (int32_t) cell_i;
+        }
+    }
+
+    auto fill_mask = [&](auto * data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        const T mask_keep = llama_cast<T>(0.0f);
+        const T mask_drop = llama_cast<T>(-INFINITY);
+        std::fill(data, data + (size_t) n_tokens * (size_t) n_pool, mask_drop);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const auto & pids = seq_pool_ids.at(s);
+            const size_t nv = std::min(pids.size(), (ranks[i] + (select_tail ? 0u : 1u)) / kpool);
+            T * row = data + (size_t) i * (size_t) n_pool;
+            for (size_t pi = 0; pi < nv; ++pi) {
+                row[pids[pi]] = mask_keep;
+            }
+        }
+    };
+    if (pool_mask->type == GGML_TYPE_F16) {
+        fill_mask((ggml_fp16_t *) pool_mask->data);
+    } else {
+        fill_mask((float *) pool_mask->data);
+    }
+}
+
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
     if (dst == nullptr || dst == attn_rot.k || (attn_rot.buf && dst->buffer == attn_rot.buf.get())) {
         return;
@@ -7483,6 +7621,16 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_kpool(
+        ggml_tensor * pool_idxs,
+        ggml_tensor * pool_pos,
+        ggml_tensor * pool_mask,
+        ggml_tensor * tail_idxs,
+        const llama_ubatch * ubatch,
+        uint32_t kpool) const {
+    kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

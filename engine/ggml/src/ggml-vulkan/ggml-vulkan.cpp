@@ -17715,6 +17715,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         return ggml_nbytes(op) <= device->max_buffer_size;
     }
 
+    // F8_E4M3 tables stay on CPU (GET_ROWS only); keep GPU ops from claiming them.
+    if (op->type == GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_F8_E4M3) {
+            return false;
+        }
+    }
+
     // A flash attention that runs as ranges of its query rows binds a range of q, the mask and dst at a time
     // (ggml_vk_flash_attn): those need only fit a buffer, and a range of VK_FA_ROW_GRANULE rows with the mask's padding
     // a binding.

@@ -7013,6 +7013,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    // F8_E4M3 tables stay on CPU (GET_ROWS only); keep non-empty GPU ops from claiming them.
+    if (!ggml_op_is_empty(op->op)) {
+        if (op->type == GGML_TYPE_F8_E4M3) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (op->src[i] && op->src[i]->type == GGML_TYPE_F8_E4M3) {
+                return false;
+            }
+        }
+    }
+
     // split buffers can only be used with GGML_OP_MUL_MAT
     if (op->op != GGML_OP_MUL_MAT) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {

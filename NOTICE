@@ -72,6 +72,15 @@ source tree.
      layout/mask compatibility helpers in engine/src/llama-memory-hybrid-idx.{h,cpp},
      adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
      Copyright (c) The ggml authors.
+   - DSA-ISWA KV cache (llama-kv-cache-dsa-iswa): engine/src/llama-kv-cache-dsa-iswa.{h,cpp},
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
+   - dots3note (dots3note): engine/src/models/dots3note.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - HY V4 Flash (hy_v4_flash): engine/src/models/hy-v4-flash.cpp and read-only
+     F8_E4M3 tensor format handling, adapted from snapshot revision
+     d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

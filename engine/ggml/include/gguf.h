@@ -79,6 +79,9 @@ extern "C" {
     GGML_API struct gguf_context * gguf_init_empty(void);
     GGML_API struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params);
     GGML_API struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params);
+    // The main model's architecture disambiguates wire type 43 in split shards lacking general.architecture.
+    GGML_API struct gguf_context * gguf_init_from_file_ptr_with_arch(FILE * file, struct gguf_init_params params, const char * arch);
+    GGML_API struct gguf_context * gguf_init_from_file_with_arch(const char * fname, struct gguf_init_params params, const char * arch);
     //GGML_API struct gguf_context * gguf_init_from_buffer(..);
 
     GGML_API void gguf_free(struct gguf_context * ctx);

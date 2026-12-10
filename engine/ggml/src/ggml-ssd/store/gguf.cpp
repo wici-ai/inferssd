@@ -35,11 +35,20 @@ bool append_gguf_source(parser_state & state, const char * path, std::vector<exp
     FILE * file = state.sources.back().file;
     ggml_context * meta = nullptr;
     std::unique_ptr<gguf_context, free_gguf> gguf(
-        std::fseek(file, 0, SEEK_SET) == 0 ? gguf_init_from_file_ptr(file, { /*no_alloc =*/ true, &meta }) : nullptr);
+        std::fseek(file, 0, SEEK_SET) == 0
+        ? gguf_init_from_file_ptr_with_arch(file, { /*no_alloc =*/ true, &meta },
+            state.gguf_arch.empty() ? nullptr : state.gguf_arch.c_str())
+        : nullptr);
     std::unique_ptr<ggml_context, free_ggml> tensors(meta);
     if (!gguf || !tensors) {
         std::fprintf(stderr, "[moe_stream_batch] GGUF: invalid header: %s\n", path);
         return false;
+    }
+    if (state.gguf_arch.empty()) {
+        const int64_t key = gguf_find_key(gguf.get(), "general.architecture");
+        if (key >= 0 && gguf_get_kv_type(gguf.get(), key) == GGUF_TYPE_STRING) {
+            state.gguf_arch = gguf_get_val_str(gguf.get(), key);
+        }
     }
     const uint64_t data = gguf_get_data_offset(gguf.get());
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {

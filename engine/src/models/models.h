@@ -1132,8 +1132,86 @@ struct llm_build_deepseek32 : public llm_graph_context {
     llm_build_deepseek32(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_dots3note : public llm_graph_context {
+    llm_build_dots3note(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_mistral_large4 : public llm_graph_context {
     llm_build_mistral_large4(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_hy_v4_flash : public llm_graph_context {
+    llm_build_hy_v4_flash(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    class llm_graph_input_pool;
+
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+    };
+
+    ggml_tensor * build_hc_reduce(
+            ggml_tensor * x,
+            ggml_tensor * weights,
+            int il) const;
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            int il) const;
+
+    ggml_tensor * build_hc_head(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base) const;
+
+    llm_graph_input_pool * build_inp_pool(llm_graph_input_attn_k_dsa_iswa * inp_attn);
+
+    ggml_tensor * build_indexer_rope(
+            ggml_tensor * x,
+            ggml_tensor * pos,
+            int64_t n_idx,
+            float freq_base_l,
+            int il) const;
+
+    ggml_tensor * build_pool_select(
+            ggml_tensor * cur,
+            ggml_tensor * qr,
+            ggml_tensor * inp_pos,
+            float freq_base_l,
+            const llama_layer & layer,
+            llm_graph_input_attn_k_dsa_iswa * inp_attn,
+            llm_graph_input_pool * inp_pool,
+            ggml_tensor * kq_mask,
+            int il);
+
+    ggml_tensor * build_attention(
+            llm_graph_input_attn_k_dsa_iswa * inp_attn,
+            llm_graph_input_pool * inp_pool,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            int il);
+
+    ggml_tensor * build_latent_moe(
+            ggml_tensor * cur,
+            int il) const;
+
+    ggml_tensor * build_engram(
+            ggml_tensor * x,
+            ggml_tensor * rows,
+            ggml_tensor * valid,
+            int il) const;
 };
 
 struct llm_build_hy_v4 : public llm_graph_context {
