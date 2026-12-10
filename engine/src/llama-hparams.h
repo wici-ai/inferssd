@@ -53,6 +53,8 @@ struct llama_hparams {
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
+    uint32_t n_value_expert = 0;      // MoVA value experts (K2 Horizon)
+    uint32_t n_value_expert_used = 0;
     uint32_t n_rel_attn_bkts = 0;
 
     // different head size for full_attention and SWA layers
@@ -80,6 +82,10 @@ struct llama_hparams {
 
     uint32_t n_shortconv_l_cache  = 0;
     uint32_t n_sconv_channels     = 0;
+
+    // for ZAYA1 CCA layers: q + k channels in the conv state, and router MLP width
+    uint32_t n_cca_qk             = 0;
+    uint32_t n_router_hidden      = 0;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -315,6 +321,17 @@ struct llama_hparams {
 
     // qwen3vl deepstack
     uint32_t n_deepstack_layers = 0;
+
+    static constexpr std::array<int32_t, LLAMA_MAX_LAYERS> default_deepstack_mapping() {
+        std::array<int32_t, LLAMA_MAX_LAYERS> out{};
+        for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+            out[il] = -1;
+        }
+        return out;
+    }
+
+    // deepstack layer array (Granite Vision): -1 => none, >=0 => input embedding index
+    std::array<int32_t, LLAMA_MAX_LAYERS> deepstack_mapping_arr = default_deepstack_mapping();
 
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;

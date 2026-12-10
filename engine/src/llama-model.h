@@ -120,6 +120,7 @@ enum llm_type {
     LLM_TYPE_A13B,
     LLM_TYPE_7B_A1B,
     LLM_TYPE_8B_A1B, // lfm2moe
+    LLM_TYPE_12B_A2_5B,
     LLM_TYPE_16B_A1B,
     LLM_TYPE_21B_A3B, // Ernie MoE small
     LLM_TYPE_24B_A2B, // lfm2moe
@@ -132,6 +133,7 @@ enum llm_type {
     LLM_TYPE_100B_A6B,
     LLM_TYPE_102B_A12B, // Solar-Open
     LLM_TYPE_106B_A12B, // GLM-4.5-Air
+    LLM_TYPE_118B_A8B,  // Laguna-S.2
     LLM_TYPE_120B_A12B, // Nemotron 3 Super
     LLM_TYPE_122B_A10B, // Qwen3.5
     LLM_TYPE_196B_A11B, // Step3.5-Flash
@@ -211,6 +213,23 @@ struct llama_layer_shortconv {
     struct ggml_tensor * in_proj  = nullptr;
     struct ggml_tensor * conv     = nullptr;
     struct ggml_tensor * out_proj = nullptr;
+};
+
+struct llama_layer_zaya1 {
+    struct ggml_tensor * cca_conv_grp   = nullptr;
+    struct ggml_tensor * cca_conv_grp_b = nullptr;
+    struct ggml_tensor * cca_temp       = nullptr;
+
+    struct ggml_tensor * attn_res_hs = nullptr;
+    struct ggml_tensor * ffn_res_hs  = nullptr;
+
+    struct ggml_tensor * router_eda   = nullptr;
+    struct ggml_tensor * router_norm  = nullptr;
+    struct ggml_tensor * router_fc1   = nullptr;
+    struct ggml_tensor * router_fc1_b = nullptr;
+    struct ggml_tensor * router_fc2   = nullptr;
+    struct ggml_tensor * router_fc2_b = nullptr;
+    struct ggml_tensor * router_out   = nullptr;
 };
 
 struct llama_layer_nextn {
@@ -299,6 +318,9 @@ struct llama_layer {
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate   = nullptr;
     struct ggml_tensor * wqkv_gate_b = nullptr;
+    struct ggml_tensor * attn_v_gate   = nullptr;
+    struct ggml_tensor * attn_v_gate_b = nullptr;
+    struct ggml_tensor * attn_v_exps   = nullptr;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;
@@ -348,8 +370,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_latent_up   = nullptr;
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
-    struct ggml_tensor * attn_resid_scale = nullptr;
-    struct ggml_tensor * ffn_resid_scale = nullptr;
+    struct ggml_tensor * attn_resid_scale   = nullptr;
+    struct ggml_tensor * attn_resid_scale_b = nullptr;
+    struct ggml_tensor * ffn_resid_scale    = nullptr;
+    struct ggml_tensor * ffn_resid_scale_b  = nullptr;
     struct ggml_tensor * ffn_post_shexp_norm = nullptr;
     struct ggml_tensor * attn_resid_alpha = nullptr;
     struct ggml_tensor * attn_resid_beta  = nullptr;
@@ -627,6 +651,8 @@ struct llama_layer {
 
     struct llama_layer_shortconv shortconv;
 
+    struct llama_layer_zaya1 zaya1;
+
     struct llama_layer_nextn nextn;
 };
 
@@ -731,6 +757,10 @@ struct llama_model {
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+
+    // zaya1
+    struct ggml_tensor * res_scale_in   = nullptr;
+    struct ggml_tensor * res_scale_in_b = nullptr;
 
     // inkling2 / inkling2_loop
     struct ggml_tensor * output_res_query = nullptr;

@@ -443,6 +443,8 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<uint32_t, LLAMA_MAX_LAYERS>(const std::string & key, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<int32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<int32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<int32_t, LLAMA_MAX_LAYERS>(const std::string & key, std::array<int32_t, LLAMA_MAX_LAYERS> & result, bool required);
 
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
@@ -1487,7 +1489,44 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
+    const struct ggml_tensor * cur = nullptr;
+    bool reshaped = false;
+    if (flags & TENSOR_ALLOW_RESHAPE) {
+        cur = get_tensor_meta(tn.str().c_str());
+        if (cur == NULL) {
+            if (!(flags & TENSOR_NOT_REQUIRED)) {
+                throw std::runtime_error(format("%s: tensor '%s' not found", __func__, tn.str().c_str()));
+            }
+            return NULL;
+        }
+        int64_t expected_nelements = 1;
+        bool dims_match = true;
+        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+            const int64_t want = i < ne.size() ? ne.begin()[i] : 1;
+            if (want <= 0) {
+                dims_match = false;
+                expected_nelements = -1;
+                break;
+            }
+            if (want != cur->ne[i]) {
+                dims_match = false;
+            }
+            expected_nelements *= want;
+        }
+        if (!dims_match) {
+            const int64_t ne0 = ne.size() > 0 ? ne.begin()[0] : 1;
+            if (!ggml_is_contiguous(cur) || expected_nelements != ggml_nelements(cur) || ne0 % ggml_blck_size(cur->type) != 0) {
+                throw std::runtime_error(
+                        format("%s: tensor '%s' has wrong shape; expected %s, got %s",
+                            __func__, tn.str().c_str(),
+                            llama_format_tensor_shape(std::vector<int64_t>(ne)).c_str(),
+                            llama_format_tensor_shape(cur).c_str()));
+            }
+            reshaped = true;
+        }
+    } else {
+        cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
+    }
 
     if (cur == NULL) {
         return NULL;
@@ -1495,7 +1534,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     const bool duplicated = flags & TENSOR_DUPLICATED;
 
-    struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
+    struct ggml_tensor * tensor = nullptr;
+    if (reshaped) {
+        int64_t dims[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+        for (size_t i = 0; i < ne.size() && i < GGML_MAX_DIMS; ++i) {
+            dims[i] = ne.begin()[i];
+        }
+        tensor = ggml_new_tensor(ctx, cur->type, (int) ne.size(), dims);
+    } else {
+        tensor = ggml_dup_tensor(ctx, cur);
+    }
     ggml_set_name(tensor, ggml_get_name(cur));
     if (weight_op == GGML_OP_MUL_MAT) {
         mul_mat_weights.insert(tensor);

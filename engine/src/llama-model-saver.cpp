@@ -227,10 +227,16 @@ void llama_model_saver::add_kv_from_model() {
                model->arch == LLM_ARCH_MAPLE ||
                model->arch == LLM_ARCH_MAION_CODER ||
                model->arch == LLM_ARCH_KOLIBRI1 ||
-               model->arch == LLM_ARCH_BEAM) {
+               model->arch == LLM_ARCH_BEAM ||
+               model->arch == LLM_ARCH_LAGUNA ||
+               model->arch == LLM_ARCH_ZAYA1 ||
+               model->arch == LLM_ARCH_K2_HORIZON ||
+               model->arch == LLM_ARCH_MELLUM) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, true);
-        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
-                std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+        if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+            add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                    std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+        }
         if (model->arch == LLM_ARCH_FLINT) {
             // never collapsed to a scalar: flint reads rope_pattern with get_arr()
             add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,
@@ -239,11 +245,24 @@ void llama_model_saver::add_kv_from_model() {
         if (model->arch == LLM_ARCH_MAION_CODER) {
             add_kv(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
         }
+        if (model->arch == LLM_ARCH_ZAYA1) {
+            add_kv(LLM_KV_ROUTER_HIDDEN_SIZE, hparams.n_router_hidden);
+        }
+        if (model->arch == LLM_ARCH_K2_HORIZON) {
+            add_kv(LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,      hparams.n_value_expert);
+            add_kv(LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT, hparams.n_value_expert_used);
+        }
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
-        if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE) {
+        if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_GRANITE_SWA) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                     std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+        }
+        if (model->arch == LLM_ARCH_GRANITE_SWA) {
+            add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,
+                    std::vector<uint32_t>(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + hparams.n_layer));
+            add_kv(LLM_KV_DEEPSTACK_MAPPING,
+                    std::vector<int32_t>(hparams.deepstack_mapping_arr.begin(), hparams.deepstack_mapping_arr.begin() + hparams.n_layer));
         }
     }
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
@@ -510,6 +529,8 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_base);
     add_tensor(model->hc_head_fn);
     add_tensor(model->hc_head_scale);
+    add_tensor(model->res_scale_in);
+    add_tensor(model->res_scale_in_b);
 
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {

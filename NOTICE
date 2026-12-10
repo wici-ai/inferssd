@@ -105,6 +105,20 @@ source tree.
      authors.
    - Beam (beam): engine/src/models/beam.cpp, adapted from snapshot revision
      d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml authors.
+   - Granite SWA (granite_swa): engine/src/models/granite-swa.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - Laguna (laguna): engine/src/models/laguna.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
+   - ZAYA1 (zaya1): engine/src/models/zaya1.cpp, adapted from snapshot revision
+     d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml authors.
+   - K2 Horizon (k2-horizon): engine/src/models/k2-horizon.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - Mellum (mellum): engine/src/models/mellum.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

@@ -1520,3 +1520,64 @@ struct llm_build_kolibri1 : public llm_graph_context {
 struct llm_build_beam : public llm_graph_context {
     llm_build_beam(const llama_model & model, const llm_graph_params & params);
 };
+
+struct llm_build_granite_swa : public llm_graph_context {
+    llm_build_granite_swa(const llama_model & model, const llm_graph_params & params);
+
+private:
+    const llama_model & model;
+
+    ggml_tensor * build_attention_layer(
+              ggml_tensor                  * cur,
+              ggml_tensor                  * inp_pos,
+              llm_graph_input_attn_kv_iswa * inp_attn,
+        const int64_t                        n_embd_head,
+        const int                            il);
+
+    ggml_tensor * build_layer_ffn(
+              ggml_tensor * cur,
+              ggml_tensor * inpSA,
+        const int           il);
+};
+
+struct llm_build_laguna : public llm_graph_context {
+    llm_build_laguna(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_zaya1 : public llm_graph_context {
+    llm_build_zaya1(const llama_model & model, const llm_graph_params & params);
+
+private:
+    llm_graph_qkv build_qkv_2d(
+        const llama_layer & layer,
+              ggml_tensor * cur,
+                  int64_t   n_q,
+                  int64_t   n_k,
+                  int64_t   n_v,
+                      int   il) const;
+
+    ggml_tensor * build_cca_block(
+        const llama_model                & model_ref,
+              ggml_tensor                * cur,
+              ggml_tensor                * inp_pos,
+              llm_graph_input_mem_hybrid * inp,
+              int                          il);
+
+    ggml_tensor * build_router_moe(
+        const llama_model  & model_ref,
+              ggml_tensor  * cur,
+              ggml_tensor *& router_state,
+              int            il);
+};
+
+struct llm_build_k2_horizon : public llm_graph_context {
+    llm_build_k2_horizon(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_routed_value(const llama_layer & layer, ggml_tensor * cur, int il) const;
+};
+
+template <bool iswa>
+struct llm_build_mellum : public llm_graph_context {
+    llm_build_mellum(const llama_model & model, const llm_graph_params & params);
+};
