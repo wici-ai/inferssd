@@ -41,6 +41,7 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
+        case SSD_CPU_SINK_ACTIVATION_RELU_SQR:
             return true;
         default:
             return false;
@@ -329,6 +330,10 @@ struct ssd_cpu_prefill {
     void prepare(int32_t layer, const int32_t * ids, const float * route_weights, int nslots, int ntokens) {
         const ssd_cpu_expert_kernels * k = ssd_cpu_sink_kernels(sink, layer);
         if (!k) { throw std::runtime_error("CPU prefill of a layer that is not a routed layer"); }
+        const bool ungated = k->dot[SSD_EXPERT_GATE] == nullptr;
+        if (ungated != (activation_config.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR)) {
+            throw std::runtime_error("CPU prefill activation does not match the expert gate layout");
+        }
         const ssd_expert_layout & layout = ssd_cpu_sink_layout(sink);
         latent = layout.latent; hidden = layout.hidden;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -410,6 +415,16 @@ struct ssd_cpu_prefill {
         const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : bf16_phase ? 4 : 1;
         const bool use_column_block = (self.active_mxfp4_gemm == 2 || bf16_phase) && self.column_block > 0;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
+            if (!self.down_phase && self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
+                const void * up = self.up_data + row * self.row_bytes_up;
+                for (size_t column = first; column < last; ++column) {
+                    const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
+                    float value;
+                    self.dot_up(self.latent, &value, 0, up, 0, input, 0, 1);
+                    self.activation[column * self.hidden + row] = ssd_cpu_sink_relu_sqr(value);
+                }
+                return;
+            }
             for (size_t column = first; column < last; column += tile) {
                 const size_t count = std::min(tile, last - column);
                 if (!self.down_phase) {
@@ -549,8 +564,7 @@ struct ssd_cpu_prefill {
         if (self.activation_config.post_exp_norm) {
             for (size_t column = 0; column < self.active_group->columns.size(); ++column) {
                 float * values = self.post_exp_output.data() + column * self.latent;
-                ssd_cpu_sink_normalize_expert(values, self.latent, self.activation_config.post_exp_norm,
-                    self.activation_config.post_exp_norm_eps);
+                ssd_cpu_sink_normalize_expert(values, self.latent, self.activation_config, self.active_group->expert);
                 const auto & current = self.active_group->columns[column];
                 for (int route : current.slots) {
                     float * destination = self.routed_output.data() + size_t(route) * self.latent;

@@ -412,9 +412,14 @@ struct expert_cache {
         const size_t n_read = layer_reads ? size_t(std::max(n, 0)) * 3 : 3;
         if (budget > std::numeric_limits<size_t>::max() ||
             n < 0 || n > 256 || (n && !priority) ||
-            (budget && !n) || per_layer < 1 || per_layer > 896 || !read || experts <= 0 ||
-            std::any_of(read, read + n_read, [](uint64_t b) { return !b || b > std::numeric_limits<size_t>::max() / 4; })) {
+            (budget && !n) || per_layer < 1 || per_layer > 896 || !read || experts <= 0) {
             throw std::runtime_error("invalid CPU sink cache budget, layers, quota or slot geometry");
+        }
+        for (size_t i = 0; i < n_read; ++i) {
+            // An ungated expert has no middle projection in the up/gate/down slot.
+            if ((!read[i] && i % 3 != 1) || read[i] > std::numeric_limits<size_t>::max() / 4) {
+                throw std::runtime_error("invalid CPU sink expert role size");
+            }
         }
         std::vector<layer> next;
         next.reserve(size_t(n)); // at most 256 small configuration records

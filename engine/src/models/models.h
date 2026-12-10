@@ -1027,3 +1027,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         const llama_model & model;
 
 };
+
+struct llm_build_ergo : public llm_graph_context {
+    llm_build_ergo(const llama_model & model, const llm_graph_params & params);
+};

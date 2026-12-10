@@ -1016,6 +1016,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
     // arch-specific KVs
     switch (arch) {
+        case LLM_ARCH_ERGO:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_ergo, hparams.n_block());
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+                if (hparams.n_layer_dense_lead > hparams.n_layer) {
+                    throw std::runtime_error("ergo: leading_dense_block_count exceeds the layer count");
+                }
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.set_swa_pattern(4);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+            } break;
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_LLAMA_EMBED:
             {
@@ -4054,6 +4076,55 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         };
 
         switch (arch) {
+            case LLM_ARCH_ERGO:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm        = create_tensor(tn(LLM_TENSOR_ATTN_NORM,        "weight", i), {n_embd}, 0);
+                        layer.attn_post_norm   = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,   "weight", i), {n_embd}, 0);
+                        layer.attn_resid_scale = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+
+                        layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
+                        layer.ffn_post_norm   = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), {n_embd}, 0);
+                        layer.ffn_resid_scale = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE, "weight", i), {n_embd}, 0);
+
+                        if ((uint32_t) i < hparams.n_layer_dense_lead) {
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        } else {
+                            const int64_t n_ff_exp = hparams.n_ff_exp_ergo[i];
+
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+
+                            layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                            layer.ffn_post_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_EXP_NORM, "weight", i), {n_embd, n_expert}, 0);
+
+                            layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
+                            layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
+                            // GGUFs published before llama.cpp #33485 merged use the earlier tensor name.
+                            const auto norm = tn(LLM_TENSOR_FFN_POST_SHEXP_NORM, "weight", i);
+                            const auto old_norm = tn(LLM_TENSOR_FFN_POST_SHEXP_NORM_LEGACY, "weight", i);
+                            const bool use_old_norm = !ml.get_tensor_meta(norm.str().c_str()) && ml.get_tensor_meta(old_norm.str().c_str());
+                            layer.ffn_post_shexp_norm = create_tensor(use_old_norm ? old_norm : norm, {n_embd}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_REFACT:
             case LLM_ARCH_MINICPM:
@@ -10384,6 +10455,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
 
     switch (arch) {
+        case LLM_ARCH_ERGO:
+            {
+                llm = std::make_unique<llm_build_ergo>(*this, params);
+            } break;
         case LLM_ARCH_LLAMA:
             {
                 llm = std::make_unique<llm_build_llama<false>>(*this, params);
@@ -11173,6 +11248,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
+        case LLM_ARCH_ERGO:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:

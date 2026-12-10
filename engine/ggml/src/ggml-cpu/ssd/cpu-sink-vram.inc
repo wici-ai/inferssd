@@ -27,6 +27,7 @@ struct sink_vram {
     // has_residency: the tier holds resident experts across layers; prefill_only: neither residency nor decode host compute.
     bool has_residency = false;
     bool prefill_only = false;
+    bool lazy_ungated_residency = false;
     bool prefill_job_active = false;
     // The start values of the cost table's lines the sink fits (ggml-ssd/place/layer-plan.h, ssd_place_table) and the fitted
     // lines. Typed place.costs overlays named priors; each calibrated line reports the same names.
@@ -83,6 +84,12 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
+        const bool all_gated = sink_layout_all_gated(layout);
+        // A native resident provider declares an entirely ungated layout for either new phase.
+        const bool ungated_prefill = configuration.gpu_ungated_relu_sqr &&
+            (!configuration.gpu.residency || sink_layout_all_ungated(layout));
+        lazy_ungated_residency = sink_layout_uses_ungated_gpu_decode(configuration, layout);
+        if (!all_gated && !ungated_prefill && !lazy_ungated_residency) { return; }
         routed_layers = layout.n_layers; layer_experts = layout.experts;
         if (!ssd::platform::process_cpus(process_cpus)) { process_cpus.clear(); }
         uint64_t bytes = configuration.policy.vram_budget;
@@ -125,14 +132,16 @@ struct sink_vram {
         if (!bytes) { return; }
         if (!ready_first) { throw std::runtime_error("GPU tier requires READY_FIRST=1 for ordered reduction"); }
         if (!configuration.has_gpu) { throw std::runtime_error("GPU provider was not injected; no fallback"); }
-        has_residency = configuration.gpu.residency != nullptr;
+        prefill_enabled = prefill_enabled && (all_gated || ungated_prefill);
+        const bool decode_supported = all_gated || lazy_ungated_residency;
+        has_residency = decode_supported && configuration.gpu.residency != nullptr;
         if (!has_residency) { async_upload = deferred_upload = false; }
         api = configuration.gpu.api;
         if (!api || api->version != 3 || api->size != sizeof(*api) || !api->create || !api->destroy || !api->declare ||
                 !api->begin || !api->admit || !api->finish || !api->cancel) {
             throw std::runtime_error("GPU tier ABI mismatch");
         }
-        if (configuration.gpu.format) {
+        if (configuration.gpu.format && decode_supported) {
             format = configuration.gpu.format;
             if (!format || format->version != 5 || format->size != sizeof(*format) || !format->prepare || !format->launch ||
                     !format->prepare_rows || !format->launch_rows) {
@@ -303,14 +312,14 @@ struct sink_vram {
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {
-        if (!context || !elastic || (!format && has_residency)) { return; }
+        if (!context || !elastic || lazy_ungated_residency || (!format && has_residency)) { return; }
         char error[512] = {};
         check(elastic->reserve(context, error, sizeof(error)), error);
     }
     // At load, after the load's passes (ssd_cpu_sink_preload): the slots no entry holds, a tier made at load having
     // grown into the card first if its memory settled; 0 without a tier.
     size_t preload_slots() {
-        if (!context || !elastic) { return 0; }
+        if (!context || !elastic || !has_residency || lazy_ungated_residency) { return 0; }
         int slots = 0;
         char error[512] = {};
         check(elastic->preload_slots(context, &slots, error, sizeof(error)), error);
@@ -557,7 +566,7 @@ struct sink_vram {
     }
     // The GPU can compute a decode expert from host memory in this layer (in place, or after a copy: costs2 says).
     bool host_ready() {
-        return context && host_api && decode && format_path && host_api->available(context);
+        return context && !prefill_only && host_api && decode && format_path && host_api->available(context);
     }
     void host_costs(double & resident_us, double & host_us) {
         resident_us = host_us = 0;
@@ -757,6 +766,7 @@ struct sink_vram {
             selected.source = item.source;
             if (item.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
                 for (int role = 0; role < 3; ++role) {
+                    if (!source[index].role[role].nbytes) { continue; }
                     const size_t offset = payload_align_zero ? size_t(0) : source[index].role[role].data_offset;
                     selected.role[role] = static_cast<const char *>(cache.data(source[index].cache_hit, role)) + offset;
                 }
@@ -793,13 +803,13 @@ struct sink_vram {
             placed.drive,placed.fill,placed.overhead,ring_slots,selected_plan.in_ring?"ring":"streamed",int(ring_locked),
             int(prefill_in_place),selected_plan.time_before,selected_plan.time_after);
     }
-    void bind_prefill_ssd_transient(size_t request_index, const void * const data[3],
+    void bind_prefill_ssd_transient(size_t request_index, const sink_request & request, const void * const data[3],
             int (*stage)(void *, int32_t, int) = nullptr, void * context = nullptr) {
         for (auto & item : prefill_transient) {
             if (item.source != SSD_VRAM_PREFILL_TRANSIENT_SSD ||
                     item.request_index != int32_t(request_index)) { continue; }
             for (int role = 0; role < 3; ++role) {
-                if (!data[role] || item.role[role]) {
+                if (bool(data[role]) != (request.role[role].nbytes != 0) || item.role[role]) {
                     throw std::runtime_error("invalid SSD prefill staging binding");
                 }
                 item.role[role] = data[role];

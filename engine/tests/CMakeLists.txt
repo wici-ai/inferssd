@@ -173,18 +173,42 @@ set(query_absent_model ${CMAKE_CURRENT_BINARY_DIR}/absent.gguf)
 add_test(NAME ssd_query_schema COMMAND test-ssd-backend-free-query --ssd-schema)
 add_test(NAME ssd_query_schema_underscore COMMAND test-ssd-backend-free-query --ssd_schema)
 add_test(NAME ssd_query_model_facts COMMAND test-ssd-backend-free-query --ssd-model-facts ${query_absent_model})
+add_test(NAME ssd_query_hub_plan COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["draft-Model-Q4_0.gguf","lora-Model-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
+add_test(NAME ssd_query_hub_plan_ambiguous COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["Other-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
+add_test(NAME ssd_query_hub_plan_quant_boundary COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["F16/Model-BF16.gguf","Model-BF16.gguf","Model-F16.gguf"],"quant":"F16","filename":"","auto_projector":false}]=])
+add_test(NAME ssd_query_hub_plan_rejects_adapter COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["Lora-Model-F16.gguf"],"quant":"F16","filename":"","auto_projector":false}]=])
+add_test(NAME ssd_query_hub_plan_companion_generic COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["standalone-Q8_0.gguf"],"quant":"Q8_0","filename":"","auto_projector":false,"role":"draft"}]=])
+add_test(NAME ssd_query_hub_plan_companion_rejects_adapter COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["Lora-Model-Q8_0.gguf"],"quant":"Q8_0","filename":"","auto_projector":false,"role":"draft"}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
+set_tests_properties(ssd_query_hub_plan PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"Model-Q4_0[.]gguf\"\\]")
+set_tests_properties(ssd_query_hub_plan_ambiguous PROPERTIES PASS_REGULAR_EXPRESSION "ambiguous GGUF selection")
+set_tests_properties(ssd_query_hub_plan_quant_boundary PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"Model-F16[.]gguf\"\\]")
+set_tests_properties(ssd_query_hub_plan_rejects_adapter PROPERTIES PASS_REGULAR_EXPRESSION "no F16 GGUF files")
+set_tests_properties(ssd_query_hub_plan_companion_generic PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"standalone-Q8_0[.]gguf\"\\]")
+set_tests_properties(ssd_query_hub_plan_companion_rejects_adapter PROPERTIES PASS_REGULAR_EXPRESSION "no Q8_0 GGUF files")
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
-set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version PROPERTIES
+set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
+    ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
+    ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
+    ssd_query_hub_plan_companion_rejects_adapter ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
 add_test(NAME ssd_query_mixed_args COMMAND test-ssd-backend-free-query --expect-backend --ssd-schema --help)
 add_test(NAME ssd_query_facts_mixed COMMAND test-ssd-backend-free-query --expect-backend --ssd-model-facts absent.gguf -v)
 inferssd_ci_test(test-ssd-backend-free-query
-    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version
+    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
+    ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
+    ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
+    ssd_query_hub_plan_companion_rejects_adapter ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)
@@ -1254,6 +1278,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         inferssd_ci_test(test-llama-archs test-dsv41-engram-layouts test-llama-archs-dense-ssd test-llama-archs-gpu-splits)
         llama_test(test-llama-archs NAME test-kimi-k3-roundtrip ARGS -a kimi-k3 -s 42)
         inferssd_ci_test(test-llama-archs test-kimi-k3-roundtrip)
+        llama_test(test-llama-archs NAME test-ergo-roundtrip ARGS -a ergo -s 42)
+        inferssd_ci_test(test-llama-archs test-ergo-roundtrip)
     endif()
     # NextN blocks: every architecture, on the CPU alone; with the expert store, the facts of a model with an MTP head
     if (LLAMA_SSD_STORE)

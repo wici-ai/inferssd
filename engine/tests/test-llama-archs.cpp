@@ -157,6 +157,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_vocab = 10240;
     }
 
+    if (arch == LLM_ARCH_ERGO) {
+        n_layer = 3;
+    }
+
     const uint32_t n_embd_head = n_embd / n_head;
     const uint32_t n_block     = n_layer + n_nextn;
 
@@ -332,7 +336,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
-        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        if (arch == LLM_ARCH_ERGO) {
+            std::vector<uint32_t> expert_widths(n_block, n_ff);
+            expert_widths[1] = n_ff / 2;
+            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
+        } else {
+            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        }
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
@@ -372,6 +382,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_add_tensor(ms.gguf_ctx, &t);
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
+    }
+    if (arch == LLM_ARCH_ERGO) {
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
     }
     return ret;
 }
@@ -491,6 +505,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_RND1:
         case LLM_ARCH_PADDLEOCR:
+        case LLM_ARCH_ERGO:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:

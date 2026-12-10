@@ -8,15 +8,26 @@
 #include <functional>
 #include "ggml-ssd/telemetry/telemetry.h"
 
-// Matches mul(weight) followed by ggml_rms_norm, which squares in float and sums in double, then route scaling.
-inline void ssd_cpu_sink_normalize_expert(float * values, int rows, const float * norm, float eps) {
+inline float ssd_cpu_sink_relu_sqr(float value) {
+    const float positive = value > 0.0f ? value : 0.0f;
+    return positive * positive;
+}
+
+// The shared latent scale precedes RMS. Ergo applies its routed expert's scale after RMS.
+inline void ssd_cpu_sink_normalize_expert(float * values, int rows,
+        const ssd_cpu_sink_activation & activation, int32_t expert) {
+    const bool per_expert = activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+    const float * norm = activation.post_exp_norm + (per_expert ? size_t(expert) * size_t(rows) : 0);
     double sum = 0.0;
     for (int row = 0; row < rows; ++row) {
-        values[row] *= norm[row];
+        if (!per_expert) { values[row] *= norm[row]; }
         sum += double(values[row] * values[row]);
     }
-    const float scale = 1.0f / std::sqrt(float(sum / rows) + eps);
-    for (int row = 0; row < rows; ++row) { values[row] *= scale; }
+    const float scale = 1.0f / std::sqrt(float(sum / rows) + activation.post_exp_norm_eps);
+    for (int row = 0; row < rows; ++row) {
+        values[row] *= scale;
+        if (per_expert) { values[row] *= norm[row]; }
+    }
 }
 
 

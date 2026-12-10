@@ -166,6 +166,7 @@ enum ssd_cpu_sink_activation_kind {
     SSD_CPU_SINK_ACTIVATION_SITU         = 0,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_CPU_SINK_ACTIVATION_SWIGLU       = 2,
+    SSD_CPU_SINK_ACTIVATION_RELU_SQR     = 4,
 };
 
 struct ssd_cpu_sink_activation {
@@ -173,7 +174,9 @@ struct ssd_cpu_sink_activation {
     float   situ_beta;
     float   situ_linear_beta;
     float   swiglu_limit; // SWIGLU_CLAMP only
-    const float * post_exp_norm; // optional latent-length weight, borrowed for run
+    // Optional borrowed normalization weights. RELU_SQR selects the expert's latent-length row
+    // after RMS normalization, while gated activations multiply one shared row before RMS.
+    const float * post_exp_norm;
     float post_exp_norm_eps;
 };
 

@@ -1868,6 +1868,73 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
             c_steady.host_call_us, c_steady.host_expert_us);
     }
 }
+
+void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services) {
+    constexpr int width = 64, expanded = 96, all_experts = 5, rows = 3, slots = 3;
+    constexpr size_t elements = size_t(width) * expanded;
+    constexpr float eps = 1e-5f;
+    const std::array<int32_t, 2> ids = {4, 2};
+    const auto input = normal(size_t(rows) * width, 5621);
+    const auto norm = normal(size_t(all_experts) * width, 5839);
+    const std::array<int32_t, rows * slots> route = {0, 1, 0, 1, 0, -1, 1, 1, 0};
+    const std::array<float, rows * slots> weight = {0.23f, 0.3f, 0.17f, 0.5f, 0.15f, 0.0f, 0.9f, 0.03f, 0.11f};
+    std::array<std::vector<float>, 2> up, down;
+    std::array<ssd_vram_request, 2> requests = {};
+    std::array<ssd_vram_prefill_transient, 2> transients = {};
+    for (size_t e = 0; e < requests.size(); ++e) {
+        requests[e].expert = ids[e];
+        up[e] = normal(elements, 53 + e);
+        down[e] = normal(elements, 71 + e);
+        transients[e] = {int32_t(e), SSD_VRAM_PREFILL_TRANSIENT_RAM, {up[e].data(), nullptr, down[e].data()}, nullptr, nullptr};
+    }
+
+    declared_layout layout(width, expanded, all_experts, {{GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32}});
+    layout.formats[0].role[SSD_EXPERT_GATE] = {};
+    char error[512] = {};
+    auto * lane = provider.settings->create(nullptr, &services, error, sizeof(error));
+    if (!lane) { fail(error); }
+    int plan[2] = {};
+    const ssd_vram_prefill_launch options = {{SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0}, norm.data(), eps, 0};
+    std::vector<float> actual(input.size()), expected(input.size()), u, d;
+    if (provider.api->declare(lane, &layout.c, error, sizeof(error)) ||
+            provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error)) ||
+            provider.prefill->prepare(lane, requests.data(), int(requests.size()), plan, error, sizeof(error)) ||
+            !provider.prefill->transient_available(lane) ||
+            provider.prefill->launch(lane, input.data(), size_t(width) * sizeof(float), route.data(), weight.data(),
+                slots, rows, transients.data(), int(transients.size()), &options, error, sizeof(error)) ||
+            provider.prefill->finish(lane, actual.data(), width, nullptr, error, sizeof(error))) { fail(error); }
+    provider.api->destroy(lane);
+
+    for (int row = 0; row < rows; ++row) {
+        for (int slot = 0; slot < slots; ++slot) {
+            const int r = row * slots + slot;
+            const int e = route[r];
+            if (e < 0) { continue; }
+            multiply(GGML_TYPE_F32, up[e].data(), expanded, width, input.data() + row * width, u);
+            for (float & value : u) {
+                const float positive = std::max(0.0f, value);
+                value = positive * positive;
+            }
+            multiply(GGML_TYPE_F32, down[e].data(), width, expanded, u.data(), d);
+            double squares = 0;
+            for (float value : d) { squares += double(value * value); }
+            const float scale = 1.0f / std::sqrt(float(squares / width) + eps);
+            for (int i = 0; i < width; ++i) {
+                const float normalized = (d[i] * scale) * norm[size_t(ids[e]) * width + i];
+                expected[size_t(row) * width + i] += normalized * weight[r];
+            }
+        }
+    }
+    double squared_error = 0, reference = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double difference = double(actual[i]) - expected[i];
+        squared_error += difference * difference;
+        reference += double(expected[i]) * expected[i];
+    }
+    const double relative = std::sqrt(squared_error / reference);
+    if (!(relative < 2e-5)) { fail("ungated ReLU² with selected-expert RMS parity"); }
+    std::printf("GRAPH_LANE_ERGO_UNGATED_PASS relative_l2=%.7g\n", relative);
+}
 } // namespace
 
 int main() {
@@ -2383,7 +2450,6 @@ int main() {
         if (provider->elastic->phase_complete(mixed, 1, error, sizeof(error))) { fail(error); }
         provider->api->destroy(mixed);
     }
-
     // Real-device sub-aligned weight binding (BF16, F16, F32 at +32/+96/+160 byte offsets inside a registered host
     // range): verifies both small-row (mul_mat_vec) and large-row (mul_mm) dispatches produce bitwise-identical
     // outputs against 4096-byte-aligned reference weights.
@@ -2458,6 +2524,7 @@ int main() {
         provider->api->destroy(sub_lane);
         std::printf("SUBALIGN_%s_PASS registered=%d\n", ggml_type_name(wtype), int(registered));
     }
+    ungated_relu_sqr(*provider, services);
     std::printf("GRAPH_LANE_PASS\n");
     return 0;
 }

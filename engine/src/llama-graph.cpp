@@ -1514,8 +1514,14 @@ ggml_tensor * llm_graph_context::build_cvec(
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
-          ggml_tensor * w_s) const {
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+          ggml_tensor * w_s,
+            ggml_prec   prec) const {
+    const auto mul_mat = [&](ggml_tensor * weight, ggml_tensor * input) {
+        ggml_tensor * product = ggml_mul_mat(ctx0, weight, input);
+        ggml_mul_mat_set_prec(product, prec);
+        return product;
+    };
+    ggml_tensor * res = mul_mat(w, cur);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -1526,10 +1532,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        ggml_tensor * ab_cur = mul_mat(lw->b, mul_mat(lw->a, cur));
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -1869,8 +1872,7 @@ llama_expert_gating_func_type gating_op,
     }
     // a router that reads the stream as it is has no norm of its own
     ggml_tensor * x = next_norm ? build_norm(ffn_inp, next_norm, nullptr, LLM_NORM_RMS, il) : ffn_inp;
-    ggml_tensor * logits = build_lora_mm(next_gate_inp, x);
-    ggml_prec_set_acc(logits, GGML_PREC_F32);
+    ggml_tensor * logits = build_lora_mm(next_gate_inp, x, nullptr, GGML_PREC_F32);
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       probs = ggml_soft_max(ctx0, logits); break;
@@ -1981,10 +1983,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
-            ggml_prec_set_acc(logits, GGML_PREC_F32);
-        }
+        const bool fp32_logits = arch == LLM_ARCH_ERGO || gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
+        logits = build_lora_mm(gate_inp, cur, nullptr, fp32_logits ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -2275,7 +2275,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
-        const auto expected_gate = requirements.activation == llama_ssd::expert_activation::situ ? LLM_FFN_SITU : LLM_FFN_SILU;
+        auto expected_gate = LLM_FFN_SILU;
+        if (requirements.activation == llama_ssd::expert_activation::situ) { expected_gate = LLM_FFN_SITU; }
+        if (requirements.activation == llama_ssd::expert_activation::relu_sqr) { expected_gate = LLM_FFN_RELU_SQR; }
         const llama_ssd::expert_inputs inputs = {
             backend_cpu != nullptr, cpu_sink_runtime != nullptr, up_exps, gate_exps, down_exps,
             gate_up_exps, gate_up_exps_b, gate_inp_b, up_exps_b, gate_exps_b, down_exps_b,
@@ -2303,6 +2305,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
                 break;
+            case llama_ssd::expert_activation::relu_sqr:
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+                break;
             case llama_ssd::expert_activation::situ:
                 descriptor->activation = { SSD_CPU_SINK_ACTIVATION_SITU, hparams.situ_beta, hparams.situ_linear_beta, 0.0f };
                 break;
@@ -2314,6 +2319,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->layer = il;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
+        if (post_exp_norm && post_exp_norm->type != GGML_TYPE_F32) {
+            post_exp_norm = ggml_cast(ctx0, post_exp_norm, GGML_TYPE_F32);
+        }
         ggml_tensor * hint = cpu_sink_prefetch_hint;
         auto sink_arg = [&](ggml_tensor * t, const char * cont_name) -> ggml_tensor * {
             if (!t) {
@@ -2547,8 +2555,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (post_exp_norm) {
-        experts = ggml_mul(ctx0, experts, post_exp_norm);
-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        if (arch == LLM_ARCH_ERGO) {
+            GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
+            ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
+            ggml_tensor * weights = ggml_get_rows(ctx0, post_exp_norm, ids);
+            weights = ggml_reshape_3d(ctx0, weights, experts->ne[0], n_expert_used, n_tokens);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+            experts = ggml_mul(ctx0, experts, weights);
+        } else {
+            experts = ggml_mul(ctx0, experts, post_exp_norm);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        }
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 

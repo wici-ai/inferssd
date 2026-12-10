@@ -418,7 +418,8 @@ llama_context::llama_context(
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
                 for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
                     const auto & layer = model.layers[il];
-                    if (layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps) {
+                    const bool ungated = model.arch == LLM_ARCH_ERGO && !layer.ffn_gate_exps;
+                    if (layer.ffn_up_exps && (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),
                             [target](const auto & item) { return item.first == target; });
@@ -426,7 +427,7 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps } });
+                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }, ungated });
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }

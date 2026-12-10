@@ -109,7 +109,7 @@ void metadata(std::string & out, const gguf_context * gguf, const std::string & 
 void role(std::string & out, const char * name, int32_t type, uint64_t bytes) {
     quote(out, name);
     out += ":{\"type\":";
-    quote(out, ggml_type_name(ggml_type(type)));
+    quote(out, bytes ? ggml_type_name(ggml_type(type)) : "none");
     out += ",\"bytes\":";
     number(out, bytes);
     out += '}';
@@ -129,11 +129,18 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
         }
-        if (layer.role[SSD_EXPERT_UP] && layer.role[SSD_EXPERT_GATE] && layer.role[SSD_EXPERT_DOWN]) {
+        layer.ungated = ml.get_arch() == LLM_ARCH_ERGO && !layer.role[SSD_EXPERT_GATE];
+        if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
             routed.push_back(layer);
         }
     }
     if (routed.empty()) { out += "null"; return; }
+    // Every Qwen3-Next block is routed. A file can pack gate/up together, so
+    // report the grouped layout only when every layer has its separate triple.
+    if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
+        out += "null";
+        return;
+    }
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
     if (!opened) { throw std::runtime_error(opened.error); }

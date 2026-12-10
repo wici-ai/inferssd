@@ -77,6 +77,7 @@ enum ssd_vram_activation_kind {
     SSD_VRAM_ACTIVATION_SITU         = 0, // same values as ssd_cpu_sink_activation_kind
     SSD_VRAM_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_VRAM_ACTIVATION_SWIGLU       = 2,
+    SSD_VRAM_ACTIVATION_RELU_SQR     = 4,
 };
 struct ssd_vram_activation {
     int32_t kind;
@@ -188,6 +189,7 @@ struct ssd_vram_prefill_lane {
 // found it no slower than their copies; only where the lane says it can).
 struct ssd_vram_prefill_launch {
     struct ssd_vram_activation activation;
+    // Gated activations use a shared latent row before RMS. RELU_SQR uses [expert][latent] after RMS.
     const float * post_norm;
     float post_norm_eps;
     int32_t in_place;

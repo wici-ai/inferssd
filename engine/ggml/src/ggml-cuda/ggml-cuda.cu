@@ -7604,6 +7604,15 @@ static bool ggml_backend_cuda_device_shares_host_memory(ggml_backend_dev_t dev) 
     return ggml_cuda_memory_is_unified(((ggml_backend_cuda_device_context *) dev->context)->device);
 }
 
+#ifdef GGML_SSD_CUDA_EXECUTOR
+static bool ggml_backend_cuda_device_ungated_relu_sqr(ggml_backend_dev_t dev) {
+    if (!dev) { return false; }
+    const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+}
+#endif
+
 // ggml_backend_dev_buffer_type_growable: the device's growable buffer type, null without VMM
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_buffer_type_growable(ggml_backend_dev_t dev) {
     return ggml_backend_cuda_buffer_type_growable(((ggml_backend_cuda_device_context *) dev->context)->device);
@@ -8278,6 +8287,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #ifdef GGML_SSD_CUDA_EXECUTOR
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ggml_backend_cuda_ssd_api_v1;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill") == 0 ||
+            strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_decode") == 0) {
+        return (void *) ggml_backend_cuda_device_ungated_relu_sqr;
     }
 #endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {

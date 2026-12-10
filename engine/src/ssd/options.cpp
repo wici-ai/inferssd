@@ -237,6 +237,17 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     }
     bound->gpu = provider;
     bound->gpu_device = device;
+    using supports_ungated = bool (*)(ggml_backend_dev_t);
+    const auto ungated = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr"));
+    const auto ungated_prefill = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill"));
+    bound->gpu_ungated_relu_sqr = provider->residency
+        ? ungated_prefill && ungated_prefill(dev)
+        : provider->device_is_unified(device) && ungated && ungated(dev);
+    const auto ungated_decode = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_decode"));
+    bound->gpu_ungated_relu_sqr_decode = provider->residency && ungated_decode && ungated_decode(dev);
     char error[512] {};
     // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
     if (transport) {

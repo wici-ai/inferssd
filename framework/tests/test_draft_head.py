@@ -256,7 +256,8 @@ def test_the_hub_fetches_the_catalog_head(tmp_path, monkeypatch):
         SimpleNamespace(HfApi=lambda: api, snapshot_download=snapshot),
     )
     monkeypatch.setattr(hub.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
-    first = hub.download(repo, "main", tmp_path)
+    monkeypatch.setattr(hub, "native_plan", lambda *args: (shards.copy(), []))
+    first = hub.download(repo, "main", tmp_path, binary="engine").model
     assert first.name == shards[0].split("/")[1]
     assert snapshot.call_args.kwargs["allow_patterns"] == shards + [hub.HEADS[repo]]
     assert (tmp_path / repo.replace("/", "--") / hub.HEADS[repo]).is_file()

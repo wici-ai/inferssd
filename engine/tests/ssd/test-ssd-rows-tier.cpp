@@ -20,6 +20,7 @@ struct tier_calls {
     int prepare = 0, prepare_rows = 0, launch = 0, launch_rows = 0, finish = 0;
     std::vector<int32_t> union_experts; // the last prepare_rows' requests
     int counted = -1;                    // and its first row's
+    int activation = -1;
 } calls;
 // the prepared layer: its requests, which the tier holds, and the launched rows' inputs and routes
 std::vector<ssd_vram_request> prepared;
@@ -51,16 +52,18 @@ int tier_prepare_rows(void *, const ssd_vram_request * r, int count, int counted
     calls.counted = counted;
     return prepare_slots(r, count, slots);
 }
-int tier_launch(void *, const void * input, size_t bytes, const ssd_vram_activation *, char *, size_t) {
+int tier_launch(void *, const void * input, size_t bytes, const ssd_vram_activation * activation, char *, size_t) {
     ++calls.launch;
+    calls.activation = activation->kind;
     const auto * x = static_cast<const float *>(input);
     launched_input.assign(x, x + bytes / sizeof(float));
     launched = true;
     return 0;
 }
 int tier_launch_rows(void *, const void * input, size_t stride, const int32_t * request, const int32_t * row,
-        const float * weight, int routes, const ssd_vram_activation *, char * e, size_t n) {
+        const float * weight, int routes, const ssd_vram_activation * activation, char * e, size_t n) {
     ++calls.launch_rows;
+    calls.activation = activation->kind;
     launched_stride = stride / sizeof(float);
     int rows = 0;
     for (int k = 0; k < routes; ++k) { rows = std::max(rows, row[k] + 1); }
@@ -179,6 +182,74 @@ std::pair<std::vector<int32_t>, int> step_union(const rows_step & s) {
     }
     return { experts, first };
 }
+
+void ungated_decode_capability(fixture_inputs inputs, fixture & f, int threads, int depth) {
+    char error[256] = {};
+    const auto original = f.layout(error, sizeof(error));
+    require(bool(original), error);
+    auto layout = *original->abi();
+    auto layer = layout.layers[0];
+    auto format = layout.formats[layer.format];
+    format.role[SSD_EXPERT_GATE] = {};
+    std::vector<ssd_expert_extent> extents(layer.extents, layer.extents + layout.experts * SSD_EXPERT_ROLES);
+    for (int e = 0; e < layout.experts; ++e) { extents[e * SSD_EXPERT_ROLES + SSD_EXPERT_GATE] = {-1, 0}; }
+    layer.format = 0;
+    layer.extents = extents.data();
+    layout.n_formats = layout.n_layers = 1;
+    layout.formats = &format;
+    layout.layers = &layer;
+    layout.read_bytes[SSD_EXPERT_GATE] = 0;
+
+    const auto step = make_rows(layer.id, 4, { 2, 0, 2, 3,  1, 2, 0, -1 });
+    const auto input = rows_input(f, step.rows(), 87);
+    std::vector<float> norms(size_t(f.latent) * f.experts);
+    for (size_t i = 0; i < norms.size(); ++i) {
+        norms[i] = .1f * float(i / f.latent + 1) + float(i % 31) / 17.0f;
+    }
+    const ssd_cpu_sink_activation activation{ SSD_CPU_SINK_ACTIVATION_RELU_SQR, 0, 0, 0, norms.data(), 1e-6f };
+    tier_holds = { {layer.id, 0}, {layer.id, 1}, {layer.id, 2}, {layer.id, 3} };
+    for (bool decode_allowed : {false, true}) {
+        ssd::runtime_services services{};
+        services.gpu = serving_provider();
+        services.gpu_ungated_relu_sqr = true;
+        services.gpu_ungated_relu_sqr_decode = decode_allowed;
+        sink_ptr sink(ssd::cpu::testing::create(depth, inputs.policy(), &services, &layout, error, sizeof(error)), threads);
+        require(bool(sink), error);
+        calls = {};
+        ssd_cpu_sink_stats stats{};
+        const auto actual = run_rows_step(inputs, f, sink.get(), step, input, true, activation, stats);
+        if (!decode_allowed) {
+            require(calls.prepare_rows == 0 && calls.launch_rows == 0 && stats.read_requests == 8,
+                "the prefill capability must leave ungated decode on the SSD CPU executor");
+            continue;
+        }
+        require(calls.prepare_rows == 1 && calls.launch_rows == 1 && calls.finish == 1 &&
+            calls.activation == SSD_CPU_SINK_ACTIVATION_RELU_SQR && stats.read_requests == 0,
+            "the explicit decode capability must use the resident tier");
+        for (const auto & request : prepared) {
+            require(request.weight == 1.0f && request.role[SSD_EXPERT_GATE].bytes == 0,
+                "post-norm GPU decode requires unit weights and no gate bytes");
+        }
+        for (float weight : launched_weight) { require(weight == 1.0f, "GPU route weight was applied before RMS"); }
+        std::vector<float> expected(actual.size(), 0.0f), raw(size_t(f.latent));
+        for (size_t k = 0; k < step.ids.size(); ++k) {
+            if (step.ids[k] < 0) { continue; }
+            const size_t row = k / size_t(step.nslots);
+            route_row(step.ids[k], input.data() + row * f.latent, 1.0f, raw.data());
+            double sum = 0.0;
+            for (float v : raw) { sum += double(v * v); }
+            const float rms = 1.0f / std::sqrt(float(sum / f.latent) + activation.post_exp_norm_eps);
+            for (int c = 0; c < f.latent; ++c) {
+                const float norm = norms[size_t(step.ids[k]) * f.latent + c];
+                const float normalized = (raw[size_t(c)] * rms) * norm;
+                volatile float contribution = normalized * step.weights[k];
+                expected[row * f.latent + c] += contribution;
+            }
+        }
+        require(same_bits(actual, expected), "resident ungated decode did not finish RMS before expert and router scaling");
+    }
+    std::printf("case=ungated_decode_capability status=PASS\n");
+}
 }
 
 int main(int argc, char ** argv) {
@@ -251,6 +322,7 @@ int main(int argc, char ** argv) {
             ++token;
         }
     }
+    ungated_decode_capability(inputs, f, threads, depth);
     std::printf("ROWS_TIER_OK threads=%d ring_experts=%d\n", threads, depth);
     return 0;
 } catch (const std::exception & e) { return test_resources::report("ROWS_TIER", e); } }

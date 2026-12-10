@@ -10,7 +10,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from inferssd.app.hub import download, selection
+from inferssd.app.hub import download
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
@@ -25,15 +25,18 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     for mode in ("cli", "serve"):
         parser = commands.add_parser(
             mode,
-            help="download a tested GGUF and "
+            help="load a GGUF and "
             + ("chat in the terminal" if mode == "cli" else "start the OpenAI-compatible API"),
             epilog=f"Typed settings for --set: {setting_names}.",
         )
         source = parser.add_mutually_exclusive_group(required=True)
         source.add_argument(
-            "-hf", "--hf-repo", help="README Hugging Face repository[:quantization]"
+            "-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]"
         )
         source.add_argument("-m", "--model", type=Path, help="local first GGUF shard (no download)")
+        parser.add_argument(
+            "-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo"
+        )
         parser.add_argument(
             "--ple",
             "--shard",
@@ -160,6 +163,8 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("max-tokens must be positive")
     if args.machine and args.reprofile:
         raise ValueError("choose --machine or --reprofile")
+    if args.hf_file is not None and not args.hf_repo:
+        raise ValueError("--hf-file requires --hf-repo")
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
@@ -178,10 +183,21 @@ def run(args: argparse.Namespace) -> int:
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
     if args.hf_repo:
-        selection(args.hf_repo)
-        model = download(args.hf_repo, args.revision, args.model_dir.expanduser().resolve())
+        # The managed launcher does not wire --mmproj yet, so skip companion projectors here.
+        model = download(
+            args.hf_repo,
+            args.revision,
+            args.model_dir.expanduser().resolve(),
+            binary=deployment.binary,
+            filename=args.hf_file or "",
+            auto_projector=False,
+        ).model
     else:
-        model = args.model.expanduser().resolve(strict=True)
+        # Hugging Face snapshot symlinks point to content-addressed blobs. Keep
+        # the supplied filename so the loader can find its numbered siblings.
+        model = args.model.expanduser().absolute()
+        if not model.is_file():
+            raise ValueError(f"model file does not exist: {model}")
     policy = default_policy(state)
     # Keep the policy alongside launch receipts for reproducibility.
     policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")

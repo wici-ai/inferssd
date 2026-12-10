@@ -5,8 +5,8 @@
 
 | InferSSD entry point | Supported models |
 | --- | --- |
-| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
-| Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next and Qwen4-35B-A3B text (`qwen4exp`) and Kimi K3 text (`kimi-k3`). This path requires separate up, gate and down expert weights in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
+| Download with `inferssd cli -hf` or `inferssd serve -hf` | Catalogued models in the [download catalog](../framework/src/inferssd/app/catalog.py) (DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Gemma 4 E4B) default to their tested unique quantization. Other Hugging Face repositories are also accepted via `-hf` / `--hf-repo owner/name[:quantization]`, or an exact path via `-hff` / `--hf-file`. |
+| Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3-Next (`qwen3next`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next and Qwen4-35B-A3B text (`qwen4exp`), Kimi K3 text (`kimi-k3`), and Amazon Ergo (`ergo`, ungated `relu_sqr`). This path requires separate routed expert weight tensors (`up`, `down`, and `gate` for gated models) in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
 | Open a local GGUF with `inferssd cli -m` or `inferssd serve -m` | For a split GGUF, pass the first shard. A dense decoder can run without a model profile. When the launcher detects separate routed expert weights, it uses the SSD expert path and requires a supported profile and adapter. For example, `inferssd-server -m` can run a `qwen3moe` model directly using its native graph and in-memory experts. [Launcher rules](../framework/src/inferssd/launch/typed.py) |
 
 ## Native GGUF model families
@@ -19,6 +19,7 @@ The comparison uses InferSSD [`c4dcdb2`](https://github.com/wici-ai/inferssd/tre
 | --- | --- |
 | Llama 1–4, Mistral 7B, Mixtral, Mistral 3/4. Llama and Mistral derivatives include Chinese LLaMA/Alpaca, Koala, Vigogne, GritLM 7B/8x7B and Bielik 11B v2.3. | `llama`, `llama4`, `mistral3`, `mistral4` |
 | Qwen, Qwen2/2.5, Qwen3, Qwen3-Next, Qwen3.5 and later Qwen variants using these IDs | `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `qwen35`, `qwen35moe`, `qwen4exp` |
+| Amazon Ergo | `ergo` |
 | DeepSeek, GigaChat-20B-A3B, DeepSeek-V2/V3 and R1 GGUFs using the V2 graph, DeepSeek-OCR, DeepSeek-V4.1 | `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek41` |
 | Gemma 1–4, Gemma 3n | `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` |
 | Kimi Linear, Kimi K3 (text), Muse Spark, MiniMax M2, MiMo, Step | `kimi-linear`, `kimi-k3`, `muse-spark`, `minimax-m2`, `mimo2`, `step35` |

@@ -49,6 +49,7 @@ struct fixture {
     int latent = 256, hidden = 256, experts = 20, fd = -1;
     std::string path;
     bool remove_on_destroy = false;
+    bool ungated = false;
     std::map<key, entry> entries;
     enum fault_kind { none, missing, wrong_size, past_eof, short_tail } fault = none;
     int32_t fault_expert = -1;
@@ -106,6 +107,7 @@ static void make_synthetic(fixture & f, size_t data_offset_shift = 0) {
     // Keep the full on-disk GGMLMOEPACKv1 layout, including index and padding.
     for (int layer : { 1, 2 }) {
         for (int role = 0; role < 3; ++role) {
+            if (f.ungated && role == SSD_EXPERT_GATE) { continue; }
             const int cols = role == 2 ? f.hidden : f.latent;
             const int rows = role == 2 ? f.latent : f.hidden;
             const size_t bytes = ggml_row_size(GGML_TYPE_Q3_K, cols) * rows;
@@ -152,6 +154,7 @@ struct tensors {
     tensors(const fixture & f, int layer_id) : layer(layer_id) {
         ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }); require(ctx, "metadata context failed");
         for (int r = 0; r < 3; ++r) {
+            if (f.ungated && r == SSD_EXPERT_GATE) { continue; }
             role[r] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, r == 2 ? f.hidden : f.latent,
                                        r == 2 ? f.latent : f.hidden, f.experts);
             ggml_set_name(role[r], tensor_name(layer, r).c_str());
@@ -164,7 +167,8 @@ struct tensors {
 // This reference is a regular ggml CPU graph. It does not share the sink's
 // conversion, dot dispatch, SiTU implementation, I/O, or reduction functions.
 static std::vector<float> reference(const fixture & f, int layer, const std::vector<float> & input,
-        const std::vector<int32_t> & ids, const std::vector<float> & weights, float beta, float linear_beta) {
+        const std::vector<int32_t> & ids, const std::vector<float> & weights, float beta, float linear_beta,
+        const float * expert_norm = nullptr) {
     std::vector<float> output(f.latent, 0);
     if (std::none_of(ids.begin(), ids.end(), [](int32_t id) { return id >= 0; })) { return output; }
     const size_t max_nodes = 2048;
@@ -174,21 +178,33 @@ static std::vector<float> reference(const fixture & f, int layer, const std::vec
     ggml_backend_cpu_set_n_threads(backend, 1);
     ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.latent);
     std::vector<std::pair<ggml_tensor *, const entry *>> parameters;
+    std::vector<std::pair<ggml_tensor *, const float *>> norms;
     ggml_tensor * result = nullptr;
     for (size_t slot = 0; slot < ids.size(); ++slot) {
         if (ids[slot] < 0) { continue; }
-        ggml_tensor * matrices[3];
+        ggml_tensor * matrices[3] = {};
         for (int role = 0; role < 3; ++role) {
+            if (f.ungated && role == SSD_EXPERT_GATE) { continue; }
             matrices[role] = ggml_new_tensor_2d(ctx, GGML_TYPE_Q3_K, role == 2 ? f.hidden : f.latent, role == 2 ? f.latent : f.hidden);
             parameters.push_back({ matrices[role], &f.entries.at({ tensor_name(layer, role), ids[slot] }) });
         }
         ggml_tensor * u = ggml_mul_mat(ctx, matrices[0], x);
-        ggml_tensor * g = ggml_mul_mat(ctx, matrices[1], x);
-        ggml_tensor * a = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f / beta)), beta);
-        a = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));
-        if (linear_beta > 0) { u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f / linear_beta)), linear_beta); }
-        ggml_tensor * z = ggml_mul(ctx, a, u);
+        ggml_tensor * z;
+        if (f.ungated) {
+            z = ggml_sqr(ctx, ggml_relu(ctx, u));
+        } else {
+            ggml_tensor * g = ggml_mul_mat(ctx, matrices[1], x);
+            ggml_tensor * a = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f / beta)), beta);
+            a = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));
+            if (linear_beta > 0) { u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f / linear_beta)), linear_beta); }
+            z = ggml_mul(ctx, a, u);
+        }
         ggml_tensor * y = ggml_mul_mat(ctx, matrices[2], z);
+        if (expert_norm) {
+            ggml_tensor * norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.latent);
+            norms.emplace_back(norm, expert_norm + size_t(ids[slot]) * f.latent);
+            y = ggml_mul(ctx, ggml_rms_norm(ctx, y, 1e-6f), norm);
+        }
         y = ggml_scale(ctx, y, weights[slot]);
         result = result ? ggml_add(ctx, result, y) : y;
     }
@@ -196,6 +212,7 @@ static std::vector<float> reference(const fixture & f, int layer, const std::vec
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend); require(buffer, "reference allocation failed");
     ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));
     for (auto & p : parameters) { ggml_backend_tensor_set(p.first, p.second->data.data(), 0, p.second->raw_bytes); }
+    for (const auto & norm : norms) { ggml_backend_tensor_set(norm.first, norm.second, 0, f.latent * sizeof(float)); }
     require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "reference CPU graph failed");
     ggml_backend_tensor_get(result, output.data(), 0, output.size() * sizeof(float));
     ggml_backend_buffer_free(buffer); ggml_backend_free(backend); ggml_free(ctx);
@@ -215,8 +232,8 @@ static std::shared_ptr<const ssd::store::expert_layout> layout_of(fixture & f, c
     if (corrupt == 2) { one.role[1]->type = GGML_TYPE_F32; }
     if (corrupt == 3) { one.role[2]->ne[0] += 256; }
     try {
-        return test_layout::build({ { 1, { one.role[0], one.role[1], one.role[2] } },
-                                    { 2, { two.role[0], two.role[1], two.role[2] } } }, fixture::resolve, &f);
+        return test_layout::build({ { 1, { one.role[0], one.role[1], one.role[2] }, f.ungated },
+                                    { 2, { two.role[0], two.role[1], two.role[2] }, f.ungated } }, fixture::resolve, &f);
     } catch (const std::exception & e) { if (error && size) { std::snprintf(error, size, "%s", e.what()); } return nullptr; }
 }
 
@@ -258,6 +275,68 @@ static batch synthetic_batch(const fixture & f, int tokens, int slots = 8) {
         }
     }
     return b;
+}
+
+// A gate-free source serves grouped prompt and decode against the independent CPU graph.
+static void ungated_expert_test(int threads, int ring) {
+    fixture f;
+    f.ungated = true;
+    f.experts = 4;
+    make_synthetic(f);
+    fixture_inputs inputs;
+    inputs.set("ready_first", "1");
+    inputs.set("nonblocking_down_sched", "1");
+    inputs.set("early_up_gate", "1");
+    inputs.set("role_major", "1");
+    inputs.set("read_fixed", "1");
+    executor exec(inputs, f, threads, ring);
+    require(f.resolve_calls == 2 * 2 * f.experts, "ungated layout resolved a gate");
+    const int ntokens = 3, nslots = 4;
+    auto b = synthetic_batch(f, ntokens, nslots);
+    // Repeated, skipped and zero-weight slots, with a different normalization row for each expert.
+    b.ids = { 2, 0, 2, 3, 1, 2, 0, -1, 3, 1, 2, 1 };
+    b.weights[7] = b.weights[9] = 0.0f;
+    std::vector<float> norm(size_t(f.latent) * f.experts);
+    for (size_t i = 0; i < norm.size(); ++i) {
+        const float expert_scale = float(i / f.latent + 1) * 0.21f;
+        norm[i] = std::cos(float(i % f.latent) * 0.153f + expert_scale) * expert_scale;
+    }
+    std::vector<float> expected;
+    for (int t = 0; t < ntokens; ++t) {
+        const auto x = b.x.begin() + size_t(t) * f.latent;
+        const auto ids = b.ids.begin() + size_t(t) * nslots;
+        const auto weights = b.weights.begin() + size_t(t) * nslots;
+        const auto row = reference(f, 1, {x, x + f.latent}, {ids, ids + nslots}, {weights, weights + nslots},
+            0.0f, 0.0f, norm.data());
+        expected.insert(expected.end(), row.begin(), row.end());
+    }
+    const ssd_cpu_sink_activation activation{ SSD_CPU_SINK_ACTIVATION_RELU_SQR, 0, 0, 0, norm.data(), 1e-6f };
+    std::vector<float> actual(expected.size());
+    const auto compare = [&] {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            require(std::abs(actual[i] - expected[i]) < 2e-6f, "ungated expert differs from direct GGML oracle");
+        }
+    };
+    const uint64_t expected_bytes = uint64_t(f.experts) * (f.entries.at({tensor_name(1, SSD_EXPERT_UP), 0}).read_bytes +
+        f.entries.at({tensor_name(1, SSD_EXPERT_DOWN), 0}).read_bytes);
+    char error[512] = {};
+    ssd_cpu_prefill_stats prefill{};
+    require(ssd_cpu_prefill_run_activation(exec.prefill.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+        ntokens, &activation, actual.data(), &prefill, error, sizeof(error)), std::string("ungated prefill: ") + error);
+    compare();
+    require(prefill.ssd_experts == uint64_t(f.experts) && prefill.ssd_bytes == expected_bytes,
+        "ungated prefill must read only up and down");
+    ssd_cpu_sink_stats decode{};
+    require(ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+        ntokens, &activation, actual.data(), &decode, error, sizeof(error)), std::string("ungated decode: ") + error);
+    compare();
+    require(decode.read_requests == uint64_t(f.experts) * 2 && decode.read_bytes == expected_bytes,
+        "ungated decode must read each selected expert's two projections once");
+    auto invalid = activation;
+    invalid.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU;
+    require(!ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+        ntokens, &invalid, actual.data(), &decode, error, sizeof(error)) && decode.read_requests == 0,
+        "an ungated SSD source must reject a gated activation without issuing I/O");
 }
 
 static std::vector<float> reference_batch(fixture & f, int layer, const batch & b, float linear_beta = 25) {
@@ -2115,6 +2194,7 @@ int main(int argc, char ** argv) {
         } else if (o.pack.empty()) {
             require(o.prefix.empty() && o.jsonl.empty(), "real fixture/JSONL requires --real-pack");
             synthetic_tests(inputs, o.threads, ring_set ? o.ring : 2);
+            ungated_expert_test(o.threads, ring_set ? o.ring : 2);
         } else { require(!o.prefix.empty(), "real pack requires fixture prefix"); real_test(inputs, o); }
         if (cache_lifecycle && address_sanitizer_build()) {
             throw test_resources::unavailable("physical-release RSS oracle unavailable under ASan; other cache assertions executed");
