@@ -222,10 +222,23 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_ergo, true);
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
-    } else if (model->arch == LLM_ARCH_INKLING2) {
+    } else if (model->arch == LLM_ARCH_INKLING2 ||
+               model->arch == LLM_ARCH_FLINT ||
+               model->arch == LLM_ARCH_MAPLE ||
+               model->arch == LLM_ARCH_MAION_CODER ||
+               model->arch == LLM_ARCH_KOLIBRI1 ||
+               model->arch == LLM_ARCH_BEAM) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, true);
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+        if (model->arch == LLM_ARCH_FLINT) {
+            // never collapsed to a scalar: flint reads rope_pattern with get_arr()
+            add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,
+                    std::vector<uint32_t>(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + hparams.n_layer));
+        }
+        if (model->arch == LLM_ARCH_MAION_CODER) {
+            add_kv(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+        }
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
         if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE) {

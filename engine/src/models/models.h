@@ -1500,3 +1500,23 @@ protected:
 struct llm_build_inkling2_loop : public llm_build_inkling2 {
     llm_build_inkling2_loop(const llama_model & model, const llm_graph_params & params);
 };
+
+struct llm_build_flint : public llm_graph_context {
+    llm_build_flint(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_maple : public llm_graph_context {
+    llm_build_maple(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_maion_coder : public llm_graph_context {
+    llm_build_maion_coder(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_kolibri1 : public llm_graph_context {
+    llm_build_kolibri1(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_beam : public llm_graph_context {
+    llm_build_beam(const llama_model & model, const llm_graph_params & params);
+};

@@ -151,6 +151,7 @@ enum llm_type {
     LLM_TYPE_685B_A37B,
     LLM_TYPE_320B_A18B,
     LLM_TYPE_288B_A19B, // dots3note
+    LLM_TYPE_78B_A3_5B, // Kolibri1
 };
 
 std::string llama_rope_scaling_type_name(llama_rope_scaling_type rope_scaling_type);
@@ -296,7 +297,8 @@ struct llama_layer {
     struct ggml_tensor * wk_enc    = nullptr;
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
-    struct ggml_tensor * wqkv_gate = nullptr;
+    struct ggml_tensor * wqkv_gate   = nullptr;
+    struct ggml_tensor * wqkv_gate_b = nullptr;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;
