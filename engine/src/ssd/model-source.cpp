@@ -36,7 +36,8 @@ bool llama_is_expert_tensor_name(const std::string & name, uint32_t & layer) {
         return false;
     }
 
-    static const std::regex expert_re(R"(^blk\.([0-9]+)\.ffn_(up|down|gate|gate_up)_(ch)?exps\.)");
+    // Match primary routed expert tables only; secondary chunked tables (ffn_*_chexps in grovemoe) stay resident.
+    static const std::regex expert_re(R"(^blk\.([0-9]+)\.ffn_(up|down|gate|gate_up)_exps\.)");
     if (!std::regex_search(name, expert_re)) {
         return false;
     }

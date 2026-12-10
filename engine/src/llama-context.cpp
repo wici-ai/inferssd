@@ -423,6 +423,9 @@ llama_context::llama_context(
                     if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
                         return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());
                     }
+                    if (m.arch == LLM_ARCH_METIS16 && m.metis_n_layer_phys > 0) {
+                        return std::min(m.metis_n_layer_phys, m.hparams.n_layer_all());
+                    }
                     return m.hparams.n_layer_all();
                 };
                 const auto model_routed_layer_phys = [](const llama_model & m, int il) noexcept -> int {
@@ -430,6 +433,10 @@ llama_context::llama_context(
                             m.inkling2_core_start < m.inkling2_core_end &&
                             il >= m.inkling2_n_phys && il < int(m.hparams.n_layer)) {
                         return m.inkling2_layer_phys(il);
+                    }
+                    if (m.arch == LLM_ARCH_METIS16 && m.metis_n_layer_phys > 0 &&
+                            il >= int(m.metis_n_layer_phys) && il < int(m.hparams.n_layer)) {
+                        return il % int(m.metis_n_layer_phys);
                     }
                     return il;
                 };
@@ -1594,6 +1601,9 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
         const auto model_routed_n_phys = [](const llama_model & m) noexcept -> uint32_t {
             if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
                 return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());
+            }
+            if (m.arch == LLM_ARCH_METIS16 && m.metis_n_layer_phys > 0) {
+                return std::min(m.metis_n_layer_phys, m.hparams.n_layer_all());
             }
             return m.hparams.n_layer_all();
         };

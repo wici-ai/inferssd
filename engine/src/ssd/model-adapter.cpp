@@ -5,13 +5,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace llama_ssd {
 
 namespace {
 
-bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer, uint32_t step = 1) noexcept {
-    const uint32_t limit = std::min<uint32_t>(hparams.n_layer_all(), uint32_t(hparams.n_ff_exp_arr.size()));
+bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer, uint32_t step = 1,
+        uint32_t max_layers = std::numeric_limits<uint32_t>::max()) noexcept {
+    const uint32_t total = std::min<uint32_t>(hparams.n_layer_all(), max_layers);
+    const uint32_t limit = std::min<uint32_t>(total, uint32_t(hparams.n_ff_exp_arr.size()));
     if (step == 0) {
         return first_layer < limit;
     }
@@ -66,6 +69,15 @@ expert_requirements describe_experts(
                 return {};
             }
             return {expert_quantization::executor_checked, expert_activation::situ};
+        case LLM_ARCH_RAON1_MINI:
+            if (has_nonuniform_ff_exp(hparams, hparams.n_layer_dense_lead) ||
+                    !std::isfinite(hparams.situ_beta) || hparams.situ_beta <= 0.0f ||
+                    !std::isfinite(hparams.situ_linear_beta) || hparams.situ_linear_beta < 0.0f ||
+                    ((hparams.n_layer_all() > 0 || layer >= 0) && hparams.situ_linear_beta <= 0.0f) ||
+                    (layer >= 0 && uint32_t(layer) < hparams.n_layer_dense_lead)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::situ, 0.0f, false, false, false, false};
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
@@ -118,6 +130,53 @@ expert_requirements describe_experts(
                 return {};
             }
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_MINIMAX_01:
+            if (has_nonuniform_ff(hparams)) {
+                return {};
+            }
+            // MiniMax-01 marks ffn_gate_exps optional and has no merged gate_up layout; ungated layers stay refused.
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false, false, false};
+        case LLM_ARCH_CLOVER_MOE:
+            if (has_nonuniform_ff_exp(hparams, 0)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_METIS16:
+            if (hparams.n_layer_all() > 0 || hparams.metis_n_pass > 0 || layer >= 0) {
+                if (hparams.metis_n_pass == 0 || hparams.n_layer == 0 ||
+                        hparams.n_layer % hparams.metis_n_pass != 0 ||
+                        (hparams.n_layer_all() > 0 && hparams.moe_latent_size == 0)) {
+                    return {};
+                }
+                const uint32_t n_phys = hparams.n_layer / hparams.metis_n_pass;
+                if ((layer >= 0 && uint32_t(layer) >= n_phys) ||
+                        has_nonuniform_ff_exp(hparams, 0, 1, n_phys)) {
+                    return {};
+                }
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_XING4_0:
+            if (has_nonuniform_ff_exp(hparams, hparams.n_layer_dense_lead) ||
+                    (layer >= 0 && uint32_t(layer) < hparams.n_layer_dense_lead)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_GROVEMOE:
+            if (hparams.n_layer_all() > 0 || hparams.n_expert > 0 ||
+                    hparams.n_expert_used > 0 || hparams.n_group_experts > 0) {
+                if (hparams.n_expert == 0 || hparams.n_expert_used == 0 ||
+                        hparams.n_group_experts == 0 || hparams.n_expert % hparams.n_group_experts != 0) {
+                    return {};
+                }
+                if (hparams.n_ff_exp == 0) {
+                    const uint32_t ff = hparams.n_ff_arr[0];
+                    if (has_nonuniform_ff(hparams) || ff == 0 || ff % hparams.n_expert_used != 0) {
+                        return {};
+                    }
+                }
+            }
+            // Stream primary separate ffn_{up,gate,down}_exps; secondary ffn_*_chexps remain resident on the graph path.
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false, false, false};
         case LLM_ARCH_MELLUM:
             if (hparams.n_layer_all() > 0) {
                 if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {

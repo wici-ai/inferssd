@@ -546,7 +546,6 @@ void standard_silu_moe_admission() {
     // Unsupported activations, non-standard routing/tensor contracts, and embedding/dense-only archs
     // remain explicitly refused.
     const llm_arch excluded[] = {
-        LLM_ARCH_GROVEMOE,
         LLM_ARCH_BERT,
         LLM_ARCH_NOMIC_BERT_MOE,
         LLM_ARCH_NEMOTRON_H,
@@ -1123,6 +1122,218 @@ void round8_llama4_and_batch7_admission() {
         comparisons += 7;
     }
 }
+
+void round9_grovemoe_and_batch8_admission() {
+    using act = llama_ssd::expert_activation;
+    using refusal = llama_ssd::expert_refusal;
+    fixture f;
+    auto base = f.inputs();
+    base.post_norm = nullptr;
+    base.post_norm_eps = 0.0f;
+    const ggml_tensor gate_up = tensor(f.up.type, f.up.ne[0], f.up.ne[1] * 2, f.up.ne[2]);
+    const ggml_tensor router_bias = tensor(GGML_TYPE_F32, f.up.ne[2], 1, 1);
+
+    // metis16: looped physical layers (n_layer / metis_n_pass), merged latent-width SwiGLU experts.
+    {
+        const auto empty_probe = llama_ssd::describe_experts(LLM_ARCH_METIS16, llama_hparams{}, -1);
+        CHECK(empty_probe.activation == act::swiglu && empty_probe.allow_merged_gate_up);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, llama_hparams{}, 0).activation == act::unsupported);
+
+        llama_hparams metis{};
+        metis.n_layer = 6;
+        metis.metis_n_pass = 2;
+        metis.moe_latent_size = 128;
+        metis.n_ff_exp = 256;
+        metis.n_ff_exp_arr[0] = 256;
+        metis.n_ff_exp_arr[1] = 256;
+        metis.n_ff_exp_arr[2] = 256;
+        // Virtual layer entries beyond metis_n_layer_phys (3) are ignored.
+        metis.n_ff_exp_arr[3] = 512;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, metis, -1).activation == act::swiglu);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_METIS16, metis, 2);
+        CHECK(req.activation == act::swiglu && req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, metis, 3).activation == act::unsupported);
+
+        const ggml_tensor latent_gate_up = tensor(f.up.type, 128, 512, f.up.ne[2]);
+        const ggml_tensor latent_down = tensor(f.down.type, 256, 128, f.down.ne[2]);
+        auto in = base;
+        in.n_embd = 128;
+        in.up = nullptr;
+        in.gate = nullptr;
+        in.gate_up = &latent_gate_up;
+        in.down = &latent_down;
+        in.gate_input_bias = nullptr; // router bias is applied manually outside build_moe_ffn
+        CHECK(llama_ssd::validate_experts(req, in).accepted());
+
+        auto wrong_latent = in;
+        wrong_latent.n_embd = f.up.ne[0];
+        CHECK(llama_ssd::validate_experts(req, wrong_latent).refusal == refusal::layout);
+
+        auto in_router_bias = in;
+        in_router_bias.gate_input_bias = &router_bias;
+        CHECK(llama_ssd::validate_experts(req, in_router_bias).refusal == refusal::extra_parameters);
+
+        llama_hparams bad_div = metis;
+        bad_div.n_layer = 5;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, bad_div, -1).activation == act::unsupported);
+
+        llama_hparams zero_pass = metis;
+        zero_pass.metis_n_pass = 0;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, zero_pass, -1).activation == act::unsupported);
+
+        llama_hparams zero_latent = metis;
+        zero_latent.moe_latent_size = 0;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, zero_latent, -1).activation == act::unsupported);
+
+        llama_hparams nonuniform = metis;
+        nonuniform.n_ff_exp_arr[1] = 512;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_METIS16, nonuniform, -1).activation == act::unsupported);
+        comparisons += 12;
+    }
+
+    // clover_moe: all layers SwiGLU, split or merged gate_up, uniform n_ff_exp_arr required.
+    {
+        llama_hparams clover{};
+        clover.n_layer = 2;
+        clover.n_ff_exp = 512;
+        clover.n_ff_exp_arr[0] = 512;
+        clover.n_ff_exp_arr[1] = 512;
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_CLOVER_MOE, clover, 0);
+        CHECK(req.activation == act::swiglu && req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        CHECK(llama_ssd::validate_experts(req, base).accepted());
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).accepted());
+        clover.n_ff_exp_arr[1] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_CLOVER_MOE, clover, -1).activation == act::unsupported);
+        comparisons += 4;
+    }
+
+    // minimax-01: separate gated SwiGLU projections only, uniform n_ff_arr; ungated (null gate) refused.
+    {
+        llama_hparams mm{};
+        mm.n_layer = 2;
+        mm.n_ff_arr[0] = 512;
+        mm.n_ff_arr[1] = 512;
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_MINIMAX_01, mm, 0);
+        CHECK(req.activation == act::swiglu && !req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        CHECK(llama_ssd::validate_experts(req, base).accepted());
+        auto ungated = base;
+        ungated.gate = nullptr;
+        CHECK(llama_ssd::validate_experts(req, ungated).refusal == refusal::layout);
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).refusal == refusal::layout);
+        mm.n_ff_arr[1] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_MINIMAX_01, mm, -1).activation == act::unsupported);
+        comparisons += 5;
+    }
+
+    // raon1: dense lead, separate SiTU experts, finite positive situ_beta and situ_linear_beta, uniform n_ff_exp_arr.
+    {
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, llama_hparams{}, -1).activation == act::situ);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, llama_hparams{}, 0).activation == act::unsupported);
+
+        llama_hparams raon{};
+        raon.n_layer = 3;
+        raon.n_layer_dense_lead = 1;
+        raon.n_ff_exp = 512;
+        raon.n_ff_exp_arr[0] = 256;
+        raon.n_ff_exp_arr[1] = 512;
+        raon.n_ff_exp_arr[2] = 0; // falls back to n_ff_exp (512)
+        raon.situ_beta = 4.0f;
+        raon.situ_linear_beta = 8.0f;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, raon, 0).activation == act::unsupported);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, raon, 1);
+        CHECK(req.activation == act::situ && !req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        const auto ok = llama_ssd::validate_experts(req, base);
+        CHECK(ok.accepted() && ok.execution.activation == act::situ);
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).refusal == refusal::layout);
+
+        for (float bad : { 0.0f, -1.0f, INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN() }) {
+            auto bad_beta = raon;
+            bad_beta.situ_beta = bad;
+            CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, bad_beta, -1).activation == act::unsupported);
+            auto bad_lb = raon;
+            bad_lb.situ_linear_beta = bad;
+            CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, bad_lb, -1).activation == act::unsupported);
+        }
+        raon.n_ff_exp_arr[2] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_RAON1_MINI, raon, -1).activation == act::unsupported);
+        comparisons += 17;
+    }
+
+    // xing4_0: dense lead, split or merged SwiGLU experts, uniform n_ff_exp_arr with zero-entry fallback.
+    {
+        llama_hparams xing{};
+        xing.n_layer = 3;
+        xing.n_layer_dense_lead = 1;
+        xing.n_ff_exp = 512;
+        xing.n_ff_exp_arr[0] = 256;
+        xing.n_ff_exp_arr[1] = 512;
+        xing.n_ff_exp_arr[2] = 0; // falls back to n_ff_exp (512)
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_XING4_0, xing, 0).activation == act::unsupported);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_XING4_0, xing, 1);
+        CHECK(req.activation == act::swiglu && req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        CHECK(llama_ssd::validate_experts(req, base).accepted());
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).accepted());
+        xing.n_ff_exp_arr[2] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_XING4_0, xing, -1).activation == act::unsupported);
+        comparisons += 5;
+    }
+
+    // grovemoe: primary separate ffn_{up,gate,down}_exps only (chexps stay resident), valid n_group_experts required.
+    {
+        llama_hparams grove{};
+        grove.n_layer = 2;
+        grove.n_expert = 8;
+        grove.n_expert_used = 2;
+        grove.n_group_experts = 4;
+        grove.n_ff_exp = 512;
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, grove, 0);
+        CHECK(req.activation == act::swiglu && !req.allow_merged_gate_up && !req.allow_weight_before_ffn);
+        CHECK(llama_ssd::validate_experts(req, base).accepted());
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).refusal == refusal::layout);
+
+        llama_hparams group_one = grove;
+        group_one.n_group_experts = 1;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, group_one, 0).activation == act::swiglu);
+
+        llama_hparams group_zero = grove;
+        group_zero.n_group_experts = 0;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, group_zero, -1).activation == act::unsupported);
+
+        llama_hparams group_indiv = grove;
+        group_indiv.n_group_experts = 3;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, group_indiv, -1).activation == act::unsupported);
+
+        llama_hparams fallback = grove;
+        fallback.n_ff_exp = 0;
+        fallback.n_ff_arr[0] = 1024;
+        fallback.n_ff_arr[1] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, fallback, 0).activation == act::swiglu);
+        fallback.n_ff_arr[0] = 1023;
+        fallback.n_ff_arr[1] = 1023;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, fallback, -1).activation == act::unsupported);
+        comparisons += 8;
+    }
+}
 } // namespace
 
 int main() {
@@ -1137,6 +1348,7 @@ int main() {
     minimax_m3_and_inkling2_admission();
     batch6_and_openai_moe_admission();
     round8_llama4_and_batch7_admission();
+    round9_grovemoe_and_batch8_admission();
     layout_refusals();
     quantization_contract();
     refusal_reasons();

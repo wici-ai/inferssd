@@ -510,11 +510,19 @@ struct llama_ssd_executor_group {
     using routed_layer = ssd::store::expert_layout::routed_layer;
     std::vector<std::unique_ptr<llama_ssd_cpu_sink_runtime>> executors;
     std::vector<llama_ssd_cpu_sink_runtime *> by_layer;
+    // Primary tensor pointer (gate_up or up) registered per physical layer to guard against secondary MoE tables.
+    std::vector<const ggml_tensor *> by_layer_primary;
     // Optional virtual-to-physical routed layer mapping for architectures with aliased looped layers.
     std::vector<int> layer_map;
 
     int physical_layer(int layer) const noexcept {
         return layer >= 0 && size_t(layer) < layer_map.size() ? layer_map[size_t(layer)] : layer;
+    }
+
+    bool matches_layer_tensor(int layer, const ggml_tensor * primary_exps) const noexcept {
+        return primary_exps != nullptr && layer >= 0 &&
+            size_t(layer) < by_layer_primary.size() &&
+            by_layer_primary[size_t(layer)] == primary_exps;
     }
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
@@ -527,8 +535,14 @@ struct llama_ssd_executor_group {
                 throw std::runtime_error("routed expert dimensions differ across devices");
             }
         }
-        if (size_t(routed.back().id) >= by_layer.size()) { by_layer.resize(size_t(routed.back().id) + 1); }
-        for (const auto & layer : routed) { by_layer[layer.id] = executor.get(); }
+        if (size_t(routed.back().id) >= by_layer.size()) {
+            by_layer.resize(size_t(routed.back().id) + 1);
+            by_layer_primary.resize(size_t(routed.back().id) + 1);
+        }
+        for (const auto & layer : routed) {
+            by_layer[layer.id] = executor.get();
+            by_layer_primary[layer.id] = layer.gate_up ? layer.gate_up : layer.role[SSD_EXPERT_UP];
+        }
         executors.emplace_back(std::move(executor));
     }
 

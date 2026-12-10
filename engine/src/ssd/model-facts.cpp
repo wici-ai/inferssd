@@ -134,22 +134,32 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_MAION_CODER ||
             arch == LLM_ARCH_BEAM || arch == LLM_ARCH_K2_HORIZON ||
             arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_MELLUM ||
-            arch == LLM_ARCH_LLAMA4) &&
+            arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_METIS16 ||
+            arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_MINIMAX_01 ||
+            arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0 ||
+            arch == LLM_ARCH_GROVEMOE) &&
             arch_req.activation == llama_ssd::expert_activation::unsupported) {
         out += "null";
         return;
     }
-    if ((arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_K2_HORIZON) &&
+    if ((arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_K2_HORIZON ||
+            arch == LLM_ARCH_METIS16 || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_MINIMAX_01 ||
+            arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0 || arch == LLM_ARCH_GROVEMOE) &&
             hparams.n_expert == 0) {
         out += "null";
         return;
     }
     const bool arch_ungated = arch_req.activation == llama_ssd::expert_activation::relu_sqr;
     const bool arch_require_bias = arch_req.require_expert_bias;
-    // gpt-oss / openai-moe packs interleaved gate/up rows instead of split [gate | up] halves.
-    const bool arch_interleaved_gate_up = !arch_req.allow_merged_gate_up;
+    // Reject merged gate_up when the architecture only accepts separate projections (or interleaved rows as in gpt-oss).
+    const bool arch_disallow_merged_gate_up = !arch_req.allow_merged_gate_up;
+    const uint32_t layer_limit = arch == LLM_ARCH_METIS16
+        ? (hparams.metis_n_pass > 0 && hparams.n_layer % hparams.metis_n_pass == 0
+            ? hparams.n_layer / hparams.metis_n_pass
+            : 0u)
+        : hparams.n_layer_all();
     std::vector<ssd::store::expert_layout::routed_layer> routed;
-    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+    for (uint32_t il = 0; il < layer_limit; ++il) {
         const std::string gate_up_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
         const auto * gate_up_weight = ml.get_weight(gate_up_name.c_str());
         ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
@@ -162,7 +172,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         bool is_routed = false;
         if (layer.gate_up) {
             ssd_expert_role up_role = {}, gate_role = {};
-            if (arch_ungated || arch_interleaved_gate_up || layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] ||
+            if (arch_ungated || arch_disallow_merged_gate_up || layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] ||
                     !layer.role[SSD_EXPERT_DOWN] ||
                     ssd::store::expert_layout::describe_merged_gate_up(layer.gate_up, up_role, gate_role) != nullptr ||
                     layer.role[SSD_EXPERT_DOWN]->ne[0] != up_role.rows ||
@@ -205,10 +215,56 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
                 out += "null";
                 return;
             }
-        } else if (arch == LLM_ARCH_LAGUNA || arch == LLM_ARCH_K2_HORIZON) {
+        } else if (arch == LLM_ARCH_LAGUNA || arch == LLM_ARCH_K2_HORIZON ||
+                arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0) {
             if (is_routed != (il >= hparams.n_layer_dense_lead)) {
                 out += "null";
                 return;
+            }
+            if ((arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0) && is_routed) {
+                const int64_t expected_ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
+                if (expected_ff > 0 && layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                    out += "null";
+                    return;
+                }
+            }
+        } else if (arch == LLM_ARCH_METIS16 && is_routed) {
+            const int64_t expected_ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
+            if (!layer.gate_up || hparams.moe_latent_size == 0 ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[1] != int64_t(hparams.moe_latent_size) ||
+                    expected_ff <= 0 || layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_CLOVER_MOE && is_routed) {
+            const int64_t expected_ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
+            if (expected_ff > 0 && layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_MINIMAX_01 && is_routed) {
+            const int64_t expected_ff = hparams.n_ff_arr[il] ? hparams.n_ff_arr[il] : hparams.n_ff_arr[0];
+            if (!layer.role[SSD_EXPERT_GATE] ||
+                    (expected_ff > 0 && layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff)) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_GROVEMOE && is_routed) {
+            // Only primary ffn_{up,gate,down}_exps join the SSD layout; secondary ffn_*_chexps stay resident.
+            const int64_t expected_ff = hparams.n_ff_exp ? hparams.n_ff_exp : hparams.n_ff_arr[0] / hparams.n_expert_used;
+            const int64_t expected_chunk_exp = int64_t(hparams.n_expert / hparams.n_group_experts);
+            if (expected_ff <= 0 || layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[2] != int64_t(hparams.n_expert)) {
+                out += "null";
+                return;
+            }
+            for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                const std::string chexp_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_chexps.weight";
+                const auto * chexp_w = ml.get_weight(chexp_name.c_str());
+                if (chexp_w && chexp_w->tensor && chexp_w->tensor->ne[2] != expected_chunk_exp) {
+                    out += "null";
+                    return;
+                }
             }
         } else if (arch == LLM_ARCH_GRANITE_SWA && is_routed) {
             const int64_t expected_ff = hparams.n_ff_exp ? hparams.n_ff_exp : hparams.n_ff_arr[0];
@@ -228,8 +284,10 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     // Every block of these MoE architectures is routed, so reject files where any block omits routed tensors altogether.
     if ((arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_OPENAI_MOE ||
             arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_ZAYA1 ||
-            arch == LLM_ARCH_MELLUM) &&
-            routed.size() != hparams.n_layer_all()) {
+            arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_METIS16 ||
+            arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_MINIMAX_01 ||
+            arch == LLM_ARCH_GROVEMOE) &&
+            routed.size() != layer_limit) {
         out += "null";
         return;
     }

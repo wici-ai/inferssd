@@ -2500,7 +2500,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // routed experts are currently homed natively on the GPU (llama_expert_homes).
     const int physical_layer = cpu_sink_runtime ? cpu_sink_runtime->physical_layer(il) : il;
     const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(physical_layer);
-    if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu) {
+    const ggml_tensor * physical_exps = gate_up_exps ? gate_up_exps : up_exps;
+    // GroveMoE runs a second, resident chunked expert table (ffn_*_chexps) at the same layer index.
+    // Match exact registered primary tensor identity so chexps never routes to exps even when n_group_experts == 1.
+    const bool grovemoe_secondary_chexps = arch == LLM_ARCH_GROVEMOE && cpu_sink_runtime &&
+        physical_exps != nullptr &&
+        physical_layer >= 0 && size_t(physical_layer) < cpu_sink_runtime->by_layer_primary.size() &&
+        cpu_sink_runtime->by_layer_primary[size_t(physical_layer)] != nullptr &&
+        !cpu_sink_runtime->matches_layer_tensor(physical_layer, physical_exps);
+    if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu && !grovemoe_secondary_chexps) {
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, physical_layer);
@@ -2528,8 +2536,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
         // Validate against physical tensor expert count (ne[2]), not logical n_expert,
         // so callers with virtual router columns (e.g. zaya1's skip-expert class) match cleanly.
-        const ggml_tensor * physical_exps = gate_up_exps ? gate_up_exps : up_exps;
         GGML_ASSERT(physical_exps && physical_exps->ne[2] == descriptor->runtime->layout.abi()->experts);
+        if (arch == LLM_ARCH_GROVEMOE) {
+            GGML_ASSERT(cpu_sink_runtime->matches_layer_tensor(physical_layer, physical_exps));
+        }
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
         switch (execution.activation) {
