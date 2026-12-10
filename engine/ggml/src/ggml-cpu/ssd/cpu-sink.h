@@ -188,6 +188,12 @@ struct ssd_cpu_sink_activation {
     // after RMS normalization, while gated activations multiply one shared row before RMS.
     const float * post_exp_norm;
     float post_exp_norm_eps;
+    // Optional borrowed per-expert F32 biases indexed by expert ID:
+    // up_bias and gate_bias are [experts][hidden], down_bias is [experts][latent].
+    // Null leaves the corresponding projection unbiased.
+    const float * up_bias;
+    const float * gate_bias;
+    const float * down_bias;
 };
 
 // ssd_cpu_sink_run with an explicit activation. A configured GPU tier serves

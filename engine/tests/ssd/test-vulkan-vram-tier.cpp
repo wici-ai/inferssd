@@ -62,10 +62,13 @@ void matvec(const float * w, int rows, int cols, const float * x, std::vector<fl
 void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, const std::vector<float> & down,
                 const float * x, int act_kind, float limit, float beta, float linear_beta,
                 const std::vector<float> * post_norm, float post_norm_eps, std::vector<float> & d,
-                bool quantize_x = false) {
+                bool quantize_x = false, const float * up_bias = nullptr, const float * gate_bias = nullptr,
+                const float * down_bias = nullptr) {
     std::vector<float> u, g, h(hidden);
     matvec(up.data(), hidden, latent, x, u, quantize_x);
     matvec(gate.data(), hidden, latent, x, g, quantize_x);
+    if (up_bias) { for (int i = 0; i < hidden; ++i) { u[i] += up_bias[i]; } }
+    if (gate_bias) { for (int i = 0; i < hidden; ++i) { g[i] += gate_bias[i]; } }
     const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
     const auto gelu = [](float v) {
         return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
@@ -91,6 +94,7 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
         }
     }
     matvec(down.data(), latent, hidden, h.data(), d, quantize_x);
+    if (down_bias) { for (int i = 0; i < latent; ++i) { d[i] += down_bias[i]; } }
     if (post_norm && !post_norm->empty()) {
         double sum = 0.0;
         for (int i = 0; i < latent; ++i) {
@@ -392,8 +396,45 @@ int main() {
         fail("SWIGLU_OAI_MOE did not distinguish from SWIGLU or SWIGLU_CLAMP");
     }
 
+    // Token 9: Verify SWIGLU_OAI_MOE with non-zero per-expert up/gate/down biases (down_bias scaled by routing weight).
+    const auto up_bias0 = make_normal(size_t(experts) * hidden, 701);
+    const auto gate_bias0 = make_normal(size_t(experts) * hidden, 702);
+    const auto down_bias0 = make_normal(size_t(experts) * latent, 703);
+    {
+        if (provider->api->begin(tier, 1, 9, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i] < 0) { fail("expected resident hit on biased decode"); }
+        }
+        const ssd_vram_activation act_bias = {
+            SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, limit,
+            up_bias0.data(), gate_bias0.data(), down_bias0.data(),
+        };
+        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_bias, err, sizeof(err))) {
+            fail(err);
+        }
+        contrib.assign(4 * size_t(latent), 0.0f);
+        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> ref;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE,
+                limit, beta, linear_beta, nullptr, 0.0f, ref, false,
+                up_bias0.data() + size_t(i) * hidden, gate_bias0.data() + size_t(i) * hidden,
+                down_bias0.data() + size_t(i) * latent);
+            for (auto & v : ref) { v *= dec_w[i]; }
+            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref.data(), size_t(latent));
+            if (e > 5e-3) {
+                std::fprintf(stderr, "biased decode expert=%d rel_l2=%g\n", i, e);
+                fail("biased decode numerical mismatch");
+            }
+        }
+        if (rel_l2(contrib.data(), oai_contrib.data(), contrib.size()) <= 5e-3) {
+            fail("SWIGLU_OAI_MOE expert bias had no observable effect");
+        }
+    }
+
     // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
-    if (provider->api->begin(tier, 1, 9, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 10, 1, err, sizeof(err))) { fail(err); }
     ssd_vram_request l1_reqs[2] = {
         make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
         make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
@@ -410,7 +451,7 @@ int main() {
     }
     if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
 
-    if (provider->api->begin(tier, 1, 10, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
     if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
     if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
     if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
@@ -430,7 +471,7 @@ int main() {
     }
 
     // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
-    if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 12, 1, err, sizeof(err))) { fail(err); }
     int row_slots[4] = {};
     if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
     const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };

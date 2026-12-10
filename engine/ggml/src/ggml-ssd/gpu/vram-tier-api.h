@@ -86,6 +86,12 @@ enum ssd_vram_activation_kind {
 struct ssd_vram_activation {
     int32_t kind;
     float situ_beta, situ_linear_beta, swiglu_limit;
+    // Optional borrowed per-expert F32 biases indexed by expert ID:
+    // up_bias and gate_bias are [experts][hidden], down_bias is [experts][latent].
+    // Launch copies all active bias rows before returning. Null means zero bias.
+    const float * up_bias;
+    const float * gate_bias;
+    const float * down_bias;
 };
 struct ssd_vram_format_api {
     uint32_t version, size;   // 5

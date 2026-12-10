@@ -1984,6 +1984,155 @@ void ungated_relu_sqr_suite(const ssd::gpu::provider_v1 & provider, const ssd::r
     ungated_relu_sqr(provider, services, true, label);
     ungated_relu_sqr(provider, services, false, label);
 }
+
+void biased_swiglu_oai_suite(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
+        const char * label) {
+    constexpr int width = 64, expanded = 96, all_experts = 6, rows = 3, slots = 2;
+    constexpr float limit = 7.0f, alpha = 1.702f;
+    const std::array<int32_t, 2> ids = { 4, 2 };
+    const auto input = normal(size_t(rows) * width, 7103);
+    const auto up_bias = normal(size_t(all_experts) * expanded, 7207);
+    const auto gate_bias = normal(size_t(all_experts) * expanded, 7309);
+    const auto down_bias = normal(size_t(all_experts) * width, 7411);
+    const std::array<int32_t, rows * slots> routes = { 0, 1,  1, 0,  0, -1 };
+    const std::array<float, rows * slots> weights = { 0.25f, 0.15f,  0.35f, 0.10f,  0.20f, 0.0f };
+    const size_t role_bytes = size_t(width) * expanded * sizeof(float);
+    const size_t expert_bytes = 3 * role_bytes;
+    memory packed(2 * expert_bytes);
+    std::array<std::vector<float>, 2> up, gate, down;
+    std::array<ssd_vram_request, 2> requests = {};
+    std::array<ssd_vram_prefill_transient, 2> transients = {};
+    for (size_t e = 0; e < 2; ++e) {
+        requests[e].expert = ids[e];
+        up[e] = normal(size_t(width) * expanded, 81 + e);
+        gate[e] = normal(size_t(width) * expanded, 91 + e);
+        down[e] = normal(size_t(width) * expanded, 101 + e);
+        char * base = packed.at(e * expert_bytes);
+        std::memcpy(base, up[e].data(), role_bytes);
+        std::memcpy(base + role_bytes, gate[e].data(), role_bytes);
+        std::memcpy(base + 2 * role_bytes, down[e].data(), role_bytes);
+        transients[e] = { int32_t(e), SSD_VRAM_PREFILL_TRANSIENT_RAM,
+            { base, base + role_bytes, base + 2 * role_bytes }, nullptr, nullptr };
+    }
+    auto eval_expert = [&](size_t e, const float * x, bool with_down_bias) {
+        std::vector<float> u, g, d;
+        multiply(GGML_TYPE_F32, up[e].data(), expanded, width, x, u);
+        multiply(GGML_TYPE_F32, gate[e].data(), expanded, width, x, g);
+        const float * ub = up_bias.data() + size_t(ids[e]) * expanded;
+        const float * gb = gate_bias.data() + size_t(ids[e]) * expanded;
+        for (int i = 0; i < expanded; ++i) {
+            const float gv = std::min(g[i] + gb[i], limit);
+            const float uv = std::clamp(u[i] + ub[i], -limit, limit);
+            u[i] = gv * (1.0f / (1.0f + std::exp(-alpha * gv))) * (uv + 1.0f);
+        }
+        multiply(GGML_TYPE_F32, down[e].data(), width, expanded, u.data(), d);
+        if (with_down_bias) {
+            const float * db = down_bias.data() + size_t(ids[e]) * width;
+            for (int i = 0; i < width; ++i) { d[i] += db[i]; }
+        }
+        return d;
+    };
+    const declared_layout layout(width, expanded, all_experts, { { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32 } });
+    char error[512] = {};
+    void * lane = provider.settings->create(nullptr, &services, error, sizeof(error));
+    if (!lane) { fail(error); }
+    if (provider.api->declare(lane, &layout.c, error, sizeof(error)) ||
+            provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error))) { fail(error); }
+
+    const ssd_vram_activation act = {
+        SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, limit,
+        up_bias.data(), gate_bias.data(), down_bias.data(),
+    };
+    const ssd_vram_prefill_launch options = { act, nullptr, 0.0f, 0 };
+    int plan[2] = {};
+    std::vector<float> actual(size_t(rows) * width, 0.0f);
+    if (provider.prefill->prepare(lane, requests.data(), 2, plan, error, sizeof(error)) ||
+            !provider.prefill->transient_available(lane) ||
+            provider.prefill->launch(lane, input.data(), size_t(width) * sizeof(float),
+                routes.data(), weights.data(), slots, rows, transients.data(), 2, &options, error, sizeof(error)) ||
+            provider.prefill->finish(lane, actual.data(), width, nullptr, error, sizeof(error))) { fail(error); }
+    std::vector<float> expected(size_t(rows) * width, 0.0f), wrong_unweighted(size_t(rows) * width, 0.0f);
+    for (int row = 0; row < rows; ++row) {
+        for (int slot = 0; slot < slots; ++slot) {
+            const int r = row * slots + slot;
+            const int e = routes[r];
+            if (e < 0) { continue; }
+            const auto d = eval_expert(size_t(e), input.data() + size_t(row) * width, true);
+            const auto d_no_b = eval_expert(size_t(e), input.data() + size_t(row) * width, false);
+            const float * db = down_bias.data() + size_t(ids[size_t(e)]) * width;
+            for (int i = 0; i < width; ++i) {
+                expected[size_t(row) * width + i] += d[i] * weights[r];
+                wrong_unweighted[size_t(row) * width + i] += d_no_b[i] * weights[r] + db[i];
+            }
+        }
+    }
+    const auto rel_err = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double diff = double(a[i]) - b[i];
+            num += diff * diff;
+            den += double(b[i]) * b[i];
+        }
+        return std::sqrt(num / den);
+    };
+    const double pre_rel = rel_err(actual, expected);
+    if (!(pre_rel < 2e-5) || !(rel_err(actual, wrong_unweighted) > 0.05)) {
+        std::fprintf(stderr, "test-graph-lane: %s biased prefill rel_l2=%.7g\n", label, pre_rel);
+        fail("biased SWIGLU_OAI_MOE prefill parity");
+    }
+
+    // Also exercise 1-row and multi-row decode host launch with per-expert biases indexed by request expert ID.
+    if (provider.host->register_host(lane, packed.data, 2 * expert_bytes, error, sizeof(error))) { fail(error); }
+    int sl[2] = { -1, -1 };
+    const std::array<float, 2> dec_w = { 0.30f, 0.15f };
+    std::vector<float> dec_out(2 * size_t(width), 0.0f);
+    std::vector<ssd_vram_host_job> jobs = {
+        { 0, dec_w[0], { packed.at(0), packed.at(role_bytes), packed.at(2 * role_bytes) } },
+        { 1, dec_w[1], { packed.at(expert_bytes), packed.at(expert_bytes + role_bytes), packed.at(expert_bytes + 2 * role_bytes) } },
+    };
+    int accepted = 0;
+    if (provider.format->prepare(lane, requests.data(), 2, sl, error, sizeof(error)) ||
+            provider.format->launch(lane, input.data(), size_t(width) * sizeof(float), &act, error, sizeof(error)) ||
+            provider.host->launch(lane, jobs.data(), 2, &accepted, error, sizeof(error)) || !accepted ||
+            provider.api->finish(lane, dec_out.data(), width, error, sizeof(error))) {
+        fail(error[0] ? error : "biased SWIGLU_OAI_MOE synthetic decode launch failed");
+    }
+    std::vector<float> dec_exp(2 * size_t(width), 0.0f);
+    for (size_t e = 0; e < 2; ++e) {
+        const auto d = eval_expert(e, input.data(), true);
+        for (int i = 0; i < width; ++i) { dec_exp[e * width + i] = d[i] * dec_w[e]; }
+    }
+    const double dec_rel = rel_err(dec_out, dec_exp);
+    if (!(dec_rel < 2e-5)) {
+        std::fprintf(stderr, "test-graph-lane: %s biased decode rel_l2=%.7g\n", label, dec_rel);
+        fail("biased SWIGLU_OAI_MOE decode parity");
+    }
+    const std::array<int32_t, 4> m_req = { 0, 1, 1, 0 };
+    const std::array<int32_t, 4> m_row = { 0, 0, 1, 2 };
+    const std::array<float, 4>   m_w   = { 0.25f, 0.15f, 0.35f, 0.20f };
+    std::vector<float> rows_dec_out(4 * size_t(width), 0.0f);
+    accepted = 0;
+    if (provider.format->prepare_rows(lane, requests.data(), 2, rows, sl, error, sizeof(error)) ||
+            provider.format->launch_rows(lane, input.data(), size_t(width) * sizeof(float),
+                m_req.data(), m_row.data(), m_w.data(), 4, &act, error, sizeof(error)) ||
+            provider.host->launch(lane, jobs.data(), 2, &accepted, error, sizeof(error)) || !accepted ||
+            provider.api->finish(lane, rows_dec_out.data(), width, error, sizeof(error))) {
+        fail(error[0] ? error : "biased SWIGLU_OAI_MOE synthetic multi-row decode launch failed");
+    }
+    std::vector<float> rows_dec_exp(4 * size_t(width), 0.0f);
+    for (size_t k = 0; k < 4; ++k) {
+        const auto d = eval_expert(size_t(m_req[k]), input.data() + size_t(m_row[k]) * width, true);
+        for (int i = 0; i < width; ++i) { rows_dec_exp[k * width + i] = d[i] * m_w[k]; }
+    }
+    const double mdec_rel = rel_err(rows_dec_out, rows_dec_exp);
+    if (!(mdec_rel < 2e-5)) {
+        std::fprintf(stderr, "test-graph-lane: %s biased multi-row decode rel_l2=%.7g\n", label, mdec_rel);
+        fail("biased SWIGLU_OAI_MOE multi-row decode parity");
+    }
+    std::printf("GRAPH_LANE_SWIGLU_OAI_BIAS_PASS label=%s prefill_rel_l2=%.7g decode_rel_l2=%.7g rows_decode_rel_l2=%.7g\n",
+        label, pre_rel, dec_rel, mdec_rel);
+    provider.api->destroy(lane);
+}
 } // namespace
 
 int main() {
@@ -2022,6 +2171,16 @@ int main() {
         synthetic_services.gpu = synthetic_provider;
         synthetic_services.gpu_device = ord;
         ungated_relu_sqr_suite(*synthetic_provider, synthetic_services, "synthetic");
+        fake_uma_device bias_dev;
+        init_fake_uma_device(bias_dev, /*allow_no_res=*/true);
+        ggml_backend_t bias_probe = ggml_backend_dev_init(&bias_dev.device, nullptr);
+        const int bias_ord = synthetic_provider->device_ordinal(bias_probe);
+        ggml_backend_free(bias_probe);
+        if (bias_ord < 0) { fail("graph lane must accept synthetic UMA device for biased SWIGLU_OAI_MOE test"); }
+        ssd::runtime_services bias_services;
+        bias_services.gpu = synthetic_provider;
+        bias_services.gpu_device = bias_ord;
+        biased_swiglu_oai_suite(*synthetic_provider, bias_services, "synthetic");
     }
     if (!provider) {
         std::printf("GRAPH_LANE_SKIP no device the lane serves\n");
@@ -2068,7 +2227,8 @@ int main() {
     const float limit = 1.0f, beta = 1.5f, linear_beta = 2.0f;
     const auto norm_weights = normal(latent, 13);
     const float norm_eps = 1e-5f;
-    const auto by_hand = [&](int kind, bool norm = false, bool quantize_activations = false) {
+    const auto by_hand = [&](int kind, bool norm = false, bool quantize_activations = false,
+            const float * up_bias = nullptr, const float * gate_bias = nullptr, const float * down_bias = nullptr) {
         std::vector<float> rows(size_t(tokens) * latent, 0.0f), u, g, d, h(hidden);
         const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
         const auto gelu = [](float v) {
@@ -2079,22 +2239,28 @@ int main() {
             for (int slot = 0; slot < nslots; ++slot) {
                 const size_t route = size_t(token) * nslots + slot;
                 if (routes[route] < 0) { continue; }
-                multiply(GGML_TYPE_Q8_0, up[routes[route]].data(), hidden, latent, x, u, quantize_activations);
-                multiply(GGML_TYPE_Q8_0, gate[routes[route]].data(), hidden, latent, x, g, quantize_activations);
+                const int exp_id = routes[route];
+                multiply(GGML_TYPE_Q8_0, up[exp_id].data(), hidden, latent, x, u, quantize_activations);
+                multiply(GGML_TYPE_Q8_0, gate[exp_id].data(), hidden, latent, x, g, quantize_activations);
                 for (int i = 0; i < hidden; ++i) {
-                    if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(g[i]) * u[i]; }
-                    else if (kind == SSD_VRAM_ACTIVATION_GEGLU) { h[i] = gelu(g[i]) * u[i]; }
-                    else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i]; }
-                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
-                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) { h[i] = std::min(silu(g[i]), limit) * std::clamp(u[i], -limit, limit); }
+                    const float ui = u[i] + (up_bias ? up_bias[size_t(exp_id) * hidden + i] : 0.0f);
+                    const float gi = g[i] + (gate_bias ? gate_bias[size_t(exp_id) * hidden + i] : 0.0f);
+                    if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(gi) * ui; }
+                    else if (kind == SSD_VRAM_ACTIVATION_GEGLU) { h[i] = gelu(gi) * ui; }
+                    else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (gi > 0.0f ? gi : 0.0f) * ui; }
+                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(gi, limit)) * std::clamp(ui, -limit, limit); }
+                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) { h[i] = std::min(silu(gi), limit) * std::clamp(ui, -limit, limit); }
                     else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
-                        const float xg = std::min(g[i], limit);
-                        const float yu = std::clamp(u[i], -limit, limit);
+                        const float xg = std::min(gi, limit);
+                        const float yu = std::clamp(ui, -limit, limit);
                         h[i] = (xg / (1.0f + std::exp(-1.702f * xg))) * (yu + 1.0f);
                     }
-                    else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
+                    else { h[i] = beta * std::tanh(gi / beta) / (1.0f + std::exp(-gi)) * linear_beta * std::tanh(ui / linear_beta); }
                 }
-                multiply(GGML_TYPE_Q8_0, down[routes[route]].data(), latent, hidden, h.data(), d, quantize_activations);
+                multiply(GGML_TYPE_Q8_0, down[exp_id].data(), latent, hidden, h.data(), d, quantize_activations);
+                if (down_bias) {
+                    for (int i = 0; i < latent; ++i) { d[i] += down_bias[size_t(exp_id) * latent + i]; }
+                }
                 if (norm) {
                     double sum = 0;
                     for (int i = 0; i < latent; ++i) { d[i] *= norm_weights[i]; sum += double(d[i]) * d[i]; }
@@ -2122,6 +2288,7 @@ int main() {
     }
 
     std::vector<ssd_vram_request> requests(experts); // of layer 0
+    for (int e = 0; e < experts; ++e) { requests[size_t(e)].expert = e; }
     std::vector<int> slots(experts, 7);
     const declared_layout one(latent, hidden, experts, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
     if (provider->api->declare(lane, &one.c, error, sizeof(error))) { fail(error); }
@@ -2238,6 +2405,26 @@ int main() {
     if (oai_ref == by_hand(SSD_VRAM_ACTIVATION_SWIGLU) || oai_ref == by_hand(SSD_VRAM_ACTIVATION_SWIGLU_CLAMP)) {
         fail("swiglu_oai_moe did not distinguish from swiglu or swiglu_clamp");
     }
+    std::vector<float> exp_up_bias(size_t(experts) * hidden), exp_gate_bias(size_t(experts) * hidden), exp_down_bias(size_t(experts) * latent);
+    for (size_t i = 0; i < exp_up_bias.size(); ++i) {
+        exp_up_bias[i] = 0.25f * std::sin(float(i) * 0.17f + 0.3f);
+        exp_gate_bias[i] = -0.35f * std::cos(float(i) * 0.13f + 0.7f);
+    }
+    for (size_t i = 0; i < exp_down_bias.size(); ++i) {
+        exp_down_bias[i] = 0.45f * std::sin(float(i) * 0.11f + 1.1f);
+    }
+    options.activation = {
+        SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, limit,
+        exp_up_bias.data(), exp_gate_bias.data(), exp_down_bias.data(),
+    };
+    if (run(nullptr, output, stats)) { fail(error); }
+    const auto oai_bias_ref = by_hand(SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, false, false,
+        exp_up_bias.data(), exp_gate_bias.data(), exp_down_bias.data());
+    compare_with(output, oai_bias_ref, by_hand(SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, false, true,
+        exp_up_bias.data(), exp_gate_bias.data(), exp_down_bias.data()), "swiglu_oai_moe_biased");
+    if (oai_bias_ref == oai_ref) {
+        fail("swiglu_oai_moe_biased did not reflect expert bias tensors");
+    }
     options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     {
         // Fill one batch with eight copied experts and all token rows. Spare weight slots in a smaller batch
@@ -2313,18 +2500,28 @@ int main() {
     // Decode host-GPU path (1-row and multi-row speculative decode) after phase_complete(1) released prefill memory.
     {
         if (!provider->format) { fail("the lane must expose format API v5"); }
-        const auto single_row_ref = [&](int expert, const float * x, float weight, int kind, bool quantize_activations) {
+        const auto single_row_ref = [&](int expert, const float * x, float weight, const ssd_vram_activation & act, bool quantize_activations) {
             std::vector<float> u, g, d, h(hidden), out(size_t(latent), 0.0f);
             const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
             multiply(GGML_TYPE_Q8_0, up[size_t(expert)].data(), hidden, latent, x, u, quantize_activations);
             multiply(GGML_TYPE_Q8_0, gate[size_t(expert)].data(), hidden, latent, x, g, quantize_activations);
             for (int i = 0; i < hidden; ++i) {
-                if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(g[i]) * u[i]; }
-                else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
-                else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
+                const float ui = u[i] + (act.up_bias ? act.up_bias[size_t(expert) * hidden + i] : 0.0f);
+                const float gi = g[i] + (act.gate_bias ? act.gate_bias[size_t(expert) * hidden + i] : 0.0f);
+                if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(gi) * ui; }
+                else if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(gi, limit)) * std::clamp(ui, -limit, limit); }
+                else if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+                    const float xg = std::min(gi, limit);
+                    const float yu = std::clamp(ui, -limit, limit);
+                    h[i] = (xg / (1.0f + std::exp(-1.702f * xg))) * (yu + 1.0f);
+                }
+                else { h[i] = beta * std::tanh(gi / beta) / (1.0f + std::exp(-gi)) * linear_beta * std::tanh(ui / linear_beta); }
             }
             multiply(GGML_TYPE_Q8_0, down[size_t(expert)].data(), latent, hidden, h.data(), d, quantize_activations);
-            for (int i = 0; i < latent; ++i) { out[size_t(i)] = d[size_t(i)] * weight; }
+            for (int i = 0; i < latent; ++i) {
+                const float di = d[size_t(i)] + (act.down_bias ? act.down_bias[size_t(expert) * latent + i] : 0.0f);
+                out[size_t(i)] = di * weight;
+            }
             return out;
         };
         std::vector<int> dec_slots(experts, 7);
@@ -2373,8 +2570,8 @@ int main() {
                         continue;
                     }
                     gpu_out.insert(gpu_out.end(), row, row + latent);
-                    const auto rf = single_row_ref(e, input.data(), weights_one[size_t(e)], act.kind, false);
-                    const auto rq = single_row_ref(e, input.data(), weights_one[size_t(e)], act.kind, true);
+                    const auto rf = single_row_ref(e, input.data(), weights_one[size_t(e)], act, false);
+                    const auto rq = single_row_ref(e, input.data(), weights_one[size_t(e)], act, true);
                     ref_f32.insert(ref_f32.end(), rf.begin(), rf.end());
                     ref_q8.insert(ref_q8.end(), rq.begin(), rq.end());
                 }
@@ -2387,6 +2584,11 @@ int main() {
             run_decode_one(dec_clamp, "decode 1-row copied clamp", true);
             const ssd_vram_activation dec_situ = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
             run_decode_one(dec_situ, "decode 1-row copied situ", false);
+            const ssd_vram_activation dec_oai_bias = {
+                SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, limit,
+                exp_up_bias.data(), exp_gate_bias.data(), exp_down_bias.data(),
+            };
+            run_decode_one(dec_oai_bias, "decode 1-row copied swiglu_oai_moe_biased", false);
 
             // In-place registration (when supported by the driver) + multi-row speculative decode (4 rows, mixed
             // 1..4 routes/expert, duplicate expert on same input row, two separate host_launch batches, CPU-kept preserved).
@@ -2434,8 +2636,8 @@ int main() {
                     }
                     gpu_out.insert(gpu_out.end(), row, row + latent);
                     const float * x = input.data() + size_t(m_row[k]) * latent;
-                    const auto rf = single_row_ref(e, x, m_w[k], SSD_VRAM_ACTIVATION_SWIGLU, false);
-                    const auto rq = single_row_ref(e, x, m_w[k], SSD_VRAM_ACTIVATION_SWIGLU, true);
+                    const auto rf = single_row_ref(e, x, m_w[k], dec_swiglu, false);
+                    const auto rq = single_row_ref(e, x, m_w[k], dec_swiglu, true);
                     ref_f32.insert(ref_f32.end(), rf.begin(), rf.end());
                     ref_q8.insert(ref_q8.end(), rq.begin(), rq.end());
                 }

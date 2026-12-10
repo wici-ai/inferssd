@@ -10,10 +10,14 @@ namespace llama_ssd {
 
 namespace {
 
-bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer) noexcept {
-    uint32_t expected = 0;
+bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer, uint32_t step = 1) noexcept {
     const uint32_t limit = std::min<uint32_t>(hparams.n_layer_all(), uint32_t(hparams.n_ff_exp_arr.size()));
+    if (step == 0) {
+        return first_layer < limit;
+    }
+    uint32_t expected = 0;
     for (uint32_t il = first_layer; il < limit; ++il) {
+        if (step > 1 && (il + 1) % step != 0) { continue; }
         const uint32_t ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
         if (ff == 0) { continue; }
         if (expected == 0) {
@@ -23,6 +27,13 @@ bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer) 
         }
     }
     return false;
+}
+
+bool valid_expert_bias(const ggml_tensor * bias, int64_t rows, int64_t experts) noexcept {
+    if (!bias) { return false; }
+    const bool float_type = bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_BF16;
+    return float_type && ggml_is_contiguous(bias) && ggml_is_matrix(bias) &&
+        bias->ne[0] == rows && bias->ne[1] == experts;
 }
 
 } // namespace
@@ -54,6 +65,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_HY_V4:
         case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_MAPLE:
             if (layer >= 0) {
                 const float limit = hparams.swiglu_clamp_exp[layer];
                 if (!std::isfinite(limit) || limit > 1e-6f) {
@@ -75,6 +87,18 @@ expert_requirements describe_experts(
                 return {};
             }
             return {expert_quantization::executor_checked, expert_activation::swiglu_oai_moe, 7.0f, true, false};
+        case LLM_ARCH_OPENAI_MOE:
+            return {expert_quantization::executor_checked, expert_activation::swiglu_oai_moe, 7.0f, true, false, true, false};
+        case LLM_ARCH_MAION_CODER:
+            if (has_nonuniform_ff_exp(hparams, 0, hparams.n_moe_layer_step)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_BEAM:
+            if (has_nonuniform_ff_exp(hparams, hparams.n_layer_dense_lead)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_GROK:
             return {expert_quantization::executor_checked, expert_activation::geglu, 0.0f, false, false};
@@ -96,6 +120,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_EXAONE_MOE:
+        case LLM_ARCH_FLINT:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_GRANITE:
@@ -105,6 +130,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_HY_V3:
         case LLM_ARCH_JAMBA:
         case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_LLAMA:
@@ -132,12 +158,13 @@ expert_requirements describe_experts(
 
 namespace {
 
-bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_post_norm) noexcept {
+bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_post_norm,
+        bool allow_merged_gate_up, bool require_expert_bias) noexcept {
     if (!in.down || !ggml_is_contiguous(in.down) || in.down->ne[3] != 1 || in.down->ne[1] != in.n_embd) {
         return false;
     }
     if (in.gate_up) {
-        if (ungated || in.up || in.gate) { return false; }
+        if (ungated || !allow_merged_gate_up || require_expert_bias || in.up || in.gate) { return false; }
         return ggml_is_contiguous(in.gate_up) && in.gate_up->ne[3] == 1 &&
             in.gate_up->ne[0] > 0 && in.gate_up->ne[1] > 0 && in.gate_up->ne[2] > 0 &&
             in.gate_up->ne[0] == in.n_embd && (in.gate_up->ne[1] % 2) == 0 &&
@@ -145,20 +172,29 @@ bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_pos
     }
     if (!in.up) { return false; }
     if (ungated) {
-        if (in.gate || (require_post_norm && !in.post_norm)) { return false; }
+        if (in.gate || require_expert_bias || (require_post_norm && !in.post_norm)) { return false; }
         if (in.post_norm && (in.post_norm->ne[0] != in.n_embd ||
                 in.post_norm->ne[1] != in.up->ne[2] || !ggml_is_matrix(in.post_norm))) { return false; }
     } else if (!in.gate || !ggml_is_contiguous(in.gate) || !ggml_are_same_shape(in.up, in.gate)) {
         return false;
     }
-    return ggml_is_contiguous(in.up) && in.up->ne[3] == 1 &&
-        in.down->ne[0] == in.up->ne[1] && in.up->ne[0] == in.n_embd &&
-        in.down->ne[2] == in.up->ne[2];
+    if (!ggml_is_contiguous(in.up) || in.up->ne[3] != 1 ||
+            in.down->ne[0] != in.up->ne[1] || in.up->ne[0] != in.n_embd ||
+            in.down->ne[2] != in.up->ne[2]) {
+        return false;
+    }
+    if (require_expert_bias && (
+            !valid_expert_bias(in.up_bias, in.up->ne[1], in.up->ne[2]) ||
+            !valid_expert_bias(in.gate_bias, in.gate->ne[1], in.gate->ne[2]) ||
+            !valid_expert_bias(in.down_bias, in.down->ne[1], in.down->ne[2]))) {
+        return false;
+    }
+    return true;
 }
 
-bool has_extra_parameters(const expert_inputs & in) noexcept {
-    return in.gate_up_bias || in.gate_input_bias ||
-        in.up_bias || in.gate_bias || in.down_bias ||
+bool has_extra_parameters(const expert_inputs & in, bool allow_expert_bias) noexcept {
+    return in.gate_up_bias ||
+        (!allow_expert_bias && (in.gate_input_bias || in.up_bias || in.gate_bias || in.down_bias)) ||
         in.up_scale || in.gate_scale || in.down_scale ||
         in.weight_before_ffn;
 }
@@ -170,8 +206,9 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
     if (!contiguous_experts(in, requirements.activation == expert_activation::relu_sqr,
-            requirements.require_post_norm)) { return expert_refusal::layout; }
-    if (has_extra_parameters(in)) { return expert_refusal::extra_parameters; }
+            requirements.require_post_norm, requirements.allow_merged_gate_up,
+            requirements.require_expert_bias)) { return expert_refusal::layout; }
+    if (has_extra_parameters(in, requirements.require_expert_bias)) { return expert_refusal::extra_parameters; }
     if (in.has_lora) { return expert_refusal::lora; }
     if (!in.gate_matches_model) { return expert_refusal::incompatible_gate; }
     if (requirements.finite_clamp && !(std::isfinite(requirements.clamp) && requirements.clamp > 1e-6f)) {
@@ -187,7 +224,8 @@ expert_validation validate_experts(const expert_requirements & requirements, con
     const expert_refusal refusal = first_refusal(requirements, in);
     if (refusal != expert_refusal::none) { return {refusal, {}}; }
     return {expert_refusal::none, {requirements.activation, requirements.clamp, in.post_norm != nullptr,
-        in.post_norm_eps, in.routed_scale == 0.0f ? 1.0f : in.routed_scale}};
+        in.post_norm_eps, in.routed_scale == 0.0f ? 1.0f : in.routed_scale,
+        in.up_bias != nullptr || in.gate_bias != nullptr || in.down_bias != nullptr}};
 }
 
 std::string describe_refusal(expert_refusal refusal) {

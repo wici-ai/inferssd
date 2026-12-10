@@ -40,6 +40,9 @@ struct llama_ssd_cpu_sink_node {
     int slots = 0; // routes a token
     bool post_exp_norm = false;
     float post_exp_norm_eps = 0.0f;
+    bool up_bias = false;
+    bool gate_bias = false;
+    bool down_bias = false;
     bool prefill = false;
 };
 
@@ -791,6 +794,18 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
         activation.post_exp_norm = static_cast<const float *>(norm->data);
         activation.post_exp_norm_eps = node.post_exp_norm_eps;
     }
+    const int64_t hidden = runtime.layout.abi()->hidden;
+    const int64_t experts = runtime.layout.abi()->experts;
+    auto bind_bias = [&](bool enabled, int slot, int64_t rows) -> const float * {
+        if (!enabled) { return nullptr; }
+        const ggml_tensor * bias = dst->src[slot];
+        GGML_ASSERT(bias && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias));
+        GGML_ASSERT(ggml_nelements(bias) == rows * experts);
+        return static_cast<const float *>(bias->data);
+    };
+    activation.up_bias = bind_bias(node.up_bias, 5, hidden);
+    activation.gate_bias = bind_bias(node.gate_bias, 6, hidden);
+    activation.down_bias = bind_bias(node.down_bias, 7, latent);
     const bool situ = node.activation.kind == SSD_CPU_SINK_ACTIVATION_SITU;
     if (node.prefill) {
         // the next layer's predicted experts for every token, for the sink's read-ahead

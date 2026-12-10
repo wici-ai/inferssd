@@ -428,6 +428,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_DOTS3NOTE,
         LLM_ARCH_ERNIE4_5_MOE,
         LLM_ARCH_EXAONE_MOE,
+        LLM_ARCH_FLINT,
         LLM_ARCH_GLM4_MOE,
         LLM_ARCH_GLM_DSA,
         LLM_ARCH_GRANITE,
@@ -437,6 +438,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_HY_V3,
         LLM_ARCH_JAMBA,
         LLM_ARCH_KIMI_LINEAR,
+        LLM_ARCH_KOLIBRI1,
         LLM_ARCH_LFM2MOE,
         LLM_ARCH_LLADA_MOE,
         LLM_ARCH_LLAMA,
@@ -541,7 +543,6 @@ void standard_silu_moe_admission() {
     // Unsupported activations, non-standard routing/tensor contracts, and embedding/dense-only archs
     // remain explicitly refused.
     const llm_arch excluded[] = {
-        LLM_ARCH_OPENAI_MOE,
         LLM_ARCH_LLAMA4,
         LLM_ARCH_GROVEMOE,
         LLM_ARCH_BERT,
@@ -571,6 +572,7 @@ void optional_swiglu_clamp_admission() {
         { LLM_ARCH_HY_V4,       llama_ssd::expert_activation::swiglu_clamp },
         { LLM_ARCH_HY_V4_FLASH, llama_ssd::expert_activation::swiglu_clamp },
         { LLM_ARCH_GLM5_NEXT,   llama_ssd::expert_activation::swiglu_clamp },
+        { LLM_ARCH_MAPLE,       llama_ssd::expert_activation::swiglu_clamp },
         { LLM_ARCH_DEEPSEEK4,   llama_ssd::expert_activation::swiglu_clamp },
         { LLM_ARCH_BAILINGMOE3, llama_ssd::expert_activation::swiglu_post_clamp },
         { LLM_ARCH_STEP35,      llama_ssd::expert_activation::swiglu_post_clamp },
@@ -751,6 +753,206 @@ void minimax_m3_and_inkling2_admission() {
         comparisons += 10;
     }
 }
+
+void batch6_and_openai_moe_admission() {
+    using act = llama_ssd::expert_activation;
+    using refusal = llama_ssd::expert_refusal;
+    fixture f;
+    auto base = f.inputs();
+    base.post_norm = nullptr;
+    base.post_norm_eps = 0.0f;
+    const ggml_tensor router_bias = tensor(GGML_TYPE_F32, f.up.ne[2], 1, 1);
+    const ggml_tensor hidden_bias = tensor(GGML_TYPE_F32, f.up.ne[1], f.up.ne[2], 1);
+    const ggml_tensor latent_bias = tensor(GGML_TYPE_F32, f.down.ne[1], f.down.ne[2], 1);
+    const ggml_tensor scale = tensor(GGML_TYPE_F32, f.up.ne[2], 1, 1);
+    const ggml_tensor gate_up = tensor(f.up.type, f.up.ne[0], f.up.ne[1] * 2, f.up.ne[2]);
+
+    // maion-coder: interleaved routed layers with latent MoE width and uniform n_ff_exp_arr across MoE blocks.
+    {
+        const llama_hparams empty{};
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, empty, -1).activation == act::swiglu);
+
+        llama_hparams mc{};
+        mc.n_layer = 4;
+        mc.n_moe_layer_step = 2;
+        mc.moe_latent_size = 128;
+        mc.n_ff_exp = 512;
+        mc.n_ff_exp_arr[0] = 256; // dense layer entry ignored
+        mc.n_ff_exp_arr[1] = 512;
+        mc.n_ff_exp_arr[2] = 128; // dense layer entry ignored
+        mc.n_ff_exp_arr[3] = 512;
+        const auto probe = llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, mc, -1);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, mc, 1);
+        CHECK(probe.activation == act::swiglu && req.activation == act::swiglu && !req.require_expert_bias);
+
+        fixture latent_fix;
+        latent_fix.up = latent_fix.gate = tensor(GGML_TYPE_MXFP4, 128, 512, 4);
+        latent_fix.down = tensor(GGML_TYPE_MXFP4, 512, 128, 4);
+        auto in = latent_fix.inputs();
+        in.n_embd = 128;
+        in.post_norm = nullptr;
+        in.post_norm_eps = 0.0f;
+        const auto ok = llama_ssd::validate_experts(req, in);
+        CHECK(ok.accepted() && ok.execution.activation == act::swiglu && !ok.execution.expert_bias);
+
+        auto wrong_embd = in;
+        wrong_embd.n_embd = 256;
+        CHECK(llama_ssd::validate_experts(req, wrong_embd).refusal == refusal::layout);
+
+        auto biased = in;
+        biased.up_bias = &hidden_bias;
+        CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
+
+        auto scaled = in;
+        scaled.down_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+
+        llama_hparams nonuniform = mc;
+        nonuniform.n_ff_exp_arr[3] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, nonuniform, -1).activation == act::unsupported);
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, nonuniform, 1), in).refusal ==
+            refusal::unsupported_model);
+
+        llama_hparams zero_step = mc;
+        zero_step.n_moe_layer_step = 0;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_MAION_CODER, zero_step, -1).activation == act::unsupported);
+        comparisons += 9;
+    }
+
+    // beam: dense leading blocks skipped, uniform n_ff_exp_arr across routed blocks.
+    {
+        llama_hparams bm{};
+        bm.n_layer = 3;
+        bm.n_layer_dense_lead = 1;
+        bm.n_ff_exp = 256;
+        bm.n_ff_exp_arr[0] = 256; // dense lead ignored
+        bm.n_ff_exp_arr[1] = 512;
+        bm.n_ff_exp_arr[2] = 512;
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_BEAM, bm, 1);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_BEAM, bm, -1).activation == act::swiglu);
+        CHECK(llama_ssd::validate_experts(req, base).accepted());
+
+        auto biased = base;
+        biased.down_bias = &latent_bias;
+        CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
+
+        auto scaled = base;
+        scaled.gate_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+
+        llama_hparams nonuniform = bm;
+        nonuniform.n_ff_exp_arr[2] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_BEAM, nonuniform, -1).activation == act::unsupported);
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_BEAM, nonuniform, 1), base).refusal ==
+            refusal::unsupported_model);
+        comparisons += 6;
+    }
+
+    // flint, maple, and kolibri1 keep biases and scales refused.
+    for (llm_arch arch : { LLM_ARCH_FLINT, LLM_ARCH_MAPLE, LLM_ARCH_KOLIBRI1 }) {
+        const auto req = llama_ssd::describe_experts(arch, llama_hparams{}, 0);
+        auto biased = base;
+        biased.gate_bias = &hidden_bias;
+        CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
+        auto rbiased = base;
+        rbiased.gate_input_bias = &router_bias;
+        CHECK(llama_ssd::validate_experts(req, rbiased).refusal == refusal::extra_parameters);
+        auto scaled = base;
+        scaled.up_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        comparisons += 3;
+    }
+
+    // openai-moe (gpt-oss): SwiGLU-OAI MoE with separate weights and required floating-point per-expert biases.
+    {
+        const llama_hparams hp{};
+        const auto probe = llama_ssd::describe_experts(LLM_ARCH_OPENAI_MOE, hp, -1);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_OPENAI_MOE, hp, 0);
+        CHECK(probe.activation == act::swiglu_oai_moe && probe.clamp == 7.0f && probe.finite_clamp &&
+            !probe.require_post_norm && probe.require_expert_bias && !probe.allow_merged_gate_up);
+        CHECK(req.activation == act::swiglu_oai_moe && req.require_expert_bias && !req.allow_merged_gate_up);
+
+        for (ggml_type bias_type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            const ggml_tensor up_b = tensor(bias_type, f.up.ne[1], f.up.ne[2], 1);
+            const ggml_tensor gate_b = tensor(bias_type, f.gate.ne[1], f.gate.ne[2], 1);
+            const ggml_tensor down_b = tensor(bias_type, f.down.ne[1], f.down.ne[2], 1);
+            auto in = base;
+            in.gate_input_bias = &router_bias;
+            in.up_bias = &up_b;
+            in.gate_bias = &gate_b;
+            in.down_bias = &down_b;
+            for (bool prefill : { false, true }) {
+                in.prefill = prefill;
+                in.n_tokens = prefill ? 16 : 1;
+                const auto ok = llama_ssd::validate_experts(req, in);
+                CHECK(ok.accepted() && ok.execution.activation == act::swiglu_oai_moe &&
+                    ok.execution.clamp == 7.0f && ok.execution.expert_bias);
+                ++comparisons;
+            }
+            in.gate_input_bias = nullptr;
+            CHECK(llama_ssd::validate_experts(req, in).accepted());
+            ++comparisons;
+        }
+
+        auto biased_ok = base;
+        biased_ok.gate_input_bias = &router_bias;
+        biased_ok.up_bias = &hidden_bias;
+        biased_ok.gate_bias = &hidden_bias;
+        biased_ok.down_bias = &latent_bias;
+
+        using member = const ggml_tensor * llama_ssd::expert_inputs::*;
+        for (member field : { &llama_ssd::expert_inputs::up_bias, &llama_ssd::expert_inputs::gate_bias,
+                &llama_ssd::expert_inputs::down_bias }) {
+            auto missing = biased_ok;
+            missing.*field = nullptr;
+            CHECK(llama_ssd::validate_experts(req, missing).refusal == refusal::layout);
+            ++comparisons;
+        }
+
+        auto bad_shape = biased_ok;
+        bad_shape.up_bias = &latent_bias;
+        CHECK(llama_ssd::validate_experts(req, bad_shape).refusal == refusal::layout);
+
+        const ggml_tensor q8_bias = tensor(GGML_TYPE_Q8_0, f.up.ne[1], f.up.ne[2], 1);
+        auto bad_type = biased_ok;
+        bad_type.gate_bias = &q8_bias;
+        CHECK(llama_ssd::validate_experts(req, bad_type).refusal == refusal::layout);
+
+        ggml_tensor noncontig_bias = latent_bias;
+        noncontig_bias.nb[1] *= 2;
+        auto bad_stride = biased_ok;
+        bad_stride.down_bias = &noncontig_bias;
+        CHECK(llama_ssd::validate_experts(req, bad_stride).refusal == refusal::layout);
+
+        // Interleaved merged gate_up weights stay refused for openai-moe.
+        auto merged = biased_ok;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, merged).refusal == refusal::layout);
+
+        for (member field : { &llama_ssd::expert_inputs::gate_up_bias, &llama_ssd::expert_inputs::up_scale,
+                &llama_ssd::expert_inputs::gate_scale, &llama_ssd::expert_inputs::down_scale }) {
+            auto extra = biased_ok;
+            extra.*field = &scale;
+            CHECK(llama_ssd::validate_experts(req, extra).refusal == refusal::extra_parameters);
+            ++comparisons;
+        }
+
+        auto wrong_gate = biased_ok;
+        wrong_gate.gate_matches_model = false;
+        CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
+
+        auto before = biased_ok;
+        before.weight_before_ffn = true;
+        CHECK(llama_ssd::validate_experts(req, before).refusal == refusal::extra_parameters);
+
+        auto lora = biased_ok;
+        lora.has_lora = true;
+        CHECK(llama_ssd::validate_experts(req, lora).refusal == refusal::lora);
+        comparisons += 9;
+    }
+}
 } // namespace
 
 int main() {
@@ -763,6 +965,7 @@ int main() {
     optional_swiglu_clamp_admission();
     geglu_and_reglu_admission();
     minimax_m3_and_inkling2_admission();
+    batch6_and_openai_moe_admission();
     layout_refusals();
     quantization_contract();
     refusal_reasons();

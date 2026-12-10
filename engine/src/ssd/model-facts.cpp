@@ -128,16 +128,18 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         return;
     }
     // ssd_expert_layout v1 stores one uniform hidden width across all routed layers.
+    const auto arch_req = llama_ssd::describe_experts(ml.get_arch(), hparams, -1);
     if ((ml.get_arch() == LLM_ARCH_MINIMAX_M3 || ml.get_arch() == LLM_ARCH_INKLING2 ||
-            ml.get_arch() == LLM_ARCH_INKLING2_LOOP) &&
-            llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::unsupported) {
+            ml.get_arch() == LLM_ARCH_INKLING2_LOOP || ml.get_arch() == LLM_ARCH_MAION_CODER ||
+            ml.get_arch() == LLM_ARCH_BEAM) &&
+            arch_req.activation == llama_ssd::expert_activation::unsupported) {
         out += "null";
         return;
     }
-    const bool arch_ungated =
-        llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
+    const bool arch_ungated = arch_req.activation == llama_ssd::expert_activation::relu_sqr;
+    const bool arch_require_bias = arch_req.require_expert_bias;
     // gpt-oss / openai-moe packs interleaved gate/up rows instead of split [gate | up] halves.
-    const bool arch_interleaved_gate_up = ml.get_arch() == LLM_ARCH_OPENAI_MOE;
+    const bool arch_interleaved_gate_up = !arch_req.allow_merged_gate_up;
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
         const std::string gate_up_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
@@ -165,6 +167,22 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         }
         layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
         if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
+            if (arch_require_bias) {
+                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                    const std::string bias_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.bias";
+                    const std::string scale_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.scale";
+                    const auto * bias_w = ml.get_weight(bias_name.c_str());
+                    const ggml_tensor * bias = bias_w ? bias_w->tensor : nullptr;
+                    const bool float_bias = bias && (bias->type == GGML_TYPE_F32 ||
+                        bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_BF16);
+                    if (!float_bias || !ggml_is_matrix(bias) ||
+                            bias->ne[0] != layer.role[r]->ne[1] || bias->ne[1] != layer.role[r]->ne[2] ||
+                            ml.get_weight(scale_name.c_str()) != nullptr) {
+                        out += "null";
+                        return;
+                    }
+                }
+            }
             routed.push_back(layer);
         } else if (layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] || layer.role[SSD_EXPERT_DOWN]) {
             out += "null";
@@ -172,8 +190,9 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         }
     }
     if (routed.empty()) { out += "null"; return; }
-    // Every Qwen3-Next block is routed, so also reject files where any block omits routed tensors altogether.
-    if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
+    // Every Qwen3-Next and gpt-oss block is routed, so also reject files where any block omits routed tensors altogether.
+    if ((ml.get_arch() == LLM_ARCH_QWEN3NEXT || ml.get_arch() == LLM_ARCH_OPENAI_MOE) &&
+            routed.size() != hparams.n_layer_all()) {
         out += "null";
         return;
     }

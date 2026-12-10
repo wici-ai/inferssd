@@ -2564,11 +2564,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         descriptor->post_exp_norm = execution.post_norm;
         descriptor->post_exp_norm_eps = execution.post_norm_eps;
+        descriptor->up_bias = up_exps_b != nullptr;
+        descriptor->gate_bias = gate_exps_b != nullptr;
+        descriptor->down_bias = down_exps_b != nullptr;
         descriptor->layer = physical_layer;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
         if (post_exp_norm && post_exp_norm->type != GGML_TYPE_F32) {
             post_exp_norm = ggml_cast(ctx0, post_exp_norm, GGML_TYPE_F32);
+        }
+        if (up_exps_b && up_exps_b->type != GGML_TYPE_F32) {
+            up_exps_b = ggml_cast(ctx0, up_exps_b, GGML_TYPE_F32);
+        }
+        if (gate_exps_b && gate_exps_b->type != GGML_TYPE_F32) {
+            gate_exps_b = ggml_cast(ctx0, gate_exps_b, GGML_TYPE_F32);
+        }
+        if (down_exps_b && down_exps_b->type != GGML_TYPE_F32) {
+            down_exps_b = ggml_cast(ctx0, down_exps_b, GGML_TYPE_F32);
         }
         ggml_tensor * hint = cpu_sink_prefetch_hint;
         auto sink_arg = [&](ggml_tensor * t, const char * cont_name) -> ggml_tensor * {
@@ -2584,17 +2596,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
             return cont;
         };
-        // slots: input, ids, weights, then the post-expert norm, then the hint
+        // slots: input, ids, weights, post-expert norm, hint, then optional per-expert up/gate/down biases
         ggml_tensor * args[] = {
             sink_arg(cur,              "ffn_moe_cpu_sink_in"),
             sink_arg(selected_experts, "ffn_moe_cpu_sink_ids"),
             sink_arg(weights,          "ffn_moe_cpu_sink_weights"),
             sink_arg(post_exp_norm,    nullptr),
             sink_arg(hint,             nullptr),
+            sink_arg(up_exps_b,        nullptr),
+            sink_arg(gate_exps_b,      nullptr),
+            sink_arg(down_exps_b,      nullptr),
         };
+        const int n_args = down_exps_b ? 8 : gate_exps_b ? 7 : up_exps_b ? 6 : hint ? 5 : post_exp_norm ? 4 : 3;
         // every CPU thread of the graph is a compute participant of the node's call
         ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
-            args, hint ? 5 : post_exp_norm ? 4 : 3, llama_ssd_cpu_sink_compute,
+            args, n_args, llama_ssd_cpu_sink_compute,
             GGML_N_TASKS_MAX, descriptor.get());
         res->cpu_sink_nodes.emplace_back(std::move(descriptor));
         cb(result, "ffn_moe_cpu_sink", il);

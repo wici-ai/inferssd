@@ -50,9 +50,9 @@ constexpr size_t max_prefill_experts = 16;
 // Per-slot activation row target upper bound for relaxed row_limit: doubles short/medium passes so hot experts
 // pack together instead of forcing 1-2 expert syncs, while capping long-context working memory growth.
 constexpr size_t prefill_row_cap_max = 4096;
-// A bound on one expert's tensors in a graph: 3 weights, optional index + get_rows input, 3 products, up to 9
-// activation ops (SiTU from plain operations), and optional 2 post-norm ops (mul + rms_norm), 19 in all.
-constexpr size_t tensors_per_expert = 28;
+// A bound on one expert's tensors in a graph: 3 weights, optional 3 bias vectors + 3 inplace adds, optional index +
+// get_rows input, 3 products, up to 9 activation ops (SiTU from plain operations), and optional 2 post-norm ops.
+constexpr size_t tensors_per_expert = 36;
 // Vulkan refuses host memory whose pointer or size is off the device's minImportedHostPointerAlignment, which ggml does
 // not report (4 KiB on the GPUs we have seen); Metal maps the pages around any pointer. The lane's own working memory
 // takes a bound above that.
@@ -597,6 +597,9 @@ struct lane_expert {
     std::vector<float> weights;
     std::vector<std::pair<size_t, float>> extra_weights;
     std::vector<float> norm;
+    std::vector<float> up_bias;
+    std::vector<float> gate_bias;
+    std::vector<float> down_bias;
 };
 
 // The chain's line from whole graphs: a graph of c experts and r rows takes c * fixed + r * route. Least squares over
@@ -829,6 +832,10 @@ struct lane {
     int decode_routes = 0;
     double decode_layer_mean_extra_rows = 0.0;
     ssd_vram_activation decode_activation = {};
+    std::vector<int32_t> decode_request_experts;
+    std::vector<float> decode_up_bias;
+    std::vector<float> decode_gate_bias;
+    std::vector<float> decode_down_bias;
     std::vector<float> decode_input_copy;
     std::vector<std::vector<decode_route>> decode_req_routes;
     std::vector<float> decode_out;
@@ -958,6 +965,7 @@ struct lane {
         const size_t gate_bytes = gate == GGML_TYPE_COUNT ? 0 : ggml_row_size(gate, latent) * hidden;
         return ggml_row_size(up, latent) * hidden + gate_bytes + ggml_row_size(down, hidden) * latent;
     }
+    size_t expert_bias_bytes() const { return (size_t(2) * size_t(hidden) + size_t(latent)) * sizeof(float); }
     size_t row_bytes() const { return (size_t(2) * latent + size_t(4) * hidden) * sizeof(float) + sizeof(int32_t); }
     size_t prefill_slot_rows(int rows) const {
         const size_t r = size_t(std::max(1, rows));
@@ -965,14 +973,15 @@ struct lane {
     }
     size_t min_prefill_slot_bytes(int rows) const {
         const size_t pad = std::max<size_t>(tensor_alignment, 64);
-        const size_t bytes = size_t(std::max(1, rows)) * row_bytes() + largest_expert + tensors_per_expert * pad;
+        const size_t bytes = size_t(std::max(1, rows)) * row_bytes() + largest_expert + expert_bias_bytes() +
+            tensors_per_expert * pad;
         return align_up(bytes, work_alignment);
     }
     size_t prefill_slot_bytes(int rows, size_t copy_experts) const {
         const size_t pad = std::max<size_t>(tensor_alignment, 64);
         const size_t experts_cap = std::max(max_prefill_experts, copy_experts);
         const size_t bytes = prefill_slot_rows(rows) * row_bytes() + copy_experts * largest_expert +
-            experts_cap * tensors_per_expert * pad;
+            experts_cap * (expert_bias_bytes() + tensors_per_expert * pad);
         return align_up(bytes, work_alignment);
     }
     size_t pass_shared_bytes(int rows) const {
@@ -990,7 +999,7 @@ struct lane {
     size_t decode_work_needed(int rows, size_t max_experts, size_t copy_experts) const {
         const size_t rows_cap = size_t(std::max(64, rows));
         const size_t experts_cap = std::max<size_t>(32, max_experts);
-        const size_t padding = experts_cap * tensors_per_expert * std::max<size_t>(tensor_alignment, 64);
+        const size_t padding = experts_cap * (expert_bias_bytes() + tensors_per_expert * std::max<size_t>(tensor_alignment, 64));
         const size_t bytes = rows_cap * row_bytes() + copy_experts * largest_expert + padding;
         return align_up(bytes, work_alignment);
     }
@@ -1135,13 +1144,15 @@ struct lane {
         current_format = k;
     }
     void prepare(const ssd_vram_request * requests, int count) {
+        request_experts.clear();
         if (!count) { return; }
         select(requests[0].layer);
-        request_experts.clear();
-        if (gate_type != GGML_TYPE_COUNT || !usable) { return; }
+        if (!usable) { return; }
+        const bool ungated = gate_type == GGML_TYPE_COUNT;
+        request_experts.reserve(size_t(count));
         for (int i = 0; i < count; ++i) {
-            if (requests[i].layer != requests[0].layer || requests[i].expert < 0 ||
-                    requests[i].expert >= experts_per_layer) {
+            if (ungated && (requests[i].layer != requests[0].layer || requests[i].expert < 0 ||
+                    requests[i].expert >= experts_per_layer)) {
                 throw std::runtime_error("the GPU lane received an invalid ungated expert request");
             }
             request_experts.push_back(requests[i].expert);
@@ -1378,9 +1389,18 @@ struct lane {
         }
 
         std::vector<ggml_tensor *> idxs(count, nullptr), inputs(count, nullptr), ups(count), gates(count),
-            acts(count), downs(count), post_muls(count, nullptr), outputs(count);
+            acts(count), mm_downs(count), downs(count), post_muls(count, nullptr), outputs(count);
+        auto place_bias = [&](const float * data, int dim) -> ggml_tensor * {
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+            if (ggml_tallocr_alloc(&scratch, b) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("the GPU lane's working memory is too small");
+            }
+            std::memcpy(slot.host_of(b), data, size_t(dim) * sizeof(float));
+            return b;
+        };
         uint64_t rows = 0;
         const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
+        bool has_down_bias = false;
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[out.indices[i]];
             const size_t nrows = expert.rows.size();
@@ -1406,13 +1426,24 @@ struct lane {
                 }
             }
             ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
+            ggml_tensor * u_act = expert.up_bias.empty() ? ups[i] :
+                ggml_add_inplace(ctx, ups[i], place_bias(expert.up_bias.data(), hidden));
+            ggml_tensor * g_act = nullptr;
             if (!ungated) {
                 ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
                 place_weights(gate, expert.role[1], scratch, slot);
                 gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+                g_act = expert.gate_bias.empty() ? gates[i] :
+                    ggml_add_inplace(ctx, gates[i], place_bias(expert.gate_bias.data(), hidden));
             }
-            acts[i] = activate(ctx, gates[i], ups[i], activation);
-            downs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            acts[i] = activate(ctx, g_act, u_act, activation);
+            mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            if (!expert.down_bias.empty()) {
+                downs[i] = ggml_add_inplace(ctx, mm_downs[i], place_bias(expert.down_bias.data(), latent));
+                has_down_bias = true;
+            } else {
+                downs[i] = mm_downs[i];
+            }
             if (use_gpu_post_norm) {
                 post_muls[i] = ggml_mul_inplace(ctx, downs[i], layer_norm);
                 outputs[i] = ggml_rms_norm_inplace(ctx, post_muls[i], post_norm_eps);
@@ -1435,7 +1466,12 @@ struct lane {
             ggml_build_forward_expand(graph, acts[i]);
         }
         for (size_t i = 0; i < count; ++i) {
-            ggml_build_forward_expand(graph, downs[i]);
+            ggml_build_forward_expand(graph, mm_downs[i]);
+        }
+        if (has_down_bias) {
+            for (size_t i = 0; i < count; ++i) {
+                if (downs[i] != mm_downs[i]) { ggml_build_forward_expand(graph, downs[i]); }
+            }
         }
         if (use_gpu_post_norm) {
             for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, post_muls[i]); }
@@ -1777,9 +1813,13 @@ struct lane {
         size_t used_bytes = 0;
         size_t sub_copy_bytes = 0;
         uint64_t sub_rows = 0;
+        const size_t decode_bias_per_expert =
+            (decode_up_bias.empty() ? 0 : size_t(hidden) * sizeof(float)) +
+            (decode_gate_bias.empty() ? 0 : size_t(hidden) * sizeof(float)) +
+            (decode_down_bias.empty() ? 0 : size_t(latent) * sizeof(float));
         while (end < items.size()) {
             const size_t need = items[end].n_urows * row_bytes() + items[end].copy_bytes +
-                tensors_per_expert * pad;
+                decode_bias_per_expert + tensors_per_expert * pad;
             if (end > pos && used_bytes + need > work_slots[0].bytes) { break; }
             used_bytes += need;
             sub_copy_bytes += items[end].copy_bytes;
@@ -1804,7 +1844,17 @@ struct lane {
                 throw std::runtime_error("the GPU lane's decode working memory is too small");
             }
         }
-        std::vector<ggml_tensor *> inputs(share_single_input ? 0 : count), ups(count), gates(count), acts(count), outputs(count);
+        std::vector<ggml_tensor *> inputs(share_single_input ? 0 : count), ups(count), gates(count), acts(count),
+            mm_downs(count), outputs(count);
+        auto place_decode_bias = [&](const std::vector<float> & buf, int32_t req, int dim) -> ggml_tensor * {
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+            if (ggml_tallocr_alloc(&scratch, b) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("the GPU lane's decode working memory is too small");
+            }
+            std::memcpy(host_of(b), buf.data() + size_t(req) * size_t(dim), size_t(dim) * sizeof(float));
+            return b;
+        };
+        const bool has_down_bias = !decode_down_bias.empty();
         for (size_t i = 0; i < count; ++i) {
             const auto & item = items[pos + i];
             ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
@@ -1823,8 +1873,15 @@ struct lane {
             }
             ups[i] = ggml_mul_mat(ctx, up, inp);
             gates[i] = ggml_mul_mat(ctx, gate, inp);
-            acts[i] = activate(ctx, gates[i], ups[i], decode_activation);
-            outputs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            ggml_tensor * u_act = decode_up_bias.empty() ? ups[i] :
+                ggml_add_inplace(ctx, ups[i], place_decode_bias(decode_up_bias, item.job.row, hidden));
+            ggml_tensor * g_act = decode_gate_bias.empty() ? gates[i] :
+                ggml_add_inplace(ctx, gates[i], place_decode_bias(decode_gate_bias, item.job.row, hidden));
+            acts[i] = activate(ctx, g_act, u_act, decode_activation);
+            mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            outputs[i] = has_down_bias ?
+                ggml_add_inplace(ctx, mm_downs[i], place_decode_bias(decode_down_bias, item.job.row, latent)) :
+                mm_downs[i];
         }
         for (size_t i = 0; i < count; ++i) {
             ggml_build_forward_expand(graph, ups[i]);
@@ -1834,7 +1891,12 @@ struct lane {
             ggml_build_forward_expand(graph, acts[i]);
         }
         for (size_t i = 0; i < count; ++i) {
-            ggml_build_forward_expand(graph, outputs[i]);
+            ggml_build_forward_expand(graph, mm_downs[i]);
+        }
+        if (has_down_bias) {
+            for (size_t i = 0; i < count; ++i) {
+                ggml_build_forward_expand(graph, outputs[i]);
+            }
         }
         for (int n = 0; n < ggml_graph_n_nodes(graph); ++n) {
             ggml_tensor * node = ggml_graph_node(graph, n);
@@ -2022,7 +2084,8 @@ struct lane {
             const size_t idx_b = (use_gpu_gather && r < size_t(ntokens)) ? r * sizeof(int32_t) : 0;
             const size_t act_out_b = r * (size_t(latent) + size_t(4) * size_t(hidden)) * sizeof(float);
             const size_t copy_b = failure.empty() ? expert_copy_bytes(ex, role_nbytes) : 0;
-            return in_b + idx_b + act_out_b + copy_b + tensors_per_expert * pad;
+            const size_t bias_b = (ex.up_bias.size() + ex.gate_bias.size() + ex.down_bias.size()) * sizeof(float);
+            return in_b + idx_b + act_out_b + copy_b + bias_b + tensors_per_expert * pad;
         };
 
         auto drain_remaining_ssd = [&]() {
@@ -2251,9 +2314,16 @@ struct lane {
             drain();
             input = static_cast<const char *>(rows);
             input_stride = stride; ntokens = tokens; activation = options->activation;
+            const float * opt_up_bias = options->activation.up_bias;
+            const float * opt_gate_bias = options->activation.gate_bias;
+            const float * opt_down_bias = options->activation.down_bias;
+            activation.up_bias = activation.gate_bias = activation.down_bias = nullptr;
             const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
             if (ungated != (gate_type == GGML_TYPE_COUNT)) {
                 throw std::runtime_error("the GPU lane activation does not match its gated expert layout");
+            }
+            if (ungated && opt_gate_bias) {
+                throw std::runtime_error("the GPU lane cannot apply a gate bias to ungated experts");
             }
             if (ungated && options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps <= 0)) {
                 throw std::runtime_error("the GPU lane was given an invalid expert RMS epsilon");
@@ -2268,16 +2338,38 @@ struct lane {
             experts.clear();
             experts.reserve(size_t(transient_count));
             std::vector<int32_t> expert_of_request;
+            const bool any_bias = opt_up_bias || opt_gate_bias || opt_down_bias;
             for (int i = 0; i < transient_count; ++i) {
                 const auto & t = transient[i];
-                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {}, {}, {} });
+                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {}, {}, {}, {}, {}, {} });
                 if (ungated) {
-                    if (size_t(t.request_index) >= request_experts.size() || t.role[SSD_EXPERT_GATE]) {
+                    if (t.request_index < 0 || size_t(t.request_index) >= request_experts.size() || t.role[SSD_EXPERT_GATE]) {
                         throw std::runtime_error("the GPU lane was given an invalid ungated transient");
                     }
                     if (options->post_norm) {
                         const float * norm = options->post_norm + size_t(request_experts[size_t(t.request_index)]) * latent;
                         experts.back().norm.assign(norm, norm + latent);
+                    }
+                }
+                if (any_bias) {
+                    if (t.request_index < 0 || size_t(t.request_index) >= request_experts.size()) {
+                        throw std::runtime_error("the GPU lane bias lookup is missing an expert ID");
+                    }
+                    const int32_t expert_id = request_experts[size_t(t.request_index)];
+                    if (expert_id < 0 || expert_id >= experts_per_layer) {
+                        throw std::runtime_error("the GPU lane bias expert ID is out of range");
+                    }
+                    if (opt_up_bias) {
+                        const float * b = opt_up_bias + size_t(expert_id) * size_t(hidden);
+                        experts.back().up_bias.assign(b, b + hidden);
+                    }
+                    if (opt_gate_bias) {
+                        const float * b = opt_gate_bias + size_t(expert_id) * size_t(hidden);
+                        experts.back().gate_bias.assign(b, b + hidden);
+                    }
+                    if (opt_down_bias) {
+                        const float * b = opt_down_bias + size_t(expert_id) * size_t(latent);
+                        experts.back().down_bias.assign(b, b + latent);
                     }
                 }
                 if (size_t(t.request_index) >= expert_of_request.size()) { expert_of_request.resize(size_t(t.request_index) + 1, -1); }
@@ -2359,8 +2451,11 @@ struct lane {
         decode_multi_row = multi_row;
         decode_nrequests = count;
         decode_routes = multi_row ? 0 : count;
+        decode_request_experts.clear();
         decode_failure.clear();
         if (!count) { return 0; }
+        decode_request_experts.reserve(size_t(count));
+        for (int i = 0; i < count; ++i) { decode_request_experts.push_back(requests[i].expert); }
         try {
             select(requests[0].layer);
             if (gate_type == GGML_TYPE_COUNT) {
@@ -2385,7 +2480,9 @@ struct lane {
             }
             decode_input_copy.resize(size_t(latent));
             std::memcpy(decode_input_copy.data(), rows, row_bytes_f32);
+            stage_decode_biases(*act);
             decode_activation = *act;
+            decode_activation.up_bias = decode_activation.gate_bias = decode_activation.down_bias = nullptr;
             decode_routes = decode_nrequests;
             decode_layer_mean_extra_rows = 0.0;
             decode_out.resize(size_t(decode_routes) * size_t(latent));
@@ -2426,7 +2523,9 @@ struct lane {
             for (int32_t r = 0; r <= max_row; ++r) {
                 std::memcpy(decode_input_copy.data() + size_t(r) * size_t(latent), src + size_t(r) * stride, row_bytes_f32);
             }
+            stage_decode_biases(*act);
             decode_activation = *act;
+            decode_activation.up_bias = decode_activation.gate_bias = decode_activation.down_bias = nullptr;
             decode_routes = routes;
             size_t active_reqs = 0, total_extra_urows = 0;
             for (const auto & rr : decode_req_routes) {
@@ -2449,6 +2548,24 @@ struct lane {
             report(error, error_size, e.what());
             return 1;
         }
+    }
+    void stage_decode_biases(const ssd_vram_activation & act) {
+        auto pack = [&](const float * src, int dim, std::vector<float> & dst) {
+            dst.clear();
+            if (!src) { return; }
+            dst.resize(decode_request_experts.size() * size_t(dim));
+            for (size_t i = 0; i < decode_request_experts.size(); ++i) {
+                const int32_t expert_id = decode_request_experts[i];
+                if (expert_id < 0 || expert_id >= experts_per_layer) {
+                    throw std::runtime_error("the GPU lane decode bias expert ID is out of range");
+                }
+                std::memcpy(dst.data() + i * size_t(dim), src + size_t(expert_id) * size_t(dim),
+                    size_t(dim) * sizeof(float));
+            }
+        };
+        pack(act.up_bias, hidden, decode_up_bias);
+        pack(act.gate_bias, hidden, decode_gate_bias);
+        pack(act.down_bias, latent, decode_down_bias);
     }
     int decode_host_launch(const ssd_vram_host_job * jobs, int count, int * accepted, char * error, size_t error_size) {
         if (accepted) { *accepted = 0; }

@@ -399,13 +399,19 @@ struct sink_vram {
         check(result, error);
         for (size_t i = 0; i < source.size(); ++i) { source[i].vram_slot = slots[i]; hits += slots[i] >= 0; }
     }
+    static ssd_vram_activation make_vram_activation(const ssd_cpu_sink_activation & activation) noexcept {
+        return {
+            activation.kind, activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit,
+            activation.up_bias, activation.gate_bias, activation.down_bias,
+        };
+    }
     // The tier's engines take the f32 input row.
     void launch(const float * input, size_t bytes, const ssd_cpu_sink_activation & activation) {
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         char error[512] = {};
         int result;
         if (format_path) {
-            const ssd_vram_activation a = { activation.kind, activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit };
+            const ssd_vram_activation a = make_vram_activation(activation);
             result = format->launch(context, input, bytes, &a, error, sizeof(error));
         } else {
             throw std::runtime_error("GPU launch requires an explicit expert format");
@@ -425,7 +431,7 @@ struct sink_vram {
             route_row.push_back(r.row);
             route_weight.push_back(unweighted ? 1.0f : r.weight);
         }
-        const ssd_vram_activation a = { activation.kind, activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit };
+        const ssd_vram_activation a = make_vram_activation(activation);
         char error[512] = {};
         check(format->launch_rows(context, input, size_t(latent) * sizeof(float), route_request.data(), route_row.data(),
             route_weight.data(), int(routes.size()), &a, error, sizeof(error)), error);
@@ -829,7 +835,7 @@ struct sink_vram {
             int nslots, int ntokens, const ssd_cpu_sink_activation & activation) {
         if (!context || !prefill_enabled || (!hits && prefill_transient.empty())) { return; }
         const ssd_vram_prefill_launch options = {
-            { activation.kind, activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit },
+            make_vram_activation(activation),
             activation.post_exp_norm, activation.post_exp_norm_eps, int32_t(prefill_in_place),
         };
         char error[512] = {};

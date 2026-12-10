@@ -129,7 +129,8 @@ double activate_exact(const case_activation & a, double up, double gate) {
 // The layer in doubles from the dequantized experts: what both lanes approximate.
 std::vector<float> exact_layer(const fixture & f, int layer, int tokens, int nslots, const std::vector<float> & input,
         const std::vector<int32_t> & ids, const std::vector<float> & weights, const case_activation & activation,
-        const float * norm, float eps) {
+        const float * norm, float eps, const float * up_bias = nullptr, const float * gate_bias = nullptr,
+        const float * down_bias = nullptr) {
     const int latent = f.latent, hidden = f.hidden;
     std::vector<std::vector<float>> w(size_t(f.experts) * 3);
     for (int e = 0; e < f.experts; ++e) {
@@ -157,12 +158,15 @@ std::vector<float> exact_layer(const fixture & f, int layer, int tokens, int nsl
             for (int r = 0; r < hidden; ++r) {
                 double a = 0, b = 0;
                 for (int k = 0; k < latent; ++k) { a += double(up[size_t(r) * latent + k]) * x[k]; b += double(gate[size_t(r) * latent + k]) * x[k]; }
+                if (up_bias) { a += double(up_bias[size_t(e) * hidden + r]); }
+                if (gate_bias) { b += double(gate_bias[size_t(e) * hidden + r]); }
                 h[size_t(r)] = activate_exact(activation, a, b);
             }
             double sum = 0.0;
             for (int r = 0; r < latent; ++r) {
                 double v = 0;
                 for (int k = 0; k < hidden; ++k) { v += double(down[size_t(r) * hidden + k]) * h[size_t(k)]; }
+                if (down_bias) { v += double(down_bias[size_t(e) * latent + r]); }
                 if (norm) { v *= norm[r]; }
                 y[size_t(r)] = v;
                 sum += v * v;
@@ -183,6 +187,7 @@ struct grouped_case {
     float eps;       // the post norm's epsilon (Muse's is 1e-8)
     bool split;      // experts 0..7 on the engine, 8..15 on the CPU lane
     bool host;       // every expert read in place from pageable host memory (only where the GPU reads it)
+    bool bias = false;
 };
 
 // One expert format and shape, its cases, and one engine reused over them (reserve, release, reserve again).
@@ -284,7 +289,20 @@ std::vector<float> run_engine(const vram_group_compute_api * api, engine_ptr & e
     for (int r = 0; r < rows; ++r) {
         std::memcpy(staging + size_t(r) * latent, input.data() + size_t(token_of[size_t(r)]) * latent, size_t(latent) * sizeof(float));
     }
-    engine.check(api->begin_layer(engine.p, 0, rows, routes.data(), first.data(), int(group_expert.size()), &activation,
+    vram_group_activation layer_activation = activation;
+    std::vector<float> packed_up_bias, packed_gate_bias, packed_down_bias;
+    auto pack_group_bias = [&](const float * src, int cols, std::vector<float> & dst) -> const float * {
+        if (!src) { return nullptr; }
+        dst.resize(group_expert.size() * size_t(cols));
+        for (size_t g = 0; g < group_expert.size(); ++g) {
+            std::memcpy(dst.data() + g * size_t(cols), src + size_t(group_expert[g]) * size_t(cols), size_t(cols) * sizeof(float));
+        }
+        return dst.data();
+    };
+    layer_activation.up_bias = pack_group_bias(activation.up_bias, hidden, packed_up_bias);
+    layer_activation.gate_bias = pack_group_bias(activation.gate_bias, hidden, packed_gate_bias);
+    layer_activation.down_bias = pack_group_bias(activation.down_bias, latent, packed_down_bias);
+    engine.check(api->begin_layer(engine.p, 0, rows, routes.data(), first.data(), int(group_expert.size()), &layer_activation,
         error, sizeof(error)), error);
     int arena_uses = 0;
     for (size_t g = 0; g < group_expert.size(); ++g) {
@@ -366,9 +384,16 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
     require(prefill != nullptr, error);
     tensors meta(f, 1);
     std::vector<float> norm(size_t(f.latent));
+    std::vector<float> up_bias(size_t(f.experts) * size_t(f.hidden));
+    std::vector<float> gate_bias(size_t(f.experts) * size_t(f.hidden));
+    std::vector<float> down_bias(size_t(f.experts) * size_t(f.latent));
     std::mt19937 rng(20261022);
     std::uniform_real_distribution<float> unit(0.5f, 1.5f);
+    std::uniform_real_distribution<float> bias_dist(-0.5f, 0.5f);
     for (auto & v : norm) { v = unit(rng); }
+    for (auto & v : up_bias) { v = bias_dist(rng); }
+    for (auto & v : gate_bias) { v = bias_dist(rng); }
+    for (auto & v : down_bias) { v = bias_dist(rng); }
     engine_ptr engine(api, f.latent, f.hidden, f.type, f.down_type);
     bool first_use = true;
     constexpr int nslots = 8;
@@ -399,10 +424,13 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
             for (int s = 0; s < nslots; ++s) { weights[size_t(t) * nslots + s] /= sum; }
         }
         const auto & a = c.activation;
+        const float * ub = c.bias ? up_bias.data() : nullptr;
+        const float * gb = c.bias ? gate_bias.data() : nullptr;
+        const float * db = c.bias ? down_bias.data() : nullptr;
         ssd_cpu_sink_activation cpu_activation = { a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit,
-            c.norm ? norm.data() : nullptr, c.eps };
+            c.norm ? norm.data() : nullptr, c.eps, ub, gb, db };
         vram_group_activation gpu_activation = { { a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit },
-            c.norm ? norm.data() : nullptr, c.eps };
+            c.norm ? norm.data() : nullptr, c.eps, ub, gb, db };
         auto cpu_run = [&](const std::vector<int32_t> & route_ids) {
             std::vector<float> out(input.size());
             ssd_cpu_prefill_stats stats = {};
@@ -426,7 +454,7 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
             got = run_engine(api, engine, first_use, f, 1, c.tokens, nslots, input, ids, weights, gpu, gpu_activation, c.host, checks);
         }
         first_use = false;
-        const auto truth = exact_layer(f, 1, c.tokens, nslots, input, ids, weights, a, c.norm ? norm.data() : nullptr, c.eps);
+        const auto truth = exact_layer(f, 1, c.tokens, nslots, input, ids, weights, a, c.norm ? norm.data() : nullptr, c.eps, ub, gb, db);
         double lanes = 0.0, mean = 0.0, gpu_exact = 0.0, cpu_exact = 0.0;
         for (int t = 0; t < c.tokens; ++t) {
             for (int i = 0; i < f.latent; ++i) { require(std::isfinite(got[size_t(t) * f.latent + i]), "non-finite engine output"); }
@@ -495,7 +523,9 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
             { "t33-geglu",       33, geglu,  false, eps,   false, false },
             { "t33-reglu",       33, reglu,  false, eps,   false, false },
             { "t33-post-clamp",  33, post_clamp, false, eps, false, false },
-            { "t33-swiglu-oai",  33, swiglu_oai, false, eps, false, false },
+            { "t33-swiglu-oai",      33, swiglu_oai, false, eps, false, false },
+            { "t33-swiglu-oai-bias", 33, swiglu_oai, false, eps, false, false, true },
+            { "t33-split-oai-bias",  33, swiglu_oai, false, eps, true,  false, true },
             { "t33-split-norm",  33, swiglu, true,  eps,   true,  false },
             { "t300-split-clamp",300, clamp, false, eps,   true,  false },
             { "t33-host-norm",   33, swiglu, true,  eps,   false, true  },

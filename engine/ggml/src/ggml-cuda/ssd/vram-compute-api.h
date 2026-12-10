@@ -4,7 +4,14 @@
 #include "export.h"
 #include "ggml-ssd/gpu/vram-tier-api.h"
 #include "gpu-runtime.h"
-struct vram_compute_expert { const void * up; const void * gate; const void * down; };
+struct vram_compute_expert {
+    const void * up;
+    const void * gate;
+    const void * down;
+    const float * up_bias;   // optional [hidden] host pointer, staged by compute/launch
+    const float * gate_bias; // optional [hidden] host pointer, staged by compute/launch
+    const float * down_bias; // optional [latent] host pointer, staged by compute/launch
+};
 // Decode engine of the tier (generic-compute-adapter.cu): an f32 input row, up and gate, the activation and down over
 // up to max_hits experts of one format (up, gate and down types; gate's may differ from up's) on the CUDA backend's
 // matrix-vector kernels; returns unweighted down rows.
@@ -37,9 +44,12 @@ typedef const vram_format_compute_api * (*vram_format_compute_get_api_fn)();
 // (before decode grows the tier). The kernels stay loaded for the process: the first reserve of a type and shape takes
 // their device memory for good, and meanwhile a scratch of one matrix and its operands, which it frees.
 struct vram_group_activation {
-    struct ssd_vram_activation base;
+    struct ssd_vram_activation base; // base.{up,gate,down}_bias are ignored; use the group-packed fields below
     const float * post_norm;    // shared latent row, or [group][latent] for ungated experts; copied by begin_layer
     float post_norm_eps;
+    const float * up_bias;      // optional [group][hidden]; copied by begin_layer
+    const float * gate_bias;    // optional [group][hidden]; copied by begin_layer
+    const float * down_bias;    // optional [group][latent]; copied by begin_layer
 };
 // One route of a layer: the input row of its token and its routing weight. A group's routes are one expert's; their
 // rows ascend strictly (duplicate routes of a token are merged, their weights summed).

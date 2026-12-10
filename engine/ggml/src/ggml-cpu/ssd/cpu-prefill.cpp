@@ -34,6 +34,7 @@ static void prefill_error(char * dst, size_t size, const char * message) {
 static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation) {
     if (!activation || (activation->post_exp_norm &&
             (!std::isfinite(activation->post_exp_norm_eps) || activation->post_exp_norm_eps <= 0.0f))) { return false; }
+    if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR && activation->gate_bias != nullptr) { return false; }
     switch (activation->kind) {
         case SSD_CPU_SINK_ACTIVATION_SITU:
             return std::isfinite(activation->situ_beta) && activation->situ_beta > 0.0f &&
@@ -202,6 +203,7 @@ struct ssd_cpu_prefill {
     size_t row_bytes_up = 0, row_bytes_gate = 0, row_bytes_down = 0;
     size_t quant_bytes_input = 0, quant_bytes_hidden = 0;
     const char * up_data = nullptr, * gate_data = nullptr, * down_data = nullptr;
+    const float * up_bias_row = nullptr, * gate_bias_row = nullptr, * down_bias_row = nullptr;
     const float * weights = nullptr;
     float * output = nullptr;
     const prefill_group * active_group = nullptr;
@@ -426,6 +428,7 @@ struct ssd_cpu_prefill {
                     const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                     float value;
                     self.dot_up(self.latent, &value, 0, up, 0, input, 0, 1);
+                    if (self.up_bias_row) { value += self.up_bias_row[row]; }
                     self.activation[column * self.hidden + row] = ssd_cpu_sink_relu_sqr(value);
                 }
                 return;
@@ -458,6 +461,14 @@ struct ssd_cpu_prefill {
                             self.dot_up(self.latent, u + offset, 0, up, 0, last, 0, 1);
                             self.dot_gate(self.latent, g + offset, 0, gate, 0, last, 0, 1);
                         }
+                    }
+                    if (self.up_bias_row) {
+                        const float ub = self.up_bias_row[row];
+                        for (size_t offset = 0; offset < count; ++offset) { u[offset] += ub; }
+                    }
+                    if (self.gate_bias_row) {
+                        const float gb = self.gate_bias_row[row];
+                        for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
                     }
                     for (size_t offset = 0; offset < count; ++offset) {
                         float value;
@@ -499,6 +510,10 @@ struct ssd_cpu_prefill {
                         const size_t offset = count == 1 ? 0 : 2;
                         self.dot_down(self.hidden, values + offset, 0, self.down_data + row * self.row_bytes_down, 0,
                                 input + offset * self.quant_bytes_hidden, 0, 1);
+                    }
+                    if (self.down_bias_row) {
+                        const float db = self.down_bias_row[row];
+                        for (size_t offset = 0; offset < count; ++offset) { values[offset] += db; }
                     }
                     for (size_t offset = 0; offset < count; ++offset) {
                         const auto & current = columns[column + offset];
@@ -574,6 +589,13 @@ struct ssd_cpu_prefill {
         self.up_data = static_cast<const char *>(up);
         self.gate_data = static_cast<const char *>(gate);
         self.down_data = static_cast<const char *>(down);
+        const size_t expert_id = size_t(self.active_group->expert);
+        self.up_bias_row = self.activation_config.up_bias ?
+            self.activation_config.up_bias + expert_id * size_t(self.hidden) : nullptr;
+        self.gate_bias_row = self.activation_config.gate_bias ?
+            self.activation_config.gate_bias + expert_id * size_t(self.hidden) : nullptr;
+        self.down_bias_row = self.activation_config.down_bias ?
+            self.activation_config.down_bias + expert_id * size_t(self.latent) : nullptr;
         self.consumed[expert] = 1;
         auto start = prefill_clock::now();
         self.down_phase = false;

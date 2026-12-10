@@ -36,21 +36,31 @@ size_t q8_1_bytes(int columns) {
     return padded / QK8_1 * sizeof(block_q8_1);
 }
 
-__global__ void generic_activate(const float * up_gate, float * hidden, int hits, int rows,
+__global__ void generic_activate(const float * up_gate, const float * up_bias, const float * gate_bias,
+        float * hidden, int hits, int rows,
         int kind, float situ_beta, float situ_linear_beta, float swiglu_limit) {
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (index >= hits * rows) {
         return;
     }
     if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
-        const float positive = up_gate[index] > 0.f ? up_gate[index] : 0.f;
+        const float u = up_gate[index] + (up_bias ? up_bias[index] : 0.f);
+        const float positive = u > 0.f ? u : 0.f;
         hidden[index] = positive * positive;
         return;
     }
     const int hit = index / rows;
     const int row = index - hit * rows;
-    hidden[index] = ssd_vram_activate(up_gate[(2 * hit) * rows + row], up_gate[(2 * hit + 1) * rows + row], kind,
-        situ_beta, situ_linear_beta, swiglu_limit);
+    const float u = up_gate[(2 * hit) * rows + row] + (up_bias ? up_bias[index] : 0.f);
+    const float g = up_gate[(2 * hit + 1) * rows + row] + (gate_bias ? gate_bias[index] : 0.f);
+    hidden[index] = ssd_vram_activate(u, g, kind, situ_beta, situ_linear_beta, swiglu_limit);
+}
+
+__global__ void generic_add_bias(float * values, const float * bias, int count) {
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) {
+        values[index] += bias[index];
+    }
 }
 
 struct generic_engine {
@@ -73,9 +83,15 @@ struct generic_engine {
     float * device_up_gate = nullptr;
     float * device_hidden = nullptr;
     float * device_down = nullptr;
+    float * device_up_bias = nullptr;
+    float * device_gate_bias = nullptr;
+    float * device_down_bias = nullptr;
     void * device_q8 = nullptr; // the operands of the products being queued: the stream runs one call after another
     float * host_input = nullptr;
     float * host_down = nullptr;
+    float * host_up_bias = nullptr;
+    float * host_gate_bias = nullptr;
+    float * host_down_bias = nullptr;
     uint64_t calls = 0;
     uint64_t hits = 0;
     double total_us = 0.0;
@@ -143,14 +159,21 @@ struct generic_engine {
                 std::abort();
             }
         };
-        if (stream || device_input || device_up_gate || device_hidden || device_down || device_q8 || host_input || host_down) {
+        if (stream || device_input || device_up_gate || device_hidden || device_down || device_q8 || host_input || host_down ||
+                device_up_bias || device_gate_bias || device_down_bias || host_up_bias || host_gate_bias || host_down_bias) {
             checked(cudaSetDevice(device), "cudaSetDevice during close");
         }
         if (stream) { checked(cudaStreamSynchronize(stream), "compute drain during close"); }
-        if (host_down)  { checked(cudaFreeHost(host_down), "free host down"); host_down = nullptr; }
-        if (host_input) { checked(cudaFreeHost(host_input), "free host input"); host_input = nullptr; }
-        if (device_q8)      { checked(cudaFree(device_q8), "free Q8 scratch"); device_q8 = nullptr; }
-        if (device_down)    { checked(cudaFree(device_down), "free device down"); device_down = nullptr; }
+        if (host_down_bias)   { checked(cudaFreeHost(host_down_bias), "free host down bias"); host_down_bias = nullptr; }
+        if (host_gate_bias)   { checked(cudaFreeHost(host_gate_bias), "free host gate bias"); host_gate_bias = nullptr; }
+        if (host_up_bias)     { checked(cudaFreeHost(host_up_bias), "free host up bias"); host_up_bias = nullptr; }
+        if (host_down)        { checked(cudaFreeHost(host_down), "free host down"); host_down = nullptr; }
+        if (host_input)       { checked(cudaFreeHost(host_input), "free host input"); host_input = nullptr; }
+        if (device_q8)        { checked(cudaFree(device_q8), "free Q8 scratch"); device_q8 = nullptr; }
+        if (device_down_bias) { checked(cudaFree(device_down_bias), "free device down bias"); device_down_bias = nullptr; }
+        if (device_gate_bias) { checked(cudaFree(device_gate_bias), "free device gate bias"); device_gate_bias = nullptr; }
+        if (device_up_bias)   { checked(cudaFree(device_up_bias), "free device up bias"); device_up_bias = nullptr; }
+        if (device_down)      { checked(cudaFree(device_down), "free device down"); device_down = nullptr; }
         if (device_hidden)  { checked(cudaFree(device_hidden), "free device hidden"); device_hidden = nullptr; }
         if (device_up_gate) { checked(cudaFree(device_up_gate), "free device up/gate"); device_up_gate = nullptr; }
         if (device_input)   { checked(cudaFree(device_input), "free device input"); device_input = nullptr; }
@@ -168,12 +191,19 @@ struct generic_engine {
         return (device_input ? size_t(max_hits) * latent * sizeof(float) : 0) +
             (device_up_gate ? size_t(up_roles * max_hits) * hidden * sizeof(float) : 0) +
             (device_hidden ? size_t(max_hits) * hidden * sizeof(float) : 0) +
-            (device_down ? size_t(max_hits) * latent * sizeof(float) : 0) + (device_q8 ? q8_bytes : 0);
+            (device_down ? size_t(max_hits) * latent * sizeof(float) : 0) +
+            (device_up_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
+            (device_gate_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
+            (device_down_bias ? size_t(max_hits) * latent * sizeof(float) : 0) +
+            (device_q8 ? q8_bytes : 0);
     }
 
     size_t host_bytes() const {
         return (host_input ? size_t(max_hits) * latent * sizeof(float) : 0) +
-            (host_down ? size_t(max_hits) * latent * sizeof(float) : 0);
+            (host_down ? size_t(max_hits) * latent * sizeof(float) : 0) +
+            (host_up_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
+            (host_gate_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
+            (host_down_bias ? size_t(max_hits) * latent * sizeof(float) : 0);
     }
 
     void check(const vram_compute_expert * experts, int count, int first, const void * input, size_t input_bytes,
@@ -210,6 +240,9 @@ struct generic_engine {
             if (!experts[i].up || !experts[i].down || bool(experts[i].gate) != gated) {
                 throw std::runtime_error("generic VRAM engine weight roles");
             }
+            if (!gated && experts[i].gate_bias) {
+                throw std::runtime_error("generic VRAM engine unexpected gate bias");
+            }
         }
     }
 
@@ -233,6 +266,28 @@ struct generic_engine {
             ggml_cuda_moe_stream_mmvq_q8_dev(type, weights, rows, columns, row_bytes,
                 static_cast<const char *>(x) + size_t(k) * q8_1_bytes(columns), dst, stream);
         if (!ok) { throw std::runtime_error("VRAM expert product launch failed"); }
+    }
+
+    const float * stage_bias(const vram_compute_expert * experts, int count, int first, int cols,
+            const float * vram_compute_expert::* field, float *& dev_ptr, float *& host_ptr, const char * label) {
+        bool any = false;
+        for (int i = 0; i < count; ++i) {
+            if (experts[i].*field) { any = true; break; }
+        }
+        if (!any) { return nullptr; }
+        const size_t total_bytes = size_t(max_hits) * size_t(cols) * sizeof(float);
+        if (!dev_ptr) { cuda_check(cudaMalloc(reinterpret_cast<void **>(&dev_ptr), total_bytes), label); }
+        if (!host_ptr) { cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_ptr), total_bytes), label); }
+        const size_t row_bytes = size_t(cols) * sizeof(float);
+        float * host_dst = host_ptr + size_t(first) * size_t(cols);
+        float * dev_dst = dev_ptr + size_t(first) * size_t(cols);
+        for (int i = 0; i < count; ++i) {
+            const float * src = experts[i].*field;
+            if (src) { std::memcpy(host_dst + size_t(i) * size_t(cols), src, row_bytes); }
+            else { std::memset(host_dst + size_t(i) * size_t(cols), 0, row_bytes); }
+        }
+        cuda_check(cudaMemcpyAsync(dev_dst, host_dst, size_t(count) * row_bytes, cudaMemcpyHostToDevice, stream), label);
+        return dev_dst;
     }
 
     // Queues a call on the stream over rows [first, first + count): its input; each expert's up and gate against the
@@ -261,14 +316,25 @@ struct generic_engine {
                 if (gated) { product(gate_type, e.gate, hidden, latent, xg, 0, up_gate + hidden); }
             }
         }
+        const float * up_bias = stage_bias(experts, count, first, hidden, &vram_compute_expert::up_bias,
+            device_up_bias, host_up_bias, "generic up bias");
+        const float * gate_bias = gated ? stage_bias(experts, count, first, hidden, &vram_compute_expert::gate_bias,
+            device_gate_bias, host_gate_bias, "generic gate bias") : nullptr;
         const int rows = count * hidden;
         generic_activate<<<(rows + 255) / 256, 256, 0, stream>>>(device_up_gate + size_t(up_roles * first) * hidden,
-            device_hidden + size_t(first) * hidden, count, hidden, activation.kind, activation.situ_beta,
-            activation.situ_linear_beta, activation.swiglu_limit);
+            up_bias, gate_bias, device_hidden + size_t(first) * hidden, count, hidden, activation.kind,
+            activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit);
         cuda_check(cudaGetLastError(), "generic activation launch");
         const void * h = operand(down_type_, device_hidden + size_t(first) * hidden, hidden, count);
         for (int i = 0; i < count; ++i) {
             product(down_type_, experts[i].down, latent, hidden, h, i, device_down + size_t(first + i) * latent);
+        }
+        if (const float * down_bias = stage_bias(experts, count, first, latent, &vram_compute_expert::down_bias,
+                device_down_bias, host_down_bias, "generic down bias")) {
+            const int down_rows = count * latent;
+            generic_add_bias<<<(down_rows + 255) / 256, 256, 0, stream>>>(
+                device_down + size_t(first) * latent, down_bias, down_rows);
+            cuda_check(cudaGetLastError(), "generic down bias launch");
         }
         cuda_check(cudaMemcpyAsync(host_down + size_t(first) * latent, device_down + size_t(first) * latent,
             size_t(count) * latent * sizeof(float), cudaMemcpyDeviceToHost, stream), "generic output D2H");

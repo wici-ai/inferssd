@@ -418,6 +418,165 @@ static void deepseek4_hash_layers_suppressed(const std::filesystem::path & direc
         "deepseek4 with hash_layer_count == 0 must report routed experts");
 }
 
+static void openai_moe_and_batch6_facts(const std::filesystem::path & directory) {
+    auto add_tensors = [](ggml_context * ctx, gguf_context * gguf, const std::vector<tensor> & tensors) {
+        for (const auto & in : tensors) {
+            ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx, in.type, in.ne[0], in.ne[1], in.ne[2])
+                                           : ggml_new_tensor_2d(ctx, in.type, in.ne[0], in.ne[1]);
+            ggml_set_name(t, in.name);
+            std::memset(t->data, 1, ggml_nbytes(t));
+            gguf_add_tensor(gguf, t);
+        }
+    };
+    auto write_gpt_oss = [&](const char * filename, const std::vector<tensor> & tensors) {
+        const std::filesystem::path path = directory / filename;
+        ggml_init_params params = { 2u << 20, nullptr, false };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+        gguf_set_val_str(gguf.get(), "general.architecture", "gpt-oss");
+        gguf_set_val_u32(gguf.get(), "gpt-oss.block_count", 1);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.context_length", 64);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.embedding_length", 64);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.feed_forward_length", 32);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.expert_feed_forward_length", 32);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.expert_count", 4);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.expert_used_count", 2);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.attention.head_count", 4);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.attention.head_count_kv", 2);
+        gguf_set_val_u32(gguf.get(), "gpt-oss.attention.sliding_window", 16);
+        gguf_set_val_f32(gguf.get(), "gpt-oss.attention.layer_norm_rms_epsilon", 1e-5f);
+        add_tensors(ctx.get(), gguf.get(), tensors);
+        require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+        return path.string();
+    };
+    const json gpt_ok = facts(write_gpt_oss("gpt-oss-ok.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.0.ffn_up_exps.bias", GGML_TYPE_BF16, { 32, 4, 1 } },
+        { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F16, { 32, 4, 1 } },
+        { "blk.0.ffn_down_exps.bias", GGML_TYPE_F32, { 64, 4, 1 } },
+    }))["experts"];
+    require(gpt_ok.is_object() && gpt_ok["count"] == 4 && gpt_ok["used"] == 2 &&
+        gpt_ok["latent"] == 64 && gpt_ok["hidden"] == 32,
+        "gpt-oss with separate weights and float biases must report routed experts: " + gpt_ok.dump());
+    require(facts(write_gpt_oss("gpt-oss-missing-bias.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.0.ffn_up_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+    }))["experts"].is_null(), "gpt-oss missing down bias must report null experts");
+    require(facts(write_gpt_oss("gpt-oss-q8-bias.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.0.ffn_up_exps.bias", GGML_TYPE_Q8_0, { 32, 4, 1 } },
+        { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_down_exps.bias", GGML_TYPE_F32, { 64, 4, 1 } },
+    }))["experts"].is_null(), "gpt-oss with quantized bias must report null experts");
+    require(facts(write_gpt_oss("gpt-oss-merged.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"].is_null(), "gpt-oss with merged gate_up weights must report null experts");
+    require(facts(write_gpt_oss("gpt-oss-scaled.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.0.ffn_up_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_down_exps.bias", GGML_TYPE_F32, { 64, 4, 1 } },
+        { "blk.0.ffn_down_exps.scale", GGML_TYPE_F32, { 4, 1, 1 } },
+    }))["experts"].is_null(), "gpt-oss with expert scales must report null experts");
+
+    auto write_maion = [&](const char * filename, uint32_t ff3) {
+        const std::filesystem::path path = directory / filename;
+        ggml_init_params params = { 2u << 20, nullptr, false };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+        gguf_set_val_str(gguf.get(), "general.architecture", "maion-coder");
+        gguf_set_val_u32(gguf.get(), "maion-coder.block_count", 4);
+        gguf_set_val_u32(gguf.get(), "maion-coder.context_length", 64);
+        gguf_set_val_u32(gguf.get(), "maion-coder.embedding_length", 96);
+        gguf_set_val_u32(gguf.get(), "maion-coder.feed_forward_length", 64);
+        const uint32_t ff_arr[4] = { 16, 32, 24, ff3 };
+        gguf_set_arr_data(gguf.get(), "maion-coder.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_arr, 4);
+        gguf_set_val_u32(gguf.get(), "maion-coder.interleave_moe_layer_step", 2);
+        gguf_set_val_u32(gguf.get(), "maion-coder.moe_latent_size", 64);
+        gguf_set_val_u32(gguf.get(), "maion-coder.expert_count", 4);
+        gguf_set_val_u32(gguf.get(), "maion-coder.expert_used_count", 2);
+        gguf_set_val_u32(gguf.get(), "maion-coder.attention.head_count", 4);
+        gguf_set_val_u32(gguf.get(), "maion-coder.attention.head_count_kv", 2);
+        gguf_set_val_u32(gguf.get(), "maion-coder.attention.sliding_window", 16);
+        const int8_t swa[4] = { 1, 0, 1, 0 };
+        gguf_set_arr_data(gguf.get(), "maion-coder.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 4);
+        gguf_set_val_f32(gguf.get(), "maion-coder.attention.layer_norm_rms_epsilon", 1e-5f);
+        add_tensors(ctx.get(), gguf.get(), {
+            { "token_embd.weight", GGML_TYPE_F32, { 96, 16, 1 } },
+            { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+            { "blk.3.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, int64_t(ff3), 4 } },
+            { "blk.3.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, int64_t(ff3), 4 } },
+            { "blk.3.ffn_down_exps.weight", GGML_TYPE_Q8_0, { int64_t(ff3), 64, 4 } },
+        });
+        require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+        return path.string();
+    };
+    const json maion_ok = facts(write_maion("maion-ok.gguf", 32))["experts"];
+    require(maion_ok.is_object() && maion_ok["latent"] == 64 && maion_ok["hidden"] == 32 &&
+        maion_ok["layers"] == json::parse("[[1, 0], [3, 0]]"),
+        "uniform maion-coder routed layout mismatch: " + maion_ok.dump());
+    require(facts(write_maion("maion-nonuniform.gguf", 64))["experts"].is_null(),
+        "non-uniform maion-coder must report null experts");
+
+    auto write_beam = [&](const char * filename, uint32_t ff2) {
+        const std::filesystem::path path = directory / filename;
+        ggml_init_params params = { 2u << 20, nullptr, false };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+        gguf_set_val_str(gguf.get(), "general.architecture", "beam");
+        gguf_set_val_u32(gguf.get(), "beam.block_count", 3);
+        gguf_set_val_u32(gguf.get(), "beam.leading_dense_block_count", 1);
+        gguf_set_val_u32(gguf.get(), "beam.context_length", 64);
+        gguf_set_val_u32(gguf.get(), "beam.embedding_length", 64);
+        gguf_set_val_u32(gguf.get(), "beam.feed_forward_length", 32);
+        const uint32_t ff_arr[3] = { 16, 32, ff2 };
+        gguf_set_arr_data(gguf.get(), "beam.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_arr, 3);
+        gguf_set_val_u32(gguf.get(), "beam.expert_count", 4);
+        gguf_set_val_u32(gguf.get(), "beam.expert_used_count", 2);
+        gguf_set_val_f32(gguf.get(), "beam.expert_weights_scale", 1.0f);
+        gguf_set_val_bool(gguf.get(), "beam.expert_weights_norm", true);
+        gguf_set_val_u32(gguf.get(), "beam.attention.head_count", 4);
+        gguf_set_val_u32(gguf.get(), "beam.attention.head_count_kv", 2);
+        gguf_set_val_u32(gguf.get(), "beam.attention.sliding_window", 16);
+        const int8_t swa[3] = { 1, 0, 1 };
+        gguf_set_arr_data(gguf.get(), "beam.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 3);
+        gguf_set_val_f32(gguf.get(), "beam.attention.layer_norm_rms_epsilon", 1e-5f);
+        add_tensors(ctx.get(), gguf.get(), {
+            { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+            { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+            { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, int64_t(ff2), 4 } },
+            { "blk.2.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, int64_t(ff2), 4 } },
+            { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { int64_t(ff2), 64, 4 } },
+        });
+        require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+        return path.string();
+    };
+    const json beam_ok = facts(write_beam("beam-ok.gguf", 32))["experts"];
+    require(beam_ok.is_object() && beam_ok["layers"] == json::parse("[[1, 0], [2, 0]]"),
+        "uniform beam routed layout mismatch: " + beam_ok.dump());
+    require(facts(write_beam("beam-nonuniform.gguf", 64))["experts"].is_null(),
+        "non-uniform beam must report null experts");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -434,6 +593,7 @@ int main(int argc, char ** argv) {
         merged_and_partial_experts(directory);
         ungated_nemotron_h_moe(directory);
         deepseek4_hash_layers_suppressed(directory);
+        openai_moe_and_batch6_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },
