@@ -41,7 +41,9 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
+        case SSD_CPU_SINK_ACTIVATION_GEGLU:
         case SSD_CPU_SINK_ACTIVATION_RELU_SQR:
+        case SSD_CPU_SINK_ACTIVATION_REGLU:
             return true;
         default:
             return false;
@@ -388,7 +390,7 @@ struct ssd_cpu_prefill {
             }
         }
         hold(sizes_of(size_t(current.max_group_tokens), size_t(ntokens), size_t(nslots), *k,
-                activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU, activation_config.post_exp_norm != nullptr),
+                ssd_cpu_sink_is_vec_glu(activation_config.kind), activation_config.post_exp_norm != nullptr),
             false);
         consumed.assign(groups.size(), 0);
         size_t workspace = (activation.capacity() + activation_up.capacity()) * sizeof(float) +
@@ -456,7 +458,7 @@ struct ssd_cpu_prefill {
                     }
                     for (size_t offset = 0; offset < count; ++offset) {
                         float value;
-                        if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
+                        if (ssd_cpu_sink_is_vec_glu(self.activation_config.kind)) {
                             // g and u as they are: the chunk is gated once complete
                             self.activation_up[(column + offset) * self.hidden + row] = u[offset];
                             value = g[offset];
@@ -524,11 +526,18 @@ struct ssd_cpu_prefill {
                 compute_row_columns(row, 0, columns.size());
             }
         }
-        if (!self.down_phase && self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
-            // ggml_swiglu_split's kernel on this chunk of every column (row_chunk)
+        if (!self.down_phase && ssd_cpu_sink_is_vec_glu(self.activation_config.kind)) {
+            // Matching split-GLU kernel on this chunk of every column (row_chunk)
             for (size_t column = 0; column < columns.size(); ++column) {
                 float * gate = self.activation.data() + column * self.hidden + begin;
-                ggml_vec_swiglu_f32(end - begin, gate, gate, self.activation_up.data() + column * self.hidden + begin);
+                const float * up = self.activation_up.data() + column * self.hidden + begin;
+                if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
+                    ggml_vec_swiglu_f32(end - begin, gate, gate, up);
+                } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
+                    ggml_vec_geglu_f32(end - begin, gate, gate, up);
+                } else {
+                    ggml_vec_reglu_f32(end - begin, gate, gate, up);
+                }
             }
         }
         };

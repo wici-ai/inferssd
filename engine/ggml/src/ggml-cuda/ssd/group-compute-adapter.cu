@@ -389,7 +389,9 @@ struct group_engine {
             if (!std::isfinite(a.situ_beta) || a.situ_beta <= 0.0f || !std::isfinite(a.situ_linear_beta)) {
                 throw std::runtime_error("grouped VRAM engine invalid SiTU parameters");
             }
-        } else if (a.kind != SSD_VRAM_ACTIVATION_SWIGLU && !ungated) {
+        } else if (a.kind != SSD_VRAM_ACTIVATION_SWIGLU &&
+                a.kind != SSD_VRAM_ACTIVATION_GEGLU &&
+                a.kind != SSD_VRAM_ACTIVATION_REGLU && !ungated) {
             throw std::runtime_error("grouped VRAM engine activation kind");
         }
         if (activation_->post_norm && (!std::isfinite(activation_->post_norm_eps) || activation_->post_norm_eps <= 0.0f)) {

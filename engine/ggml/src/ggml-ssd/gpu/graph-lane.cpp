@@ -1210,6 +1210,14 @@ struct lane {
                 ggml_tensor * fused = ggml_swiglu_split(ctx, gate, up);
                 return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             }
+            case SSD_VRAM_ACTIVATION_GEGLU: {
+                ggml_tensor * fused = ggml_geglu_split(ctx, gate, up);
+                return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_gelu(ctx, gate), up);
+            }
+            case SSD_VRAM_ACTIVATION_REGLU: {
+                ggml_tensor * fused = ggml_reglu_split(ctx, gate, up);
+                return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_relu(ctx, gate), up);
+            }
             case SSD_VRAM_ACTIVATION_SWIGLU_CLAMP: {
                 const float limit = act.swiglu_limit;
                 ggml_tensor * fused = ggml_swiglu_clamp(ctx, gate, up, limit);

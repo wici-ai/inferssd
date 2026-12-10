@@ -154,6 +154,12 @@ if (UNIX)
     inferssd_ci_test(test-qwen4-qsa-graph qwen4_qsa_graph)
 endif ()
 
+add_executable(test-deepseek4-hash-moe test-deepseek4-hash-moe.cpp)
+target_link_libraries(test-deepseek4-hash-moe PRIVATE llama ggml ggml-base)
+add_test(NAME deepseek4_hash_moe COMMAND test-deepseek4-hash-moe)
+set_property(TEST deepseek4_hash_moe PROPERTY LABELS unit)
+inferssd_ci_test(test-deepseek4-hash-moe deepseek4_hash_moe)
+
 add_executable(test-q2_0 test-q2_0.cpp)
 target_include_directories(test-q2_0 PRIVATE ../ggml/src)
 target_link_libraries(test-q2_0 PRIVATE ggml-cpu ggml-base)

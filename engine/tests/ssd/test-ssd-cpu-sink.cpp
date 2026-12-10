@@ -2290,6 +2290,10 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
         act = ggml_swiglu_clamp(ctx, gate, up, activation.swiglu_limit);
     } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
         act = ggml_swiglu_split(ctx, gate, up);
+    } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
+        act = ggml_geglu_split(ctx, gate, up);
+    } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_REGLU) {
+        act = ggml_reglu_split(ctx, gate, up);
     } else {
         const float beta = activation.situ_beta, lb = activation.situ_linear_beta;
         act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / beta)), beta);
@@ -3163,6 +3167,14 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
     std::vector<float> w16(16); for (int i = 0; i < 16; ++i) { w16[i] = float(16 - i) / 136; }
     activation_case(inputs, "mxfp4_swiglu_clamp_top16", f, sink.get(), 1, input, top16, w16, clamp);
     activation_case(inputs, "mxfp4_situ", f, sink.get(), 1, input, top6, w6, situ);
+    const ssd_cpu_sink_activation geglu = { SSD_CPU_SINK_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f };
+    const ssd_cpu_sink_activation reglu = { SSD_CPU_SINK_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
+    const auto geglu_out = activation_case(inputs, "mxfp4_geglu", f, sink.get(), 1, input, top6, w6, geglu);
+    const auto reglu_out = activation_case(inputs, "mxfp4_reglu", f, sink.get(), 1, input, top6, w6, reglu);
+    require(std::memcmp(geglu_out.data(), wide.data(), wide.size() * sizeof(float)) != 0 &&
+            std::memcmp(reglu_out.data(), wide.data(), wide.size() * sizeof(float)) != 0 &&
+            std::memcmp(geglu_out.data(), reglu_out.data(), geglu_out.size() * sizeof(float)) != 0,
+            "GEGLU/REGLU outputs did not distinguish from SwiGLU or each other");
     for (int repeat = 0; repeat < 4; ++repeat) {
         activation_case(inputs, "mxfp4_swiglu_clamp_layer_generation_reuse", f, sink.get(), repeat % 2 + 1, input, top6, w6, clamp);
         input[size_t(repeat)] += .25f;
@@ -3281,24 +3293,25 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
         batched_ids.insert(batched_ids.end(), top6.rbegin(), top6.rend());
         std::vector<float> batched_weights = w6;
         batched_weights.insert(batched_weights.end(), w6.rbegin(), w6.rend());
-        auto expected = reference_moe_graph(f, 1, input, top6, w6, clamp, threads);
-        std::vector<float> second_input(batched_input.begin() + f.latent, batched_input.end());
-        std::vector<int32_t> second_ids(batched_ids.begin() + 6, batched_ids.end());
-        std::vector<float> second_weights(batched_weights.begin() + 6, batched_weights.end());
-        const auto second = reference_moe_graph(f, 1, second_input, second_ids, second_weights, clamp, threads);
-        expected.insert(expected.end(), second.begin(), second.end());
-        ssd_cpu_prefill_stats stats = {}; std::vector<float> routed(2 * f.latent);
-        const bool ok = ssd_cpu_prefill_run_activation(prefill, meta.layer,
-                batched_input.data(), batched_ids.data(), batched_weights.data(), 6, 2, &clamp,
-                routed.data(), &stats, error, sizeof(error));
+        for (const auto & prefill_act : { clamp, geglu, reglu }) {
+            auto expected = reference_moe_graph(f, 1, input, top6, w6, prefill_act, threads);
+            std::vector<float> second_input(batched_input.begin() + f.latent, batched_input.end());
+            std::vector<int32_t> second_ids(batched_ids.begin() + 6, batched_ids.end());
+            std::vector<float> second_weights(batched_weights.begin() + 6, batched_weights.end());
+            const auto second = reference_moe_graph(f, 1, second_input, second_ids, second_weights, prefill_act, threads);
+            expected.insert(expected.end(), second.begin(), second.end());
+            ssd_cpu_prefill_stats stats = {}; std::vector<float> routed(2 * f.latent);
+            const bool ok = ssd_cpu_prefill_run_activation(prefill, meta.layer,
+                    batched_input.data(), batched_ids.data(), batched_weights.data(), 6, 2, &prefill_act,
+                    routed.data(), &stats, error, sizeof(error));
+            require(ok, std::string("MXFP4 grouped prefill: ") + error);
+            require(!std::memcmp(expected.data(), routed.data(), routed.size() * sizeof(float)),
+                    "MXFP4 grouped prefill differs from the graph reference");
+            require(stats.routed_slots == 12 && stats.stream.experts == 6 && stats.stream.read_requests == 18,
+                    "MXFP4 grouped prefill counters differ");
+        }
         ssd_cpu_prefill_destroy(prefill);
-        require(ok, std::string("MXFP4 grouped prefill: ") + error);
-        require(!std::memcmp(expected.data(), routed.data(), routed.size() * sizeof(float)),
-                "MXFP4 grouped prefill differs from the graph reference");
-        require(stats.routed_slots == 12 && stats.stream.experts == 6 && stats.stream.read_requests == 18,
-                "MXFP4 grouped prefill counters differ");
-        std::printf("DSV41_MXFP4_CPU_PREFILL_OK tokens=2 experts=%llu\n",
-                (unsigned long long) stats.stream.experts);
+        std::printf("DSV41_MXFP4_CPU_PREFILL_OK tokens=2 experts=6\n");
     }
     activation_case(inputs, "mxfp4_swiglu_clamp_after_refusals", f, sink.get(), 1, input, top6, w6, clamp10);
     std::printf("CPU_SINK_ACTIVATION_OK threads=%d ring_experts=%d refusals=%d\n", threads, depth, refusals);

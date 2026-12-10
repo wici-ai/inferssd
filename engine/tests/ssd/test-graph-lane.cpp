@@ -2071,6 +2071,9 @@ int main() {
     const auto by_hand = [&](int kind, bool norm = false, bool quantize_activations = false) {
         std::vector<float> rows(size_t(tokens) * latent, 0.0f), u, g, d, h(hidden);
         const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+        const auto gelu = [](float v) {
+            return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
+        };
         for (int token = 0; token < tokens; ++token) {
             const float * x = input.data() + size_t(token) * latent;
             for (int slot = 0; slot < nslots; ++slot) {
@@ -2080,6 +2083,8 @@ int main() {
                 multiply(GGML_TYPE_Q8_0, gate[routes[route]].data(), hidden, latent, x, g, quantize_activations);
                 for (int i = 0; i < hidden; ++i) {
                     if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(g[i]) * u[i]; }
+                    else if (kind == SSD_VRAM_ACTIVATION_GEGLU) { h[i] = gelu(g[i]) * u[i]; }
+                    else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i]; }
                     else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
                     else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
                 }
@@ -2211,6 +2216,13 @@ int main() {
     options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     if (run(nullptr, output, stats)) { fail(error); }
     compare_with(output, by_hand(SSD_VRAM_ACTIVATION_SITU), by_hand(SSD_VRAM_ACTIVATION_SITU, false, true), "situ");
+    options.activation = { SSD_VRAM_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f };
+    if (run(nullptr, output, stats)) { fail(error); }
+    compare_with(output, by_hand(SSD_VRAM_ACTIVATION_GEGLU), by_hand(SSD_VRAM_ACTIVATION_GEGLU, false, true), "geglu");
+    options.activation = { SSD_VRAM_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
+    if (run(nullptr, output, stats)) { fail(error); }
+    compare_with(output, by_hand(SSD_VRAM_ACTIVATION_REGLU), by_hand(SSD_VRAM_ACTIVATION_REGLU, false, true), "reglu");
+    options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     {
         // Fill one batch with eight copied experts and all token rows. Spare weight slots in a smaller batch
         // would hide an activation that uses more scratch space than the lane reserves per row.

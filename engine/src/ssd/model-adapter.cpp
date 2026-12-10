@@ -20,6 +20,12 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
+        case LLM_ARCH_DEEPSEEK4:
+            if (hparams.dsv4_hash_layer_count > 0) {
+                return {};
+            }
+            [[fallthrough]];
+        case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_HY_V4:
             if (layer >= 0) {
                 const float limit = hparams.swiglu_clamp_exp[layer];
@@ -28,6 +34,11 @@ expert_requirements describe_experts(
                 }
             }
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_GROK:
+            return {expert_quantization::executor_checked, expert_activation::geglu, 0.0f, false, false};
+        case LLM_ARCH_SMALLTHINKER:
+            return {expert_quantization::executor_checked, expert_activation::reglu, 0.0f, false, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
         case LLM_ARCH_AFMOE:

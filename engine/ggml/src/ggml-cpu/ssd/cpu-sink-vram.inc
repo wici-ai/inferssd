@@ -1,7 +1,10 @@
 // Included after sink_cache. Private, default-off GPU tier adapter.
 static_assert(int(SSD_VRAM_ACTIVATION_SITU) == int(SSD_CPU_SINK_ACTIVATION_SITU) &&
     int(SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) &&
-    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU),
+    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU) &&
+    int(SSD_VRAM_ACTIVATION_GEGLU) == int(SSD_CPU_SINK_ACTIVATION_GEGLU) &&
+    int(SSD_VRAM_ACTIVATION_RELU_SQR) == int(SSD_CPU_SINK_ACTIVATION_RELU_SQR) &&
+    int(SSD_VRAM_ACTIVATION_REGLU) == int(SSD_CPU_SINK_ACTIVATION_REGLU),
     "VRAM tier and CPU sink activation kinds must match");
 struct sink_vram {
     const ssd_vram_tier_api * api = nullptr;

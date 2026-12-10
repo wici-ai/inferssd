@@ -601,7 +601,10 @@ struct llama_ssd_executor_group {
                 if (!node->prefill || node->runtime != executor.get()) { continue; }
                 pass.layers = true;
                 pass.slots = std::max(pass.slots, node->slots);
-                pass.swiglu = pass.swiglu || node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU;
+                pass.swiglu = pass.swiglu ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_GEGLU ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_REGLU;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
             if (!executor->reserve_workspace(tokens, pass)) {

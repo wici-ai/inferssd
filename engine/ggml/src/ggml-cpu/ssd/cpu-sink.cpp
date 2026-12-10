@@ -1816,7 +1816,7 @@ struct ssd_cpu_sink {
                             const float gate_value = std::min(g, limit);
                             const float up_value = std::clamp(u, -limit, limit);
                             w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
-                        } else if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
+                        } else if (ssd_cpu_sink_is_vec_glu(act_kind)) {
                             // g and u as they are: the coordinator gates the whole row (quantize_activation)
                             w.hidden_up[row] = u;
                             w.hidden[row] = g;
@@ -1857,7 +1857,7 @@ struct ssd_cpu_sink {
                         const float up_value = std::clamp(u, -limit, limit);
                         w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
                     }
-                } else if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
+                } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
                     // g and u as they are: the coordinator gates the whole row (quantize_activation)
                     for (int row = begin; row < end; ++row) {
                         dot_up(latent, &w.hidden_up[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
@@ -3290,6 +3290,10 @@ struct ssd_cpu_sink {
     void quantize_activation(const sink_work_item & w) {
         if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
             ggml_vec_swiglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+        } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
+            ggml_vec_geglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+        } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_REGLU) {
+            ggml_vec_reglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
         }
         quantize_hidden(w.hidden, w.down_quant, hidden);
     }
@@ -4527,7 +4531,7 @@ struct ssd_cpu_sink {
         // a hidden row for each route a phase may take, a quantized input row a row
         const size_t hidden_floats = std::max<size_t>(1, routes.size()) * size_t(hidden);
         resize_scratch(activation, hidden_floats);
-        resize_scratch(activation_up, activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU ? hidden_floats : 0);
+        resize_scratch(activation_up, ssd_cpu_sink_is_vec_glu(activation_kind) ? hidden_floats : 0);
         quant_input_stride = k.input_row_bytes;
         resize_scratch(quant_input, size_t(ntokens) * quant_input_stride);
         quant_hidden_stride = k.hidden_row_bytes;
@@ -5693,7 +5697,9 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
+        case SSD_CPU_SINK_ACTIVATION_GEGLU:
         case SSD_CPU_SINK_ACTIVATION_RELU_SQR:
+        case SSD_CPU_SINK_ACTIVATION_REGLU:
             return true;
         default:
             return false;

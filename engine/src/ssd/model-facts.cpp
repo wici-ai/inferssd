@@ -122,6 +122,11 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
 // files.
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+    // DeepSeek-V4 hash-routed layers bypass build_moe_ffn() via token-ID expert tables.
+    if (ml.get_arch() == LLM_ARCH_DEEPSEEK4 && hparams.dsv4_hash_layer_count > 0) {
+        out += "null";
+        return;
+    }
     const bool arch_ungated =
         llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
     // gpt-oss / openai-moe packs interleaved gate/up rows instead of split [gate | up] halves.

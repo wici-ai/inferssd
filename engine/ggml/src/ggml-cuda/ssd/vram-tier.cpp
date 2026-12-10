@@ -2264,7 +2264,8 @@ struct tier {
     bool supports_decode_activation(const ssd_vram_activation & a) const{
         if(ungated_prefill)return a.kind==SSD_VRAM_ACTIVATION_RELU_SQR;
         return a.kind==SSD_VRAM_ACTIVATION_SITU || a.kind==SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
-            a.kind==SSD_VRAM_ACTIVATION_SWIGLU;
+            a.kind==SSD_VRAM_ACTIVATION_SWIGLU || a.kind==SSD_VRAM_ACTIVATION_GEGLU ||
+            a.kind==SSD_VRAM_ACTIVATION_REGLU;
     }
     void launch_activation(const void * q,size_t bytes,const ssd_vram_activation * a){
         if(!active || !table || !table->in_flight)return;
@@ -2728,7 +2729,8 @@ struct tier {
             throw std::runtime_error("invalid grouped-prefill post norm");
         if(input_stride!=size_t(latent)*sizeof(float) || ungated!=ungated_prefill ||
                 (a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                 a->kind!=SSD_VRAM_ACTIVATION_SWIGLU && !ungated))
+                 a->kind!=SSD_VRAM_ACTIVATION_SWIGLU && a->kind!=SSD_VRAM_ACTIVATION_GEGLU &&
+                 a->kind!=SSD_VRAM_ACTIVATION_REGLU && !ungated))
             throw std::runtime_error("grouped-prefill input or activation format");
         const size_t route_count=size_t(nslots)*size_t(ntokens);
         for(size_t i=0;i<route_count;++i){

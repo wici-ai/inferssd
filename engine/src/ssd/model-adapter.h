@@ -14,7 +14,7 @@ namespace llama_ssd {
 // executor_checked: the model adds no type rule; the selected executor checks the types of up, gate and down
 // (which may all differ) against its own vec-dot and quantization traits when it initializes.
 enum class expert_quantization { unsupported, executor_checked };
-enum class expert_activation { unsupported, swiglu_clamp, swiglu, situ, relu_sqr };
+enum class expert_activation { unsupported, swiglu_clamp, swiglu, geglu, reglu, situ, relu_sqr };
 
 struct expert_requirements {
     expert_quantization quantization = expert_quantization::unsupported;

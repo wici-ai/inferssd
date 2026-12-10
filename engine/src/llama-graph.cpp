@@ -2318,6 +2318,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
         auto expected_gate = LLM_FFN_SILU;
         if (requirements.activation == llama_ssd::expert_activation::situ) { expected_gate = LLM_FFN_SITU; }
+        if (requirements.activation == llama_ssd::expert_activation::geglu) { expected_gate = LLM_FFN_GELU; }
+        if (requirements.activation == llama_ssd::expert_activation::reglu) { expected_gate = LLM_FFN_RELU; }
         if (requirements.activation == llama_ssd::expert_activation::relu_sqr) { expected_gate = LLM_FFN_RELU_SQR; }
         const llama_ssd::expert_inputs inputs = {
             backend_cpu != nullptr, cpu_sink_runtime != nullptr, up_exps, gate_exps, down_exps,
@@ -2345,6 +2347,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             case llama_ssd::expert_activation::swiglu:
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                break;
+            case llama_ssd::expert_activation::geglu:
+                descriptor->activation =
+                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                break;
+            case llama_ssd::expert_activation::reglu:
+                descriptor->activation =
+                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
                 break;
             case llama_ssd::expert_activation::relu_sqr:
                 descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;

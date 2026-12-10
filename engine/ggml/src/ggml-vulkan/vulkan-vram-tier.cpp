@@ -1665,6 +1665,18 @@ struct vk_tier {
                     ? fused
                     : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             }
+            case SSD_VRAM_ACTIVATION_GEGLU: {
+                ggml_tensor * fused = ggml_geglu_split(ctx, gate, up);
+                return ggml_backend_dev_supports_op(dev, fused)
+                    ? fused
+                    : ggml_mul(ctx, ggml_gelu(ctx, gate), up);
+            }
+            case SSD_VRAM_ACTIVATION_REGLU: {
+                ggml_tensor * fused = ggml_reglu_split(ctx, gate, up);
+                return ggml_backend_dev_supports_op(dev, fused)
+                    ? fused
+                    : ggml_mul(ctx, ggml_relu(ctx, gate), up);
+            }
             case SSD_VRAM_ACTIVATION_SWIGLU_CLAMP: {
                 const float limit = act.swiglu_limit;
                 ggml_tensor * fused = ggml_swiglu_clamp(ctx, gate, up, limit);
@@ -3258,7 +3270,8 @@ struct vk_tier {
         if (!backend_ready || !q || !a) { throw std::runtime_error("Vulkan VRAM launch without format"); }
         if (bytes != size_t(latent) * sizeof(float)) { throw std::runtime_error("Vulkan VRAM input bytes"); }
         if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU) {
+                a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
+                a->kind != SSD_VRAM_ACTIVATION_REGLU) {
             throw std::runtime_error("Vulkan VRAM activation kind");
         }
         {
@@ -3295,7 +3308,8 @@ struct vk_tier {
             throw std::runtime_error("Vulkan VRAM input stride");
         }
         if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU) {
+                a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
+                a->kind != SSD_VRAM_ACTIVATION_REGLU) {
             throw std::runtime_error("Vulkan VRAM activation kind");
         }
         {
@@ -3515,7 +3529,8 @@ struct vk_tier {
         }
         if (input_stride != size_t(latent) * sizeof(float) ||
                 (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU)) {
+                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
+                 a->kind != SSD_VRAM_ACTIVATION_REGLU)) {
             throw std::runtime_error("invalid Vulkan grouped-prefill input or activation format");
         }
         const size_t route_count = size_t(nslots) * size_t(ntokens);

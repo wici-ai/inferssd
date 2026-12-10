@@ -196,7 +196,9 @@ struct generic_engine {
                     !std::isfinite(activation.situ_linear_beta)) {
                 throw std::runtime_error("generic VRAM engine invalid SiTU parameters");
             }
-        } else if (activation.kind != SSD_VRAM_ACTIVATION_SWIGLU && gated) {
+        } else if (activation.kind != SSD_VRAM_ACTIVATION_SWIGLU &&
+                activation.kind != SSD_VRAM_ACTIVATION_GEGLU &&
+                activation.kind != SSD_VRAM_ACTIVATION_REGLU && gated) {
             throw std::runtime_error("generic VRAM engine activation kind");
         }
         for (int i = 0; i < count; ++i) {

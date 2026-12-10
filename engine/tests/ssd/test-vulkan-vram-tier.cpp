@@ -67,9 +67,16 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
     matvec(up.data(), hidden, latent, x, u, quantize_x);
     matvec(gate.data(), hidden, latent, x, g, quantize_x);
     const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+    const auto gelu = [](float v) {
+        return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
+    };
     for (int i = 0; i < hidden; ++i) {
         if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU) {
             h[i] = silu(g[i]) * u[i];
+        } else if (act_kind == SSD_VRAM_ACTIVATION_GEGLU) {
+            h[i] = gelu(g[i]) * u[i];
+        } else if (act_kind == SSD_VRAM_ACTIVATION_REGLU) {
+            h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i];
         } else if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
             h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit);
         } else {
@@ -359,6 +366,31 @@ int main() {
             if (e > 5e-3) {
                 std::fprintf(stderr, "decode kind=%d expert=%d rel_l2=%g\n", kinds[k], i, e);
                 fail("decode numerical mismatch");
+            }
+        }
+    }
+
+    for (int k = 0; k < 2; ++k) {
+        const int extra_kind = k == 0 ? SSD_VRAM_ACTIVATION_GEGLU : SSD_VRAM_ACTIVATION_REGLU;
+        if (provider->api->begin(tier, 10, uint64_t(1 + k), 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i] < 0) { fail("expected resident hit on GEGLU/REGLU decode"); }
+        }
+        const ssd_vram_activation act = { extra_kind, beta, linear_beta, limit };
+        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act, err, sizeof(err))) {
+            fail(err);
+        }
+        contrib.assign(4 * size_t(latent), 0.0f);
+        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> ref;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), extra_kind, limit, beta, linear_beta, nullptr, 0.0f, ref);
+            for (auto & v : ref) { v *= dec_w[i]; }
+            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref.data(), size_t(latent));
+            if (e > 5e-3) {
+                std::fprintf(stderr, "decode kind=%d expert=%d rel_l2=%g\n", extra_kind, i, e);
+                fail("GEGLU/REGLU decode numerical mismatch");
             }
         }
     }

@@ -358,6 +358,66 @@ static void ungated_nemotron_h_moe(const std::filesystem::path & directory) {
         "nemotron_h_moe expert bytes: " + experts.dump());
 }
 
+static void deepseek4_hash_layers_suppressed(const std::filesystem::path & directory) {
+    auto write_dsv4 = [&](const char * filename, uint32_t hash_layers) {
+        const std::filesystem::path path = directory / filename;
+        ggml_init_params params = { 1u << 20, nullptr, false };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+        gguf_set_val_str(gguf.get(), "general.architecture", "deepseek4");
+        gguf_set_val_u32(gguf.get(), "deepseek4.block_count", 2);
+        gguf_set_val_u32(gguf.get(), "deepseek4.context_length", 64);
+        gguf_set_val_u32(gguf.get(), "deepseek4.embedding_length", 64);
+        gguf_set_val_u32(gguf.get(), "deepseek4.feed_forward_length", 32);
+        gguf_set_val_u32(gguf.get(), "deepseek4.expert_feed_forward_length", 32);
+        gguf_set_val_u32(gguf.get(), "deepseek4.expert_count", 4);
+        gguf_set_val_u32(gguf.get(), "deepseek4.expert_used_count", 2);
+        gguf_set_val_u32(gguf.get(), "deepseek4.expert_shared_count", 1);
+        gguf_set_val_f32(gguf.get(), "deepseek4.expert_weights_scale", 1.0f);
+        gguf_set_val_bool(gguf.get(), "deepseek4.expert_weights_norm", true);
+        gguf_set_val_u32(gguf.get(), "deepseek4.expert_gating_func", 4);
+        gguf_set_val_f32(gguf.get(), "deepseek4.swiglu_clamp_exp", 0.0f);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.head_count", 4);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.head_count_kv", 1);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.key_length", 16);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.value_length", 16);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.q_lora_rank", 16);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.sliding_window", 16);
+        gguf_set_val_f32(gguf.get(), "deepseek4.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.indexer.head_count", 1);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.indexer.key_length", 16);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.indexer.top_k", 8);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.output_group_count", 4);
+        gguf_set_val_u32(gguf.get(), "deepseek4.attention.output_lora_rank", 8);
+        const uint32_t ratios[2] = { 0, 0 };
+        gguf_set_arr_data(gguf.get(), "deepseek4.attention.compress_ratios", GGUF_TYPE_UINT32, ratios, 2);
+        gguf_set_val_f32(gguf.get(), "deepseek4.attention.compress_rope_freq_base", 160000.0f);
+        gguf_set_val_u32(gguf.get(), "deepseek4.hyper_connection.count", 4);
+        gguf_set_val_u32(gguf.get(), "deepseek4.hyper_connection.sinkhorn_iterations", 2);
+        gguf_set_val_f32(gguf.get(), "deepseek4.hyper_connection.epsilon", 1e-6f);
+        gguf_set_val_u32(gguf.get(), "deepseek4.hash_layer_count", hash_layers);
+        const std::vector<tensor> tensors = {
+            { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+            { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+            { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        };
+        for (const auto & in : tensors) {
+            ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
+                                           : ggml_new_tensor_2d(ctx.get(), in.type, in.ne[0], in.ne[1]);
+            ggml_set_name(t, in.name);
+            std::memset(t->data, 1, ggml_nbytes(t));
+            gguf_add_tensor(gguf.get(), t);
+        }
+        require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+        return path.string();
+    };
+    require(facts(write_dsv4("dsv4-hashed.gguf", 1))["experts"].is_null(),
+        "deepseek4 with hash_layer_count > 0 must report null experts");
+    require(facts(write_dsv4("dsv4-routed.gguf", 0))["experts"].is_object(),
+        "deepseek4 with hash_layer_count == 0 must report routed experts");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -373,6 +433,7 @@ int main(int argc, char ** argv) {
         ple_table_elsewhere(directory);
         merged_and_partial_experts(directory);
         ungated_nemotron_h_moe(directory);
+        deepseek4_hash_layers_suppressed(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },

@@ -162,11 +162,15 @@ GGML_BACKEND_API bool ssd_cpu_sink_run(
 // L is SwiGLU in value but not in bits: the graph's SwiGLU kernel is vectorized.
 // SWIGLU: silu(g) * u as GGML_GLU_OP_SWIGLU (ggml_swiglu_split) computes it, the
 // vectorized CPU kernel over each whole hidden row; no parameter.
+// GEGLU: gelu(g) * u (tanh approximation) as GGML_GLU_OP_GEGLU (ggml_geglu_split) computes it.
+// REGLU: relu(g) * u as GGML_GLU_OP_REGLU (ggml_reglu_split) computes it.
 enum ssd_cpu_sink_activation_kind {
     SSD_CPU_SINK_ACTIVATION_SITU         = 0,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_CPU_SINK_ACTIVATION_SWIGLU       = 2,
+    SSD_CPU_SINK_ACTIVATION_GEGLU        = 3,
     SSD_CPU_SINK_ACTIVATION_RELU_SQR     = 4,
+    SSD_CPU_SINK_ACTIVATION_REGLU        = 5,
 };
 
 struct ssd_cpu_sink_activation {

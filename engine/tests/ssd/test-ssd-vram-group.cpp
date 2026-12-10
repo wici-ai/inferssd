@@ -103,6 +103,15 @@ double activate_exact(const case_activation & a, double up, double gate) {
         const double g = std::min(gate, double(a.swiglu_limit)), u = std::min(std::max(up, -double(a.swiglu_limit)), double(a.swiglu_limit));
         return g / (1.0 + std::exp(-g)) * u;
     }
+    if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU) {
+        return gate / (1.0 + std::exp(-gate)) * up;
+    }
+    if (a.kind == SSD_VRAM_ACTIVATION_GEGLU) {
+        return 0.5 * gate * (1.0 + std::tanh(0.79788456080286535587989211986876 * gate * (1.0 + 0.044715 * gate * gate))) * up;
+    }
+    if (a.kind == SSD_VRAM_ACTIVATION_REGLU) {
+        return (gate > 0.0 ? gate : 0.0) * up;
+    }
     const double s = a.situ_beta * std::tanh(gate / a.situ_beta) / (1.0 + std::exp(-gate));
     return s * (a.situ_linear_beta > 0.0f ? a.situ_linear_beta * std::tanh(up / a.situ_linear_beta) : up);
 }
@@ -421,7 +430,9 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
         worst = std::max(worst, gpu_exact);
         std::printf("[ssd_vram_group] fixture=%s case=%s format=%s/%s latent=%d hidden=%d experts=%d top=%d tokens=%d act=%s limit=%g norm=%d eps=%g split=%d host=%d lanes_worst_token_nmse=%.3g mean=%.3g exact_worst:gpu=%.3g,cpu=%.3g\n",
             spec.name, c.name, ggml_type_name(f.type), ggml_type_name(f.down_type), f.latent, f.hidden, f.experts, nslots, c.tokens,
-            a.kind == SSD_VRAM_ACTIVATION_SITU ? "situ" : "swiglu", double(a.swiglu_limit), int(c.norm), double(c.eps), int(c.split),
+            a.kind == SSD_VRAM_ACTIVATION_SITU ? "situ" :
+            a.kind == SSD_VRAM_ACTIVATION_GEGLU ? "geglu" :
+            a.kind == SSD_VRAM_ACTIVATION_REGLU ? "reglu" : "swiglu", double(a.swiglu_limit), int(c.norm), double(c.eps), int(c.split),
             int(c.host), lanes, mean, gpu_exact, cpu_exact);
         // The engine against the exact layer, and the CPU lane against it too, so that the independent lane still
         // checks what both the engine and the exact layer compute.
@@ -441,6 +452,8 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
     const case_activation swiglu = { SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, inf };
     const case_activation clamp = { SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 1.0f };
     const case_activation situ = { SSD_VRAM_ACTIVATION_SITU, 4.0f, 25.0f, 0.0f };
+    const case_activation geglu = { SSD_VRAM_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f };
+    const case_activation reglu = { SSD_VRAM_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
     const float eps = 1e-8f; // Muse's post_norm_epsilon
     const grouped_fixture fixtures[] = {
         // Qwen3.8-Flash-Next's mixed expert formats and non-MMQ-aligned down rows.
@@ -465,6 +478,8 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
             { "t300-norm",      300, swiglu, true,  eps,   false, false },
             { "t300-clamp-norm",300, clamp,  true,  eps,   false, false },
             { "t300-situ",      300, situ,   false, eps,   false, false },
+            { "t33-geglu",       33, geglu,  false, eps,   false, false },
+            { "t33-reglu",       33, reglu,  false, eps,   false, false },
             { "t33-split-norm",  33, swiglu, true,  eps,   true,  false },
             { "t300-split-clamp",300, clamp, false, eps,   true,  false },
             { "t33-host-norm",   33, swiglu, true,  eps,   false, true  },

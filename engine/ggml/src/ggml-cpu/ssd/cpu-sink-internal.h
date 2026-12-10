@@ -13,6 +13,12 @@ inline float ssd_cpu_sink_relu_sqr(float value) {
     return positive * positive;
 }
 
+inline bool ssd_cpu_sink_is_vec_glu(int kind) noexcept {
+    return kind == SSD_CPU_SINK_ACTIVATION_SWIGLU ||
+        kind == SSD_CPU_SINK_ACTIVATION_GEGLU ||
+        kind == SSD_CPU_SINK_ACTIVATION_REGLU;
+}
+
 // The shared latent scale precedes RMS. Ergo applies its routed expert's scale after RMS.
 inline void ssd_cpu_sink_normalize_expert(float * values, int rows,
         const ssd_cpu_sink_activation & activation, int32_t expert) {
