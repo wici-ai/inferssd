@@ -1326,5 +1326,16 @@ struct llm_graph_context {
             ggml_tensor * dense_3) const;
 };
 
+// Queries per Qwen4 QSA indexer tile under the fixed per-tile score buffer budget.
+int64_t llama_qwen4exp_qsa_tile_tokens(int64_t n_pool, int64_t n_idx_h, int64_t n_tokens, bool fused);
+
+// Extra ggml_tensor slots required by Qwen4's tiled build_qsa_sel() loops beyond the O(1) fused-GDN baseline.
+uint32_t llama_qwen4exp_qsa_extra_nodes(
+        const llama_model   & model,
+        const llama_cparams & cparams,
+        uint32_t              n_tokens,
+        uint64_t              n_kv,
+        ggml_type             type_k_idx);
+
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);

@@ -500,6 +500,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_real = 0;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    bool     prefix_mask = false;
 };
 
 namespace {
@@ -742,10 +743,19 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
 
 // sizes only, used by the full cache context so get_n_kpool() works during graph reserve
 llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kpool_build_sizes() const {
-    const auto & lay = mem->kpool_layout_get();
+    const auto &   lay   = mem->kpool_layout_get();
+    const uint32_t kpool = mem->get_kpool();
+
+    uint32_t active_pool_seqs = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (lay.seqs[s].n_pool(kpool) > 0) {
+            ++active_pool_seqs;
+        }
+    }
 
     kpool_state st;
     st.n_pool_real = lay.n_pool_real;
+    st.prefix_mask = active_pool_seqs <= 1;
 
     return st;
 }
@@ -769,6 +779,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     st.n_pool_real = lay.n_pool_real;
     st.n_new       = 0;
+    st.prefix_mask = true;
     if (++st.generation == 0) {
         std::fill(st.is_new.begin(),  st.is_new.end(),  0);
         std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
@@ -821,6 +832,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_tps = (uint32_t) sinfo.size();
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (pool_start[ubatch.seq_id[i][0]] != 0) {
+            st.prefix_mask = false;
+        }
         const llama_pos p = ubatch.pos[i];
         for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
             const llama_seq_id s = ubatch.seq_id[i][k];
@@ -854,17 +868,25 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
-void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-        ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos, const llama_ubatch * ubatch) const {
+bool llama_memory_hybrid_idx_context::get_kpool_prefix_mask() const {
+    return kpool_cur().prefix_mask;
+}
+
+void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * pool_visible,
+        ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
+        const llama_ubatch * ubatch) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+    GGML_ASSERT((pool_mask != nullptr) != (pool_visible != nullptr));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(pool_mask == nullptr || ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(pool_visible == nullptr || ggml_backend_buffer_is_host_accessible(pool_visible->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(tail_idxs->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_rep->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_pos->buffer));
-    GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(pool_mask == nullptr || pool_mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(pool_visible == nullptr || pool_visible->type == GGML_TYPE_I32);
 
     const uint32_t kpool = mem->get_kpool();
     const uint32_t n_kv  = get_idx()->get_n_kv();
@@ -880,7 +902,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_real));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask == nullptr || (pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens));
+    GGML_ASSERT(pool_visible == nullptr || (st.prefix_mask && pool_visible->ne[0] == (int64_t) n_tokens));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
@@ -1037,7 +1060,16 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // a pool is visible when it belongs to the token's sequence and ends at or before it
-    {
+    if (pool_visible != nullptr) {
+        int32_t * vis = (int32_t *) pool_visible->data;
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            GGML_ASSERT(seq_pool_start[s] == 0);
+            const uint32_t nv = std::min(lay.seqs[s].n_pool(kpool), (uint32_t) ((rank[i] + 1)/kpool));
+            vis[i] = (int32_t) nv;
+        }
+    } else {
         const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
         const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
 

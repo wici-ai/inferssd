@@ -231,19 +231,21 @@ public:
     uint32_t get_n_stream() const;
 
     // complete pools of kpool cells per sequence, scored as whole pools (qwen4exp QSA)
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool          () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool_new      () const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    bool     get_kpool_prefix_mask() const; // True when every token's visible pools form a prefix [0, n_visible).
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     //   pool_cells    I32 [n_pool]         cell caching each pool's pooled key
     //   pool_idxs     I32 [kpool, n_pool]  member cells per pool, the n_kv sentinel for padded pools
-    //   pool_mask     F16 [n_pool, n_tokens]
+    //   pool_mask     F16 [n_pool, n_tokens] full visibility mask when get_kpool_prefix_mask() is false (mutually exclusive with pool_visible)
+    //   pool_visible  I32 [n_tokens]         visible prefix pool count when get_kpool_prefix_mask() is true (mutually exclusive with pool_mask)
     //   tail_idxs     I32 [kpool - 1, n_tokens] the incomplete tail of each token, the n_kv sentinel for missing cells
     //   new_pool_idxs I32 [kpool*n_new]    members of the pools to re-pool this ubatch, kpool per pool
     //   new_pool_rep  I64 [n_new]          cell to write each new pooled key into
     //   new_pool_pos  I32 [4*n_new]        M-RoPE position of each new pool's first member
-    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-                         ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
-                         const llama_ubatch * ubatch) const;
+    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * pool_visible,
+                         ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                         ggml_tensor * new_pool_pos, const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

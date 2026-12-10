@@ -19,6 +19,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -5969,10 +5970,34 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         // Fused chunked Gated Delta Net builds O(1) graph nodes per layer regardless of n_tokens; only the
         // unfused chunk loop scales linearly with n_tokens.
-        if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
-            return std::max<uint32_t>(1024u, 32u * model.n_tensors());
+        const uint64_t min_nodes = std::max<uint64_t>(1024u, 32ull * model.n_tensors());
+        const uint64_t base = (cparams.fused_gdn_ch && !cparams.auto_fgdn)
+                ? min_nodes
+                : std::max<uint64_t>(uint64_t(n_tokens) * 40ull, min_nodes);
+        uint64_t total = base;
+        if (model.arch == LLM_ARCH_QWEN4EXP) {
+            // QSA indexer query tiling unrolls O(n_tokens / n_tile) tensors per QSA layer even when GDN is fused.
+            uint64_t  n_kv       = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
+            ggml_type type_k_idx = GGML_TYPE_F16;
+            if (const auto * mem_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+                if (const auto * kv_idx = mem_idx->get_mem_idx()) {
+                    n_kv = std::max<uint64_t>(n_kv, kv_idx->get_size());
+                    for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+                        if (!model.hparams.is_recurrent(il) && model.hparams.dsv4_compress_ratios[il] > 0) {
+                            if (const ggml_tensor * ks = kv_idx->get_k_storage(il)) {
+                                type_k_idx = ks->type;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (sched_reserve_n_ctx > 0 && n_kv < cparams.n_ctx) {
+                n_kv = std::min<uint64_t>(cparams.n_ctx, GGML_PAD(n_kv, uint64_t(llama_kv_cache::n_grow_default)));
+            }
+            total += llama_qwen4exp_qsa_extra_nodes(model, cparams, n_tokens, n_kv, type_k_idx);
         }
-        return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+        return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
     }
     if (model.arch == LLM_ARCH_DEEPSEEK41) {
         // same bound upstream uses for DeepSeek-V4.1

@@ -144,6 +144,16 @@ add_test(NAME qwen4_dspark COMMAND test-qwen4-dspark)
 set_property(TEST qwen4_dspark PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-dspark qwen4_dspark)
 
+# Not on Windows: exercises llama's internal graph-builder classes not exported by llama.dll.
+if (UNIX)
+    add_executable(test-qwen4-qsa-graph test-qwen4-qsa-graph.cpp)
+    target_include_directories(test-qwen4-qsa-graph PRIVATE ../src ../ggml/src)
+    target_link_libraries(test-qwen4-qsa-graph PRIVATE llama ggml ggml-base)
+    add_test(NAME qwen4_qsa_graph COMMAND test-qwen4-qsa-graph)
+    set_property(TEST qwen4_qsa_graph PROPERTY LABELS unit)
+    inferssd_ci_test(test-qwen4-qsa-graph qwen4_qsa_graph)
+endif ()
+
 add_executable(test-q2_0 test-q2_0.cpp)
 target_include_directories(test-q2_0 PRIVATE ../ggml/src)
 target_link_libraries(test-q2_0 PRIVATE ggml-cpu ggml-base)
