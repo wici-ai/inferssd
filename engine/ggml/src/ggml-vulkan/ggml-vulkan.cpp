@@ -13460,7 +13460,7 @@ static void ggml_vk_lightning_indexer_select(ggml_backend_vk_context * ctx, vk_c
     const size_t raw_align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
     const bool layout_ok = ggml_vk_lightning_indexer_select_layout(dst, raw_align, off_mask, off_score, off_topk, total_size);
     GGML_ASSERT(layout_ok);
-    UNUSED(total_size);
+    GGML_UNUSED(total_size);
 
     const int64_t  tile_cap      = std::min<int64_t>(n_tile, n_tokens);
     const bool     uniform_w     = (tile_cap < n_tokens) && (w->ne[1] == tile_cap);
