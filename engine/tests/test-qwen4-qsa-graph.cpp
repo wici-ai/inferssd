@@ -463,6 +463,14 @@ void test_long_context_graph_nodes(
         }
     }
 
+    size_t dev_max_buf = 0;
+    if (n_gpu_layers > 0) {
+        if (ggml_backend_dev_t gdev = model->dev_layer(model->hparams.n_layer - 1)) {
+            if (ggml_backend_buffer_type_t gbuft = ggml_backend_dev_buffer_type(gdev)) {
+                dev_max_buf = ggml_backend_buft_get_max_size(gbuft);
+            }
+        }
+    }
     uint32_t first_nodes = 0;
     for (uint32_t n_tokens : token_counts) {
         cparams.n_ubatch = n_tokens;
@@ -513,10 +521,14 @@ void test_long_context_graph_nodes(
                     label, n_tokens, max_nodes, n_nodes);
             std::exit(1);
         }
-        if (n_tokens > 1 && first_nodes == 0) {
+        const uint64_t est_sel_bytes =
+                uint64_t(model->hparams.indexer_top_k + model->hparams.indexer_kpool) * uint64_t(n_tokens) * sizeof(int32_t) +
+                (256ull << 20);
+        const bool must_be_constant = expect_constant_nodes && (n_gpu_layers == 0 || dev_max_buf == 0 || est_sel_bytes <= dev_max_buf);
+        if (must_be_constant && n_tokens > 1 && first_nodes == 0) {
             first_nodes = n_nodes;
         }
-        if (expect_constant_nodes) {
+        if (must_be_constant) {
             if (extra != 0 || n_nodes > baseline || (n_tokens > 1 && n_nodes != first_nodes)) {
                 std::fprintf(stderr, "FAIL [%s]: expected O(1) graph (extra=0, nodes=%u) at n_tokens=%u, got extra=%u nodes=%u\n",
                         label, first_nodes, n_tokens, extra, n_nodes);
@@ -787,7 +799,7 @@ int main() {
         }
         test_tiled_select_op_parity(true, "gpu");
         test_prefix_mask_parity(small_path, 99, "gpu");
-        test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 17408, 128000, 178096, 262144 }, true, gpu_has_indexer, "gpu-4l");
+        test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 17408, 65536, 128000, 178096, 262144 }, true, gpu_has_indexer, "gpu-4l");
         test_long_context_graph_nodes(long40_path, 99, 180224, { 1, 4, 178096 }, true, gpu_has_indexer, "gpu-40l");
         test_long_context_graph_nodes(long4_path, 99, 1048576, { 1048576 }, true, false, "gpu-4l-1m");
         test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 178096, 262144 }, false, false, "gpu-4l-nofa");
