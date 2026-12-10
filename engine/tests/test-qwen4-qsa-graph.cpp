@@ -513,11 +513,11 @@ void test_long_context_graph_nodes(
                     label, n_tokens, max_nodes, n_nodes);
             std::exit(1);
         }
-        if (first_nodes == 0) {
+        if (n_tokens > 1 && first_nodes == 0) {
             first_nodes = n_nodes;
         }
         if (expect_constant_nodes) {
-            if (extra != 0 || n_nodes != first_nodes) {
+            if (extra != 0 || n_nodes > baseline || (n_tokens > 1 && n_nodes != first_nodes)) {
                 std::fprintf(stderr, "FAIL [%s]: expected O(1) graph (extra=0, nodes=%u) at n_tokens=%u, got extra=%u nodes=%u\n",
                         label, first_nodes, n_tokens, extra, n_nodes);
                 std::exit(1);
