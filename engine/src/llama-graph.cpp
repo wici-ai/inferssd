@@ -2070,10 +2070,12 @@ llama_expert_gating_func_type gating_op,
              int64_t   n_expert,
                  int   il) {
     // a decode step's prediction is a row each (the sink's decode node gives the rows' to the next layer's prefetch)
-    if (!cpu_sink_runtime || !next_gate_inp || !cpu_sink_runtime->can_prefetch_after(il) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
+    const int phys = cpu_sink_runtime ? cpu_sink_runtime->physical_layer(il) : il;
+    const int next_phys = cpu_sink_runtime ? cpu_sink_runtime->physical_layer(il + 1) : il + 1;
+    if (!cpu_sink_runtime || !next_gate_inp || next_phys != phys + 1 || !cpu_sink_runtime->can_prefetch_after(phys) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
         return nullptr;
     }
-    if (expert_homes && (expert_homes->is_held(il) || expert_homes->is_held(il + 1))) {
+    if (expert_homes && (expert_homes->is_held(phys) || expert_homes->is_held(next_phys))) {
         return nullptr;
     }
     // a router that reads the stream as it is has no norm of its own
@@ -2476,12 +2478,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // The context's typed runtime selects CPU decode and grouped prefill, unless this layer's
     // routed experts are currently homed natively on the GPU (llama_expert_homes).
-    const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(il);
+    const int physical_layer = cpu_sink_runtime ? cpu_sink_runtime->physical_layer(il) : il;
+    const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(physical_layer);
     if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu) {
         GGML_ASSERT(n_tokens >= 1);
 
-        const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
+        const auto requirements = llama_ssd::describe_experts(arch, hparams, physical_layer);
         auto expected_gate = LLM_FFN_SILU;
+        if (requirements.activation == llama_ssd::expert_activation::swiglu_oai_moe) { expected_gate = LLM_FFN_SWIGLU_OAI_MOE; }
         if (requirements.activation == llama_ssd::expert_activation::situ) { expected_gate = LLM_FFN_SITU; }
         if (requirements.activation == llama_ssd::expert_activation::geglu) { expected_gate = LLM_FFN_GELU; }
         if (requirements.activation == llama_ssd::expert_activation::reglu) { expected_gate = LLM_FFN_RELU; }
@@ -2501,7 +2505,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        descriptor->runtime = cpu_sink_runtime->by_layer.at(il);
+        descriptor->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
         switch (execution.activation) {
@@ -2512,6 +2516,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             case llama_ssd::expert_activation::swiglu_post_clamp:
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, execution.clamp, nullptr, 0.0f };
+                break;
+            case llama_ssd::expert_activation::swiglu_oai_moe:
+                descriptor->activation =
+                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, execution.clamp, nullptr, 0.0f };
                 break;
             case llama_ssd::expert_activation::swiglu:
                 descriptor->activation =
@@ -2536,7 +2544,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         descriptor->post_exp_norm = execution.post_norm;
         descriptor->post_exp_norm_eps = execution.post_norm_eps;
-        descriptor->layer = il;
+        descriptor->layer = physical_layer;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
         if (post_exp_norm && post_exp_norm->type != GGML_TYPE_F32) {

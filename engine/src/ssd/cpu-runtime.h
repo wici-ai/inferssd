@@ -507,6 +507,12 @@ struct llama_ssd_executor_group {
     using routed_layer = ssd::store::expert_layout::routed_layer;
     std::vector<std::unique_ptr<llama_ssd_cpu_sink_runtime>> executors;
     std::vector<llama_ssd_cpu_sink_runtime *> by_layer;
+    // Optional virtual-to-physical routed layer mapping for architectures with aliased looped layers.
+    std::vector<int> layer_map;
+
+    int physical_layer(int layer) const noexcept {
+        return layer >= 0 && size_t(layer) < layer_map.size() ? layer_map[size_t(layer)] : layer;
+    }
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
             const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false) {
@@ -605,7 +611,8 @@ struct llama_ssd_executor_group {
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU ||
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_GEGLU ||
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_REGLU ||
-                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP;
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
             if (!executor->reserve_workspace(tokens, pass)) {

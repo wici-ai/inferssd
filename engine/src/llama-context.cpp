@@ -419,7 +419,22 @@ llama_context::llama_context(
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
                 const bool arch_ungated =
                     llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
-                for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+                const auto model_routed_n_phys = [](const llama_model & m) noexcept -> uint32_t {
+                    if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
+                        return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());
+                    }
+                    return m.hparams.n_layer_all();
+                };
+                const auto model_routed_layer_phys = [](const llama_model & m, int il) noexcept -> int {
+                    if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0 &&
+                            m.inkling2_core_start < m.inkling2_core_end &&
+                            il >= m.inkling2_n_phys && il < int(m.hparams.n_layer)) {
+                        return m.inkling2_layer_phys(il);
+                    }
+                    return il;
+                };
+                const uint32_t n_routed_phys = model_routed_n_phys(model);
+                for (uint32_t il = 0; il < n_routed_phys; ++il) {
                     const auto & layer = model.layers[il];
                     const bool merged_gate_up = !arch_ungated && layer.ffn_gate_up_exps &&
                         !layer.ffn_up_exps && !layer.ffn_gate_exps && layer.ffn_down_exps;
@@ -443,6 +458,13 @@ llama_context::llama_context(
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }
                 cpu_sink_runtime = std::make_unique<llama_ssd_executor_group>();
+                if (n_routed_phys < model.hparams.n_layer_all()) {
+                    const uint32_t n_all = model.hparams.n_layer_all();
+                    cpu_sink_runtime->layer_map.resize(n_all);
+                    for (uint32_t il = 0; il < n_all; ++il) {
+                        cpu_sink_runtime->layer_map[il] = model_routed_layer_phys(model, int(il));
+                    }
+                }
                 for (const auto & group : groups) {
                     cpu_sink_runtime->add(epoch, group.second, ssd_runtime->settings, *group.first, ssd_runtime->sources,
                         ssd_runtime->probe_mode);
@@ -1569,7 +1591,14 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     if (cpu_sink_enabled && cpu_sink_runtime) {
         const bool arch_ungated =
             llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
-        for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+        const auto model_routed_n_phys = [](const llama_model & m) noexcept -> uint32_t {
+            if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
+                return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());
+            }
+            return m.hparams.n_layer_all();
+        };
+        const uint32_t n_routed_phys = model_routed_n_phys(model);
+        for (uint32_t il = 0; il < n_routed_phys; ++il) {
             const auto & layer = model.layers[il];
             const bool merged_gate_up = !arch_ungated && layer.ffn_gate_up_exps &&
                 !layer.ffn_up_exps && !layer.ffn_gate_exps && layer.ffn_down_exps;

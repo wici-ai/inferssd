@@ -1230,6 +1230,20 @@ struct lane {
                 ggml_tensor * gate_act = ggml_clamp(ctx, ggml_silu(ctx, gate), -std::numeric_limits<float>::max(), limit);
                 return ggml_mul(ctx, gate_act, ggml_clamp(ctx, up, -limit, limit));
             }
+            case SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE: {
+                constexpr float alpha = 1.702f;
+                const float limit = act.swiglu_limit;
+                if (!std::isfinite(limit) || limit <= 1e-6f) {
+                    throw std::runtime_error("the GPU lane received an invalid SwiGLU-OAI clamp");
+                }
+                ggml_tensor * fused = ggml_swiglu_oai(ctx, gate, up, alpha, limit);
+                if (ggml_backend_dev_supports_op(device, fused)) { return fused; }
+                ggml_tensor * bounded = ggml_clamp(ctx, gate, -std::numeric_limits<float>::max(), limit);
+                ggml_tensor * sig = ggml_sigmoid_inplace(ctx, ggml_scale(ctx, bounded, alpha));
+                ggml_tensor * gate_act = ggml_mul_inplace(ctx, sig, bounded);
+                ggml_tensor * up_act = ggml_scale_bias_inplace(ctx, ggml_clamp(ctx, up, -limit, limit), 1.0f, 1.0f);
+                return ggml_mul_inplace(ctx, gate_act, up_act);
+            }
             case SSD_VRAM_ACTIVATION_SITU: {
                 const float beta = act.situ_beta, linear = act.situ_linear_beta;
                 // row_bytes() allows four hidden rows: up, gate, its bounded copy and its sigmoid.

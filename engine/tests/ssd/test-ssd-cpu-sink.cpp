@@ -2292,6 +2292,8 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
         const float limit = activation.swiglu_limit;
         ggml_tensor * gate_act = ggml_clamp(ctx, ggml_silu(ctx, gate), -INFINITY, limit);
         act = ggml_mul(ctx, gate_act, ggml_clamp(ctx, up, -limit, limit));
+    } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE) {
+        act = ggml_swiglu_oai(ctx, gate, up, 1.702f, activation.swiglu_limit);
     } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
         act = ggml_swiglu_split(ctx, gate, up);
     } else if (activation.kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
@@ -3171,17 +3173,28 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
     std::vector<float> w16(16); for (int i = 0; i < 16; ++i) { w16[i] = float(16 - i) / 136; }
     activation_case(inputs, "mxfp4_swiglu_clamp_top16", f, sink.get(), 1, input, top16, w16, clamp);
     activation_case(inputs, "mxfp4_situ", f, sink.get(), 1, input, top6, w6, situ);
+    const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
     const ssd_cpu_sink_activation geglu = { SSD_CPU_SINK_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f };
     const ssd_cpu_sink_activation reglu = { SSD_CPU_SINK_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
     const ssd_cpu_sink_activation post_clamp = { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, 0.75f };
+    const ssd_cpu_sink_activation swiglu_oai = { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, 0.75f };
+    const ssd_cpu_sink_activation swiglu_oai7 = { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, 7.0f };
+    const auto swiglu_out = activation_case(inputs, "mxfp4_swiglu", f, sink.get(), 1, input, top6, w6, swiglu);
     const auto geglu_out = activation_case(inputs, "mxfp4_geglu", f, sink.get(), 1, input, top6, w6, geglu);
     const auto reglu_out = activation_case(inputs, "mxfp4_reglu", f, sink.get(), 1, input, top6, w6, reglu);
     const auto post_clamp_out = activation_case(inputs, "mxfp4_swiglu_post_clamp_limit075", f, sink.get(), 1, input, top6, w6, post_clamp);
+    const auto swiglu_oai_out = activation_case(inputs, "mxfp4_swiglu_oai_limit075", f, sink.get(), 1, input, top6, w6, swiglu_oai);
+    const auto swiglu_oai7_out = activation_case(inputs, "mxfp4_swiglu_oai_limit7", f, sink.get(), 1, input, top6, w6, swiglu_oai7);
     require(std::memcmp(geglu_out.data(), wide.data(), wide.size() * sizeof(float)) != 0 &&
             std::memcmp(reglu_out.data(), wide.data(), wide.size() * sizeof(float)) != 0 &&
             std::memcmp(geglu_out.data(), reglu_out.data(), geglu_out.size() * sizeof(float)) != 0 &&
-            std::memcmp(post_clamp_out.data(), narrow.data(), narrow.size() * sizeof(float)) != 0,
-            "GEGLU/REGLU/post-clamp outputs did not distinguish as expected");
+            std::memcmp(post_clamp_out.data(), narrow.data(), narrow.size() * sizeof(float)) != 0 &&
+            std::memcmp(swiglu_oai_out.data(), swiglu_out.data(), swiglu_out.size() * sizeof(float)) != 0 &&
+            std::memcmp(swiglu_oai_out.data(), narrow.data(), narrow.size() * sizeof(float)) != 0 &&
+            std::memcmp(swiglu_oai_out.data(), post_clamp_out.data(), post_clamp_out.size() * sizeof(float)) != 0 &&
+            std::memcmp(swiglu_oai7_out.data(), swiglu_out.data(), swiglu_out.size() * sizeof(float)) != 0 &&
+            std::memcmp(swiglu_oai7_out.data(), wide.data(), wide.size() * sizeof(float)) != 0,
+            "GEGLU/REGLU/post-clamp/SwiGLU-OAI outputs did not distinguish as expected");
     for (int repeat = 0; repeat < 4; ++repeat) {
         activation_case(inputs, "mxfp4_swiglu_clamp_layer_generation_reuse", f, sink.get(), repeat % 2 + 1, input, top6, w6, clamp);
         input[size_t(repeat)] += .25f;
@@ -3262,9 +3275,15 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
                               ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0, 0, -inf },
                               ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0, 0, 0 },
                               ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0, 0, nan },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, 0 },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, 1e-7f },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, -10 },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, nan },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, inf },
+                              ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0, 0, -inf },
                               ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SITU, 0, 25, 0 },
                               ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SITU, 4, nan, 0 },
-                              ssd_cpu_sink_activation { 7, 4, 25, 10 } }) {
+                              ssd_cpu_sink_activation { 8, 4, 25, 10 } }) {
         ssd_cpu_sink_stats stats = {}; char error[512] = {};
         require(!ssd_cpu_sink_run_activation(sink.get(), meta.layer, input.data(),
                 top6.data(), w6.data(), 6, &bad, output.data(), &stats, error, sizeof(error)) && error[0] &&
@@ -3302,7 +3321,7 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
         batched_ids.insert(batched_ids.end(), top6.rbegin(), top6.rend());
         std::vector<float> batched_weights = w6;
         batched_weights.insert(batched_weights.end(), w6.rbegin(), w6.rend());
-        for (const auto & prefill_act : { clamp, post_clamp, geglu, reglu }) {
+        for (const auto & prefill_act : { clamp, post_clamp, swiglu_oai, swiglu_oai7, geglu, reglu }) {
             auto expected = reference_moe_graph(f, 1, input, top6, w6, prefill_act, threads);
             std::vector<float> second_input(batched_input.begin() + f.latent, batched_input.end());
             std::vector<int32_t> second_ids(batched_ids.begin() + 6, batched_ids.end());

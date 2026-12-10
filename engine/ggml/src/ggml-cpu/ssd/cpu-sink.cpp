@@ -3300,6 +3300,15 @@ struct ssd_cpu_sink {
             for (int row = 0; row < hidden; ++row) {
                 w.hidden[row] = std::min(w.hidden[row], limit) * std::clamp(w.hidden_up[row], -limit, limit);
             }
+        } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE) {
+            constexpr float alpha = 1.702f;
+            const float limit = swiglu_limit;
+            for (int row = 0; row < hidden; ++row) {
+                const float x = std::min(w.hidden[row], limit);
+                const float y = std::clamp(w.hidden_up[row], -limit, limit);
+                const float out_glu = x / (1.0f + std::exp(alpha * (-x)));
+                w.hidden[row] = out_glu * (y + 1.0f);
+            }
         }
         quantize_hidden(w.hidden, w.down_quant, hidden);
     }
@@ -5703,6 +5712,8 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
+        case SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE:
+            return std::isfinite(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
         case SSD_CPU_SINK_ACTIVATION_GEGLU:
         case SSD_CPU_SINK_ACTIVATION_RELU_SQR:

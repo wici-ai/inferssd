@@ -2087,6 +2087,11 @@ int main() {
                     else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (g[i] > 0.0f ? g[i] : 0.0f) * u[i]; }
                     else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
                     else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP) { h[i] = std::min(silu(g[i]), limit) * std::clamp(u[i], -limit, limit); }
+                    else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+                        const float xg = std::min(g[i], limit);
+                        const float yu = std::clamp(u[i], -limit, limit);
+                        h[i] = (xg / (1.0f + std::exp(-1.702f * xg))) * (yu + 1.0f);
+                    }
                     else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
                 }
                 multiply(GGML_TYPE_Q8_0, down[routes[route]].data(), latent, hidden, h.data(), d, quantize_activations);
@@ -2226,6 +2231,13 @@ int main() {
     options.activation = { SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, limit };
     if (run(nullptr, output, stats)) { fail(error); }
     compare_with(output, by_hand(SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP), by_hand(SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP, false, true), "swiglu_post_clamp");
+    options.activation = { SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, limit };
+    if (run(nullptr, output, stats)) { fail(error); }
+    const auto oai_ref = by_hand(SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE);
+    compare_with(output, oai_ref, by_hand(SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, false, true), "swiglu_oai_moe");
+    if (oai_ref == by_hand(SSD_VRAM_ACTIVATION_SWIGLU) || oai_ref == by_hand(SSD_VRAM_ACTIVATION_SWIGLU_CLAMP)) {
+        fail("swiglu_oai_moe did not distinguish from swiglu or swiglu_clamp");
+    }
     options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     {
         // Fill one batch with eight copied experts and all token rows. Spare weight slots in a smaller batch

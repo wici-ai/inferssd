@@ -3,9 +3,29 @@
 
 #include "llama-hparams.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace llama_ssd {
+
+namespace {
+
+bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer) noexcept {
+    uint32_t expected = 0;
+    const uint32_t limit = std::min<uint32_t>(hparams.n_layer_all(), uint32_t(hparams.n_ff_exp_arr.size()));
+    for (uint32_t il = first_layer; il < limit; ++il) {
+        const uint32_t ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
+        if (ff == 0) { continue; }
+        if (expected == 0) {
+            expected = ff;
+        } else if (ff != expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept {
@@ -14,6 +34,12 @@ expert_requirements describe_experts(
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
         case LLM_ARCH_NEMOTRON_H_MOE:
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, false};
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
+            if (has_nonuniform_ff_exp(hparams, 0)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::situ};
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
@@ -44,6 +70,11 @@ expert_requirements describe_experts(
                 }
             }
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
+        case LLM_ARCH_MINIMAX_M3:
+            if (has_nonuniform_ff_exp(hparams, hparams.n_layer_dense_lead)) {
+                return {};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu_oai_moe, 7.0f, true, false};
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_GROK:
             return {expert_quantization::executor_checked, expert_activation::geglu, 0.0f, false, false};

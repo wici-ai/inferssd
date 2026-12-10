@@ -108,6 +108,11 @@ double activate_exact(const case_activation & a, double up, double gate) {
         const double u = std::min(std::max(up, -double(a.swiglu_limit)), double(a.swiglu_limit));
         return g * u;
     }
+    if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+        const double g = std::min(gate, double(a.swiglu_limit));
+        const double u = std::min(std::max(up, -double(a.swiglu_limit)), double(a.swiglu_limit));
+        return (g / (1.0 + std::exp(-1.702 * g))) * (u + 1.0);
+    }
     if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU) {
         return gate / (1.0 + std::exp(-gate)) * up;
     }
@@ -438,7 +443,8 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
             a.kind == SSD_VRAM_ACTIVATION_SITU ? "situ" :
             a.kind == SSD_VRAM_ACTIVATION_GEGLU ? "geglu" :
             a.kind == SSD_VRAM_ACTIVATION_REGLU ? "reglu" :
-            a.kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ? "swiglu_post_clamp" : "swiglu", double(a.swiglu_limit), int(c.norm), double(c.eps), int(c.split),
+            a.kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ? "swiglu_post_clamp" :
+            a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE ? "swiglu_oai_moe" : "swiglu", double(a.swiglu_limit), int(c.norm), double(c.eps), int(c.split),
             int(c.host), lanes, mean, gpu_exact, cpu_exact);
         // The engine against the exact layer, and the CPU lane against it too, so that the independent lane still
         // checks what both the engine and the exact layer compute.
@@ -461,6 +467,7 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
     const case_activation geglu = { SSD_VRAM_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f };
     const case_activation reglu = { SSD_VRAM_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f };
     const case_activation post_clamp = { SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, 1.0f };
+    const case_activation swiglu_oai = { SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, 1.0f };
     const float eps = 1e-8f; // Muse's post_norm_epsilon
     const grouped_fixture fixtures[] = {
         // Qwen3.8-Flash-Next's mixed expert formats and non-MMQ-aligned down rows.
@@ -488,6 +495,7 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
             { "t33-geglu",       33, geglu,  false, eps,   false, false },
             { "t33-reglu",       33, reglu,  false, eps,   false, false },
             { "t33-post-clamp",  33, post_clamp, false, eps, false, false },
+            { "t33-swiglu-oai",  33, swiglu_oai, false, eps, false, false },
             { "t33-split-norm",  33, swiglu, true,  eps,   true,  false },
             { "t300-split-clamp",300, clamp, false, eps,   true,  false },
             { "t33-host-norm",   33, swiglu, true,  eps,   false, true  },

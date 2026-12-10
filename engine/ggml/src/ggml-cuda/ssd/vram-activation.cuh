@@ -18,6 +18,12 @@ static __device__ __forceinline__ float ssd_vram_activate(float up, float gate, 
         const float u = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
         return g * u;
     }
+    if (kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+        constexpr float alpha = 1.702f;
+        const float g = fminf(gate, swiglu_limit);
+        const float u = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+        return (g / (1.0f + expf(alpha * (-g)))) * (u + 1.0f);
+    }
     if (kind == SSD_VRAM_ACTIVATION_GEGLU) {
         constexpr float gelu_coef_a = 0.044715f;
         constexpr float sqrt_2_over_pi = 0.79788456080286535587989211986876f;

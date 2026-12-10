@@ -127,6 +127,13 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         out += "null";
         return;
     }
+    // ssd_expert_layout v1 stores one uniform hidden width across all routed layers.
+    if ((ml.get_arch() == LLM_ARCH_MINIMAX_M3 || ml.get_arch() == LLM_ARCH_INKLING2 ||
+            ml.get_arch() == LLM_ARCH_INKLING2_LOOP) &&
+            llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::unsupported) {
+        out += "null";
+        return;
+    }
     const bool arch_ungated =
         llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
     // gpt-oss / openai-moe packs interleaved gate/up rows instead of split [gate | up] halves.

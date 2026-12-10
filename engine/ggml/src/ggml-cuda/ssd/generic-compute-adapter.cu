@@ -192,6 +192,10 @@ struct generic_engine {
             if (std::isnan(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("generic VRAM engine invalid SwiGLU clamp");
             }
+        } else if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+            if (!std::isfinite(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
+                throw std::runtime_error("generic VRAM engine invalid SwiGLU-OAI clamp");
+            }
         } else if (activation.kind == SSD_VRAM_ACTIVATION_SITU) {
             if (!std::isfinite(activation.situ_beta) || activation.situ_beta <= 0.0f ||
                     !std::isfinite(activation.situ_linear_beta)) {

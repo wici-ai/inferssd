@@ -2265,6 +2265,7 @@ struct tier {
         if(ungated_prefill)return a.kind==SSD_VRAM_ACTIVATION_RELU_SQR;
         return a.kind==SSD_VRAM_ACTIVATION_SITU || a.kind==SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
             a.kind==SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ||
+            (a.kind==SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a.swiglu_limit) && a.swiglu_limit>1e-6f) ||
             a.kind==SSD_VRAM_ACTIVATION_SWIGLU || a.kind==SSD_VRAM_ACTIVATION_GEGLU ||
             a.kind==SSD_VRAM_ACTIVATION_REGLU;
     }
@@ -2731,6 +2732,7 @@ struct tier {
         if(input_stride!=size_t(latent)*sizeof(float) || ungated!=ungated_prefill ||
                 (a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
                  a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
+                 !(a->kind==SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit>1e-6f) &&
                  a->kind!=SSD_VRAM_ACTIVATION_SWIGLU && a->kind!=SSD_VRAM_ACTIVATION_GEGLU &&
                  a->kind!=SSD_VRAM_ACTIVATION_REGLU && !ungated))
             throw std::runtime_error("grouped-prefill input or activation format");

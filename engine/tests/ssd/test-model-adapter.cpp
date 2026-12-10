@@ -646,6 +646,111 @@ void geglu_and_reglu_admission() {
         comparisons += 5;
     }
 }
+
+void minimax_m3_and_inkling2_admission() {
+    using act = llama_ssd::expert_activation;
+    using refusal = llama_ssd::expert_refusal;
+    fixture f;
+    auto base = f.inputs();
+    base.post_norm = nullptr;
+    base.post_norm_eps = 0.0f;
+    const ggml_tensor bias = tensor(GGML_TYPE_F32, f.up.ne[0], f.up.ne[2], 1);
+    const ggml_tensor scale = tensor(GGML_TYPE_F32, f.up.ne[2], 1, 1);
+    const ggml_tensor gate_up = tensor(f.up.type, f.up.ne[0], f.up.ne[1] * 2, f.up.ne[2]);
+    const ggml_tensor odd_gate_up = tensor(f.up.type, f.up.ne[0], f.up.ne[1] * 2 + 1, f.up.ne[2]);
+
+    {
+        llama_hparams m3{};
+        m3.n_layer = 3;
+        m3.n_layer_dense_lead = 1;
+        m3.n_ff_exp = 256;
+        m3.n_ff_exp_arr[0] = 256;
+        m3.n_ff_exp_arr[1] = 512;
+        m3.n_ff_exp_arr[2] = 512;
+        const auto probe = llama_ssd::describe_experts(LLM_ARCH_MINIMAX_M3, m3, -1);
+        const auto req = llama_ssd::describe_experts(LLM_ARCH_MINIMAX_M3, m3, 1);
+        CHECK(probe.activation == act::swiglu_oai_moe && probe.clamp == 7.0f && probe.finite_clamp && !probe.require_post_norm);
+        CHECK(req.activation == act::swiglu_oai_moe && req.clamp == 7.0f && req.finite_clamp && !req.require_post_norm);
+        const auto separate = llama_ssd::validate_experts(req, base);
+        CHECK(separate.accepted() && separate.execution.activation == act::swiglu_oai_moe && separate.execution.clamp == 7.0f);
+
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        const auto merged_out = llama_ssd::validate_experts(req, merged);
+        CHECK(merged_out.accepted() && merged_out.execution.activation == act::swiglu_oai_moe && merged_out.execution.clamp == 7.0f);
+
+        auto wrong_gate = base;
+        wrong_gate.gate_matches_model = false;
+        CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
+
+        auto biased = base;
+        biased.down_bias = &bias;
+        CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
+
+        auto scaled = base;
+        scaled.down_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+
+        for (float bad : {0.0f, 1e-7f, -7.0f, INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {
+            auto bad_req = req;
+            bad_req.clamp = bad;
+            CHECK(llama_ssd::validate_experts(bad_req, base).refusal == refusal::invalid_clamp);
+        }
+
+        llama_hparams nonuniform = m3;
+        nonuniform.n_ff_exp_arr[2] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_MINIMAX_M3, nonuniform, -1).activation == act::unsupported);
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_MINIMAX_M3, nonuniform, 1), base).refusal ==
+            refusal::unsupported_model);
+        comparisons += 15;
+    }
+
+    for (llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+        llama_hparams ink{};
+        ink.n_layer = 4;
+        ink.n_ff_exp = 512;
+        for (uint32_t il = 0; il < ink.n_layer; ++il) { ink.n_ff_exp_arr[il] = 512; }
+        const auto probe = llama_ssd::describe_experts(arch, ink, -1);
+        const auto req = llama_ssd::describe_experts(arch, ink, 0);
+        CHECK(probe.activation == act::situ && !probe.finite_clamp && !probe.require_post_norm);
+        CHECK(req.activation == act::situ && !req.finite_clamp && !req.require_post_norm);
+
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        const auto merged_out = llama_ssd::validate_experts(req, merged);
+        CHECK(merged_out.accepted() && merged_out.execution.activation == act::situ);
+
+        const auto separate = llama_ssd::validate_experts(req, base);
+        CHECK(separate.accepted() && separate.execution.activation == act::situ);
+
+        auto odd = merged;
+        odd.gate_up = &odd_gate_up;
+        CHECK(llama_ssd::validate_experts(req, odd).refusal == refusal::layout);
+
+        auto wrong_gate = merged;
+        wrong_gate.gate_matches_model = false;
+        CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
+
+        auto biased = merged;
+        biased.gate_up_bias = &bias;
+        CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
+
+        auto scaled = merged;
+        scaled.down_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+
+        llama_hparams nonuniform = ink;
+        nonuniform.n_ff_exp_arr[1] = 1024;
+        CHECK(llama_ssd::describe_experts(arch, nonuniform, -1).activation == act::unsupported);
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(arch, nonuniform, 0), merged).refusal ==
+            refusal::unsupported_model);
+        comparisons += 10;
+    }
+}
 } // namespace
 
 int main() {
@@ -657,6 +762,7 @@ int main() {
     ungated_relu_sqr_admission();
     optional_swiglu_clamp_admission();
     geglu_and_reglu_admission();
+    minimax_m3_and_inkling2_admission();
     layout_refusals();
     quantization_contract();
     refusal_reasons();

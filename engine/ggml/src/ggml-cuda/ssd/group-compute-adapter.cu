@@ -386,6 +386,10 @@ struct group_engine {
             if (std::isnan(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("grouped VRAM engine invalid SwiGLU clamp");
             }
+        } else if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+            if (!std::isfinite(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
+                throw std::runtime_error("grouped VRAM engine invalid SwiGLU-OAI clamp");
+            }
         } else if (a.kind == SSD_VRAM_ACTIVATION_SITU) {
             if (!std::isfinite(a.situ_beta) || a.situ_beta <= 0.0f || !std::isfinite(a.situ_linear_beta)) {
                 throw std::runtime_error("grouped VRAM engine invalid SiTU parameters");

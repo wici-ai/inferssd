@@ -81,6 +81,7 @@ enum ssd_vram_activation_kind {
     SSD_VRAM_ACTIVATION_RELU_SQR          = 4,
     SSD_VRAM_ACTIVATION_REGLU             = 5,
     SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP = 6,
+    SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE    = 7,
 };
 struct ssd_vram_activation {
     int32_t kind;
