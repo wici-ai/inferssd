@@ -121,7 +121,9 @@ def dense_weights(model: Mapping[str, Any]) -> DenseWeights:
     layout = model.get("experts")
     if layout:
         excluded.update(
-            routed_tensor(layer, role) for layer, _ in layout["layers"] for role in ROUTED_TENSOR_ROLES
+            routed_tensor(layer, role)
+            for layer, _ in layout["layers"]
+            for role in ROUTED_TENSOR_ROLES
         )
     prefix = model.get("architecture", "") + "."
     metadata = model.get("metadata", {})

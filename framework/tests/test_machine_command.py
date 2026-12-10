@@ -647,7 +647,9 @@ def test_merged_gate_up_only_target_is_accepted(tmp_path):
     merged = []
     for layer in (0, 1):
         up_t = next(t for t in model["tensors"] if t["name"] == f"blk.{layer}.ffn_up_exps.weight")
-        gate_t = next(t for t in model["tensors"] if t["name"] == f"blk.{layer}.ffn_gate_exps.weight")
+        gate_t = next(
+            t for t in model["tensors"] if t["name"] == f"blk.{layer}.ffn_gate_exps.weight"
+        )
         merged.append(
             {
                 **up_t,
@@ -657,7 +659,9 @@ def test_merged_gate_up_only_target_is_accepted(tmp_path):
             }
         )
     model["tensors"] = [
-        t for t in model["tensors"] if not t["name"].endswith((".ffn_up_exps.weight", ".ffn_gate_exps.weight"))
+        t
+        for t in model["tensors"]
+        if not t["name"].endswith((".ffn_up_exps.weight", ".ffn_gate_exps.weight"))
     ] + merged
     facts = tmp_path / "facts-merged.json"
     facts.write_text(json.dumps(model))
@@ -670,7 +674,6 @@ def test_merged_gate_up_only_target_is_accepted(tmp_path):
     (row,) = json.loads(out[0])["estimates"]
     assert code == 0
     assert row["decode_tokens_per_second"] == row["scenarios"]["rank_serial"] > 0
-
 
 
 @pytest.mark.parametrize(
