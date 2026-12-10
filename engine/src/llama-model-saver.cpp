@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 
 bool llama_model_saver_supports_arch(llm_arch arch) {
     switch (arch) {
@@ -112,6 +113,8 @@ void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, c
         gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_INT8, value.data(), n_values);
     } else if (std::is_same<typename Container::value_type, uint32_t>::value) {
         gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_UINT32, value.data(), n_values);
+    } else if (std::is_same<typename Container::value_type, bool>::value) {
+        gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_BOOL, value.data(), n_values);
     } else if (std::is_same<typename Container::value_type, int32_t>::value) {
         gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_INT32, value.data(), n_values);
     } else if (std::is_same<typename Container::value_type, float>::value) {
@@ -231,7 +234,11 @@ void llama_model_saver::add_kv_from_model() {
                model->arch == LLM_ARCH_LAGUNA ||
                model->arch == LLM_ARCH_ZAYA1 ||
                model->arch == LLM_ARCH_K2_HORIZON ||
-               model->arch == LLM_ARCH_MELLUM) {
+               model->arch == LLM_ARCH_MELLUM ||
+               model->arch == LLM_ARCH_METIS16 ||
+               model->arch == LLM_ARCH_CLOVER_MOE ||
+               model->arch == LLM_ARCH_RAON1_MINI ||
+               model->arch == LLM_ARCH_XING4_0) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, true);
         if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
@@ -252,6 +259,35 @@ void llama_model_saver::add_kv_from_model() {
             add_kv(LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,      hparams.n_value_expert);
             add_kv(LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT, hparams.n_value_expert_used);
         }
+        if (model->arch == LLM_ARCH_METIS16) {
+            add_kv(LLM_KV_MOE_LATENT_SIZE,                hparams.moe_latent_size);
+            add_kv(LLM_KV_SSM_NORM_EPS,                   hparams.ssm_norm_eps);
+            add_kv(LLM_KV_HYPER_CONNECTION_COUNT,         hparams.dsv4_hc_mult);
+            add_kv(LLM_KV_METIS_PASS_COUNT,               hparams.metis_n_pass);
+            add_kv(LLM_KV_METIS_MEMORY_LENGTH,            hparams.metis_n_mem);
+            add_kv(LLM_KV_METIS_ROUTE_LENGTH,             hparams.metis_n_route);
+            add_kv(LLM_KV_ATTENTION_PASS_LORA_RANK,       hparams.metis_pass_lora_rank);
+            add_kv(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT, hparams.metis_cont_limit);
+        }
+        if (model->arch == LLM_ARCH_CLOVER_MOE) {
+            add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, true);
+        }
+        if (model->arch == LLM_ARCH_RAON1_MINI) {
+            add_kv(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, hparams.f_norm_rms_eps_latent);
+            add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
+            add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,      hparams.dsv4_hc_eps);
+            add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,    hparams.hc_magnitude);
+            add_kv(LLM_KV_ACTIVATION_SITU_BETA,          hparams.situ_beta);
+            add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,   hparams.situ_linear_beta);
+            if (hparams.kda_gate_lower_bound > -INFINITY) {
+                add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
+            }
+        }
+        if (model->arch == LLM_ARCH_XING4_0) {
+            add_kv(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
+            add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+            add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+        }
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
         if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_GRANITE_SWA) {
@@ -263,6 +299,9 @@ void llama_model_saver::add_kv_from_model() {
                     std::vector<uint32_t>(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + hparams.n_layer));
             add_kv(LLM_KV_DEEPSTACK_MAPPING,
                     std::vector<int32_t>(hparams.deepstack_mapping_arr.begin(), hparams.deepstack_mapping_arr.begin() + hparams.n_layer));
+        }
+        if (model->arch == LLM_ARCH_MINIMAX_01) {
+            add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, true);
         }
     }
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
@@ -531,10 +570,41 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_scale);
     add_tensor(model->res_scale_in);
     add_tensor(model->res_scale_in_b);
+    add_tensor(model->stream_embd);
+    add_tensor(model->depth_mem_state_write);
+    add_tensor(model->depth_mem_meta_write);
+    add_tensor(model->depth_mem_entry_bias);
+    add_tensor(model->depth_mem_query);
+    add_tensor(model->depth_mem_query_b);
+    add_tensor(model->depth_mem_key);
+    add_tensor(model->depth_mem_key_b);
+    add_tensor(model->depth_mem_value);
+    add_tensor(model->depth_mem_value_b);
+    add_tensor(model->depth_mem_out);
+    add_tensor(model->depth_mem_out_b);
+    add_tensor(model->depth_mem_route_state);
+    add_tensor(model->depth_mem_route_retr);
+    add_tensor(model->depth_mem_route_diff);
+    add_tensor(model->depth_mem_route_hist);
+    add_tensor(model->depth_mem_route_b);
+    add_tensor(model->depth_mem_stream_gate);
+    add_tensor(model->depth_mem_stream_gate_b);
+    add_tensor(model->cont_hidden_state);
+    add_tensor(model->cont_hidden_retr);
+    add_tensor(model->cont_hidden_diff);
+    add_tensor(model->cont_hidden_route);
+    add_tensor(model->cont_hidden_b);
+    add_tensor(model->cont_output);
+    add_tensor(model->cont_output_b);
 
+    std::unordered_set<const struct ggml_tensor *> seen;
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
-            add_tensor(reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i]);
+            const struct ggml_tensor * tensor = reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i];
+            if (tensor == nullptr || !seen.insert(tensor).second) {
+                continue;
+            }
+            add_tensor(tensor);
         }
     }
 }

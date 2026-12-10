@@ -1581,3 +1581,75 @@ template <bool iswa>
 struct llm_build_mellum : public llm_graph_context {
     llm_build_mellum(const llama_model & model, const llm_graph_params & params);
 };
+
+struct llm_build_metis16 : public llm_build_mamba_base {
+    llm_build_metis16(const llama_model & model, const llm_graph_params & params);
+
+private:
+    // memory bank of the current forward: keys [n_mem, n_entry, n_tokens], values [n_entry, n_mem, n_tokens]
+    ggml_tensor * bank_k  = nullptr;
+    ggml_tensor * bank_vt = nullptr;
+
+    ggml_tensor * stream_mean(ggml_tensor * x) const;
+    ggml_tensor * hc_read(ggml_tensor * x, ggml_tensor * mix, ggml_tensor * read, ggml_tensor * norm, int p, ggml_tensor ** mixed, int il) const;
+    ggml_tensor * hc_write(ggml_tensor * mixed, ggml_tensor * write, ggml_tensor * update, int p) const;
+    ggml_tensor * mem_read(const llama_model & model, ggml_tensor ** x) const;
+    void          mem_write(const llama_model & model, ggml_tensor * x, ggml_tensor * summary,
+                            ggml_tensor * entropy, ggml_tensor * confidence, ggml_tensor * cont, int entry);
+    ggml_tensor * route_features(const llama_model & model, ggml_tensor * state, ggml_tensor * summary,
+                                 ggml_tensor * diff, ggml_tensor * history) const;
+};
+
+struct llm_build_clover_moe : public llm_build_delta_net_base {
+    const llama_model & model;
+
+    llm_build_clover_moe(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * inp_attn, ggml_tensor * cur, ggml_tensor * inp_pos, int il);
+    ggml_tensor * build_layer_attn_linear(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
+    ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
+    ggml_tensor * build_norm_gated(ggml_tensor * input, ggml_tensor * weights, ggml_tensor * gate, int il);
+    std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(ggml_tensor * input, int il);
+};
+
+struct llm_build_minimax_01 : public llm_graph_context {
+    llm_build_minimax_01(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_raon1_mini : public llm_build_delta_net_base {
+    llm_build_raon1_mini(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * helmert    = nullptr;
+    ggml_tensor * identity   = nullptr;
+    ggml_tensor * chart_base = nullptr;
+
+    ggml_tensor * build_kda_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all,
+                                   ggml_tensor * conv_state_all, int64_t qkv, ggml_tensor * projected,
+                                   ggml_tensor * conv_w, int64_t d_conv, int64_t head_dim,
+                                   int64_t n_heads, int64_t n_seq_tokens, int64_t n_seqs);
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * fn, ggml_tensor * scale,
+                               ggml_tensor * base, ggml_tensor ** post, ggml_tensor ** comb, int il);
+    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * branch,
+                                ggml_tensor * post, ggml_tensor * comb, int il);
+    ggml_tensor * build_rda_gate(ggml_tensor * x, ggml_tensor * ssm_a);
+    ggml_tensor * build_rda_layer(ggml_tensor * cur, const llama_layer & layer,
+                                  llm_graph_input_rs * inp_rs, int il);
+    ggml_tensor * build_mla_layer(ggml_tensor * cur, const llama_layer & layer,
+                                  llm_graph_input_attn_k * inp_attn_k, int il);
+    ggml_tensor * build_situ_ffn(ggml_tensor * cur, ggml_tensor * up, ggml_tensor * gate,
+                                 ggml_tensor * down, int il);
+};
+
+struct llm_build_xing4_0 : public llm_graph_context {
+    llm_build_xing4_0(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale,
+                               ggml_tensor * hc_base, ggml_tensor ** post, ggml_tensor ** comb, int il) const;
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * weights, int il) const;
+    ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb, int il) const;
+    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * residual,
+                                ggml_tensor * post, ggml_tensor * comb, int il) const;
+};

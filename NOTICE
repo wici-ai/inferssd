@@ -119,6 +119,21 @@ source tree.
    - Mellum (mellum): engine/src/models/mellum.cpp, adapted from snapshot
      revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
      authors.
+   - Metis-16 (metis16): engine/src/models/metis16.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
+   - Clover MoE (clover_moe): engine/src/models/clover-moe.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - MiniMax-01 (minimax-01): engine/src/models/minimax-01.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - Raon-1 Mini (raon1): engine/src/models/raon1-mini.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - Xing 4.0 (xing4_0): engine/src/models/xing4-0.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

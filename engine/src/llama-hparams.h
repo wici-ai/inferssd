@@ -137,6 +137,7 @@ struct llama_hparams {
 
     float f_norm_eps;
     float f_norm_rms_eps;
+    float f_norm_rms_eps_latent = 0.0f; // RMS norm of the MLA q/kv latents (Raon-1 mini)
     float f_norm_group_eps;
     float f_post_norm_eps = 0.0f;
 
@@ -203,7 +204,16 @@ struct llama_hparams {
     // for hybrid state space models
     std::array<bool, LLAMA_MAX_LAYERS> recurrent_layer_arr;
 
-    bool ssm_dt_b_c_rms = false;
+    bool     ssm_dt_b_c_rms = false;
+    float    ssm_norm_eps   = 0.0f; // 0 = use f_norm_rms_eps
+    uint32_t n_embd_head_la = 0;
+
+    // metis16 (passes over shared layers, depth memory)
+    uint32_t metis_n_pass         = 0;
+    uint32_t metis_n_mem          = 0;
+    uint32_t metis_n_route        = 0;
+    uint32_t metis_pass_lora_rank = 0;
+    float    metis_cont_limit     = 0.0f;
 
     float f_clamp_kqv      = 0.0f;
     float f_max_alibi_bias = 0.0f;

@@ -2676,9 +2676,12 @@ void llama_context::sched_reserve() {
         return gf;
     };
 
+    // [TAG_RESERVE_DIAG_DECAY]: inp_diag_decay scales with n_seq_tokens^2, so n_seqs == 1 is the worst-case pp reserve
+    const uint32_t n_seqs_pp = model.arch == LLM_ARCH_MINIMAX_01 ? 1u : n_seqs;
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp,
+        auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp,
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
@@ -2715,7 +2718,7 @@ void llama_context::sched_reserve() {
             //
             // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
             //
-            auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp, model.hparams.no_alloc, nullptr);
+            auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp, model.hparams.no_alloc, nullptr);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
             }
@@ -6011,7 +6014,7 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    if (model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT) {
+    if (model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT || model.arch == LLM_ARCH_RAON1_MINI) {
         if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
             return std::max<uint32_t>(1024u, 64u * model.n_tensors());
         }
@@ -6019,7 +6022,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_KIMI_K3 ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
-        model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
+        model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_CLOVER_MOE ||
+        model.arch == LLM_ARCH_QWEN4EXP) {
         // Fused chunked Gated Delta Net builds O(1) graph nodes per layer regardless of n_tokens; only the
         // unfused chunk loop scales linearly with n_tokens.
         const uint64_t min_nodes = std::max<uint64_t>(1024u, 32ull * model.n_tensors());
@@ -6070,8 +6074,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         // same bound upstream uses for DeepSeek-V4 / DeepSeek-V4.1
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
+    if (model.arch == LLM_ARCH_METIS16) {
+        const uint32_t n_pass = std::max<uint32_t>(1u, model.hparams.metis_n_pass);
+        return std::max<uint32_t>(1024u, 32u * model.n_tensors() * n_pass);
+    }
     if (model.arch == LLM_ARCH_HY_V4 ||
+        model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
+        model.arch == LLM_ARCH_XING4_0 ||
         model.arch == LLM_ARCH_INKLING2 ||
         model.arch == LLM_ARCH_INKLING2_LOOP) {
         // matches upstream graph_nodes_per_tensor() == 32
