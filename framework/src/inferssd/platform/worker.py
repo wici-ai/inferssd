@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
@@ -115,6 +116,22 @@ def scope_state(unit: str, user: bool) -> dict[str, Any]:
         "stdout": value.stdout,
         "stderr": value.stderr,
     }
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _file_mtime_utc(path: Path) -> Optional[str]:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    return (
+        datetime.fromtimestamp(mtime, tz=timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def cleanup_confirmed(path: Path) -> bool:
@@ -289,6 +306,9 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         number: signal.signal(number, lambda n, _f: signals.append(n)) for number in STOP_SIGNALS
     }
     failure: Optional[str] = None
+    stop_reason: Optional[str] = None
+    stop_at: Optional[str] = None
+    stop_file_mtime: Optional[str] = None
     clean = False
     try:
         server_environment = dict(os.environ)
@@ -300,7 +320,17 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         server_environment.update(overrides)
         for name in ("INFERSSD_RUN_DIR", "INFERSSD_WRAPPER_RECEIPT"):
             server_environment.pop(name, None)
-        if Path(policy.stop_path).exists() or (out / "STOP").exists():
+        runtime_stop_path = Path(policy.stop_path)
+        run_stop_path = out / "STOP"
+        if runtime_stop_path.exists():
+            stop_reason = "runtime_stop_before_launch"
+            stop_at = _utc_now()
+            stop_file_mtime = _file_mtime_utc(runtime_stop_path)
+            raise InterruptedError("STOP exists before native launch")
+        if run_stop_path.exists():
+            stop_reason = "run_stop_before_launch"
+            stop_at = _utc_now()
+            stop_file_mtime = _file_mtime_utc(run_stop_path)
             raise InterruptedError("STOP exists before native launch")
         save(out / "resources-before.json", runtime.prepare())
         with (out / "server.log").open("ab") as log:
@@ -318,7 +348,19 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         written: Optional[dict[str, Any]] = None
         while child.poll() is None:
             lease.check()
-            if signals or Path(policy.stop_path).exists() or (out / "STOP").exists():
+            if signals:
+                stop_reason = f"signal:{signals[0]}"
+                stop_at = _utc_now()
+                break
+            if runtime_stop_path.exists():
+                stop_reason = "runtime_stop"
+                stop_at = _utc_now()
+                stop_file_mtime = _file_mtime_utc(runtime_stop_path)
+                break
+            if run_stop_path.exists():
+                stop_reason = "run_stop"
+                stop_at = _utc_now()
+                stop_file_mtime = _file_mtime_utc(run_stop_path)
                 break
             # Every sample checks the host's reserve; only the ones worth keeping are written.
             sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
@@ -329,12 +371,27 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 ) as stream:
                     stream.write(json.dumps(sample) + "\n")
             time.sleep(0.5)
-        if child.poll() is not None and not signals and not (out / "STOP").exists():
+        if stop_reason is None:
+            stop_at = _utc_now()
+            if signals:
+                stop_reason = f"signal:{signals[0]}"
+            elif run_stop_path.exists():
+                stop_reason = "run_stop"
+                stop_file_mtime = _file_mtime_utc(run_stop_path)
+            elif runtime_stop_path.exists():
+                stop_reason = "runtime_stop_with_child_exit"
+                stop_file_mtime = _file_mtime_utc(runtime_stop_path)
+            else:
+                stop_reason = f"child_exited:{child.returncode}"
+        if child.poll() is not None and not signals and not run_stop_path.exists():
             if specification.get("command_mode") is not True:
                 failure = "server exited before a requested stop"
             elif child.returncode != 0:
                 failure = f"command exited {child.returncode}"
     except BaseException as error:
+        if stop_reason is None:
+            stop_reason = f"exception:{type(error).__name__}"
+            stop_at = _utc_now()
         failure = f"{type(error).__name__}: {error}"
     finally:
         while True:
@@ -379,6 +436,10 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
             {
                 "status": "failed" if failure else "passed",
                 "error": failure,
+                "stop_reason": stop_reason,
+                "stop_at": stop_at,
+                "stop_file_mtime": stop_file_mtime,
+                "worker_signals": list(signals),
                 "server": {
                     "owned_processes_gone": clean,
                     # Without a scope of the launch's own there is none to remove.

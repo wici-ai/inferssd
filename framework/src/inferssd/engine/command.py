@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Optional
 
 from inferssd.engine.core import Engine
+from inferssd.engine.owned import record_controller_event
 from inferssd.engine.runtime import Runtime
 from inferssd.launch.live import NativeHost
 from inferssd.launch.machine import MachineSource
@@ -75,7 +76,12 @@ def run_native(
         stream.write(event.text)
         stream.flush()
 
+    trigger = "unknown"
+    exit_code: Optional[int] = None
+
     def interrupted(number: int, _frame: object) -> None:
+        nonlocal trigger
+        trigger = f"signal:{number}"
         raise KeyboardInterrupt(f"signal {number}")
 
     runtime = Runtime(
@@ -93,18 +99,50 @@ def run_native(
             str(args.output_dir), args.port, 0, "static", "", list(inputs.extra)
         )
         if not engine.ok:
+            trigger = "unhealthy"
             raise RuntimeError("owned server did not become healthy")
         if session is not None:
-            return session()
+            trigger = "session_returned"
+            exit_code = session()
+            return exit_code
         while engine.alive():
             time.sleep(0.5)
-        return 0
+        trigger = "alive_ended"
+        exit_code = 0
+        return exit_code
     except KeyboardInterrupt:
-        return 130
+        if trigger == "unknown":
+            trigger = "keyboard_interrupt"
+        exit_code = 130
+        return exit_code
+    except BaseException as error:
+        if trigger == "unknown":
+            trigger = f"exception:{type(error).__name__}"
+        raise
     finally:
         try:
             if engine is not None:
-                engine.stop()
+                record_controller_event(
+                    args.output_dir,
+                    "controller_finally",
+                    trigger=trigger,
+                    exit_code=exit_code,
+                    pid=os.getpid(),
+                )
+                try:
+                    engine.stop()
+                except BaseException as error:
+                    record_controller_event(
+                        args.output_dir,
+                        "controller_stop_error",
+                        error_type=type(error).__name__,
+                    )
+                    raise
+                record_controller_event(
+                    args.output_dir,
+                    "controller_stop_done",
+                    exit_code=exit_code,
+                )
         finally:
             for number, previous in handlers.items():
                 signal.signal(number, previous)

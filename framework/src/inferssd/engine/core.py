@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Optional, Protocol, TextIO
 
 from inferssd.launch.types import Resolution
@@ -86,12 +87,22 @@ class NativeEffects:
             return value
 
     def archive(self, directory: str) -> None:
+        gz_path = f"{directory}/server.log.gz"
         with (
             open(f"{directory}/server.log", "rb") as source,
-            gzip.open(f"{directory}/server.log.gz", "wb", 1) as target,
+            gzip.open(gz_path, "wb", 1) as target,
         ):
             shutil.copyfileobj(source, target)
         os.remove(f"{directory}/server.log")
+        run_dir = Path(directory)
+        if (run_dir / "owner.log").exists():
+            from inferssd.engine.owned import record_controller_event
+
+            try:
+                gz_bytes: Optional[int] = os.path.getsize(gz_path)
+            except OSError:
+                gz_bytes = None
+            record_controller_event(run_dir, "archive_done", gz_bytes=gz_bytes)
 
     def port_busy(self, port: int) -> bool:
         """Check local bind/listener state without connect().

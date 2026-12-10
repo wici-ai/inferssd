@@ -24,10 +24,23 @@ from inferssd.platform.host import (
 )
 from inferssd.platform.policy import Policy
 from inferssd.platform.run_directory import Reservation
-from inferssd.platform.worker import cleanup_confirmed, save
+from inferssd.platform.worker import _file_mtime_utc, _utc_now, cleanup_confirmed, save
 
+CONTROLLER_TRACE_FILE = "controller-exit.jsonl"
 SERVER_LOG_TAIL_LINES = 10
 SERVER_LOG_TAIL_BYTES = 64 * 1024
+
+
+def record_controller_event(directory: Path, event: str, **fields: object) -> None:
+    """Append one best-effort UTC controller shutdown breadcrumb."""
+    entry: dict[str, object] = {"at": _utc_now(), "event": event, **fields}
+    try:
+        with (directory / CONTROLLER_TRACE_FILE).open(
+            "a", encoding="utf-8", newline="\n"
+        ) as stream:
+            stream.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
 
 
 def scope_command(resolution: Resolution, policy: Policy) -> tuple[list[str], Optional[str]]:
@@ -211,15 +224,37 @@ class OwnedProcess:
 
     def stop(self) -> None:
         assert self.guardian is not None
-        (self.directory / "STOP").touch()
+        run_stop = self.directory / "STOP"
+        runtime_stop = Path(self.policy.stop_path)
+        run_stop_exists = run_stop.exists()
+        runtime_stop_exists = runtime_stop.exists()
+        record_controller_event(
+            self.directory,
+            "owner_stop_begin",
+            guardian_poll=self.guardian.poll(),
+            server_returncode=self.state().get("returncode"),
+            run_stop_exists=run_stop_exists,
+            run_stop_mtime=_file_mtime_utc(run_stop) if run_stop_exists else None,
+            runtime_stop_exists=runtime_stop_exists,
+            runtime_stop_mtime=_file_mtime_utc(runtime_stop) if runtime_stop_exists else None,
+        )
+        run_stop.touch()
         try:
             ended = self.guardian.wait(timeout=self.policy.cleanup_seconds + 15)
         except subprocess.TimeoutExpired as error:
+            record_controller_event(self.directory, "guardian_wait_timeout")
             # Do not kill a cleanup owner to satisfy the caller's timeout.
             raise RuntimeError(
                 "cleanup is unconfirmed; guardian retains the device lock"
             ) from error
-        if not cleanup_confirmed(self.directory / "ownership.json"):
+        confirmed = cleanup_confirmed(self.directory / "ownership.json")
+        record_controller_event(
+            self.directory,
+            "guardian_wait_done",
+            returncode=ended,
+            cleanup_confirmed=confirmed,
+        )
+        if not confirmed:
             raise RuntimeError("native cleanup receipt is missing or unconfirmed")
         if self.connection is not None:
             self.connection.close()
@@ -228,6 +263,13 @@ class OwnedProcess:
             os.close(self._lock)
             self._lock = None
         receipt = json.loads((self.directory / "ownership.json").read_text(encoding="utf-8"))
+        record_controller_event(
+            self.directory,
+            "owner_stop_done",
+            guardian_returncode=ended,
+            receipt_status=receipt.get("status"),
+            stop_reason=receipt.get("stop_reason"),
+        )
         if ended != 0 or receipt.get("status") != "passed":
             reason = receipt.get("error") or f"guardian exited with {ended}"
             raise RuntimeError(

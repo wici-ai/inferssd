@@ -16,6 +16,7 @@ RESERVED = (
     "server.log.gz",
     "runtime.json",
     "owner.log",
+    "controller-exit.jsonl",
     "ownership.json",
     "server-state.json",
     "guardian.log",
