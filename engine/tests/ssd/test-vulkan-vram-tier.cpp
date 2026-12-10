@@ -344,9 +344,15 @@ int main() {
     for (int i = 0; i < 4; ++i) { if (!held_flags[i]) { fail("expected expert to be held"); } }
     for (int i = 4; i < 6; ++i) { if (held_flags[i]) { fail("expected expert not to be held"); } }
 
-    // Token 2..4: Verify SWIGLU, SWIGLU_CLAMP, SITU hits match reference!
-    const int kinds[3] = { SSD_VRAM_ACTIVATION_SWIGLU, SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, SSD_VRAM_ACTIVATION_SITU };
-    for (int k = 0; k < 3; ++k) {
+    // Token 2..6: Verify SWIGLU, SWIGLU_CLAMP, SITU, GEGLU, REGLU hits match reference!
+    const int kinds[5] = {
+        SSD_VRAM_ACTIVATION_SWIGLU,
+        SSD_VRAM_ACTIVATION_SWIGLU_CLAMP,
+        SSD_VRAM_ACTIVATION_SITU,
+        SSD_VRAM_ACTIVATION_GEGLU,
+        SSD_VRAM_ACTIVATION_REGLU,
+    };
+    for (int k = 0; k < 5; ++k) {
         if (provider->api->begin(tier, 1, uint64_t(2 + k), 1, err, sizeof(err))) { fail(err); }
         if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
         for (int i = 0; i < 4; ++i) {
@@ -370,33 +376,8 @@ int main() {
         }
     }
 
-    for (int k = 0; k < 2; ++k) {
-        const int extra_kind = k == 0 ? SSD_VRAM_ACTIVATION_GEGLU : SSD_VRAM_ACTIVATION_REGLU;
-        if (provider->api->begin(tier, 10, uint64_t(1 + k), 1, err, sizeof(err))) { fail(err); }
-        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
-        for (int i = 0; i < 4; ++i) {
-            if (slots[i] < 0) { fail("expected resident hit on GEGLU/REGLU decode"); }
-        }
-        const ssd_vram_activation act = { extra_kind, beta, linear_beta, limit };
-        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act, err, sizeof(err))) {
-            fail(err);
-        }
-        contrib.assign(4 * size_t(latent), 0.0f);
-        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
-        for (int i = 0; i < 4; ++i) {
-            std::vector<float> ref;
-            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), extra_kind, limit, beta, linear_beta, nullptr, 0.0f, ref);
-            for (auto & v : ref) { v *= dec_w[i]; }
-            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref.data(), size_t(latent));
-            if (e > 5e-3) {
-                std::fprintf(stderr, "decode kind=%d expert=%d rel_l2=%g\n", extra_kind, i, e);
-                fail("GEGLU/REGLU decode numerical mismatch");
-            }
-        }
-    }
-
     // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
-    if (provider->api->begin(tier, 1, 5, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 7, 1, err, sizeof(err))) { fail(err); }
     ssd_vram_request l1_reqs[2] = {
         make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
         make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
@@ -413,7 +394,7 @@ int main() {
     }
     if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
 
-    if (provider->api->begin(tier, 1, 6, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 8, 1, err, sizeof(err))) { fail(err); }
     if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
     if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
     if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
@@ -433,7 +414,7 @@ int main() {
     }
 
     // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
-    if (provider->api->begin(tier, 1, 7, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 9, 1, err, sizeof(err))) { fail(err); }
     int row_slots[4] = {};
     if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
     const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };
