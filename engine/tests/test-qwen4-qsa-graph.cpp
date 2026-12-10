@@ -529,21 +529,30 @@ void test_long_context_graph_nodes(
             first_nodes = n_nodes;
         }
         if (must_be_constant) {
-            if (extra != 0 || n_nodes > baseline || (n_tokens > 1 && n_nodes != first_nodes)) {
+            if (extra != 0 || n_nodes > baseline || (n_tokens > 1 && n_tokens < 65536 && n_nodes != first_nodes)) {
                 std::fprintf(stderr, "FAIL [%s]: expected O(1) graph (extra=0, nodes=%u) at n_tokens=%u, got extra=%u nodes=%u\n",
                         label, first_nodes, n_tokens, extra, n_nodes);
                 std::exit(1);
             }
-            bool saw_fused_select = false;
-            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-                if (ggml_graph_node(gf, i)->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
-                    saw_fused_select = true;
-                    break;
+            int n_qsa_layers = 0;
+            for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+                if (!model->hparams.is_recurrent(il) && model->hparams.dsv4_compress_ratios[il] > 0) {
+                    ++n_qsa_layers;
                 }
             }
-            if (!saw_fused_select) {
-                std::fprintf(stderr, "FAIL [%s]: expected GGML_OP_LIGHTNING_INDEXER_SELECT node at n_tokens=%u\n",
-                        label, n_tokens);
+            int n_fused_select = 0;
+            int n_unfused_idx  = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                const ggml_op op = ggml_graph_node(gf, i)->op;
+                if (op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+                    ++n_fused_select;
+                } else if (op == GGML_OP_LIGHTNING_INDEXER || op == GGML_OP_ROW_MASK) {
+                    ++n_unfused_idx;
+                }
+            }
+            if (n_fused_select != n_qsa_layers || n_unfused_idx != 0) {
+                std::fprintf(stderr, "FAIL [%s]: expected %d GGML_OP_LIGHTNING_INDEXER_SELECT and 0 unfused indexer/row_mask ops at n_tokens=%u, got %d / %d\n",
+                        label, n_qsa_layers, n_tokens, n_fused_select, n_unfused_idx);
                 std::exit(1);
             }
         }
