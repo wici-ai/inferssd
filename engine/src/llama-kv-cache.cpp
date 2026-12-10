@@ -791,6 +791,48 @@ void llama_kv_cache::release_attn_rot() {
     attn_rot.v = nullptr;
 }
 
+llama_kv_cache::llama_kv_cache(
+        const llama_model & model,
+      const llama_hparams & hparams,
+     const llama_kv_cache * kv_shared,
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & share) :
+    model(model),
+    hparams(hparams),
+    orig_type_k(kv_shared ? kv_shared->orig_type_k : GGML_TYPE_COUNT),
+    orig_type_v(kv_shared ? kv_shared->orig_type_v : GGML_TYPE_COUNT),
+    v_trans(kv_shared ? kv_shared->v_trans : true),
+    n_seq_max(kv_shared ? kv_shared->n_seq_max : 1),
+    n_stream(kv_shared ? kv_shared->n_stream : 1),
+    n_pad(kv_shared ? kv_shared->n_pad : 1),
+    n_swa(kv_shared ? kv_shared->n_swa : 0),
+    swa_type(kv_shared ? kv_shared->swa_type : LLAMA_SWA_TYPE_NONE),
+    size_max(kv_shared ? kv_shared->size_max : 0),
+    cell_ratio(kv_shared ? kv_shared->cell_ratio : 1),
+    kv_shared(kv_shared) {
+    if (kv_shared == nullptr) {
+        throw std::runtime_error("shared KV cache backing instance is null");
+    }
+    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+        if (filter && !filter((int32_t) il)) {
+            continue;
+        }
+        const int32_t il_src = share ? share((int32_t) il) : -1;
+        const auto it = kv_shared->map_layer_ids.find(il_src);
+        if (il_src < 0 || it == kv_shared->map_layer_ids.end()) {
+            throw std::runtime_error(format("shared KV cache source layer %d missing for layer %u", il_src, il));
+        }
+        if (kv_shared->hparams.n_embd_head_k(il_src) != hparams.n_embd_head_k(il) ||
+            kv_shared->hparams.n_embd_head_v(il_src) != hparams.n_embd_head_v(il)) {
+            throw std::runtime_error(format(
+                    "shared KV cache head dim mismatch at layer %u (got k=%u v=%u, target layer %d has k=%u v=%u)",
+                    il, hparams.n_embd_head_k(il), hparams.n_embd_head_v(il),
+                    il_src, kv_shared->hparams.n_embd_head_k(il_src), kv_shared->hparams.n_embd_head_v(il_src)));
+        }
+        shared_layer_map[(int32_t) il] = il_src;
+    }
+}
+
 llama_kv_cache::~llama_kv_cache() {
     std::shared_ptr<ssd::kv_backing> old_spill;
     if (spill_budget) {
@@ -813,6 +855,9 @@ llama_kv_cache::~llama_kv_cache() {
 }
 
 void llama_kv_cache::clear(bool data) {
+    if (kv_shared) {
+        return;
+    }
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1642,6 +1687,9 @@ uint32_t llama_kv_cache::get_n_layers_in_tier(kv_tier tier) const {
 }
 
 bool llama_kv_cache::is_tensor_host_pinned(const ggml_tensor * t) const noexcept {
+    if (kv_shared) {
+        return kv_shared->is_tensor_host_pinned(t);
+    }
     if (!t) {
         return false;
     }
@@ -2248,6 +2296,9 @@ std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
 }
 
 uint32_t llama_kv_cache::max_context_cells() const {
+    if (kv_shared) {
+        return kv_shared->max_context_cells();
+    }
     uint32_t limit = UINT32_MAX;
     for (const auto & layer : layers) {
         for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
@@ -4384,10 +4435,13 @@ void llama_kv_cache::trim_cells(uint32_t n) {
 }
 
 uint32_t llama_kv_cache::get_generation() const {
-    return generation;
+    return kv_shared ? kv_shared->get_generation() : generation;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (kv_shared) {
+        return true;
+    }
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
     if (p0 < 0) {
@@ -4458,6 +4512,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (kv_shared) {
+        return;
+    }
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
 
@@ -4545,6 +4602,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    if (kv_shared) {
+        return;
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -4574,6 +4634,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (kv_shared) {
+        return;
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
@@ -4619,6 +4682,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (kv_shared) {
+        return;
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
 
@@ -4653,6 +4719,9 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
+    if (kv_shared) {
+        return kv_shared->seq_pos_min(seq_id);
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -4661,6 +4730,9 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
 }
 
 llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+    if (kv_shared) {
+        return kv_shared->seq_pos_max(seq_id);
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -4670,6 +4742,9 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (kv_shared) {
+        return ret;
+    }
     for (const auto & layer : layers) {
         for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
             if (!store->buf) {
@@ -4755,6 +4830,10 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
 
+    if (kv_shared) {
+        return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
+    }
+
     bool do_shift = get_has_shift();
 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
@@ -4812,6 +4891,38 @@ bool llama_kv_cache::restore_ubatch_metadata(metadata_undo & saved) noexcept {
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     slot_info_vec_t res;
+    if (kv_shared) {
+        res.reserve(ubatches.size());
+        for (const auto & ubatch : ubatches) {
+            slot_info sinfo;
+            if (kv_shared->n_stream == 1) {
+                sinfo.s0 = 0;
+                sinfo.s1 = 0;
+                sinfo.strm = { 0 };
+            } else {
+                uint32_t s_min = UINT32_MAX;
+                uint32_t s_max = 0;
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const uint32_t s = kv_shared->get_stream(ubatch.seq_id[i][0]);
+                    if (std::find(sinfo.strm.begin(), sinfo.strm.end(), s) == sinfo.strm.end()) {
+                        sinfo.strm.push_back(s);
+                        s_min = std::min(s_min, s);
+                        s_max = std::max(s_max, s);
+                    }
+                }
+                if (sinfo.strm.empty() || s_max - s_min + 1 != sinfo.strm.size() || ubatch.n_tokens % sinfo.strm.size() != 0) {
+                    return {};
+                }
+                std::sort(sinfo.strm.begin(), sinfo.strm.end());
+                sinfo.s0 = s_min;
+                sinfo.s1 = s_max;
+            }
+            const size_t n_tps = ubatch.n_tokens / sinfo.strm.size();
+            sinfo.idxs.assign(sinfo.strm.size(), std::vector<uint32_t>(n_tps, 0));
+            res.push_back(std::move(sinfo));
+        }
+        return res;
+    }
     std::vector<std::unique_ptr<metadata_undo>> states;
     states.reserve(ubatches.size());
     res.reserve(ubatches.size());
@@ -5216,6 +5327,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (kv_shared) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -5227,30 +5341,39 @@ bool llama_kv_cache::get_can_shift() const {
 }
 
 uint32_t llama_kv_cache::get_size() const {
+    if (kv_shared) {
+        return kv_shared->get_size();
+    }
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
 }
 
 uint32_t llama_kv_cache::get_size_max() const {
-    return size_max;
+    return kv_shared ? kv_shared->get_size_max() : size_max;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
-    return n_seq_max;
+    return kv_shared ? kv_shared->get_n_seq_max() : n_seq_max;
 }
 
 uint32_t llama_kv_cache::get_n_stream() const {
-    return n_stream;
+    return kv_shared ? kv_shared->get_n_stream() : n_stream;
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+    if (kv_shared) {
+        return kv_shared->get_stream(seq_id);
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return seq_to_stream[seq_id];
 }
 
 bool llama_kv_cache::get_has_shift() const {
+    if (kv_shared) {
+        return false;
+    }
     bool result = false;
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -5261,11 +5384,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return kv_shared ? kv_shared->type_k() : layers[0].k->type;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return kv_shared ? kv_shared->type_v() : layers[0].v->type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -5292,6 +5415,9 @@ ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+    if (kv_shared) {
+        return kv_shared->get_n_kv(sinfo);
+    }
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
@@ -5308,6 +5434,9 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (kv_shared) {
+        return kv_shared->get_k(ctx, shared_layer_map.at(il), n_kv, sinfo);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -5329,6 +5458,9 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (kv_shared) {
+        return kv_shared->get_v(ctx, shared_layer_map.at(il), n_kv, sinfo);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -5453,6 +5585,9 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    if (kv_shared) {
+        return kv_shared->build_input_k_idxs(ctx, ubatch);
+    }
     const uint32_t n_tokens = ubatch.n_tokens;
 
     ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
@@ -5463,6 +5598,9 @@ ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama
 }
 
 ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    if (kv_shared) {
+        return kv_shared->build_input_v_idxs(ctx, ubatch);
+    }
     const uint32_t n_tokens = ubatch.n_tokens;
 
     ggml_tensor * v_idxs;
@@ -5479,16 +5617,25 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
+    if (kv_shared) {
+        return kv_shared->build_input_k_rot(ctx);
+    }
     GGML_UNUSED(ctx);
     return attn_rot.k;
 }
 
 ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
+    if (kv_shared) {
+        return kv_shared->build_input_v_rot(ctx);
+    }
     GGML_UNUSED(ctx);
     return attn_rot.v;
 }
 
 ggml_tensor * llama_kv_cache::get_k_rot(int32_t il) const {
+    if (kv_shared) {
+        return kv_shared->get_k_rot(shared_layer_map.at(il));
+    }
     if (!attn_rot.k) {
         return nullptr;
     }
@@ -5510,6 +5657,9 @@ ggml_tensor * llama_kv_cache::get_k_rot(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::get_v_rot(int32_t il) const {
+    if (kv_shared) {
+        return kv_shared->get_v_rot(shared_layer_map.at(il));
+    }
     if (!attn_rot.v) {
         return nullptr;
     }
@@ -5531,6 +5681,9 @@ ggml_tensor * llama_kv_cache::get_v_rot(int32_t il) const {
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    if (kv_shared) {
+        return;
+    }
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -5547,6 +5700,9 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    if (kv_shared) {
+        return;
+    }
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -5908,6 +6064,9 @@ static void set_input_kq_mask_range(const args_set_input_kq_mask & args, int32_t
 }
 
 bool llama_kv_cache::can_use_range_kq_mask(const llama_ubatch & ubatch, uint32_t n_kv, bool is_full, const llama_cparams & cparams) const {
+    if (kv_shared) {
+        return false;
+    }
     if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f) {
         return false;
     }
@@ -5947,6 +6106,10 @@ bool llama_kv_cache::can_use_range_kq_mask(const llama_ubatch & ubatch, uint32_t
 }
 
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_override) const {
+    if (kv_shared) {
+        kv_shared->set_input_kq_mask(dst, ubatch, causal_attn, n_kv_override);
+        return;
+    }
     const uint32_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
@@ -6362,6 +6525,10 @@ void llama_kv_cache::set_input_kpool(
 }
 
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
+    if (kv_shared) {
+        kv_shared->set_input_k_rot(dst);
+        return;
+    }
     if (dst == nullptr || dst == attn_rot.k || (attn_rot.buf && dst->buffer == attn_rot.buf.get())) {
         return;
     }
@@ -6376,6 +6543,10 @@ void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
 }
 
 void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
+    if (kv_shared) {
+        kv_shared->set_input_v_rot(dst);
+        return;
+    }
     if (dst == nullptr || dst == attn_rot.v || (attn_rot.buf && dst->buffer == attn_rot.buf.get())) {
         return;
     }
@@ -7535,6 +7706,7 @@ bool llama_kv_cache_context::next() {
 }
 
 bool llama_kv_cache_context::save_precompute() {
+    if (kv->is_shared()) { return true; }
     if (ubatches.empty()) { return false; }
     precompute_undo = kv->save_ubatch_metadata(sinfos[i_cur]);
     return true;
@@ -7559,7 +7731,9 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    if (!kv->is_shared()) {
+        kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    }
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;

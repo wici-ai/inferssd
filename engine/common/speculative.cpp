@@ -50,6 +50,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"none",          COMMON_SPECULATIVE_TYPE_NONE},
     {"draft",         COMMON_SPECULATIVE_TYPE_DRAFT},
     {"eagle3",        COMMON_SPECULATIVE_TYPE_EAGLE3},
+    {"draft-eagle3",  COMMON_SPECULATIVE_TYPE_EAGLE3},
     {"ngram_simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram_map_k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -77,7 +78,13 @@ static bool common_speculative_are_compatible(
     const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt);
     const llama_vocab * vocab_dft = llama_model_get_vocab(model_dft);
 
-    const bool vocab_type_tgt = llama_vocab_type(vocab_tgt);
+    const enum llama_vocab_type vocab_type_tgt_enum = llama_vocab_type(vocab_tgt);
+    const enum llama_vocab_type vocab_type_dft_enum = llama_vocab_type(vocab_dft);
+    if (vocab_type_tgt_enum == LLAMA_VOCAB_TYPE_NONE && vocab_type_dft_enum == LLAMA_VOCAB_TYPE_NONE) {
+        return llama_vocab_n_tokens(vocab_tgt) == llama_vocab_n_tokens(vocab_dft);
+    }
+
+    const bool vocab_type_tgt = vocab_type_tgt_enum;
     LOG_DBG("%s: vocab_type tgt: %d\n", __func__, vocab_type_tgt);
 
     const bool vocab_type_dft = llama_vocab_type(vocab_dft);
@@ -952,10 +959,278 @@ struct common_speculative_state_dflash : public common_speculative_state {
 };
 
 struct common_speculative_state_eagle3 : public common_speculative_state {
-    common_speculative_state_eagle3(enum common_speculative_type type) : common_speculative_state(type) {}
+    llama_context * ctx_tgt = nullptr;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft;
+
+    llama_batch batch     = {};
+    llama_batch batch_enc = {};
+
+    common_sampler_ptr smpl;
+
+    int32_t n_embd_dec   = 0;
+    int32_t n_embd_enc   = 0;
+    int32_t n_embd_tgt   = 0;
+    int32_t n_layer_tgt  = 0;
+    int32_t n_ubatch_dft = 0;
+
+    std::vector<int32_t> target_layer_ids;
+
+    // Deferred boundary pair (g_P, pos P) waiting for token[P+1] from the next process() or draft() call.
+    std::vector<float> pending_g_last;
+    llama_pos          pending_pos_last = -1;
+
+    // Snapshot of the most recent process()'s encoder output for rebasing pending_g_last in accept().
+    std::vector<float>     verify_g;
+    std::vector<llama_pos> verify_pos;
+    int32_t                verify_g_rows = 0;
+
+    std::vector<float>       features_buf;
+    std::vector<float>       g_embd_buf;
+    std::vector<llama_token> dec_tokens;
+    std::vector<llama_pos>   dec_pos;
+    std::vector<float>       dec_h_buf;
+
+    size_t n_ingest_tokens = 0;
+
+    common_speculative_state_eagle3(
+            enum common_speculative_type type,
+            llama_context * ctx_tgt,
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft) :
+            common_speculative_state(type),
+            ctx_tgt(ctx_tgt),
+            ctx_dft(std::move(ctx_dft)) {
+        GGML_ASSERT(this->ctx_tgt && this->ctx_dft && "EAGLE3 requires ctx_tgt and ctx_dft to be set");
+
+        auto * draft = this->ctx_dft.get();
+        const llama_model * model_dft = llama_get_model(draft);
+        const llama_model * model_tgt = llama_get_model(this->ctx_tgt);
+
+        const int32_t * ids   = llama_model_target_layer_ids(model_dft);
+        const uint32_t  ids_n = llama_model_target_layer_ids_n(model_dft);
+        if (!ids || ids_n != 3) {
+            throw std::runtime_error("draft model is not eagle3 (expected 3 target layers, got " +
+                    std::to_string(ids_n) + ")");
+        }
+        target_layer_ids.assign(ids, ids + ids_n);
+
+        n_embd_tgt  = llama_model_n_embd(model_tgt);
+        n_embd_dec  = llama_model_n_embd(model_dft);
+        n_layer_tgt = llama_model_n_layer(model_tgt);
+        if (n_embd_tgt <= 0 || n_embd_dec <= 0 ||
+                (int64_t) llama_model_n_embd_inp_enc(model_dft) != (int64_t) ids_n * (int64_t) n_embd_tgt) {
+            throw std::runtime_error("EAGLE3 draft hidden dimensions do not match the target model");
+        }
+        if (!common_speculative_are_compatible(model_tgt, model_dft)) {
+            throw std::runtime_error("EAGLE3 draft vocabulary is not compatible with the target model");
+        }
+        for (int32_t lid : target_layer_ids) {
+            if (lid < 0 || lid > n_layer_tgt) {
+                throw std::runtime_error("EAGLE3 target layer id " + std::to_string(lid) +
+                        " is outside [0, " + std::to_string(n_layer_tgt) + "]");
+            }
+        }
+
+        n_embd_enc   = (int32_t) ids_n * n_embd_tgt;
+        n_ubatch_dft = (int32_t) llama_n_ubatch(draft);
+        if (n_ubatch_dft < 1) {
+            throw std::runtime_error("EAGLE3 draft context requires n_ubatch >= 1");
+        }
+
+        batch     = llama_batch_init(n_ubatch_dft, 0, 1);
+        batch_enc = llama_batch_init(n_ubatch_dft, n_embd_enc, 1);
+
+        common_params_sampling sparams;
+        sparams.no_perf  = false;
+        sparams.top_k    = 10;
+        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+        smpl.reset(common_sampler_init(model_dft, sparams));
+
+        for (int32_t lid : target_layer_ids) {
+            if (lid < n_layer_tgt) {
+                llama_set_embeddings_layer_inp(this->ctx_tgt, (uint32_t) lid, true);
+            } else {
+                llama_set_embeddings_nextn(this->ctx_tgt, true, /* masked */ false);
+            }
+        }
+        llama_set_embeddings_nextn(draft, true, /* masked */ true);
+
+        pending_g_last.assign((size_t) n_embd_dec, 0.0f);
+    }
+
+    ~common_speculative_state_eagle3() override {
+        llama_batch_free(batch);
+        llama_batch_free(batch_enc);
+    }
 
     void begin(const llama_tokens & prompt) override {
-        GGML_UNUSED(prompt);
+        const int32_t n = (int32_t) prompt.size();
+        if (n <= 0 || !ctx_dft) {
+            return;
+        }
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), 0);
+        if (pos_max < n - 2) {
+            LOG_WRN("%s: EAGLE3 ctx_dft pos_max=%d < N-2=%d; process() may have skipped prefill batches\n",
+                    __func__, (int) pos_max, n - 2);
+        }
+    }
+
+    void clear() override {
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 0, -1, -1);
+        }
+        std::fill(pending_g_last.begin(), pending_g_last.end(), 0.0f);
+        pending_pos_last = -1;
+        verify_g.clear();
+        verify_pos.clear();
+        verify_g_rows = 0;
+        if (smpl) {
+            common_sampler_reset(smpl.get());
+        }
+        last_process_graph_rebuilt = false;
+        last_draft_graph_rebuilt   = false;
+    }
+
+    void synchronize() override {
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft.get());
+        }
+    }
+
+    size_t ingested_tokens() const override {
+        return n_ingest_tokens;
+    }
+
+    bool process(const llama_batch & batch_in, llama_seq_id target_seq_id) override {
+        last_process_graph_rebuilt = false;
+        if (batch_in.n_tokens <= 0 || !batch_in.token || batch_in.embd) {
+            return true;
+        }
+
+        std::vector<int32_t> rows;
+        rows.reserve((size_t) batch_in.n_tokens);
+        for (int32_t i = 0; i < batch_in.n_tokens; ++i) {
+            if (!batch_in.seq_id) {
+                if (target_seq_id == 0) {
+                    rows.push_back(i);
+                }
+            } else if (batch_in.n_seq_id && batch_in.n_seq_id[i] > 0 &&
+                    std::find(batch_in.seq_id[i], batch_in.seq_id[i] + batch_in.n_seq_id[i], target_seq_id) !=
+                    batch_in.seq_id[i] + batch_in.n_seq_id[i]) {
+                rows.push_back(i);
+            }
+        }
+        if (rows.empty()) {
+            return true;
+        }
+
+        const int32_t n_rows = (int32_t) rows.size();
+        features_buf.resize((size_t) n_rows * (size_t) n_embd_enc);
+
+        llama_synchronize(ctx_tgt);
+        for (size_t k = 0; k < target_layer_ids.size(); ++k) {
+            const int32_t lid = target_layer_ids[k];
+            const float * layer = lid < n_layer_tgt
+                ? llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) lid)
+                : llama_get_embeddings_nextn(ctx_tgt);
+            if (!layer) {
+                LOG_ERR("%s: EAGLE3 target layer %d input not extracted\n", __func__, lid);
+                return false;
+            }
+            for (int32_t r = 0; r < n_rows; ++r) {
+                float * dst = features_buf.data() + (size_t) r * (size_t) n_embd_enc + k * (size_t) n_embd_tgt;
+                const float * src = layer + (size_t) rows[r] * (size_t) n_embd_tgt;
+                std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+            }
+        }
+
+        auto * draft   = ctx_dft.get();
+        auto * mem_dft = llama_get_memory(draft);
+        g_embd_buf.resize((size_t) n_rows * (size_t) n_embd_dec);
+
+        for (int32_t off = 0; off < n_rows; off += n_ubatch_dft) {
+            const int32_t n_chunk = std::min(n_ubatch_dft, n_rows - off);
+            const llama_pos base_pos = llama_memory_seq_pos_max(mem_dft, 0) + 1;
+            batch_enc.n_tokens = n_chunk;
+            std::memcpy(batch_enc.embd,
+                    features_buf.data() + (size_t) off * (size_t) n_embd_enc,
+                    (size_t) n_chunk * (size_t) n_embd_enc * sizeof(float));
+            for (int32_t j = 0; j < n_chunk; ++j) {
+                batch_enc.pos[j]       = base_pos + j;
+                batch_enc.n_seq_id[j]  = 1;
+                batch_enc.seq_id[j][0] = 0;
+                batch_enc.logits[j]    = 1;
+            }
+            const int32_t rc = llama_encode(draft, batch_enc);
+            if (rc != 0) {
+                LOG_ERR("%s: EAGLE3 llama_encode failed rc=%d (n_chunk=%d, offset=%d)\n",
+                        __func__, rc, n_chunk, off);
+                return false;
+            }
+            llama_synchronize(draft);
+            const float * g_chunk = llama_get_embeddings_nextn(draft);
+            if (!g_chunk) {
+                LOG_ERR("%s: EAGLE3 encoder produced no output\n", __func__);
+                return false;
+            }
+            std::memcpy(g_embd_buf.data() + (size_t) off * (size_t) n_embd_dec,
+                    g_chunk,
+                    (size_t) n_chunk * (size_t) n_embd_dec * sizeof(float));
+        }
+
+        dec_tokens.clear();
+        dec_pos.clear();
+        dec_h_buf.clear();
+        auto push_dec = [&](llama_token tok, llama_pos pos, const float * g_row) {
+            dec_tokens.push_back(tok);
+            dec_pos.push_back(pos);
+            dec_h_buf.insert(dec_h_buf.end(), g_row, g_row + n_embd_dec);
+        };
+
+        const llama_pos first_in_pos = batch_in.pos ? batch_in.pos[rows[0]] : 0;
+        if (pending_pos_last >= 0 && pending_pos_last + 1 == first_in_pos) {
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, 0);
+            if (pending_pos_last > dft_pos_max) {
+                push_dec(batch_in.token[rows[0]], pending_pos_last, pending_g_last.data());
+            }
+        }
+        for (int32_t r = 0; r + 1 < n_rows; ++r) {
+            const llama_pos pos_r = batch_in.pos ? batch_in.pos[rows[r]] : (first_in_pos + r);
+            push_dec(batch_in.token[rows[r + 1]], pos_r, g_embd_buf.data() + (size_t) r * (size_t) n_embd_dec);
+        }
+
+        if (!dec_tokens.empty()) {
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, 0);
+            if (dec_pos.front() <= dft_pos_max) {
+                llama_memory_seq_rm(mem_dft, 0, dec_pos.front(), -1);
+            }
+            const int32_t n_dec = (int32_t) dec_tokens.size();
+            for (int32_t off = 0; off < n_dec; off += n_ubatch_dft) {
+                const int32_t n_chunk = std::min(n_ubatch_dft, n_dec - off);
+                common_batch_clear(batch);
+                for (int32_t j = 0; j < n_chunk; ++j) {
+                    common_batch_add(batch, dec_tokens[off + j], dec_pos[off + j], { 0 }, false);
+                }
+                const int32_t rc = llama_decode_mtp(draft, batch, dec_h_buf.data() + (size_t) off * (size_t) n_embd_dec);
+                if (rc != 0) {
+                    LOG_ERR("%s: EAGLE3 decoder catch-up failed rc=%d (n_chunk=%d, pos0=%d)\n",
+                            __func__, rc, n_chunk, (int) dec_pos[off]);
+                    return false;
+                }
+            }
+        }
+
+        const size_t row_bytes = (size_t) n_embd_dec * sizeof(float);
+        verify_pos.resize((size_t) n_rows);
+        for (int32_t r = 0; r < n_rows; ++r) {
+            verify_pos[r] = batch_in.pos ? batch_in.pos[rows[r]] : (first_in_pos + r);
+        }
+        pending_pos_last = verify_pos.back();
+        verify_g_rows    = n_rows;
+        verify_g.resize((size_t) n_rows * (size_t) n_embd_dec);
+        std::memcpy(verify_g.data(), g_embd_buf.data(), row_bytes * (size_t) n_rows);
+        std::memcpy(pending_g_last.data(), g_embd_buf.data() + (size_t) (n_rows - 1) * (size_t) n_embd_dec, row_bytes);
+        n_ingest_tokens += (size_t) n_rows;
+        return true;
     }
 
     void draft(
@@ -964,17 +1239,71 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
             llama_token id_last,
             llama_pos pos0,
             llama_tokens & draft_tokens) override {
-        // TODO: implement
-        GGML_UNUSED(params);
         GGML_UNUSED(prompt_tgt);
-        GGML_UNUSED(id_last);
-        GGML_UNUSED(pos0);
-        GGML_UNUSED(draft_tokens);
+        last_draft_graph_rebuilt = false;
+        if (!ctx_dft || pending_pos_last < 0 || params.draft.n_max <= 0) {
+            return;
+        }
+        if (pos0 >= 0 && pending_pos_last != pos0 - 1) {
+            LOG_DBG("%s: EAGLE3 pending_pos_last=%d does not match pos0-1=%d; skipping draft\n",
+                    __func__, (int) pending_pos_last, (int) (pos0 - 1));
+            return;
+        }
+
+        auto * draft = ctx_dft.get();
+        common_sampler_reset(smpl.get());
+        llama_memory_seq_rm(llama_get_memory(draft), 0, pending_pos_last, -1);
+
+        dec_h_buf.assign(pending_g_last.begin(), pending_g_last.end());
+        common_batch_clear(batch);
+        common_batch_add(batch, id_last, pending_pos_last, { 0 }, true);
+
+        int32_t rc = llama_decode_mtp(draft, batch, dec_h_buf.data());
+        if (rc != 0) {
+            LOG_ERR("%s: EAGLE3 seed decode failed rc=%d\n", __func__, rc);
+            return;
+        }
+
+        for (int32_t i = 0; i < params.draft.n_max; ++i) {
+            common_sampler_sample(smpl.get(), draft, 0, true);
+            const float * prenorm = llama_get_embeddings_nextn_ith(draft, 0);
+            const auto * cur_p = common_sampler_get_candidates(smpl.get(), true);
+            if (!cur_p || cur_p->size == 0 || cur_p->data[0].p < params.draft.p_min) {
+                break;
+            }
+
+            const llama_token id = cur_p->data[0].id;
+            common_sampler_accept(smpl.get(), id, true);
+            draft_tokens.push_back(id);
+
+            if ((int32_t) draft_tokens.size() >= params.draft.n_max || !prenorm) {
+                break;
+            }
+
+            dec_h_buf.assign(prenorm, prenorm + n_embd_dec);
+            common_batch_clear(batch);
+            common_batch_add(batch, id, pending_pos_last + (i + 1), { 0 }, true);
+            rc = llama_decode_mtp(draft, batch, dec_h_buf.data());
+            if (rc != 0) {
+                LOG_ERR("%s: EAGLE3 draft decode[%d] failed rc=%d\n", __func__, i, rc);
+                break;
+            }
+        }
+    }
+
+    bool wants_zero_accept() const override {
+        return true;
     }
 
     void accept(uint16_t n_accepted) override {
-        // noop
-        GGML_UNUSED(n_accepted);
+        if (verify_g_rows <= 0) {
+            return;
+        }
+        const int32_t i_g = std::min<int32_t>(n_accepted, verify_g_rows - 1);
+        pending_pos_last = verify_pos[i_g];
+        std::memcpy(pending_g_last.data(),
+                verify_g.data() + (size_t) i_g * (size_t) n_embd_dec,
+                (size_t) n_embd_dec * sizeof(float));
     }
 
     int32_t n_max(const common_params_speculative & params) const override {
@@ -1047,6 +1376,9 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
 // state the one before it left. The steps' rows leave the head's cache again before the target verifies them.
 struct common_speculative_state_draft_mtp : public common_speculative_state {
     llama_context * ctx;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft;
+    llama_context * ctx_run;
+    bool            is_mem_shared = false;
     llama_batch     batch;
     int32_t         n_embd_h;
 
@@ -1057,12 +1389,20 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
     std::vector<float> h_step; // the hidden state a step reads
 
-    common_speculative_state_draft_mtp(enum common_speculative_type type, llama_context * ctx)
-        : common_speculative_state(type), ctx(ctx) {
-        const llama_model * model = llama_get_model(ctx);
-        n_embd_h = llama_model_n_embd_h(model);
+    common_speculative_state_draft_mtp(
+            enum common_speculative_type type,
+            llama_context * ctx,
+            std::unique_ptr<llama_context, decltype(&llama_free)> draft_ctx = { nullptr, llama_free })
+        : common_speculative_state(type), ctx(ctx), ctx_dft(std::move(draft_ctx)) {
+        ctx_run       = ctx_dft ? ctx_dft.get() : ctx;
+        is_mem_shared = ctx_dft && llama_get_ctx_other(ctx_dft.get()) == ctx;
+        const llama_model * model_run = llama_get_model(ctx_run);
+        n_embd_h = llama_model_n_embd_h(model_run);
         batch    = llama_batch_init(1, 0, 1);
         llama_set_embeddings_nextn(ctx, true, /* masked */ true);
+        if (ctx_dft) {
+            llama_set_embeddings_nextn(ctx_dft.get(), true, /* masked */ true);
+        }
     }
 
     ~common_speculative_state_draft_mtp() override {
@@ -1071,6 +1411,23 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
     void begin(const llama_tokens & prompt) override {
         GGML_UNUSED(prompt);
+    }
+
+    void clear() override {
+        h_pos.clear();
+        h_rows.clear();
+        h_step.clear();
+        if (ctx_dft && !is_mem_shared) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 0, -1, -1);
+        }
+        last_draft_graph_rebuilt   = false;
+        last_process_graph_rebuilt = false;
+    }
+
+    void synchronize() override {
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft.get());
+        }
     }
 
     bool process(const llama_batch & b, llama_seq_id target_seq_id) override {
@@ -1127,33 +1484,40 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
         const float p_min = params.draft.p_min_explicit ? params.draft.p_min : 0.0f;
         const bool track_reuse = common_speculative_graph_reuse_enabled();
         llama_token ple_hist[16];
-        size_t ple_hist_len = std::min<size_t>(prompt_tgt.size(), 15);
-        if (ple_hist_len > 0) {
-            std::memcpy(ple_hist, prompt_tgt.data() + (prompt_tgt.size() - ple_hist_len), ple_hist_len * sizeof(llama_token));
+        size_t ple_hist_len = 0;
+        if (!ctx_dft) {
+            ple_hist_len = std::min<size_t>(prompt_tgt.size(), 15);
+            if (ple_hist_len > 0) {
+                std::memcpy(ple_hist, prompt_tgt.data() + (prompt_tgt.size() - ple_hist_len), ple_hist_len * sizeof(llama_token));
+            }
+            llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &id_last, 1);
+            ple_hist[ple_hist_len++] = id_last;
         }
-        llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &id_last, 1);
-        ple_hist[ple_hist_len++] = id_last;
         llama_token tok = id_last;
         for (int32_t k = 0; k < params.draft.n_max; ++k) {
             // greedy; only compute softmax when an explicit p_min can gate drafting step k + 1.
             // Once step k has run, always keep its token and only use p < p_min to stop step k + 1.
             const bool need_h_next = k + 1 < params.draft.n_max;
             const bool need_prob   = p_min > 0.0f && need_h_next;
-            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
-            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx_run).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx_run) : 0;
+            // With shared read-only target KV (e.g. Gemma 4 assistant), every draft token queries at pos0.
+            const llama_pos step_pos = is_mem_shared ? (pos_last + 1) : (pos_last + 1 + k);
             llama_token best;
             double p = 1.0;
-            if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p, need_prob, need_h_next)) {
+            if (!common_speculative_mtp_step(ctx_run, batch, h_step, tok, step_pos, seq_id, best, p, need_prob, need_h_next)) {
                 break;
             }
-            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
-                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+            if (track_reuse && (llama_perf_context(ctx_run).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx_run) != captures_before)) {
                 last_draft_graph_rebuilt = true;
             }
             result.push_back(best);
-            llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &best, 1);
-            if (ple_hist_len == 16) { std::memmove(ple_hist, ple_hist + 1, 15 * sizeof(llama_token)); ple_hist[15] = best; }
-            else { ple_hist[ple_hist_len++] = best; }
+            if (!ctx_dft) {
+                llama_ssd_prefetch_next_tokens(ctx, ple_hist, ple_hist_len, &best, 1);
+                if (ple_hist_len == 16) { std::memmove(ple_hist, ple_hist + 1, 15 * sizeof(llama_token)); ple_hist[15] = best; }
+                else { ple_hist[ple_hist_len++] = best; }
+            }
             tok = best;
             if (need_prob && p < p_min) {
                 break;
@@ -1161,7 +1525,9 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
         }
 
         // the steps' rows leave the head's cache: the target's verification writes the rows of the tokens it keeps
-        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, pos_last + 1, -1);
+        if (!is_mem_shared) {
+            llama_memory_seq_rm(llama_get_memory(ctx_run), seq_id, pos_last + 1, -1);
+        }
     }
 
     void accept(uint16_t n_accepted) override {
@@ -1712,14 +2078,29 @@ llama_context_params common_speculative_paired_context(
     return cparams;
 }
 
+static std::string common_speculative_model_arch(const llama_model * model) {
+    if (!model) {
+        return {};
+    }
+    char buf[64] = {};
+    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) < 0) {
+        return {};
+    }
+    return std::string(buf);
+}
+
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt) {
     const common_speculative_type paired_type = common_speculative_paired_type(params.draft.model);
-    const bool is_paired_model = paired_type != COMMON_SPECULATIVE_TYPE_NONE;
-    const bool want_paired     = common_speculative_is_paired(params.type);
+    const bool is_paired_model           = paired_type != COMMON_SPECULATIVE_TYPE_NONE;
+    const bool want_paired               = common_speculative_is_paired(params.type);
+    const std::string draft_arch         = common_speculative_model_arch(params.draft.model);
+    const bool is_eagle3_model           = draft_arch == "eagle3";
+    const bool is_gemma4_assistant_model = draft_arch == "gemma4-assistant";
+    const llama_model * model_tgt        = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
 
     if (want_paired) {
         if (!params.draft.model || !is_paired_model) {
@@ -1749,18 +2130,74 @@ common_speculative * common_speculative_init(
         }
     }
 
+    if (params.type == COMMON_SPECULATIVE_TYPE_EAGLE3 && !is_eagle3_model) {
+        LOG_ERR("%s: eagle3 requires an eagle3 draft GGUF (got '%s')\n", __func__, draft_arch.c_str());
+        return nullptr;
+    }
+
+    if (is_gemma4_assistant_model) {
+        const std::string target_arch = common_speculative_model_arch(model_tgt);
+        if (!ctx_tgt || !model_tgt || target_arch != "gemma4" || llama_model_n_layer(model_tgt) < 2 ||
+                llama_get_memory(ctx_tgt) == nullptr) {
+            LOG_ERR("%s: gemma4-assistant requires a gemma4 target context with initialized ISWA KV memory\n", __func__);
+            return nullptr;
+        }
+        if (llama_model_n_embd_out(params.draft.model) != llama_model_n_embd_out(model_tgt) ||
+                llama_vocab_n_tokens(llama_model_get_vocab(params.draft.model)) !=
+                llama_vocab_n_tokens(llama_model_get_vocab(model_tgt))) {
+            LOG_ERR("%s: gemma4-assistant hidden width or vocabulary size does not match target\n", __func__);
+            return nullptr;
+        }
+    }
+
+    if (is_eagle3_model) {
+        const int32_t * ids   = llama_model_target_layer_ids(params.draft.model);
+        const uint32_t  ids_n = llama_model_target_layer_ids_n(params.draft.model);
+        const int32_t   n_embd_tgt  = model_tgt ? llama_model_n_embd(model_tgt) : 0;
+        const int32_t   n_layer_tgt = model_tgt ? llama_model_n_layer(model_tgt) : 0;
+        bool ok = ctx_tgt != nullptr && model_tgt != nullptr && ids != nullptr && ids_n == 3 && n_embd_tgt > 0 &&
+                (int64_t) llama_model_n_embd_inp_enc(params.draft.model) == (int64_t) ids_n * (int64_t) n_embd_tgt &&
+                common_speculative_are_compatible(model_tgt, params.draft.model);
+        for (uint32_t k = 0; ok && k < ids_n; ++k) {
+            ok = ids[k] >= 0 && ids[k] <= n_layer_tgt;
+        }
+        if (!ok) {
+            LOG_ERR("%s: eagle3 draft model is incompatible with the target model\n", __func__);
+            return nullptr;
+        }
+    }
+
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft(nullptr, llama_free);
     if (params.draft.model) {
-        if (is_paired_model) {
+        if (is_paired_model || is_eagle3_model) {
             const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt);
             ctx_dft.reset(llama_init_from_model(params.draft.model, cparams));
             if (!ctx_dft) {
-                LOG_ERR("%s: failed to create paired draft context\n", __func__);
+                LOG_ERR("%s: failed to create %s draft context\n",
+                        __func__, is_eagle3_model ? "eagle3" : "paired");
+                return nullptr;
+            }
+        } else if (is_gemma4_assistant_model) {
+            auto cparams = params.draft.cparams;
+            cparams.ctx_other   = ctx_tgt;
+            cparams.ssd_options = nullptr;
+            cparams.n_seq_max   = llama_n_seq_max(ctx_tgt);
+            if (cparams.n_ctx == 0) {
+                cparams.n_ctx = llama_n_ctx_seq(ctx_tgt);
+            }
+            if (cparams.n_ubatch == 0 || cparams.n_ubatch > cparams.n_ctx) {
+                cparams.n_ubatch = std::min<uint32_t>(cparams.n_ctx, 512);
+            }
+            cparams.n_batch = std::max<uint32_t>(cparams.n_batch, cparams.n_ubatch);
+            ctx_dft.reset(llama_init_from_model(params.draft.model, cparams));
+            if (!ctx_dft) {
+                LOG_ERR("%s: failed to create gemma4-assistant draft context\n", __func__);
                 return nullptr;
             }
         } else {
-            params.draft.cparams.ctx_other = ctx_tgt;
-            ctx_dft.reset(llama_init_from_model(params.draft.model, params.draft.cparams));
+            auto cparams = params.draft.cparams;
+            cparams.ctx_other = ctx_tgt;
+            ctx_dft.reset(llama_init_from_model(params.draft.model, cparams));
             if (!ctx_dft) {
                 LOG_ERR("%s", "failed to create draft context\n");
                 return nullptr;
@@ -1771,8 +2208,9 @@ common_speculative * common_speculative_init(
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
-        bool has_draft = params.draft.model != nullptr || !params.draft.mparams.path.empty();
-        bool has_draft_eagle3 = false; // TODO PR-18039: if params.speculative.eagle3
+        bool has_draft = (params.draft.model != nullptr || !params.draft.mparams.path.empty()) &&
+                !is_eagle3_model && !is_gemma4_assistant_model;
+        bool has_draft_eagle3 = is_eagle3_model && ctx_dft != nullptr;
 
         bool has_ngram_cache   = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
         bool has_ngram_simple  = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
@@ -1780,7 +2218,8 @@ common_speculative * common_speculative_init(
         bool has_ngram_map_k4v = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         bool has_ngram_mod     = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         bool has_suffix        = (params.type == COMMON_SPECULATIVE_TYPE_SUFFIX);
-        bool has_draft_mtp     = (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        bool has_draft_mtp     = (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
+                (is_gemma4_assistant_model && ctx_dft != nullptr);
 
         // In a more complex implementation we could use the same implementation but with different parameters.
         // This was initially used in PR-18471 but removed to simplify the code.
@@ -1819,7 +2258,9 @@ common_speculative * common_speculative_init(
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_SUFFIX, params));
         }
         if (has_draft_mtp) {
-            if (llama_model_has_mtp(llama_get_model(ctx_tgt))) {
+            if (is_gemma4_assistant_model && ctx_dft != nullptr) {
+                configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, params));
+            } else if (llama_model_has_mtp(llama_get_model(ctx_tgt))) {
                 configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, params));
             } else {
                 LOG_WRN("%s: the model has no MTP head to draft with\n", __func__);
@@ -1870,7 +2311,14 @@ common_speculative * common_speculative_init(
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_EAGLE3: {
-                impls.push_back(std::make_unique<common_speculative_state_eagle3>(config.type));
+                try {
+                    impls.push_back(std::make_unique<common_speculative_state_eagle3>(
+                            config.type, ctx_tgt, std::move(ctx_dft)));
+                    LOG_INF("%s: initialized native eagle3 draft driver\n", __func__);
+                } catch (const std::exception & err) {
+                    LOG_ERR("%s: %s\n", __func__, err.what());
+                    return nullptr;
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_SUFFIX: {
@@ -1879,11 +2327,17 @@ common_speculative * common_speculative_init(
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
-                // Chain lightweight exact-width suffix-replace ahead of draft-mtp so high-confidence
-                // suffix matches skip MTP draft steps while keeping the identical verify batch width.
-                impls.push_back(std::make_unique<common_speculative_state_suffix>(
-                    COMMON_SPECULATIVE_TYPE_SUFFIX, ctx_tgt, /*hybrid=*/true));
-                impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.type, ctx_tgt));
+                if (is_gemma4_assistant_model && ctx_dft != nullptr) {
+                    impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(
+                            config.type, ctx_tgt, std::move(ctx_dft)));
+                    LOG_INF("%s: initialized external draft-mtp driver (gemma4-assistant)\n", __func__);
+                } else {
+                    // Chain lightweight exact-width suffix-replace ahead of draft-mtp so high-confidence
+                    // suffix matches skip MTP draft steps while keeping the identical verify batch width.
+                    impls.push_back(std::make_unique<common_speculative_state_suffix>(
+                        COMMON_SPECULATIVE_TYPE_SUFFIX, ctx_tgt, /*hybrid=*/true));
+                    impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.type, ctx_tgt));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
@@ -2074,8 +2528,13 @@ llama_tokens common_speculative_draft(
                 continue;
             }
             impl_params.draft.n_max = target_len;
-        } else if (n_draft_cap >= 0 && impl->n_min(impl_params) > n_draft_cap) {
-            continue;
+        } else if (n_draft_cap >= 0) {
+            if (impl->type == COMMON_SPECULATIVE_TYPE_EAGLE3) {
+                impl_params.draft.n_max = std::min(impl_params.draft.n_max, n_draft_cap);
+            }
+            if (impl->n_min(impl_params) > n_draft_cap) {
+                continue;
+            }
         }
 
         const int64_t t_start_us = ggml_time_us();

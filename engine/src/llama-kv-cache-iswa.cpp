@@ -93,6 +93,38 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             hparams.n_swa, hparams.swa_type, filter_swa, reuse);
 }
 
+llama_kv_cache_iswa::llama_kv_cache_iswa(
+        const llama_model & model,
+           llama_memory_t   mem_other,
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & share) :
+    hparams(model.hparams),
+    unified(dynamic_cast<const llama_kv_cache_iswa *>(mem_other)
+            ? dynamic_cast<const llama_kv_cache_iswa *>(mem_other)->unified : false),
+    swa_full(dynamic_cast<const llama_kv_cache_iswa *>(mem_other)
+            ? dynamic_cast<const llama_kv_cache_iswa *>(mem_other)->swa_full : false) {
+    const auto * other = dynamic_cast<const llama_kv_cache_iswa *>(mem_other);
+    if (other == nullptr) {
+        throw std::runtime_error("shared ISWA KV cache requires a compatible llama_kv_cache_iswa target memory");
+    }
+
+    const layer_filter_cb filter_base = [&](int32_t il) {
+        if (filter && !filter(il)) {
+            return false;
+        }
+        return !model.hparams.is_swa(il);
+    };
+    const layer_filter_cb filter_swa = [&](int32_t il) {
+        if (filter && !filter(il)) {
+            return false;
+        }
+        return model.hparams.is_swa(il);
+    };
+
+    kv_base = std::make_unique<llama_kv_cache>(model, model.hparams, other->get_base(), filter_base, share);
+    kv_swa  = std::make_unique<llama_kv_cache>(model, model.hparams, other->get_swa(),  filter_swa,  share);
+}
+
 void llama_kv_cache_iswa::clear(bool data) {
     kv_base->clear(data);
     kv_swa ->clear(data);
@@ -258,11 +290,13 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 }
 
 void llama_kv_cache_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    if (kv_base->is_shared()) { return; }
     kv_base->state_admit(rows, dest);
     kv_swa->state_admit(rows, dest);
 }
 
 void llama_kv_cache_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    if (kv_base->is_shared()) { return; }
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         kv_base->state_check(io, flags);
     }
@@ -270,6 +304,7 @@ void llama_kv_cache_iswa::state_check(llama_state_format_reader & io, llama_stat
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (kv_base->is_shared()) { return; }
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         kv_base->state_write(io, seq_id, flags);
     }
@@ -278,6 +313,7 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (kv_base->is_shared()) { return; }
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         kv_base->state_read(io, seq_id, flags);
     }

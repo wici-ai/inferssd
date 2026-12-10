@@ -137,6 +137,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head = 2;
         n_ff   = 192;
         n_layer = 5; // need at least 5 for swa_pattern (every 5th is full_attention)
+    } else if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        n_embd = 64;
+        n_head = 2; // multiple of synthetic LLM_ARCH_GEMMA4 target n_head_kv (2)
+        n_ff   = 96;
+        n_layer = 2;
+    } else if (arch == LLM_ARCH_EAGLE3) {
+        n_embd = 64;
+        n_head = 2;
+        n_ff   = 96;
+        n_layer = 1;
     } else if (arch == LLM_ARCH_GEMMA3N) {
         n_embd = 64;
         n_head = 1;
@@ -358,6 +368,26 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
         // SWA pattern: every 5th layer is full attention (matches E2B layer_types)
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
+    } else if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,             uint32_t(128));
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,             n_layer);
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,             uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,           uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,         uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,       uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,             uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA,         uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,               10000.0f);
+        const bool pattern[] = { true, false };
+        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, pattern, 2);
+    } else if (arch == LLM_ARCH_EAGLE3) {
+        const int32_t target_layers[] = { 0, 1, 2 };
+        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_TARGET_LAYERS).c_str(),
+                GGUF_TYPE_INT32, target_layers, 3);
+        ms.add_kv(LLM_KV_TARGET_HIDDEN_SIZE,               n_embd);
+        ms.add_kv(LLM_KV_NORM_BEFORE_RESIDUAL,             true);
+        ms.add_kv(LLM_KV_NORM_BEFORE_FC,                   true);
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 ||
             arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH ||
             arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BEAM) {
@@ -947,8 +977,8 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
     }
-    if (arch == LLM_ARCH_DFLASH) {
-        return false; // Paired draft model; tested end-to-end with a target in test-qwen4-dspark.
+    if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        return false; // Paired speculative draft model requiring ctx_other (see --spec-drafts).
     }
 
     // FIXME some models are segfaulting with WebGPU:
@@ -4105,7 +4135,261 @@ static int run_decode_batch(llama_context * lctx, const std::vector<llama_token>
     return rc;
 }
 
+static int test_spec_drafts(const llm_arch target_arch, const size_t seed, const bool dump_ops) {
+    GGML_ASSERT(common_speculative_type_from_name("eagle3")       == COMMON_SPECULATIVE_TYPE_EAGLE3);
+    GGML_ASSERT(common_speculative_type_from_name("draft-eagle3") == COMMON_SPECULATIVE_TYPE_EAGLE3);
+    GGML_ASSERT(common_speculative_type_from_name("draft-mtp")    == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+
+    auto make_cpu_model = [&](gguf_context * gguf, size_t s) {
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        mp.progress_callback = silent_model_load_progress;
+        llama_model_ptr m(llama_model_init_from_user(gguf, set_tensor_data, &s, mp));
+        if (!m) {
+            throw std::runtime_error("failed to instantiate synthetic model for spec-drafts test");
+        }
+        return m;
+    };
+
+    auto eval_collect = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+        if (ask && is_compute_node(t)) {
+            auto * ops = static_cast<std::map<std::string, size_t> *>(ud);
+            ++(*ops)[describe_node_signature(t)];
+        }
+        return false;
+    };
+
+    auto print_ops = [](const char * label, const std::map<std::string, size_t> & ops) {
+        size_t total = 0;
+        for (const auto & kv : ops) {
+            total += kv.second;
+        }
+        printf("  %s: %zu compute nodes (%zu unique signatures)\n", label, total, ops.size());
+        for (const auto & kv : ops) {
+            printf("    %4zu x %s\n", kv.second, kv.first.c_str());
+        }
+    };
+
+    const bool run_eagle3 = target_arch == LLM_ARCH_UNKNOWN || target_arch == LLM_ARCH_EAGLE3;
+    const bool run_gemma4 = target_arch == LLM_ARCH_UNKNOWN || target_arch == LLM_ARCH_GEMMA4_ASSISTANT;
+
+    // Shared non-gemma4 target that exports res->t_layer_inp[0..n_layer-1].
+    auto gguf_maion = get_gguf_ctx(LLM_ARCH_MAION_CODER, true, 128);
+    llama_model_ptr model_maion = make_cpu_model(gguf_maion.get(), seed);
+    auto cp_maion = llama_context_default_params();
+    cp_maion.n_ctx = 128;
+    cp_maion.n_batch = 64;
+    cp_maion.n_ubatch = 32;
+    cp_maion.n_threads = cp_maion.n_threads_batch = 1;
+    cp_maion.op_offload = cp_maion.offload_kqv = false;
+    llama_context_ptr ctx_maion(llama_init_from_model(model_maion.get(), cp_maion));
+    GGML_ASSERT(ctx_maion != nullptr);
+
+    if (run_eagle3) {
+        // Explicit eagle3 type without draft model must fail cleanly.
+        {
+            common_params_speculative bad_params;
+            bad_params.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+            GGML_ASSERT(common_speculative_init(bad_params, ctx_maion.get()) == nullptr);
+        }
+
+        const uint32_t n_embd_tgt = (uint32_t) llama_model_n_embd(model_maion.get());
+        auto gguf_e3 = get_gguf_ctx(LLM_ARCH_EAGLE3, false, 128);
+        const LLM_KV kv_e3(LLM_ARCH_EAGLE3);
+        gguf_set_val_u32(gguf_e3.get(), kv_e3(LLM_KV_EMBEDDING_LENGTH).c_str(), n_embd_tgt);
+        gguf_set_val_u32(gguf_e3.get(), kv_e3(LLM_KV_TARGET_HIDDEN_SIZE).c_str(), n_embd_tgt);
+        gguf_set_val_u32(gguf_e3.get(), kv_e3(LLM_KV_ATTENTION_KEY_LENGTH).c_str(), n_embd_tgt / 2);
+        gguf_set_val_u32(gguf_e3.get(), kv_e3(LLM_KV_ATTENTION_VALUE_LENGTH).c_str(), n_embd_tgt / 2);
+        llama_model_ptr model_e3 = make_cpu_model(gguf_e3.get(), seed + 1);
+        GGML_ASSERT(llama_model_has_encoder(model_e3.get()));
+        GGML_ASSERT(llama_model_rope_type(model_e3.get()) == LLAMA_ROPE_TYPE_NORM);
+        GGML_ASSERT(llama_model_target_layer_ids_n(model_e3.get()) == 3);
+        GGML_ASSERT(llama_model_n_embd_inp_enc(model_e3.get()) == 3 * n_embd_tgt);
+        GGML_ASSERT(llm_arch_supports_sm_tensor(LLM_ARCH_EAGLE3));
+
+        // Standalone context creation without ctx_other must fail cleanly when weights are borrowed.
+        if (model_e3->tok_embd == nullptr || model_e3->output == nullptr) {
+            auto bad_cp = cp_maion;
+            bad_cp.ctx_other = nullptr;
+            GGML_ASSERT(llama_init_from_model(model_e3.get(), bad_cp) == nullptr);
+        }
+
+        std::map<std::string, size_t> ops_e3;
+        common_params_speculative sparams;
+        sparams.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+        sparams.draft.model = model_e3.get();
+        sparams.draft.cparams = cp_maion;
+        sparams.draft.cparams.n_ubatch = 4; // force chunked encode/decode catch-up
+        sparams.draft.cparams.n_batch = 16;
+        if (dump_ops) {
+            sparams.draft.cparams.cb_eval = eval_collect;
+            sparams.draft.cparams.cb_eval_user_data = &ops_e3;
+        }
+        sparams.draft.n_min = 0;
+        sparams.draft.n_max = 4;
+        sparams.draft.p_min = 0.0f;
+
+        common_speculative_ptr spec(common_speculative_init(sparams, ctx_maion.get()));
+        GGML_ASSERT(spec != nullptr);
+
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_maion.get()));
+        const auto toks = get_tokens(20, n_vocab, seed);
+        auto run_tgt = [&](int start, int count, bool all_logits) {
+            llama_batch b = llama_batch_init(count, 0, 1);
+            for (int i = 0; i < count; ++i) {
+                common_batch_add(b, toks[start + i], start + i, { 0 }, all_logits || i + 1 == count);
+            }
+            const int rc = llama_decode(ctx_maion.get(), b);
+            GGML_ASSERT(rc == 0);
+            GGML_ASSERT(common_speculative_process(spec.get(), b, 0));
+            llama_batch_free(b);
+        };
+
+        // Two-chunk prefill exercises cross-ubatch deferred boundary bridge.
+        run_tgt(0, 5, false);
+        run_tgt(5, 3, false);
+        llama_tokens prompt(toks.begin(), toks.begin() + 8);
+        common_speculative_begin(spec.get(), prompt);
+
+        llama_tokens d1 = common_speculative_draft(spec.get(), sparams, prompt, toks[8], nullptr, -1, nullptr, 8);
+        GGML_ASSERT(d1.size() == 4);
+        for (llama_token t : d1) {
+            GGML_ASSERT(t >= 0 && t < n_vocab);
+        }
+
+        // Verify batch followed by n_accepted == 0 rebase (wants_zero_accept).
+        run_tgt(8, 5, true);
+        common_speculative_accept(spec.get(), 0);
+        llama_memory_seq_rm(llama_get_memory(ctx_maion.get()), 0, 9, -1);
+        prompt.push_back(toks[8]);
+        llama_tokens d2 = common_speculative_draft(spec.get(), sparams, prompt, toks[9], nullptr, -1, nullptr, 9);
+        GGML_ASSERT(d2.size() == 4);
+
+        // Verify batch followed by n_accepted == 2 rebase.
+        run_tgt(9, 5, true);
+        common_speculative_accept(spec.get(), 2);
+        llama_memory_seq_rm(llama_get_memory(ctx_maion.get()), 0, 12, -1);
+        prompt.insert(prompt.end(), { toks[9], toks[10], toks[11] });
+        llama_tokens d3 = common_speculative_draft(spec.get(), sparams, prompt, toks[12], nullptr, -1, nullptr, 12);
+        GGML_ASSERT(d3.size() == 4);
+
+        // Clear wipes deferred boundary and seq 0 KV so drafting yields nothing until next process().
+        common_speculative_clear(spec.get());
+        llama_tokens d_after_clear = common_speculative_draft(spec.get(), sparams, prompt, toks[12], nullptr, -1, nullptr, 12);
+        GGML_ASSERT(d_after_clear.empty());
+
+        printf("spec-drafts eagle3: OK (drafted=%zu/%zu/%zu, cleared=0)\n", d1.size(), d2.size(), d3.size());
+        if (dump_ops) {
+            print_ops("eagle3", ops_e3);
+        }
+    }
+
+    if (run_gemma4) {
+        auto gguf_g4 = get_gguf_ctx(LLM_ARCH_GEMMA4, false, 128);
+        const LLM_KV kv_g4(LLM_ARCH_GEMMA4);
+        const bool g4_pattern[] = { true, true, false, true, false };
+        gguf_set_arr_data(gguf_g4.get(), kv_g4(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, g4_pattern, 5);
+        gguf_set_val_u32(gguf_g4.get(), kv_g4(LLM_KV_ATTENTION_SHARED_KV_LAYERS).c_str(), 2);
+        llama_model_ptr model_g4 = make_cpu_model(gguf_g4.get(), seed + 2);
+
+        auto gguf_asst = get_gguf_ctx(LLM_ARCH_GEMMA4_ASSISTANT, false, 128);
+        llama_model_ptr model_asst = make_cpu_model(gguf_asst.get(), seed + 3);
+        GGML_ASSERT(llama_model_rope_type(model_asst.get()) == LLAMA_ROPE_TYPE_NEOX);
+        GGML_ASSERT(llama_model_n_embd_h(model_asst.get()) == llama_model_n_embd_h(model_g4.get()));
+        GGML_ASSERT(llm_arch_supports_sm_tensor(LLM_ARCH_GEMMA4_ASSISTANT));
+
+        // Standalone context creation without ctx_other must fail cleanly.
+        {
+            auto bad_cp = cp_maion;
+            bad_cp.ctx_other = nullptr;
+            GGML_ASSERT(llama_init_from_model(model_asst.get(), bad_cp) == nullptr);
+        }
+        // Pairing gemma4-assistant with a non-gemma4 target must fail cleanly.
+        {
+            common_params_speculative bad_params;
+            bad_params.draft.model = model_asst.get();
+            bad_params.draft.cparams = cp_maion;
+            GGML_ASSERT(common_speculative_init(bad_params, ctx_maion.get()) == nullptr);
+        }
+
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_g4.get()));
+        const auto toks = get_tokens(16, n_vocab, seed + 4);
+        std::map<std::string, size_t> ops_asst;
+        for (auto flash : { LLAMA_FLASH_ATTN_TYPE_DISABLED, LLAMA_FLASH_ATTN_TYPE_ENABLED }) {
+            auto cp_g4 = llama_context_default_params();
+            cp_g4.n_ctx = 128;
+            cp_g4.n_batch = 64;
+            cp_g4.n_ubatch = 32;
+            cp_g4.n_threads = cp_g4.n_threads_batch = 1;
+            cp_g4.flash_attn_type = flash;
+            cp_g4.op_offload = cp_g4.offload_kqv = false;
+            llama_context_ptr ctx_g4(llama_init_from_model(model_g4.get(), cp_g4));
+            GGML_ASSERT(ctx_g4 != nullptr);
+
+            common_params_speculative sparams;
+            sparams.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            sparams.draft.model = model_asst.get();
+            sparams.draft.cparams = cp_g4;
+            if (dump_ops && flash == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+                sparams.draft.cparams.cb_eval = eval_collect;
+                sparams.draft.cparams.cb_eval_user_data = &ops_asst;
+            }
+            sparams.draft.n_min = 0;
+            sparams.draft.n_max = 4;
+            sparams.draft.p_min = 0.0f;
+            sparams.draft.p_min_explicit = false;
+
+            common_speculative_ptr spec(common_speculative_init(sparams, ctx_g4.get()));
+            GGML_ASSERT(spec != nullptr);
+
+            llama_batch b = llama_batch_init(10, 0, 1);
+            for (int i = 0; i < 10; ++i) {
+                common_batch_add(b, toks[i], i, { 0 }, i == 9);
+            }
+            GGML_ASSERT(llama_decode(ctx_g4.get(), b) == 0);
+            const llama_pos pos_before = llama_memory_seq_pos_max(llama_get_memory(ctx_g4.get()), 0);
+            GGML_ASSERT(pos_before == 9);
+            GGML_ASSERT(common_speculative_process(spec.get(), b, 0));
+            llama_batch_free(b);
+
+            llama_tokens prompt(toks.begin(), toks.begin() + 10);
+            // Greedy backend argmax path (p_min_explicit == false).
+            llama_tokens d_argmax = common_speculative_draft(spec.get(), sparams, prompt, toks[10], nullptr, -1, nullptr, 10);
+            GGML_ASSERT(d_argmax.size() == 4);
+            for (llama_token t : d_argmax) {
+                GGML_ASSERT(t >= 0 && t < n_vocab);
+            }
+            GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx_g4.get()), 0) == pos_before);
+
+            // Explicit p_min > 0 path exercises full logits readout and softmax matching greedy argmax.
+            auto sparams_prob = sparams;
+            sparams_prob.draft.p_min_explicit = true;
+            sparams_prob.draft.p_min = 1e-6f;
+            llama_tokens d_prob = common_speculative_draft(spec.get(), sparams_prob, prompt, toks[10], nullptr, -1, nullptr, 10);
+            GGML_ASSERT(d_prob == d_argmax);
+            GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx_g4.get()), 0) == pos_before);
+
+            // Clear drops cached target hidden states without mutating the target's shared KV cache.
+            common_speculative_clear(spec.get());
+            GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx_g4.get()), 0) == pos_before);
+            llama_tokens d_cleared = common_speculative_draft(spec.get(), sparams, prompt, toks[10], nullptr, -1, nullptr, 10);
+            GGML_ASSERT(d_cleared.empty());
+        }
+
+        printf("spec-drafts gemma4-assistant: OK (fa=0/1 argmax==softmax, shared KV preserved, cleared=0)\n");
+        if (dump_ops) {
+            print_ops("gemma4-assistant", ops_asst);
+        }
+    }
+
+    return 0;
+}
+
 static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level, const bool dump_ops) {
+    if (dump_ops && (target_arch == LLM_ARCH_EAGLE3 || target_arch == LLM_ARCH_GEMMA4_ASSISTANT)) {
+        return test_spec_drafts(target_arch, seed, /* dump_ops = */ true);
+    }
     struct log_data_t {
         ggml_log_callback callback;
         void * user_data;
@@ -4380,6 +4664,7 @@ int main(int argc, char ** argv) {
     bool keep_random = false;
     bool gpu_splits = false;
     bool dump_ops = false;
+    bool spec_drafts = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -4420,6 +4705,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dump-ops") == 0) {
             dump_ops = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--spec-drafts") == 0) {
+            spec_drafts = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -4485,6 +4774,9 @@ int main(int argc, char ** argv) {
         }
         if (keep_random) {
             return test_keep_random(log_level);
+        }
+        if (spec_drafts) {
+            return test_spec_drafts(arch, seed, dump_ops);
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);

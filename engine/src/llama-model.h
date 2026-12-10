@@ -732,6 +732,10 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // External MTP assistant projections (e.g. gemma4-assistant).
+    struct ggml_tensor * nextn_proj_pre  = nullptr;
+    struct ggml_tensor * nextn_proj_post = nullptr;
+
     // DFlash/DFlash2/DSpark feature fusion, selector, and semi-autoregressive heads.
     struct ggml_tensor * fc                      = nullptr;
     struct ggml_tensor * d2t                     = nullptr;

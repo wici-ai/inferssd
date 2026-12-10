@@ -145,6 +145,16 @@ public:
        ggml_backend_dev_t   dev_override = nullptr,
                  uint32_t   cell_ratio = 1);
 
+    // read-only cross-context view sharing KV storage and cell metadata with kv_shared (must outlive this cache)
+    llama_kv_cache(
+            const llama_model & model,
+          const llama_hparams & hparams,
+         const llama_kv_cache * kv_shared,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & share);
+
+    bool is_shared() const { return kv_shared != nullptr; }
+
     ~llama_kv_cache();
 
     //
@@ -606,6 +616,10 @@ private:
 
     // the cache allocates its cells as they are used, or would if it were allocated (get_can_grow)
     bool can_grow = false;
+
+    // optional non-owning backing cache for read-only cross-context sharing (e.g. gemma4-assistant)
+    const llama_kv_cache * kv_shared = nullptr;
+    std::unordered_map<int32_t, int32_t> shared_layer_map;
 
     commit_cb commit;
     std::shared_ptr<llama_kv_spill_budget> spill_budget;

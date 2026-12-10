@@ -48,7 +48,9 @@ struct llama_hparams {
 
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
+    uint32_t n_embd_inp_impl = 0;
     uint32_t n_embd_inp_enc_impl = 0;
+    uint32_t target_hidden_size = 0;
     uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
@@ -214,6 +216,10 @@ struct llama_hparams {
     uint32_t metis_n_route        = 0;
     uint32_t metis_pass_lora_rank = 0;
     float    metis_cont_limit     = 0.0f;
+
+    // eagle3
+    bool norm_before_residual = false;
+    bool norm_before_fc       = false;
 
     float f_clamp_kqv      = 0.0f;
     float f_max_alibi_bias = 0.0f;
@@ -459,7 +465,7 @@ struct llama_hparams {
     uint32_t n_layer_all() const { return n_layer + n_mtp; }
 
     // the hidden state of a token an MTP head reads: the residual before the final norm, all hc streams of qwen4exp
-    uint32_t n_embd_h() const { return n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
+    uint32_t n_embd_h() const { return n_embd_inp_impl > 0 ? n_embd_inp_impl : n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
 
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recurrent(uint32_t il) const;

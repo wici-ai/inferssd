@@ -146,7 +146,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
         }
 
-        if (!prune_shared && il == n_layer - 1 && inp_out_ids) {
+        if (!prune_shared && il == n_layer - 1 && inp_out_ids && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -245,7 +245,8 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
             ggml_tensor * inp_this_layer = ggml_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
-            if ((prune_shared && il >= first_shared) || (il == n_layer - 1 && inp_out_ids)) {
+            if ((prune_shared && il >= first_shared) ||
+                    (il == n_layer - 1 && inp_out_ids && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked))) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -278,6 +279,14 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    if (cparams.embeddings_nextn) {
+        cb(cur, "h_nextn", -1);
+        res->t_h_nextn = cur;
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        if (!cparams.embeddings_nextn_masked && inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur);

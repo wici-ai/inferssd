@@ -20,6 +20,8 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_EAGLE3:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_PLAMO3:
         case LLM_ARCH_GEMMA3:
         case LLM_ARCH_GEMMA3N:
@@ -219,6 +221,17 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,          hparams.n_embd_out_impl);
     }
     add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer);
+    if (model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,          hparams.n_layer);
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+    }
+    if (model->arch == LLM_ARCH_EAGLE3) {
+        add_kv(LLM_KV_TARGET_LAYERS,                 model->target_layer_ids, false);
+        add_kv(LLM_KV_TARGET_HIDDEN_SIZE,            hparams.target_hidden_size);
+        add_kv(LLM_KV_NORM_BEFORE_RESIDUAL,          hparams.norm_before_residual);
+        add_kv(LLM_KV_NORM_BEFORE_FC,                hparams.norm_before_fc);
+    }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     if (model->arch == LLM_ARCH_ERGO) {
@@ -545,8 +558,8 @@ void llama_model_saver::add_kv_from_model() {
 }
 
 void llama_model_saver::add_tensors_from_model() {
-    if (model->output != nullptr &&
-            std::string(model->output->name) != std::string(model->tok_embd->name)) {
+    if (model->tok_embd != nullptr &&
+            (model->output == nullptr || std::string(model->output->name) != std::string(model->tok_embd->name))) {
         add_tensor(model->tok_embd); // some models use the same tensor for tok_embd and output
     }
     add_tensor(model->type_embd);
@@ -560,6 +573,10 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output);
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
+    add_tensor(model->fc);
+    add_tensor(model->d2t);
+    add_tensor(model->nextn_proj_pre);
+    add_tensor(model->nextn_proj_post);
     add_tensor(model->cls);
     add_tensor(model->cls_b);
     add_tensor(model->cls_out);

@@ -134,6 +134,15 @@ source tree.
    - Xing 4.0 (xing4_0): engine/src/models/xing4-0.cpp, adapted from snapshot
      revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
      authors.
+   - EAGLE-3 (eagle3): engine/src/models/eagle3.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
+   - Gemma 4 Assistant (gemma4-assistant): engine/src/models/gemma4-assistant.cpp,
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
+   - Speculative EAGLE-3 and external-MTP companion runtime drivers: adapted in
+     engine/common/speculative.cpp from snapshot revision
+     d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

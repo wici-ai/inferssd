@@ -104,8 +104,22 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
     const bool paired_draft = model.arch == LLM_ARCH_DFLASH;
-    cparams.ctx_other = paired_draft ? params.ctx_other : nullptr;
-    if (paired_draft) {
+    const bool is_eagle3 = model.arch == LLM_ARCH_EAGLE3;
+    const bool is_gemma4_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool needs_target_ctx = paired_draft || is_gemma4_assistant ||
+            (is_eagle3 && (model.tok_embd == nullptr || model.output == nullptr));
+    cparams.ctx_other = needs_target_ctx ? params.ctx_other : nullptr;
+    if (is_gemma4_assistant) {
+        if (cparams.ctx_other == nullptr) {
+            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
+        }
+        const auto * target = llama_get_model(cparams.ctx_other);
+        if (!target || !target->tok_embd || target->tok_embd->ne[0] != hparams.n_embd_inp() ||
+                target->tok_embd->ne[1] < model.vocab.n_tokens()) {
+            throw std::runtime_error("Gemma 4 assistant requires the matching target model's token embeddings");
+        }
+    }
+    if (paired_draft || is_eagle3) {
         const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
         auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
             if (!own && (!other || other->ne[0] != hparams.n_embd || other->ne[1] < model.vocab.n_tokens())) {
@@ -121,7 +135,9 @@ llama_context::llama_context(
             std::sort(ids.begin(), ids.end());
             if (ids.empty() || ids.front() < 0 || ids.back() >= model.vocab.n_tokens() ||
                     std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
-                throw std::runtime_error("invalid DSpark vocabulary scatter indices");
+                throw std::runtime_error(is_eagle3
+                        ? "invalid EAGLE3 d2t vocabulary scatter indices"
+                        : "invalid DSpark vocabulary scatter indices");
             }
         }
     }
@@ -236,6 +252,17 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
+    // Follow ctx_other's flash attention setting when sharing its KV cache layout (v_trans = !flash_attn).
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        const bool flash_attn_other = cparams.ctx_other->get_cparams().flash_attn;
+        if (!cparams.auto_fa && cparams.flash_attn != flash_attn_other) {
+            LLAMA_LOG_WARN("%s: flash_attn = %d does not match the context the KV cache is shared with, using %d\n",
+                    __func__, cparams.flash_attn, flash_attn_other);
+        }
+        cparams.flash_attn = flash_attn_other;
+        cparams.auto_fa    = false;
+    }
+
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = true;
@@ -349,6 +376,21 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
+        if ((model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && cparams.ctx_other) {
+            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+                const bool found = std::any_of(model.devices.begin(), model.devices.end(),
+                        [&](const auto & dev) { return dev.dev == dev_other.dev; });
+                if (found) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                }
+                backends.emplace_back(backend);
+            }
+        }
+
         // add ACCEL backends (such as BLAS)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -368,7 +410,8 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
-        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other) {
+        if ((model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
+                cparams.ctx_other) {
             const auto * target = llama_get_model(cparams.ctx_other);
             auto check_borrowed_buffer = [&](const ggml_tensor * t, const char * role) {
                 if (!t || !t->buffer) {
@@ -386,8 +429,12 @@ llama_context::llama_context(
                             role, ggml_backend_buft_name(buft)));
                 }
             };
-            if (!model.tok_embd && target) { check_borrowed_buffer(target->tok_embd, "embedding"); }
-            if (!model.output   && target) { check_borrowed_buffer(target->output,   "output");    }
+            if ((!model.tok_embd || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && target) {
+                check_borrowed_buffer(target->tok_embd, "embedding");
+            }
+            if (!model.output && model.arch != LLM_ARCH_GEMMA4_ASSISTANT && target) {
+                check_borrowed_buffer(target->output, "output");
+            }
         }
 
         if (ssd_runtime) {
@@ -5044,8 +5091,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    // an MTP draft step's rows enter the MTP head's cache alone
-    llama_memory_i * mem_batch = mtp_draft ? memory->get_mem_mtp() : memory.get();
+    // an embedded MTP draft step's rows enter the MTP head's cache alone; standalone drafters use their own memory
+    const bool external_mtp = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    llama_memory_i * mem_batch = (mtp_draft && !external_mtp) ? memory->get_mem_mtp() : memory.get();
     if (!mem_batch) {
         LLAMA_LOG_ERROR("%s: the model has no MTP head memory\n", __func__);
         return -1;
@@ -6937,7 +6985,8 @@ llm_graph_params llama_context::graph_params(
         /*.res         =*/ res,
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
     };
-    params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
+    params.mtp_h = (gtype == LLM_GRAPH_TYPE_DECODER_MTP ||
+            model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) ? &mtp_h : nullptr;
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     params.ple_reader = ple_reader.get();
     if (ssd_runtime) {
@@ -9058,8 +9107,15 @@ int32_t llama_encode(
 }
 
 int llama_context::decode_mtp(const llama_batch & batch_inp, const float * h) {
-    if (model.hparams.n_mtp == 0 || h == nullptr || batch_inp.token == nullptr) {
+    const bool external_mtp = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool has_inp = batch_inp.token != nullptr || (model.arch == LLM_ARCH_GEMMA4_ASSISTANT && batch_inp.embd != nullptr);
+    if ((model.hparams.n_mtp == 0 && !external_mtp) || h == nullptr || !has_inp) {
         LLAMA_LOG_ERROR("%s: an MTP draft step needs a model with an MTP head, tokens and their hidden states\n", __func__);
+        return -1;
+    }
+    if (external_mtp && batch_inp.n_tokens > (int32_t) cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: external MTP/EAGLE3 batch (%d) exceeds n_ubatch (%u)\n",
+                __func__, batch_inp.n_tokens, cparams.n_ubatch);
         return -1;
     }
     mtp_h.assign(h, h + size_t(batch_inp.n_tokens) * model.hparams.n_embd_h());
@@ -9069,8 +9125,14 @@ int llama_context::decode_mtp(const llama_batch & batch_inp, const float * h) {
 }
 
 int llama_context::decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out) {
-    if (model.hparams.n_mtp == 0 || h == nullptr || batch_inp.token == nullptr || tokens_out == nullptr) {
+    const bool external_mtp = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    if ((model.hparams.n_mtp == 0 && !external_mtp) || h == nullptr || batch_inp.token == nullptr || tokens_out == nullptr) {
         LLAMA_LOG_ERROR("%s: an MTP argmax draft step needs a model with an MTP head, tokens, hidden states and output buffer\n", __func__);
+        return -1;
+    }
+    if (external_mtp && batch_inp.n_tokens > (int32_t) cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: external MTP argmax batch (%d) exceeds n_ubatch (%u)\n",
+                __func__, batch_inp.n_tokens, cparams.n_ubatch);
         return -1;
     }
     mtp_h.assign(h, h + size_t(batch_inp.n_tokens) * model.hparams.n_embd_h());

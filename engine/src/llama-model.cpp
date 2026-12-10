@@ -130,7 +130,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(length_prefix != std::string::npos);
             prefix = tensor_name.substr(0, length_prefix + 1);
             il = std::stoull(tensor_name.substr(4, length_prefix));
-            rotation = get_il_eff(il) % ud->n_devices;
+            const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
+            if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                // the assistant reads the KV of the last target layer with own KV and the same SWA type
+                rotation = 0;
+            } else {
+                rotation = get_il_eff(il) % ud->n_devices;
+            }
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
@@ -858,13 +864,22 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         // block_count includes the NextN (multi-token prediction) blocks, the last nextn_predict_layers
         // of them. They are not part of the model: this engine runs none.
         ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
-        if (hparams.nextn_predict_layers >= hparams.n_layer) {
-            throw std::runtime_error(format("%s = %u leaves none of the %u blocks to run",
-                ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), hparams.nextn_predict_layers, hparams.n_layer));
+        if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            if (hparams.nextn_predict_layers != 0 && hparams.nextn_predict_layers != hparams.n_layer) {
+                throw std::runtime_error(format("%s = %u must match block_count = %u for gemma4-assistant",
+                    ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), hparams.nextn_predict_layers, hparams.n_layer));
+            }
+            // All blocks of a standalone gemma4-assistant GGUF are its draft layers; keep them in n_layer.
+            hparams.nextn_predict_layers = 0;
+        } else {
+            if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                throw std::runtime_error(format("%s = %u leaves none of the %u blocks to run",
+                    ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), hparams.nextn_predict_layers, hparams.n_layer));
+            }
+            // From here on n_layer counts the blocks of the model; the arrays of per-block metadata cover
+            // all n_block() blocks of the file.
+            hparams.n_layer -= hparams.nextn_predict_layers;
         }
-        // From here on n_layer counts the blocks of the model; the arrays of per-block metadata cover
-        // all n_block() blocks of the file.
-        hparams.n_layer -= hparams.nextn_predict_layers;
     }
     ml.get_key(LLM_KV_EMBEDDING_LENGTH_OUT,    hparams.n_embd_out_impl, false);
     ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn,     false);
@@ -4217,6 +4232,60 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 default: type = LLM_TYPE_UNKNOWN;
             }
         } break;
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            {
+                hparams.n_embd_inp_impl = hparams.n_embd_out();
+
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block());
+
+                uint32_t n_kv_shared_layers = 0;
+                ml.get_key(LLM_KV_ATTENTION_SHARED_KV_LAYERS, n_kv_shared_layers, false);
+
+                hparams.f_attention_scale = 1.0f;
+
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,          hparams.rope_freq_base_train_swa, false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA,    hparams.n_embd_head_k_swa);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,  hparams.n_embd_head_v_swa);
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
+        case LLM_ARCH_EAGLE3:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                if (hparams.n_layer != 1) {
+                    throw std::runtime_error(format("EAGLE3 requires exactly 1 decoder layer (got %u)", hparams.n_layer));
+                }
+                if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
+                    throw std::runtime_error("EAGLE3 model requires 'target_layers' in GGUF metadata");
+                }
+                if (target_layer_ids.size() != 3) {
+                    throw std::runtime_error("EAGLE3 requires exactly 3 entries in 'target_layers'");
+                }
+                LLAMA_LOG_INFO("%s: EAGLE3 target_layers = [%d, %d, %d]\n", __func__,
+                        target_layer_ids[0], target_layer_ids[1], target_layer_ids[2]);
+
+                uint32_t n_embd_tgt = 0;
+                ml.get_key(LLM_KV_TARGET_HIDDEN_SIZE, n_embd_tgt);
+                if (n_embd_tgt == 0 || target_layer_ids.size() > UINT32_MAX / n_embd_tgt) {
+                    throw std::runtime_error("EAGLE3 invalid target_hidden_size");
+                }
+                hparams.target_hidden_size  = n_embd_tgt;
+                hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * n_embd_tgt;
+                LLAMA_LOG_INFO("%s: EAGLE3 n_embd_tgt = %u (draft n_embd = %u)\n", __func__, n_embd_tgt, hparams.n_embd);
+
+                ml.get_key(LLM_KV_NORM_BEFORE_RESIDUAL, hparams.norm_before_residual, false);
+                if (hparams.norm_before_residual) {
+                    LLAMA_LOG_INFO("%s: EAGLE3 norm_before_residual = true\n", __func__);
+                }
+
+                ml.get_key(LLM_KV_NORM_BEFORE_FC, hparams.norm_before_fc, false);
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DFLASH:
             {
                 hparams.causal_attn = false;
@@ -5088,6 +5157,9 @@ static bool llama_model_head_block(const llama_model_loader & ml, uint32_t il) {
 // The NextN blocks are not part of the model (load_hparams), but the file holds their tensors. A model
 // to run forgets them here, before anything is built from the file's tensors or indexes them.
 void llama_model::drop_nextn_blocks(llama_model_loader & ml) {
+    if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        return;
+    }
     const uint32_t n_blocks = hparams.nextn_predict_layers ? hparams.nextn_predict_layers :
         (llama_model_head_block(ml, hparams.n_layer) ? 1u : 0u);
     if (n_blocks == 0) {
@@ -5104,6 +5176,9 @@ void llama_model::drop_nextn_blocks(llama_model_loader & ml) {
 // the per-block metadata of the model's last full-attention layer, as its attention is one. Models whose graphs do
 // not run their NextN block forget it as before.
 void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
+    if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        return;
+    }
     if (arch != LLM_ARCH_QWEN4EXP) {
         LLAMA_LOG_WARN("%s: %s does not draft with its NextN blocks\n", __func__, llm_arch_name(arch));
         drop_nextn_blocks(ml);
@@ -12273,6 +12348,113 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, 0);
                 }
             } break;
+            case LLM_ARCH_EAGLE3:
+                {
+                    const int64_t n_embd_inp        = hparams.n_embd_inp_enc();
+                    const int64_t n_embd_attn_input = 2 * n_embd;
+
+                    int64_t n_draft_vocab = n_vocab;
+                    const struct ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+                    if (d2t_meta) {
+                        n_draft_vocab = d2t_meta->ne[0];
+                        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_draft_vocab }, 0);
+                        LLAMA_LOG_INFO("%s: EAGLE3 using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long) n_draft_vocab);
+                    } else {
+                        d2t = nullptr;
+                        LLAMA_LOG_INFO("%s: EAGLE3 without d2t - sharing same vocab_size with target (vocab_size = %lld)\n", __func__, (long long) n_draft_vocab);
+                    }
+
+                    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), { n_embd_inp, n_embd }, 0);
+
+                    if (hparams.norm_before_fc) {
+                        output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd_inp }, 0);
+                    }
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), { n_embd, n_draft_vocab }, TENSOR_NOT_REQUIRED);
+
+                    const struct ggml_tensor * tok_embd_meta = ml.get_tensor_meta(tn(LLM_TENSOR_TOKEN_EMBD, "weight").str().c_str());
+                    if (tok_embd_meta) {
+                        const int64_t n_target_vocab = tok_embd_meta->ne[1];
+                        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_target_vocab }, 0);
+                        LLAMA_LOG_INFO("%s: EAGLE3 using its own token_embd (vocab = %lld)\n", __func__, (long long) n_target_vocab);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM,   "weight", i), { n_embd }, 0);
+                        layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), { n_embd }, 0);
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd_attn_input, n_embd_head_k * n_head }, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd_attn_input, n_embd_k_gqa }, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd_attn_input, n_embd_v_gqa }, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+
+                        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_rot / 2 }, TENSOR_NOT_REQUIRED);
+                    }
+                } break;
+            case LLM_ARCH_GEMMA4_ASSISTANT:
+                {
+                    if (n_embd_head_k != n_embd_head_v) {
+                        throw std::runtime_error("Gemma 4 assistant requires n_embd_head_k == n_embd_head_v");
+                    }
+                    if (hparams.n_embd_head_k_swa != hparams.n_embd_head_v_swa) {
+                        throw std::runtime_error("Gemma 4 assistant requires n_embd_head_k_swa == n_embd_head_v_swa");
+                    }
+                    if (hparams.n_embd_out() == n_embd) {
+                        throw std::runtime_error("Gemma 4 assistant requires embedding_length_out to carry the target hidden size");
+                    }
+
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), { n_embd, n_vocab }, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+
+                    create_tensor(tn(LLM_TENSOR_MASKED_EMBD_CENTROIDS, "weight"), {}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                    create_tensor(tn(LLM_TENSOR_MASKED_EMBD_ORDERING),            {}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+
+                    const int64_t n_embd_backbone = hparams.n_embd_inp();
+                    nextn_proj_post = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_POST, "weight"), { n_embd, n_embd_backbone }, 0);
+
+                    int rope_freqs_flag = 0;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        const int64_t n_head_l      = hparams.n_head(i);
+                        const int64_t n_embd_head_l = hparams.n_embd_head_k(i);
+                        const int64_t n_ff_l        = hparams.n_ff(i);
+
+                        if (i == 0) {
+                            nextn_proj_pre = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_PRE, "weight", i), { 2 * n_embd_backbone, n_embd }, 0);
+                        }
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+                        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), { n_embd, n_embd_head_l * n_head_l }, 0);
+                        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), { n_embd_head_l * n_head_l, n_embd }, 0);
+
+                        layer.attn_q_norm    = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM,    "weight", i), { n_embd_head_l }, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, 0);
+
+                        layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1u }, 0);
+
+                        if (!hparams.is_swa(i)) {
+                            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head_l / 2 }, rope_freqs_flag);
+                            rope_freqs_flag = TENSOR_DUPLICATED;
+                        }
+
+                        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), { n_embd }, 0);
+                        layer.ffn_gate      = create_tensor(tn(LLM_TENSOR_FFN_GATE,      "weight", i), { n_embd, n_ff_l }, 0);
+                        layer.ffn_up        = create_tensor(tn(LLM_TENSOR_FFN_UP,        "weight", i), { n_embd, n_ff_l }, 0);
+                        layer.ffn_down      = create_tensor(tn(LLM_TENSOR_FFN_DOWN,      "weight", i), { n_ff_l, n_embd }, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), { n_embd }, 0);
+                    }
+                } break;
             case LLM_ARCH_DFLASH:
                 {
                     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
@@ -13983,20 +14165,35 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         GGML_ASSERT(hparams.is_swa_any());
 
-                        res = new llama_kv_cache_iswa(
-                                *this,
-                                params.type_k,
-                                params.type_v,
-                                !cparams.flash_attn,
-                                cparams.offload_kqv,
-                                params.swa_full,
-                                cparams.kv_unified,
-                                cparams.n_ctx_seq,
-                                cparams.n_seq_max,
-                                cparams.n_ubatch,
-                                1,
-                                nullptr,
-                                reuse);
+                        if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                            if (cparams.ctx_other == nullptr || llama_get_memory(cparams.ctx_other) == nullptr) {
+                                throw std::runtime_error("Gemma 4 assistant requires ctx_other with initialized KV memory");
+                            }
+                            const llama_model * model_other = llama_get_model(cparams.ctx_other);
+                            const int32_t n_layer_other = llama_model_n_layer(model_other);
+                            if (n_layer_other < 2) {
+                                throw std::runtime_error("Gemma 4 assistant requires a target model with at least 2 layers");
+                            }
+                            llama_memory_i::layer_reuse_cb share = [this, n_layer_other](int32_t il) {
+                                return hparams.is_swa(il) ? n_layer_other - 2 : n_layer_other - 1;
+                            };
+                            res = new llama_kv_cache_iswa(*this, llama_get_memory(cparams.ctx_other), nullptr, share);
+                        } else {
+                            res = new llama_kv_cache_iswa(
+                                    *this,
+                                    params.type_k,
+                                    params.type_v,
+                                    !cparams.flash_attn,
+                                    cparams.offload_kqv,
+                                    params.swa_full,
+                                    cparams.kv_unified,
+                                    cparams.n_ctx_seq,
+                                    cparams.n_seq_max,
+                                    cparams.n_ubatch,
+                                    1,
+                                    nullptr,
+                                    reuse);
+                        }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
@@ -14656,6 +14853,25 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_xing4_0>(*this, params);
             } break;
+        case LLM_ARCH_EAGLE3:
+            {
+                switch (params.gtype) {
+                    case LLM_GRAPH_TYPE_ENCODER:
+                        llm = std::make_unique<llm_build_eagle3<true>>(*this, params);
+                        break;
+                    case LLM_GRAPH_TYPE_DEFAULT:
+                    case LLM_GRAPH_TYPE_DECODER:
+                    case LLM_GRAPH_TYPE_DECODER_MTP:
+                        llm = std::make_unique<llm_build_eagle3<false>>(*this, params);
+                        break;
+                    default:
+                        GGML_ABORT("invalid graph type");
+                }
+            } break;
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            {
+                llm = std::make_unique<llm_build_gemma4_assistant>(*this, params);
+            } break;
         case LLM_ARCH_GLM5_NEXT:
             {
                 llm = std::make_unique<llm_build_glm5_next>(*this, params);
@@ -14868,6 +15084,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_XING4_0:
+        case LLM_ARCH_EAGLE3:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_PLM:
         case LLM_ARCH_CHATGLM:
@@ -14930,6 +15147,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GEMMA3:
         case LLM_ARCH_GEMMA3N:
         case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_GEMMA_EMBEDDING:
         case LLM_ARCH_STARCODER2:
         case LLM_ARCH_OPENELM:
@@ -15106,6 +15324,7 @@ bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:        return true;
         case LLM_ARCH_T5ENCODER: return true;
+        case LLM_ARCH_EAGLE3:    return true;
         default:                 return false;
     }
 }

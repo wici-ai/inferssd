@@ -1653,3 +1653,12 @@ private:
     ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * residual,
                                 ggml_tensor * post, ggml_tensor * comb, int il) const;
 };
+
+template <bool is_enc>
+struct llm_build_eagle3 : public llm_graph_context {
+    llm_build_eagle3(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_gemma4_assistant : public llm_graph_context {
+    llm_build_gemma4_assistant(const llama_model & model, const llm_graph_params & params);
+};

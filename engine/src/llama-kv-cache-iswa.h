@@ -45,6 +45,13 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse);
 
+    // read-only cross-context view sharing base and SWA caches with mem_other (must be a llama_kv_cache_iswa outliving this cache)
+    llama_kv_cache_iswa(
+            const llama_model & model,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & share);
+
     ~llama_kv_cache_iswa() = default;
 
     //
