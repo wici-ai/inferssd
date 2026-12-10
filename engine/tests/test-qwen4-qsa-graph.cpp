@@ -243,10 +243,12 @@ struct mask_probe {
         if (!t) {
             return;
         }
-        if (std::strcmp(t->name, "qwen4_kpool_visible") == 0) {
+        const char * hash = std::strchr(t->name, '#');
+        const char * base = hash ? hash + 1 : t->name;
+        if (std::strcmp(base, "qwen4_kpool_visible") == 0) {
             saw_visible = true;
         }
-        if (std::strcmp(t->name, "qwen4_kpool_mask") == 0) {
+        if (std::strcmp(base, "qwen4_kpool_mask") == 0) {
             saw_full = true;
         }
         if ((t->op == GGML_OP_ROW_MASK || (t->op == GGML_OP_LIGHTNING_INDEXER_SELECT && t->src[3] != nullptr && t->src[3]->type == GGML_TYPE_I32))) {
@@ -606,8 +608,17 @@ static void test_tiled_select_op_parity(bool use_gpu, const char * label) {
                 c.use_score ? GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE : 0, c.n_tile);
 
         if (!ggml_backend_dev_supports_op(ggml_backend_get_device(backend), out_fused)) {
-            std::fprintf(stderr, "FAIL [%s %s]: backend unexpectedly rejected GGML_OP_LIGHTNING_INDEXER_SELECT\n", label, c.name);
-            std::exit(1);
+            const bool base_ok =
+                ggml_backend_dev_supports_op(ggml_backend_get_device(backend), score_ref) &&
+                ggml_backend_dev_supports_op(ggml_backend_get_device(backend), topk_ref) &&
+                ggml_backend_dev_supports_op(ggml_backend_get_device(backend), out_ref);
+            if (!use_gpu || base_ok) {
+                std::fprintf(stderr, "FAIL [%s %s]: backend unexpectedly rejected GGML_OP_LIGHTNING_INDEXER_SELECT\n", label, c.name);
+                std::exit(1);
+            }
+            std::printf("SKIP [%s tiled-select %s]: device lacks base sparse indexer op support\n", label, c.name);
+            ggml_free(ctx);
+            continue;
         }
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -749,12 +760,28 @@ int main() {
     // Exercise non-flash-attention tiled fallback sizing.
     test_long_context_graph_nodes(long4_path, 0, 262144, { 1, 4, 178096, 262144 }, false, false, "cpu-4l-nofa");
 
-    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr ||
-        ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU) != nullptr) {
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (gpu_dev != nullptr) {
+        // Paravirtual CI GPUs without simdgroup reductions decline GGML_OP_LIGHTNING_INDEXER and use the tiled fallback.
+        bool gpu_has_indexer = false;
+        {
+            alignas(GGML_MEM_ALIGN) char pbuf[8 * 1024];
+            ggml_init_params pp = { sizeof(pbuf), pbuf, true };
+            ggml_context * pctx = ggml_init(pp);
+            ggml_tensor * pq = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, 128, 4, 64);
+            ggml_tensor * pk = ggml_new_tensor_3d(pctx, GGML_TYPE_F16, 128, 1, 64);
+            ggml_tensor * pw = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, 4, 64);
+            ggml_tensor * pm = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, 64, 64);
+            gpu_has_indexer = ggml_backend_dev_supports_op(gpu_dev, ggml_lightning_indexer(pctx, pq, pk, pw, pm));
+            ggml_free(pctx);
+        }
         test_tiled_select_op_parity(true, "gpu");
         test_prefix_mask_parity(small_path, 99, "gpu");
-        test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 17408, 128000, 178096, 262144 }, true, true, "gpu-4l");
-        test_long_context_graph_nodes(long40_path, 99, 180224, { 1, 4, 178096 }, true, true, "gpu-40l");
+        test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 17408, 128000, 178096, 262144 }, true, gpu_has_indexer, "gpu-4l");
+        test_long_context_graph_nodes(long40_path, 99, 180224, { 1, 4, 178096 }, true, gpu_has_indexer, "gpu-40l");
         test_long_context_graph_nodes(long4_path, 99, 1048576, { 1048576 }, true, false, "gpu-4l-1m");
         test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 178096, 262144 }, false, false, "gpu-4l-nofa");
     }
