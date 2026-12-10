@@ -1979,9 +1979,16 @@ private:
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
+        const bool side_job = task.side_job_ready_ms != 0;
+        const bool reserve_primary = side_job && (preparing_messages.load() != 0 || queue_tasks.has_pending_foreground_task());
+        const auto eligible = [&](const server_slot & slot) {
+            return !slot.is_processing() && (!side_job ||
+                    (slot.prompt.tokens.empty() && !(reserve_primary && slot.id == 0)));
+        };
         server_slot * ret = task.id_slot == -1 ? nullptr : get_slot_by_id(task.id_slot);
         bool update_cache = false;
         if (task.id_slot != -1) {
+            if (side_job) return ret && eligible(*ret) ? ret : nullptr;
             if (!ret || ret->is_processing()) return ret;
             if (!adaptive) {
                 if (task_lora.reuse_text && ret->prompt_lora_can_reuse(task_lora)) reuse_cached_text(*ret, task);
@@ -1990,7 +1997,7 @@ private:
         }
 
         // find the slot that has at least n% prompt similarity
-        if (ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
+        if (!side_job && ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
             float sim_best = 0;
 
             for (server_slot & slot : slots) {
@@ -2045,7 +2052,7 @@ private:
 
             for (server_slot & slot : slots) {
                 // skip the slot if it is not available
-                if (slot.is_processing()) {
+                if (!eligible(slot)) {
                     continue;
                 }
 
@@ -2063,7 +2070,7 @@ private:
             }
         }
 
-        if (ret) {
+        if (ret && !side_job) {
             const bool matching_adapter = ret->prompt_lora_can_reuse(task_lora);
             if (matching_adapter && task_lora.reuse_text &&
                     (!adaptive || int64_t(ret->prompt.tokens.get_common_prefix(task.tokens)) >= task.points.n_shared)) {
@@ -3306,17 +3313,6 @@ private:
 
     // Keep the original adaptive prompt until the candidate can reuse its published checkpoint.
     server_slot * admit_task(server_task & task, const server_task_lora & lora) {
-        if (task.side_job_ready_ms) {
-            // A side job can use an empty idle slot without loading, saving or replacing a session.
-            // Reserve Slot 0 while a foreground request is rendering/tokenizing its tools.
-            const bool reserve_primary = preparing_messages.load() != 0 || queue_tasks.has_pending_foreground_task();
-            for (auto & slot : slots) {
-                if (!slot.is_processing() && slot.prompt.tokens.empty() &&
-                        !(slot.id == 0 && reserve_primary) &&
-                        (task.id_slot < 0 || task.id_slot == slot.id)) return &slot;
-            }
-            return nullptr;
-        }
         if (task.adaptive.active() && (!prompt_cache || !lora.key || !lora.key->empty() ||
                 !lora_get_enabled_ids(lora.adapters).empty())) {
             task.adaptive = {};
