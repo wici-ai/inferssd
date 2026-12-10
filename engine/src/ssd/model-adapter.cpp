@@ -19,9 +19,42 @@ expert_requirements describe_experts(
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
-        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_AFMOE:
+        case LLM_ARCH_ARCTIC:
+        case LLM_ARCH_BAILINGMOE:
+        case LLM_ARCH_BAILINGMOE2:
+        case LLM_ARCH_DBRX:
+        case LLM_ARCH_DEEPSEEK:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK2OCR:
+        case LLM_ARCH_DOTS1:
+        case LLM_ARCH_ERNIE4_5_MOE:
+        case LLM_ARCH_EXAONE_MOE:
+        case LLM_ARCH_GLM4_MOE:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GRANITE:
+        case LLM_ARCH_GRANITE_HYBRID:
+        case LLM_ARCH_GRANITE_MOE:
+        case LLM_ARCH_HUNYUAN_MOE:
+        case LLM_ARCH_JAMBA:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_LFM2MOE:
+        case LLM_ARCH_LLADA_MOE:
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_MIMO2:
+        case LLM_ARCH_MINICPM:
+        case LLM_ARCH_MINIMAX_M2:
+        case LLM_ARCH_MISTRAL3:
+        case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_OLMOE:
+        case LLM_ARCH_PHIMOE:
+        case LLM_ARCH_QWEN2MOE:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_RND1:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
         default:
             return {};

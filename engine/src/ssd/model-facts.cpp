@@ -123,6 +123,11 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+        const std::string gate_up = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
+        if (ml.get_weight(gate_up.c_str()) != nullptr) {
+            out += "null";
+            return;
+        }
         ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
             const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
@@ -132,11 +137,13 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         layer.ungated = ml.get_arch() == LLM_ARCH_ERGO && !layer.role[SSD_EXPERT_GATE];
         if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
             routed.push_back(layer);
+        } else if (layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] || layer.role[SSD_EXPERT_DOWN]) {
+            out += "null";
+            return;
         }
     }
     if (routed.empty()) { out += "null"; return; }
-    // Every Qwen3-Next block is routed. A file can pack gate/up together, so
-    // report the grouped layout only when every layer has its separate triple.
+    // Every Qwen3-Next block is routed, so also reject files where any block omits routed tensors altogether.
     if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
         out += "null";
         return;

@@ -97,7 +97,7 @@ void model_and_numeric_boundaries() {
     CHECK(compare(LLM_ARCH_MUSE_SPARK, 0.0f, in));
     CHECK(compare(LLM_ARCH_QWEN4EXP, 0.0f, in));
     CHECK(compare(LLM_ARCH_QWEN35MOE, 0.0f, in));
-    CHECK(!compare(LLM_ARCH_LLAMA, 7.0f, in));
+    CHECK(!compare(LLM_ARCH_GPT2, 7.0f, in));
     const float limits[] = {-INFINITY, -1.0f, -0.0f, 0.0f, 1e-6f,
         std::nextafter(1e-6f, INFINITY), 1.0f, INFINITY, std::numeric_limits<float>::quiet_NaN()};
     for (float limit : limits) {
@@ -295,7 +295,7 @@ void refusal_reasons() {
     const auto good = f.inputs();
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, good) == refusal::none);
     CHECK(refusal_of(LLM_ARCH_QWEN3NEXT, good) == refusal::none);
-    CHECK(refusal_of(LLM_ARCH_LLAMA, good) == refusal::unsupported_model);
+    CHECK(refusal_of(LLM_ARCH_GPT2, good) == refusal::unsupported_model);
     auto in = good; in.backend_available = false;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::no_executor);
     in = good; in.runtime_available = false;
@@ -345,6 +345,128 @@ void different_up_and_gate_types_pass_admission() {
     qwen.down = tensor(GGML_TYPE_Q2_0, 512, 256, 4);
     CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_QWEN4EXP, hparams, 0), qwen.inputs()).accepted());
 }
+
+void standard_silu_moe_admission() {
+    using refusal = llama_ssd::expert_refusal;
+    const llm_arch admitted[] = {
+        LLM_ARCH_AFMOE,
+        LLM_ARCH_ARCTIC,
+        LLM_ARCH_BAILINGMOE,
+        LLM_ARCH_BAILINGMOE2,
+        LLM_ARCH_DBRX,
+        LLM_ARCH_DEEPSEEK,
+        LLM_ARCH_DEEPSEEK2,
+        LLM_ARCH_DEEPSEEK2OCR,
+        LLM_ARCH_DOTS1,
+        LLM_ARCH_ERNIE4_5_MOE,
+        LLM_ARCH_EXAONE_MOE,
+        LLM_ARCH_GLM4_MOE,
+        LLM_ARCH_GLM_DSA,
+        LLM_ARCH_GRANITE,
+        LLM_ARCH_GRANITE_HYBRID,
+        LLM_ARCH_GRANITE_MOE,
+        LLM_ARCH_HUNYUAN_MOE,
+        LLM_ARCH_JAMBA,
+        LLM_ARCH_KIMI_LINEAR,
+        LLM_ARCH_LFM2MOE,
+        LLM_ARCH_LLADA_MOE,
+        LLM_ARCH_LLAMA,
+        LLM_ARCH_MIMO2,
+        LLM_ARCH_MINICPM,
+        LLM_ARCH_MINIMAX_M2,
+        LLM_ARCH_MISTRAL3,
+        LLM_ARCH_MISTRAL4,
+        LLM_ARCH_OLMOE,
+        LLM_ARCH_PHIMOE,
+        LLM_ARCH_QWEN2MOE,
+        LLM_ARCH_QWEN35MOE,
+        LLM_ARCH_QWEN3MOE,
+        LLM_ARCH_QWEN3NEXT,
+        LLM_ARCH_QWEN3VLMOE,
+        LLM_ARCH_QWEN4EXP,
+        LLM_ARCH_RND1,
+    };
+    fixture f;
+    f.up = f.gate = tensor(GGML_TYPE_Q4_K, 256, 512, 8);
+    f.down = tensor(GGML_TYPE_Q5_K, 512, 256, 8);
+    auto base = f.inputs();
+    base.post_norm = nullptr;
+    base.post_norm_eps = 0.0f;
+    const ggml_tensor gate_up = tensor(GGML_TYPE_Q4_K, 256, 1024, 8);
+    const ggml_tensor scale = tensor(GGML_TYPE_F32, 8, 1, 1);
+
+    llama_hparams empty_hparams{};
+    llama_hparams moe_hparams{};
+    moe_hparams.n_expert = 8;
+    for (const llm_arch arch : admitted) {
+        // Callers probing architecture support may pass zero-initialized hparams (n_expert == 0) or layer == -1.
+        for (const auto & hp : {empty_hparams, moe_hparams}) {
+            for (int layer : {-1, 0}) {
+                const auto req = llama_ssd::describe_experts(arch, hp, layer);
+                CHECK(req.quantization == llama_ssd::expert_quantization::executor_checked);
+                CHECK(req.activation == llama_ssd::expert_activation::swiglu);
+                CHECK(req.clamp == 0.0f && !req.finite_clamp && !req.require_post_norm);
+                ++comparisons;
+            }
+        }
+        const auto req = llama_ssd::describe_experts(arch, moe_hparams, 0);
+        for (bool prefill : {false, true}) {
+            auto in = base;
+            in.prefill = prefill;
+            in.n_tokens = prefill ? 16 : 1;
+            const auto ok = llama_ssd::validate_experts(req, in);
+            CHECK(ok.accepted() && ok.execution.activation == llama_ssd::expert_activation::swiglu &&
+                !ok.execution.post_norm && ok.execution.routed_scale == 1.0f);
+            ++comparisons;
+        }
+        auto fused_only = base;
+        fused_only.up = nullptr;
+        fused_only.gate = nullptr;
+        fused_only.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, fused_only).refusal == refusal::layout);
+
+        auto fused_extra = base;
+        fused_extra.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(req, fused_extra).refusal == refusal::layout);
+
+        using member = const ggml_tensor * llama_ssd::expert_inputs::*;
+        for (member field : {&llama_ssd::expert_inputs::up_scale, &llama_ssd::expert_inputs::gate_scale,
+                &llama_ssd::expert_inputs::down_scale}) {
+            auto scaled = base;
+            scaled.*field = &scale;
+            CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        }
+        auto wrong_gate = base;
+        wrong_gate.gate_matches_model = false;
+        CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
+    }
+
+    // Unsupported activations, non-standard routing/tensor contracts, embedding/dense-only archs, and deferred
+    // ungated nemotron_h_moe remain explicitly refused.
+    const llm_arch excluded[] = {
+        LLM_ARCH_GEMMA4,
+        LLM_ARCH_OPENAI_MOE,
+        LLM_ARCH_LLAMA4,
+        LLM_ARCH_GROK,
+        LLM_ARCH_SMALLTHINKER,
+        LLM_ARCH_GROVEMOE,
+        LLM_ARCH_STEP35,
+        LLM_ARCH_BERT,
+        LLM_ARCH_NOMIC_BERT_MOE,
+        LLM_ARCH_NEMOTRON_H,
+        LLM_ARCH_NEMOTRON_H_MOE,
+        LLM_ARCH_LFM2,
+        LLM_ARCH_PHI3,
+        LLM_ARCH_LLAMA_EMBED,
+        LLM_ARCH_GPT2,
+    };
+    for (const llm_arch arch : excluded) {
+        CHECK(llama_ssd::describe_experts(arch, moe_hparams, 0).activation == llama_ssd::expert_activation::unsupported);
+        CHECK(refusal_of(arch, base) == refusal::unsupported_model);
+        CHECK(refusal_of(arch, f.inputs()) == refusal::unsupported_model);
+        ++comparisons;
+    }
+}
 } // namespace
 
 int main() {
@@ -356,5 +478,6 @@ int main() {
     quantization_contract();
     refusal_reasons();
     different_up_and_gate_types_pass_admission();
+    standard_silu_moe_admission();
     std::printf("model adapter: %zu frozen acceptance/descriptor comparisons passed\n", comparisons);
 }

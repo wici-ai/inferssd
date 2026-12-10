@@ -231,6 +231,63 @@ static void ple_table_elsewhere(const std::filesystem::path & directory) {
         "the missing table shard without the table: " + error);
 }
 
+// Merged ffn_gate_up_exps.weight or an incomplete separate triple on any active block suppresses the grouped expert
+// layout instead of advertising a partial layout, while legitimate dense blocks alongside complete routed blocks pass.
+static void merged_and_partial_experts(const std::filesystem::path & directory) {
+    const std::vector<tensor> all_merged = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string merged_path = write(directory / "merged.gguf", all_merged, true, 0, 1, int32_t(all_merged.size()));
+    require(facts(merged_path)["experts"].is_null(), "all-merged gate_up_exps reported a grouped layout");
+
+    const std::vector<tensor> mixed = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string mixed_path = write(directory / "mixed.gguf", mixed, true, 0, 1, int32_t(mixed.size()));
+    require(facts(mixed_path)["experts"].is_null(), "mixed separate and gate_up_exps reported a grouped layout");
+
+    const std::vector<tensor> both_on_same_layer = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string both_path = write(directory / "both.gguf", both_on_same_layer, true, 0, 1, int32_t(both_on_same_layer.size()));
+    require(facts(both_path)["experts"].is_null(), "layer with separate roles and gate_up_exps reported a grouped layout");
+
+    const std::vector<tensor> partial = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string partial_path = write(directory / "partial.gguf", partial, true, 0, 1, int32_t(partial.size()));
+    require(facts(partial_path)["experts"].is_null(), "incomplete gated routed layer reported a grouped layout");
+
+    const std::vector<tensor> leading_dense = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.attn_q.weight", GGML_TYPE_F32, { 64, 64, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const std::string dense_lead_path = write(directory / "dense-lead.gguf", leading_dense, true, 0, 1, int32_t(leading_dense.size()));
+    require(facts(dense_lead_path)["experts"]["layers"] == json::parse("[[1, 0]]"),
+        "leading dense layer alongside separate routed layer");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -244,6 +301,7 @@ int main(int argc, char ** argv) {
     try {
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
+        merged_and_partial_experts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },

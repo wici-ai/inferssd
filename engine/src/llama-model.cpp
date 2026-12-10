@@ -3851,11 +3851,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_WARN("%s: deferred expert loading disabled because tensor validation would fault expert pages eagerly\n", __func__);
         defer_expert_mmap = false;
     }
+    // Dense checkpoints sharing an admitted architecture (n_expert == 0) and files packing merged gate/up expert
+    // weights (rejected by the grouped SSD adapter) stay on the standard placement path.
+    bool has_merged_gate_up_exps = false;
+    if (hparams.n_expert > 0) {
+        for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+            const std::string gate_up_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
+            const bool found = !ml.files.empty()
+                ? ml.get_weight(gate_up_name.c_str()) != nullptr
+                : (ml.metadata != nullptr && gguf_find_tensor(ml.metadata, gate_up_name.c_str()) != -1);
+            if (found) {
+                has_merged_gate_up_exps = true;
+                break;
+            }
+        }
+    }
     // Deferred routed experts stay in plain mmap-backed CPU buffers, with or without GPU layers: Kimi's, and those
     // of every architecture the SSD expert adapter describes, which the SSD executor reads from the drive. A
     // repacked or device copy would hold every expert in memory.
     // The device fitter creates only tensor metadata and disables mmap during its probe.
-    ml.map_deferred_experts = (defer_expert_mmap || (ml.no_alloc && ml.defer_experts)) && (llama_should_map_kimi_experts(arch, name) ||
+    ml.map_deferred_experts = hparams.n_expert > 0 && !has_merged_gate_up_exps &&
+        (defer_expert_mmap || (ml.no_alloc && ml.defer_experts)) && (llama_should_map_kimi_experts(arch, name) ||
         llama_ssd::describe_experts(arch, hparams, -1).activation != llama_ssd::expert_activation::unsupported);
     if (ml.map_deferred_experts) {
         LLAMA_LOG_INFO("%s: keeping deferred expert tensors in mapped CPU buffers (arch=%s name='%s')\n",
