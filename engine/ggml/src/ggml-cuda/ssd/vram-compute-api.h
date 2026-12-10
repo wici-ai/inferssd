@@ -11,6 +11,7 @@ struct vram_compute_expert {
     const float * up_bias;   // optional [hidden] host pointer, staged by compute/launch
     const float * gate_bias; // optional [hidden] host pointer, staged by compute/launch
     const float * down_bias; // optional [latent] host pointer, staged by compute/launch
+    float pre_weight;        // routing weight applied before activation when weight_before_ffn != 0
 };
 // Decode engine of the tier (generic-compute-adapter.cu): an f32 input row, up and gate, the activation and down over
 // up to max_hits experts of one format (up, gate and down types; gate's may differ from up's) on the CUDA backend's

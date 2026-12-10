@@ -2285,6 +2285,10 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
     ggml_tensor * routing = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, nslots, 1);
     ggml_tensor * gate = ggml_mul_mat_id(ctx, experts[1], x, selected);
     ggml_tensor * up = ggml_mul_mat_id(ctx, experts[0], x, selected);
+    if (activation.weight_before_ffn) {
+        gate = ggml_mul(ctx, gate, routing);
+        up = ggml_mul(ctx, up, routing);
+    }
     ggml_tensor * up_bias = nullptr;
     ggml_tensor * gate_bias = nullptr;
     if (activation.up_bias) {
@@ -2328,7 +2332,7 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
         norm_weight = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.latent);
         down = ggml_rms_norm(ctx, ggml_mul(ctx, down, norm_weight), activation.post_exp_norm_eps);
     }
-    ggml_tensor * weighted = ggml_mul(ctx, down, routing);
+    ggml_tensor * weighted = activation.weight_before_ffn ? down : ggml_mul(ctx, down, routing);
     ggml_cgraph * graph = ggml_new_graph_custom(ctx, max_nodes, false);
     ggml_build_forward_expand(graph, weighted);
     ggml_tensor * result = nullptr;
@@ -3277,6 +3281,121 @@ static void expert_bias_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("EXPERT_BIAS_TESTS_OK max_post_weight_err=%.4f\n", max_post_weight_err);
 }
 
+static void weight_before_ffn_tests(fixture_inputs & inputs, int threads, int depth) {
+    fixture f; f.type = f.down_type = GGML_TYPE_Q8_0; f.latent = 64; f.hidden = 96; make_synthetic(f, 20261210);
+    std::mt19937 rng(4211); std::normal_distribution<float> sample(0.0f, 1.25f);
+    std::vector<float> input(f.latent); for (auto & v : input) { v = sample(rng); }
+    const std::vector<int32_t> top2 = { 3, 1 };
+    const std::vector<float> w2 = { 0.25f, 0.75f };
+    auto sink = make_sink(inputs, f, threads, depth);
+    const ssd_cpu_sink_activation post_act = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+    const ssd_cpu_sink_activation pre_act = {
+        SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, nullptr, nullptr, nullptr, true,
+    };
+    const auto post_out = activation_case(inputs, "q8_0_swiglu_post_weight_ref",
+        f, sink.get(), 1, input, top2, w2, post_act);
+    const auto pre_out = activation_case(inputs, "q8_0_swiglu_weight_before_ffn",
+        f, sink.get(), 1, input, top2, w2, pre_act);
+
+    // Compare directly against multiplying input x by routing weight w_k before the projections (as build_moe_ffn does).
+    std::vector<float> explicit_pre_ref(size_t(f.latent), 0.0f);
+    const ssd_cpu_sink_activation unit_post = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+    for (size_t s = 0; s < top2.size(); ++s) {
+        std::vector<float> scaled_in(size_t(f.latent));
+        for (int i = 0; i < f.latent; ++i) { scaled_in[size_t(i)] = input[size_t(i)] * w2[s]; }
+        const auto part = reference_moe_graph(f, 1, scaled_in, { top2[s] }, { 1.0f }, unit_post, threads);
+        for (int i = 0; i < f.latent; ++i) { explicit_pre_ref[size_t(i)] += part[size_t(i)]; }
+    }
+    double num = 0.0, den = 0.0, diff_post = 0.0;
+    for (int i = 0; i < f.latent; ++i) {
+        const double e = double(pre_out[size_t(i)]) - double(explicit_pre_ref[size_t(i)]);
+        const double d = double(pre_out[size_t(i)]) - double(post_out[size_t(i)]);
+        num += e * e;
+        den += double(explicit_pre_ref[size_t(i)]) * double(explicit_pre_ref[size_t(i)]);
+        diff_post += d * d;
+    }
+    const double rel_pre = std::sqrt(num / den);
+    const double rel_vs_post = std::sqrt(diff_post / den);
+    require(rel_pre < 5e-3, "Q8_0 weight_before_ffn diverged from scaled-input pre-FFN reference");
+    require(rel_vs_post > 0.1, "weight_before_ffn check did not separate from post-FFN weighting");
+
+    // Multi-row decode and grouped CPU prefill (including duplicate (token, expert) with distinct weights).
+    std::vector<float> input2 = input;
+    for (size_t i = 0; i < input2.size(); ++i) { input2[i] = input2[i] * -0.6f + 0.2f * std::sin(float(i)); }
+    const std::vector<int32_t> top2_dup = { 3, 3 };
+    const std::vector<float> w2_dup = { 0.25f, 0.75f };
+    const auto ref_b = reference_moe_graph(f, 1, input2, top2_dup, w2_dup, pre_act, threads);
+    std::vector<float> two_in;
+    two_in.insert(two_in.end(), input.begin(), input.end());
+    two_in.insert(two_in.end(), input2.begin(), input2.end());
+    std::vector<int32_t> two_ids = { 3, 1,  3, 3 };
+    std::vector<float> two_w = { 0.25f, 0.75f,  0.25f, 0.75f };
+    std::vector<float> rows_out(two_in.size(), 0.0f);
+    ssd_cpu_sink_stats row_stats = {};
+    char err[512] = {};
+    {
+        scoped_fixture_input rf(inputs, "ready_first", "1");
+        scoped_fixture_input eug(inputs, "early_up_gate", "1");
+        scoped_fixture_input rm(inputs, "role_major", "1");
+        scoped_fixture_input nbd(inputs, "nonblocking_down_sched", "1");
+        auto rows_sink = make_sink(inputs, f, threads, std::max(depth, 2));
+        require(ssd_cpu_sink_run_rows(rows_sink.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 2, 2,
+                &pre_act, rows_out.data(), &row_stats, err, sizeof(err)),
+            std::string("weight_before_ffn run_rows failed: ") + err);
+    }
+    require(std::memcmp(rows_out.data(), pre_out.data(), size_t(f.latent) * sizeof(float)) == 0 &&
+            std::memcmp(rows_out.data() + f.latent, ref_b.data(), size_t(f.latent) * sizeof(float)) == 0,
+        "weight_before_ffn run_rows diverged from reference MoE graph");
+
+    std::unique_ptr<ssd_cpu_prefill, decltype(&ssd_cpu_prefill_destroy)> prefill(
+        ssd_cpu_prefill_create(sink.get(), err, sizeof(err)), ssd_cpu_prefill_destroy);
+    require(prefill != nullptr, err);
+    std::vector<float> pre_prefill_out(two_in.size(), 0.0f);
+    ssd_cpu_prefill_stats pre_stats = {};
+    require(ssd_cpu_prefill_run_activation(prefill.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 2, 2,
+            &pre_act, pre_prefill_out.data(), &pre_stats, err, sizeof(err)),
+        std::string("weight_before_ffn CPU prefill failed: ") + err);
+    require(std::memcmp(pre_prefill_out.data(), pre_out.data(), size_t(f.latent) * sizeof(float)) == 0 &&
+            std::memcmp(pre_prefill_out.data() + f.latent, ref_b.data(), size_t(f.latent) * sizeof(float)) == 0,
+        "weight_before_ffn CPU prefill diverged from reference MoE graph");
+
+    // Reject weight_before_ffn combined with any expert bias or post_exp_norm.
+    std::vector<float> dummy_bias(size_t(f.experts) * size_t(f.hidden), 0.1f);
+    std::vector<float> dummy_down_bias(size_t(f.experts) * size_t(f.latent), 0.1f);
+    std::vector<float> dummy_norm(size_t(f.latent), 1.0f);
+    const ssd_cpu_sink_activation invalid_cases[] = {
+        { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, dummy_bias.data(), nullptr, nullptr, true },
+        { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, nullptr, dummy_bias.data(), nullptr, true },
+        { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, nullptr, nullptr, dummy_down_bias.data(), true },
+        { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, dummy_norm.data(), 1e-5f, nullptr, nullptr, nullptr, true },
+    };
+    for (const auto & bad : invalid_cases) {
+        require(!ssd_cpu_sink_run_activation(sink.get(), 1, input.data(), top2.data(), w2.data(), 2,
+                &bad, rows_out.data(), &row_stats, err, sizeof(err)),
+            "CPU sink accepted weight_before_ffn combined with bias or post_exp_norm");
+        require(!ssd_cpu_prefill_run_activation(prefill.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 2, 2,
+                &bad, pre_prefill_out.data(), &pre_stats, err, sizeof(err)),
+            "CPU prefill accepted weight_before_ffn combined with bias or post_exp_norm");
+    }
+
+    // Also verify quantized MXFP4 parity between sink decode, run_rows, and CPU prefill under weight_before_ffn.
+    fixture fq; fq.type = fq.down_type = GGML_TYPE_MXFP4; fq.latent = 320; fq.hidden = 224; make_synthetic(fq, 20261211);
+    std::vector<float> qin(fq.latent); for (auto & v : qin) { v = sample(rng); }
+    auto qsink = make_sink(inputs, fq, threads, depth);
+    const auto qpre_out = activation_case(inputs, "mxfp4_swiglu_weight_before_ffn",
+        fq, qsink.get(), 1, qin, top2, w2, pre_act);
+    std::unique_ptr<ssd_cpu_prefill, decltype(&ssd_cpu_prefill_destroy)> qprefill(
+        ssd_cpu_prefill_create(qsink.get(), err, sizeof(err)), ssd_cpu_prefill_destroy);
+    require(qprefill != nullptr, err);
+    std::vector<float> qpre_pf(size_t(fq.latent), 0.0f);
+    require(ssd_cpu_prefill_run_activation(qprefill.get(), 1, qin.data(), top2.data(), w2.data(), 2, 1,
+            &pre_act, qpre_pf.data(), &pre_stats, err, sizeof(err)),
+        std::string("mxfp4 weight_before_ffn CPU prefill failed: ") + err);
+    require(std::memcmp(qpre_pf.data(), qpre_out.data(), size_t(fq.latent) * sizeof(float)) == 0,
+        "mxfp4 weight_before_ffn CPU prefill diverged from single-row decode");
+    std::printf("WEIGHT_BEFORE_FFN_TESTS_OK rel_pre=%.3e rel_vs_post=%.4f\n", rel_pre, rel_vs_post);
+}
+
 static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
     const ssd_cpu_sink_activation clamp10 = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 10.0f };
     const ssd_cpu_sink_activation clamp = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 0.75f };
@@ -3322,6 +3441,7 @@ static void activation_tests(fixture_inputs & inputs, int threads, int depth) {
             std::memcmp(swiglu_oai7_out.data(), wide.data(), wide.size() * sizeof(float)) != 0,
             "GEGLU/REGLU/post-clamp/SwiGLU-OAI outputs did not distinguish as expected");
     expert_bias_tests(inputs, threads, depth);
+    weight_before_ffn_tests(inputs, threads, depth);
     for (int repeat = 0; repeat < 4; ++repeat) {
         activation_case(inputs, "mxfp4_swiglu_clamp_layer_generation_reuse", f, sink.get(), repeat % 2 + 1, input, top6, w6, clamp);
         input[size_t(repeat)] += .25f;
@@ -5145,7 +5265,7 @@ int main(int argc, char ** argv) {
         bool cache_policy_mode = false, cache_large_mode = false, cache_pressure_transition = false, cache_unbounded = false;
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
-        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false, expert_bias_mode = false;
+        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false, expert_bias_mode = false, weight_before_mode = false;
         bool swiglu_graph_only = false;
         std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
@@ -5187,6 +5307,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--muse-bf16-test")) { muse_bf16_mode = true; }
             else if (!std::strcmp(argv[i], "--activation-tests")) { activation_mode = true; }
             else if (!std::strcmp(argv[i], "--expert-bias-tests")) { expert_bias_mode = true; }
+            else if (!std::strcmp(argv[i], "--weight-before-ffn-tests")) { weight_before_mode = true; }
             else if (!std::strcmp(argv[i], "--q2-activation-test")) { q2_activation_mode = true; }
             else if (!std::strcmp(argv[i], "--dsv41-iq-test")) { dsv41_iq_mode = true; }
             else if (!std::strcmp(argv[i], "--threadpool-tests")) { threadpool_mode = true; }
@@ -5236,6 +5357,7 @@ int main(int argc, char ** argv) {
         }
         if (activation_mode) { activation_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (expert_bias_mode) { expert_bias_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (weight_before_mode) { weight_before_ffn_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (q2_activation_mode) { q2_activation_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (dsv41_iq_mode) { dsv41_iq_activation_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (hitrate_mode) { cache_hitrate_tests(inputs, options.threads, options.ring_experts); return 0; }

@@ -548,7 +548,7 @@ struct tier {
     }
     // An expert's three roles at `base`, laid out as its format's.
     static vram_compute_expert roles_at(const char * base,const expert_format & f){
-        return {base,f.payload[1]?base+f.role_bytes[0]:nullptr,base+f.role_bytes[0]+f.role_bytes[1],nullptr,nullptr,nullptr};
+        return {base,f.payload[1]?base+f.role_bytes[0]:nullptr,base+f.role_bytes[0]+f.role_bytes[1],nullptr,nullptr,nullptr,0.0f};
     }
     void pack_biases(const float * src,int cols,const int32_t * expert_ids,size_t count,std::vector<float> & dst) const{
         dst.clear();
@@ -1747,7 +1747,7 @@ struct tier {
                 const int g=int(residents+i);
                 cudaEvent_t done=nullptr;
                 if(group_in_place){
-                    const vram_compute_expert w={job.role[0],job.role[1],job.role[2],nullptr,nullptr,nullptr};
+                    const vram_compute_expert w={job.role[0],job.role[1],job.role[2],nullptr,nullptr,nullptr,0.0f};
                     if(group_api->compute(group,g,&w,nullptr,&done,error,sizeof(error)))throw std::runtime_error(error[0]?error:"grouped prefill compute failed");
                     cudaEvent_t back=done;
                     if(pending_seed * s=sink_seed(job.request_index)){
@@ -1864,8 +1864,10 @@ struct tier {
                 if(size_t(request)>=prefill_slots.size())throw std::runtime_error("grouped prefill route index");
                 const int slot=prefill_slots[size_t(request)];
                 if(slot<0)continue;
-                work.push_back(attach_bias(roles_at(slot_base(size_t(slot)),F),size_t(request),
-                    prefill_up_bias,prefill_gate_bias,prefill_down_bias));
+                vram_compute_expert item=attach_bias(roles_at(slot_base(size_t(slot)),F),size_t(request),
+                    prefill_up_bias,prefill_gate_bias,prefill_down_bias);
+                item.pre_weight=prefill_weights[route];
+                work.push_back(item);
                 output_rows.push_back(route);
             }
             if(work.empty())continue;
@@ -1881,6 +1883,12 @@ struct tier {
             // output_rows is in original route-slot order, preserving the GPU
             // subset's deterministic reduction order.
             for(size_t i=0;i<output_rows.size();++i){
+                if(prefill_activation.weight_before_ffn){
+                    for(int col=0;col<latent;++col){
+                        destination[col]+=down[i*size_t(latent)+size_t(col)];
+                    }
+                    continue;
+                }
                 const float weight=prefill_weights[output_rows[i]];
                 post_norm_row(down.data()+i*size_t(latent));
                 for(int col=0;col<latent;++col){
@@ -1908,7 +1916,7 @@ struct tier {
                         throw std::runtime_error("streamed SSD prefill read failed");
                     prefill_job_stats.read_wait_us+=micros(read_start);
                 }
-                vram_compute_expert weights={transient.role[0],transient.role[1],transient.role[2],nullptr,nullptr,nullptr};
+                vram_compute_expert weights={transient.role[0],transient.role[1],transient.role[2],nullptr,nullptr,nullptr,0.0f};
                 if(!host_readable){
                     const bool locked=page_locked(transient.role[0]);
                     char * dst=prefill_transient_arena;
@@ -1943,12 +1951,24 @@ struct tier {
                     down.resize(size_t(latent));
                     char error[512]={};
                     const uint8_t * token_input=prefill_input.data()+size_t(token_index)*prefill_input_stride;
+                    float * destination=prefill_output.data()+size_t(token_index)*size_t(latent);
+                    if(prefill_activation.weight_before_ffn){
+                        for(size_t route:output_rows){
+                            weights.pre_weight=prefill_weights[route];
+                            const auto call_start=clock_type::now();
+                            const int rc=format_api->compute(F.engine,&weights,1,token_input,prefill_input_stride,
+                                    &prefill_activation,down.data(),error,sizeof(error));
+                            if(rc)throw std::runtime_error(error);
+                            if(host_readable){const double us=micros(call_start);std::lock_guard<std::mutex> lock(mutex);host_calls.add(1.0,us);}
+                            for(int col=0;col<latent;++col){destination[col]+=down[size_t(col)];}
+                        }
+                        continue;
+                    }
                     const auto call_start=clock_type::now();
                     const int rc=format_api->compute(F.engine,&weights,1,token_input,prefill_input_stride,
                             &prefill_activation,down.data(),error,sizeof(error));
                     if(rc)throw std::runtime_error(error);
                     if(host_readable){const double us=micros(call_start);std::lock_guard<std::mutex> lock(mutex);host_calls.add(1.0,us);}
-                    float * destination=prefill_output.data()+size_t(token_index)*size_t(latent);
                     post_norm_row(down.data());
                     for(size_t route:output_rows){
                         const float weight=prefill_weights[route];
@@ -2299,6 +2319,7 @@ struct tier {
         for(int slot:table->hits){gpu_hits+=slot>=0;cpu_requests+=slot<0;}
     }
     bool supports_decode_activation(const ssd_vram_activation & a) const{
+        if(a.weight_before_ffn && (a.up_bias || a.gate_bias || a.down_bias))return false;
         if(ungated_prefill)return a.kind==SSD_VRAM_ACTIVATION_RELU_SQR && !a.gate_bias;
         return a.kind==SSD_VRAM_ACTIVATION_SITU || a.kind==SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
             a.kind==SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ||
@@ -2317,9 +2338,11 @@ struct tier {
         work.clear();output_rows.clear();output_weights.clear();
         for(size_t j=0;j<table->hits.size();++j){
             int slot=table->hits[j];if(slot<0)continue;
-            work.push_back(attach_bias(roles_at(slot_base(size_t(slot)),now()),j,
-                decode_up_bias,decode_gate_bias,decode_down_bias));
-            output_rows.push_back(j);output_weights.push_back(table->requests[j].weight);
+            vram_compute_expert item=attach_bias(roles_at(slot_base(size_t(slot)),now()),j,
+                decode_up_bias,decode_gate_bias,decode_down_bias);
+            item.pre_weight=table->requests[j].weight;
+            work.push_back(item);
+            output_rows.push_back(j);output_weights.push_back(a->weight_before_ffn?1.0f:table->requests[j].weight);
         }
         // Host-memory jobs of this layer may follow (in place, or copied on a discrete GPU); they need the input even
         // when nothing is resident.
@@ -2367,9 +2390,11 @@ struct tier {
             work.clear();
             for(;k<routes && row[k]==t;++k){
                 const int slot=table->hits[size_t(request[k])];if(slot<0)continue;
-                work.push_back(attach_bias(roles_at(slot_base(size_t(slot)),now()),size_t(request[k]),
-                    decode_up_bias,decode_gate_bias,decode_down_bias));
-                output_rows.push_back(size_t(k));output_weights.push_back(weight[k]);
+                vram_compute_expert item=attach_bias(roles_at(slot_base(size_t(slot)),now()),size_t(request[k]),
+                    decode_up_bias,decode_gate_bias,decode_down_bias);
+                item.pre_weight=weight[k];
+                work.push_back(item);
+                output_rows.push_back(size_t(k));output_weights.push_back(a->weight_before_ffn?1.0f:weight[k]);
             }
             if(work.empty())continue;
             const auto * x=static_cast<const uint8_t *>(q)+size_t(t)*stride;
@@ -2483,7 +2508,7 @@ struct tier {
         {std::lock_guard<std::mutex> lock(mutex);if(!failure.empty())throw std::runtime_error(failure);}
         std::vector<vram_compute_expert> experts;
         for(const auto & task:tasks)experts.push_back(attach_bias(
-            {task.device[0],task.device[1],task.device[2],nullptr,nullptr,nullptr},
+            {task.device[0],task.device[1],task.device[2],nullptr,nullptr,nullptr,task.job.weight},
             size_t(task.job.row),decode_up_bias,decode_gate_bias,decode_down_bias));
         // On a discrete GPU the jobs read device memory once their copies, in order on the host copy stream, are done.
         const cudaEvent_t ready=host_readable?nullptr:tasks.back().end;
@@ -2692,10 +2717,14 @@ struct tier {
             const float * rows=format_api->host_rows(c.engine)+size_t(c.first)*size_t(latent);
             for(int i=0;i<c.count;++i){
                 const size_t row=c.host?size_t(c.tasks[size_t(i)].job.row):output_rows[size_t(c.first+i)];
-                const float weight=c.host?c.tasks[size_t(i)].job.weight:output_weights[size_t(c.first+i)];
                 const float * src=rows+size_t(i)*size_t(latent);
                 float * dst=output+row*row_stride;
-                for(int col=0;col<latent;++col){const float scaled=src[col]*weight;dst[col]=scaled;}
+                if(activation.weight_before_ffn){
+                    std::memcpy(dst,src,size_t(latent)*sizeof(float));
+                }else{
+                    const float weight=c.host?c.tasks[size_t(i)].job.weight:output_weights[size_t(c.first+i)];
+                    for(int col=0;col<latent;++col){const float scaled=src[col]*weight;dst[col]=scaled;}
+                }
             }
         }
         layer_input_ready=false;
@@ -2771,8 +2800,9 @@ struct tier {
         // a pass of more than vector_tokens tokens runs the batched engine; the post norm: the batched engine applies
         // it, and so does the vector path of a one-token pass (as decode's CPU does to the tier's unweighted rows)
         const bool ungated=a->kind==SSD_VRAM_ACTIVATION_RELU_SQR;
-        const bool batched=ungated || ntokens>vector_tokens;
         if(!group)throw std::runtime_error("grouped prefill without the batched engine");
+        if(a->weight_before_ffn && (options->post_norm || a->up_bias || a->gate_bias || a->down_bias))
+            throw std::runtime_error("grouped-prefill cannot combine weight_before_ffn with bias or post-norm");
         if(options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps<=0))
             throw std::runtime_error("invalid grouped-prefill post norm");
         if(input_stride!=size_t(latent)*sizeof(float) || ungated!=ungated_prefill || (ungated && a->gate_bias) ||
@@ -2788,6 +2818,21 @@ struct tier {
                     !std::isfinite(weights[i]) || weights[i]<0)
                 throw std::runtime_error("invalid grouped-prefill route");
         }
+        bool dup_preweight=false;
+        if(a->weight_before_ffn){
+            for(int token=0;token<ntokens && !dup_preweight;++token){
+                const size_t base=size_t(token)*size_t(nslots);
+                for(int s1=0;s1<nslots && !dup_preweight;++s1){
+                    if(routes[base+size_t(s1)]<0)continue;
+                    for(int s2=s1+1;s2<nslots;++s2){
+                        if(routes[base+size_t(s2)]==routes[base+size_t(s1)]){dup_preweight=true;break;}
+                    }
+                }
+            }
+            if(dup_preweight && ungated)
+                throw std::runtime_error("ungated grouped-prefill weight_before_ffn does not support duplicate token routes");
+        }
+        const bool batched=ungated || (ntokens>vector_tokens && !dup_preweight);
         if(transient_count){
             if(!transient_prefill_available())
                 throw std::runtime_error("grouped-prefill transient scratch is unavailable");

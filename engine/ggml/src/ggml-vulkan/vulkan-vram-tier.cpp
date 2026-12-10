@@ -1803,6 +1803,15 @@ struct vk_tier {
         return t;
     }
 
+    static ggml_tensor * bind_pre_weight_tensor(ggml_context * ctx, ggml_backend_buffer_t buf,
+                                                char * base, size_t offset, int64_t nr) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, nr);
+        if (ggml_backend_tensor_alloc(buf, t, base + offset) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("Vulkan VRAM tier cannot bind pre-FFN weight tensor");
+        }
+        return t;
+    }
+
     // ---- Decode Worker Execution ----
 
     void run_decode_worker() {
@@ -1861,6 +1870,7 @@ struct vk_tier {
             }
         }
 
+        const bool weight_before = decode_activation.weight_before_ffn != 0;
         const bool has_up_bias = !decode_up_bias.empty();
         const bool has_gate_bias = !decode_gate_bias.empty();
         const bool has_down_bias = !decode_down_bias.empty();
@@ -1868,8 +1878,9 @@ struct vk_tier {
         std::vector<size_t> up_b_offsets(has_up_bias ? n_groups : 0, 0);
         std::vector<size_t> gate_b_offsets(has_gate_bias ? n_groups : 0, 0);
         std::vector<size_t> down_b_offsets(has_down_bias ? n_groups : 0, 0);
+        std::vector<size_t> pre_w_offsets(weight_before ? n_groups : 0, 0);
         size_t bias_cursor = 0;
-        if (has_up_bias || has_gate_bias || has_down_bias) {
+        if (has_up_bias || has_gate_bias || has_down_bias || weight_before) {
             for (size_t i = 0; i < n_groups; ++i) {
                 if (has_up_bias) {
                     up_b_offsets[i] = bias_cursor;
@@ -1882,6 +1893,10 @@ struct vk_tier {
                 if (has_down_bias) {
                     down_b_offsets[i] = bias_cursor;
                     bias_cursor = align_up(bias_cursor + row_f32_bytes, dev_alignment);
+                }
+                if (weight_before) {
+                    pre_w_offsets[i] = bias_cursor;
+                    bias_cursor = align_up(bias_cursor + decode_groups[i].weights.size() * sizeof(float), dev_alignment);
                 }
             }
             ensure_bias_buffer(decode_bias_buf, decode_bias_bytes, bias_cursor,
@@ -1900,6 +1915,10 @@ struct vk_tier {
                     std::memcpy(decode_host_bias.data() + down_b_offsets[i],
                         decode_down_bias.data() + i * size_t(latent), row_f32_bytes);
                 }
+                if (weight_before) {
+                    std::memcpy(decode_host_bias.data() + pre_w_offsets[i],
+                        decode_groups[i].weights.data(), decode_groups[i].weights.size() * sizeof(float));
+                }
             }
         }
         char * bias_base = bias_cursor > 0
@@ -1907,7 +1926,7 @@ struct vk_tier {
             : nullptr;
 
         const bool can_fuse_up_gate =
-            !has_up_bias && !has_gate_bias &&
+            !weight_before && !has_up_bias && !has_gate_bias &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -1979,11 +1998,17 @@ struct vk_tier {
                 ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
                 up_nodes[i]   = u;
                 gate_nodes[i] = gt;
-                if (has_up_bias) {
-                    u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, decode_bias_buf, bias_base, up_b_offsets[i], hidden));
-                }
-                if (has_gate_bias) {
-                    gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, decode_bias_buf, bias_base, gate_b_offsets[i], hidden));
+                if (weight_before) {
+                    ggml_tensor * pw = bind_pre_weight_tensor(ctx, decode_bias_buf, bias_base, pre_w_offsets[i], nr);
+                    u = ggml_mul_inplace(ctx, u, pw);
+                    gt = ggml_mul_inplace(ctx, gt, pw);
+                } else {
+                    if (has_up_bias) {
+                        u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, decode_bias_buf, bias_base, up_b_offsets[i], hidden));
+                    }
+                    if (has_gate_bias) {
+                        gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, decode_bias_buf, bias_base, gate_b_offsets[i], hidden));
+                    }
                 }
                 act_nodes[i]  = activate(ctx, gt, u, decode_activation);
             }
@@ -2092,8 +2117,10 @@ struct vk_tier {
         struct ctx_guard { ggml_context * c; ~ctx_guard() { ggml_free(c); } } owner{ ctx };
 
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
+        const bool weight_before  = prefill_activation.weight_before_ffn != 0;
+        const bool apply_gpu_post = !gpu_acc_ready && gpu_post_ready && !weight_before;
         const bool need_idx = gpu_gather_ready || gpu_acc_ready;
-        const bool need_w   = gpu_acc_ready || gpu_post_ready;
+        const bool need_w   = gpu_acc_ready || apply_gpu_post;
         char * idx_base = need_idx ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_idx_buf)) : nullptr;
         char * w_base   = need_w   ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_w_buf))   : nullptr;
         char * out_base = static_cast<char *>(ggml_backend_buffer_get_base(prefill_out_buf));
@@ -2151,7 +2178,7 @@ struct vk_tier {
             }
         }
         ggml_tensor * norm_w = nullptr;
-        if (!gpu_acc_ready && gpu_post_ready && !prefill_post_norm.empty()) {
+        if (apply_gpu_post && !prefill_post_norm.empty()) {
             norm_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 1);
             if (ggml_backend_tensor_alloc(prefill_norm_buf, norm_w,
                     ggml_backend_buffer_get_base(prefill_norm_buf)) != GGML_STATUS_SUCCESS) {
@@ -2166,8 +2193,9 @@ struct vk_tier {
         std::vector<size_t> up_b_offsets(has_up_bias ? count : 0, 0);
         std::vector<size_t> gate_b_offsets(has_gate_bias ? count : 0, 0);
         std::vector<size_t> down_b_offsets(has_down_bias ? count : 0, 0);
+        std::vector<size_t> pre_w_offsets(weight_before ? count : 0, 0);
         size_t bias_cursor = 0;
-        if (has_up_bias || has_gate_bias || has_down_bias) {
+        if (has_up_bias || has_gate_bias || has_down_bias || weight_before) {
             for (size_t i = 0; i < count; ++i) {
                 if (has_up_bias) {
                     up_b_offsets[i] = bias_cursor;
@@ -2180,6 +2208,10 @@ struct vk_tier {
                 if (has_down_bias) {
                     down_b_offsets[i] = bias_cursor;
                     bias_cursor = align_up(bias_cursor + row_f32_bytes, dev_alignment);
+                }
+                if (weight_before) {
+                    pre_w_offsets[i] = bias_cursor;
+                    bias_cursor = align_up(bias_cursor + row_counts[i] * sizeof(float), dev_alignment);
                 }
             }
             ensure_bias_buffer(prefill_bias_buf, prefill_bias_bytes, bias_cursor,
@@ -2199,6 +2231,10 @@ struct vk_tier {
                     std::memcpy(prefill_host_bias.data() + down_b_offsets[i],
                         prefill_down_bias.data() + req * size_t(latent), row_f32_bytes);
                 }
+                if (weight_before) {
+                    std::memcpy(prefill_host_bias.data() + pre_w_offsets[i],
+                        batch[i].weights.data() + row_starts[i], row_counts[i] * sizeof(float));
+                }
             }
         }
         char * bias_base = bias_cursor > 0
@@ -2206,7 +2242,7 @@ struct vk_tier {
             : nullptr;
 
         const bool can_fuse_up_gate =
-            !has_up_bias && !has_gate_bias &&
+            !weight_before && !has_up_bias && !has_gate_bias &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -2226,7 +2262,7 @@ struct vk_tier {
             up_nodes.resize(count, nullptr);
             gate_nodes.resize(count, nullptr);
         }
-        if (!gpu_acc_ready && gpu_post_ready) {
+        if (apply_gpu_post) {
             post_outputs.resize(count, nullptr);
         }
 
@@ -2240,13 +2276,24 @@ struct vk_tier {
                     job.rows.data() + first_row, nr * sizeof(int32_t));
             }
             if (need_w) {
-                std::memcpy(prefill_host_w.data() + w_offsets[i],
-                    job.weights.data() + first_row, nr * sizeof(float));
+                if (weight_before) {
+                    const float one = 1.0f;
+                    for (size_t r = 0; r < nr; ++r) {
+                        std::memcpy(prefill_host_w.data() + w_offsets[i] + r * sizeof(float), &one, sizeof(float));
+                    }
+                } else {
+                    std::memcpy(prefill_host_w.data() + w_offsets[i],
+                        job.weights.data() + first_row, nr * sizeof(float));
+                }
             }
 
             ggml_tensor * x = nullptr;
             if (gpu_gather_ready) {
-                if (nr == size_t(acc_rows) && first_row == 0) {
+                const int32_t * rptr = job.rows.data() + first_row;
+                const bool all_tokens = nr == size_t(acc_rows) && first_row == 0 && (!weight_before || (nr > 0 &&
+                    rptr[0] == 0 && rptr[nr - 1] == int32_t(acc_rows - 1) &&
+                    std::adjacent_find(rptr, rptr + nr) == rptr + nr));
+                if (all_tokens) {
                     x = x_all;
                 } else {
                     ggml_tensor * idx_i = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(nr));
@@ -2303,11 +2350,17 @@ struct vk_tier {
                 ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
                 up_nodes[i]   = u;
                 gate_nodes[i] = gt;
-                if (has_up_bias) {
-                    u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, up_b_offsets[i], hidden));
-                }
-                if (has_gate_bias) {
-                    gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, gate_b_offsets[i], hidden));
+                if (weight_before) {
+                    ggml_tensor * pw = bind_pre_weight_tensor(ctx, prefill_bias_buf, bias_base, pre_w_offsets[i], int64_t(nr));
+                    u = ggml_mul_inplace(ctx, u, pw);
+                    gt = ggml_mul_inplace(ctx, gt, pw);
+                } else {
+                    if (has_up_bias) {
+                        u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, up_b_offsets[i], hidden));
+                    }
+                    if (has_gate_bias) {
+                        gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, gate_b_offsets[i], hidden));
+                    }
                 }
                 act_nodes[i]  = activate(ctx, gt, u, prefill_activation);
             }
@@ -2317,7 +2370,7 @@ struct vk_tier {
                 ? ggml_add_inplace(ctx, down_outputs[i], bind_bias_tensor(ctx, prefill_bias_buf, bias_base, down_b_offsets[i], latent))
                 : down_outputs[i];
 
-            if (!gpu_acc_ready && gpu_post_ready) {
+            if (apply_gpu_post) {
                 ggml_tensor * out_node = down_biased[i];
                 ggml_tensor * w_i = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, int64_t(nr));
                 if (ggml_backend_tensor_alloc(prefill_w_buf, w_i, w_base + w_offsets[i]) != GGML_STATUS_SUCCESS) {
@@ -2351,7 +2404,7 @@ struct vk_tier {
         if (has_down_bias) {
             for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, down_biased[i]); }
         }
-        if (!gpu_acc_ready && gpu_post_ready) {
+        if (apply_gpu_post) {
             for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, post_outputs[i]); }
         }
 
@@ -2444,7 +2497,7 @@ struct vk_tier {
                     const size_t tok = size_t(job.rows[first_row + r]);
                     float * SSD_VK_RESTRICT to = prefill_accumulator.data() + tok * size_t(latent);
                     prefill_touched[tok] = 1;
-                    if (gpu_post_ready) {
+                    if (gpu_post_ready || weight_before) {
                         for (int c = 0; c < latent; ++c) { to[c] += from[c]; }
                     } else {
                         if (!prefill_post_norm.empty()) {
@@ -2637,6 +2690,8 @@ struct vk_tier {
         // and track which tokens receive any GPU contribution.
         std::vector<std::vector<int32_t>> req_rows(n_requests);
         std::vector<std::vector<float>>   req_weights(n_requests);
+        const bool weight_before = prefill_activation.weight_before_ffn != 0;
+        bool has_dup_routes = false;
         size_t n_active = 0;
         for (int tok = 0; tok < prefill_ntokens; ++tok) {
             for (int s = 0; s < prefill_nslots; ++s) {
@@ -2646,7 +2701,13 @@ struct vk_tier {
                 auto & rr = req_rows[size_t(req)];
                 auto & rw = req_weights[size_t(req)];
                 if (!rr.empty() && rr.back() == tok) {
-                    rw.back() += prefill_weights[route];
+                    if (weight_before) {
+                        rr.push_back(tok);
+                        rw.push_back(prefill_weights[route]);
+                        has_dup_routes = true;
+                    } else {
+                        rw.back() += prefill_weights[route];
+                    }
                 } else {
                     rr.push_back(tok);
                     rw.push_back(prefill_weights[route]);
@@ -2689,7 +2750,7 @@ struct vk_tier {
 
         // Compact active GPU tokens when the layer is sparse (<75% active) or when full ntokens
         // exceeds the device accumulator capacity while active tokens still fit.
-        const bool acc_buffers_ok = prefill_acc_buf != nullptr && prefill_idx_buf != nullptr &&
+        const bool acc_buffers_ok = !has_dup_routes && prefill_acc_buf != nullptr && prefill_idx_buf != nullptr &&
                                     prefill_w_buf != nullptr && (prefill_post_norm.empty() || prefill_norm_buf != nullptr);
         const bool can_acc_full = acc_buffers_ok && prefill_ntokens <= prefill_acc_rows;
         const bool can_acc_compact = acc_buffers_ok && int(n_active) <= prefill_acc_rows;
@@ -3476,6 +3537,9 @@ struct vk_tier {
         if (!active || !table || !table->in_flight) { return; }
         if (!backend_ready || !q || !a) { throw std::runtime_error("Vulkan VRAM launch without format"); }
         if (bytes != size_t(latent) * sizeof(float)) { throw std::runtime_error("Vulkan VRAM input bytes"); }
+        if (a->weight_before_ffn && (a->up_bias || a->gate_bias || a->down_bias)) {
+            throw std::runtime_error("Vulkan VRAM cannot combine weight_before_ffn with expert bias");
+        }
         if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
                 !(a->kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit > 1e-6f) &&
@@ -3517,6 +3581,9 @@ struct vk_tier {
         }
         if (stride_bytes < size_t(latent) * sizeof(float)) {
             throw std::runtime_error("Vulkan VRAM input stride");
+        }
+        if (a->weight_before_ffn && (a->up_bias || a->gate_bias || a->down_bias)) {
+            throw std::runtime_error("Vulkan VRAM cannot combine weight_before_ffn with expert bias");
         }
         if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
@@ -3624,6 +3691,7 @@ struct vk_tier {
             if (!output || row_stride < size_t(latent)) {
                 throw std::runtime_error("Vulkan VRAM output geometry");
             }
+            const bool weight_before = decode_activation.weight_before_ffn != 0;
             const uint8_t * host_out = decode_out_host_ptr(0);
             for (size_t i = 0; i < decode_groups.size(); ++i) {
                 const auto & g = decode_groups[i];
@@ -3631,11 +3699,15 @@ struct vk_tier {
                     host_out + decode_group_out_offsets[i]);
                 for (size_t r = 0; r < g.out_rows.size(); ++r) {
                     const size_t out_row = g.out_rows[r];
-                    const float weight = g.weights[r];
                     const float * src = rows + r * size_t(latent);
                     float * dst = output + out_row * row_stride;
-                    for (int c = 0; c < latent; ++c) {
-                        dst[c] = src[c] * weight;
+                    if (weight_before) {
+                        std::memcpy(dst, src, size_t(latent) * sizeof(float));
+                    } else {
+                        const float weight = g.weights[r];
+                        for (int c = 0; c < latent; ++c) {
+                            dst[c] = src[c] * weight;
+                        }
                     }
                 }
             }
@@ -3741,6 +3813,9 @@ struct vk_tier {
             throw std::runtime_error("invalid Vulkan grouped-prefill launch");
         }
         const ssd_vram_activation * a = &options->activation;
+        if (a->weight_before_ffn && (options->post_norm || a->up_bias || a->gate_bias || a->down_bias)) {
+            throw std::runtime_error("Vulkan grouped-prefill cannot combine weight_before_ffn with bias or post-norm");
+        }
         if (options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps <= 0.0f)) {
             throw std::runtime_error("invalid Vulkan grouped-prefill post norm");
         }

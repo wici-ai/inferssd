@@ -92,6 +92,9 @@ struct ssd_vram_activation {
     const float * up_bias;
     const float * gate_bias;
     const float * down_bias;
+    // Non-zero applies each route's weight to up (and gate) before activation instead of after down.
+    // Must not be combined with post-expert normalization or per-expert biases.
+    int32_t weight_before_ffn;
 };
 struct ssd_vram_format_api {
     uint32_t version, size;   // 5

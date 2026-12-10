@@ -52,19 +52,20 @@ template <typename T> void device_alloc(int device, T ** ptr, size_t bytes, cons
 }
 
 __global__ void group_activate(const float * up, const float * gate, const float * up_bias,
-        const float * gate_bias, float * hidden, int hidden_dim, int count,
+        const float * gate_bias, const float * route_weights, float * hidden, int hidden_dim, int count,
         int kind, float situ_beta, float situ_linear_beta, float swiglu_limit) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= count) {
         return;
     }
     const int row = (up_bias || gate_bias) ? (i % hidden_dim) : 0;
-    const float u = up[i] + (up_bias ? up_bias[row] : 0.f);
+    const float scale = route_weights ? route_weights[i / hidden_dim] : 1.0f;
+    const float u = route_weights ? up[i] * scale : (up[i] + (up_bias ? up_bias[row] : 0.f));
     if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
         const float positive = u > 0.f ? u : 0.f;
         hidden[i] = positive * positive;
     } else {
-        const float g = gate[i] + (gate_bias ? gate_bias[row] : 0.f);
+        const float g = route_weights ? gate[i] * scale : (gate[i] + (gate_bias ? gate_bias[row] : 0.f));
         hidden[i] = ssd_vram_activate(u, g, kind, situ_beta, situ_linear_beta, swiglu_limit);
     }
 }
@@ -99,11 +100,13 @@ __global__ void group_scatter(const float * down, int latent, const int32_t * ro
         }
         scale = 1.0f / sqrtf(sum / float(latent) + eps);
     }
-    const float weight = weights[column];
+    const float weight = weights ? weights[column] : 1.0f;
     float * out = accumulator + size_t(rows[column]) * latent;
     for (int i = threadIdx.x; i < latent; i += blockDim.x) {
         const float raw = down_bias ? values[i] + down_bias[i] : values[i];
-        if (norm_after_rms) {
+        if (!weights) {
+            out[i] += raw;
+        } else if (norm_after_rms) {
             const float v = norm ? (raw * scale) * norm[i] : raw;
             out[i] = __fadd_rn(out[i], __fmul_rn(v, weight));
         } else {
@@ -431,6 +434,10 @@ struct group_engine {
         if (ungated && activation_->gate_bias) {
             throw std::runtime_error("grouped VRAM engine unexpected gate bias");
         }
+        if (a.weight_before_ffn && (activation_->post_norm || activation_->up_bias || activation_->gate_bias ||
+                activation_->down_bias || a.up_bias || a.gate_bias || a.down_bias)) {
+            throw std::runtime_error("grouped VRAM engine cannot combine weight_before_ffn with bias or post-norm");
+        }
         const int count = groups_ ? first_[groups_] : 0;
         if (groups_ && (first_[0] != 0 || count > routes_capacity)) {
             throw std::runtime_error("grouped VRAM engine route list");
@@ -540,14 +547,17 @@ struct group_engine {
                 throw std::runtime_error("grouped VRAM engine up/gate launch failed");
             }
             const int elements = n * hidden;
+            const bool weight_before = a.weight_before_ffn != 0;
             group_activate<<<(elements + 255) / 256, 256, 0, stream>>>(up, gate, group_up_bias, group_gate_bias,
-                act, hidden, elements, a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit);
+                weight_before ? route_weights + c : nullptr, act, hidden, elements,
+                a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit);
             cuda_check(cudaGetLastError(), "grouped activation launch");
             if (!mm_quantize(mm_context, down_type, act, nullptr, hidden, hidden, n, down_operand, stream) ||
                     !mm(mm_context, down_type, w.down, latent, hidden, down_operand, n, down, stream)) {
                 throw std::runtime_error("grouped VRAM engine down launch failed");
             }
-            group_scatter<<<n, scatter_threads, 0, stream>>>(down, latent, route_rows + c, route_weights + c,
+            group_scatter<<<n, scatter_threads, 0, stream>>>(down, latent, route_rows + c,
+                weight_before ? nullptr : route_weights + c,
                 group_down_bias, group_norm, activation.post_norm_eps, ungated, accumulator);
             cuda_check(cudaGetLastError(), "grouped scatter launch");
         }

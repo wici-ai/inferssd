@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -577,6 +578,218 @@ static void openai_moe_and_batch6_facts(const std::filesystem::path & directory)
         "non-uniform beam must report null experts");
 }
 
+static void round8_llama4_and_batch7_facts(const std::filesystem::path & directory) {
+    auto write_arch = [&](const char * filename, const std::string & arch, uint32_t n_layer,
+            const std::function<void(gguf_context *)> & configure, const std::vector<tensor> & tensors) {
+        const std::filesystem::path path = directory / filename;
+        ggml_init_params params = { 4u << 20, nullptr, false };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+        gguf_set_val_str(gguf.get(), "general.architecture", arch.c_str());
+        gguf_set_val_u32(gguf.get(), (arch + ".block_count").c_str(), n_layer);
+        gguf_set_val_u32(gguf.get(), (arch + ".context_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), (arch + ".embedding_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), (arch + ".attention.head_count").c_str(), 4);
+        gguf_set_val_u32(gguf.get(), (arch + ".attention.head_count_kv").c_str(), 2);
+        gguf_set_val_f32(gguf.get(), (arch + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+        configure(gguf.get());
+        for (const auto & in : tensors) {
+            ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
+                                           : (in.ne[1] > 1 ? ggml_new_tensor_2d(ctx.get(), in.type, in.ne[0], in.ne[1])
+                                                           : ggml_new_tensor_1d(ctx.get(), in.type, in.ne[0]));
+            ggml_set_name(t, in.name);
+            std::memset(t->data, 1, ggml_nbytes(t));
+            gguf_add_tensor(gguf.get(), t);
+        }
+        require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+        return path.string();
+    };
+
+    // llama4: interleaved routed layers matching (il + 1) % n_moe_layer_step == 0.
+    auto llama4_cfg = [](uint32_t step) {
+        return [step](gguf_context * g) {
+            gguf_set_val_u32(g, "llama4.feed_forward_length", 64);
+            gguf_set_val_u32(g, "llama4.expert_feed_forward_length", 32);
+            gguf_set_val_u32(g, "llama4.interleave_moe_layer_step", step);
+            gguf_set_val_u32(g, "llama4.expert_count", 4);
+            gguf_set_val_u32(g, "llama4.expert_used_count", 1);
+        };
+    };
+    const json llama4_ok = facts(write_arch("llama4-ok.gguf", "llama4", 4, llama4_cfg(2), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.3.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.3.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.3.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(llama4_ok.is_object() && llama4_ok["count"] == 4 && llama4_ok["used"] == 1 &&
+        llama4_ok["layers"] == json::parse("[[1, 0], [3, 0]]"),
+        "llama4 interleaved routed layout mismatch: " + llama4_ok.dump());
+    require(facts(write_arch("llama4-wrong-layer.gguf", "llama4", 4, llama4_cfg(2), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"].is_null(), "llama4 mismatched dense/MoE layer placement must report null experts");
+    require(facts(write_arch("llama4-step0.gguf", "llama4", 2, llama4_cfg(0), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"].is_null(), "llama4 with interleave_moe_layer_step == 0 must report null experts");
+
+    // granite_swa: merged and separate experts sized by feed_forward_length; non-uniform feed_forward_length rejected.
+    auto granite_cfg = [](uint32_t n_exp, uint32_t ff0, uint32_t ff1) {
+        return [n_exp, ff0, ff1](gguf_context * g) {
+            const uint32_t ff_arr[2] = { ff0, ff1 };
+            gguf_set_arr_data(g, "granite_swa.feed_forward_length", GGUF_TYPE_UINT32, ff_arr, 2);
+            gguf_set_val_u32(g, "granite_swa.expert_count", n_exp);
+            gguf_set_val_u32(g, "granite_swa.expert_used_count", n_exp ? 2 : 0);
+            gguf_set_val_f32(g, "granite_swa.logit_scale", 1.0f);
+            gguf_set_val_u32(g, "granite_swa.attention.sliding_window", 16);
+            const int8_t swa[2] = { 1, 0 };
+            gguf_set_arr_data(g, "granite_swa.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 2);
+        };
+    };
+    const json gs_merged = facts(write_arch("granite-swa-merged.gguf", "granite_swa", 2, granite_cfg(4, 32, 32), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(gs_merged.is_object() && gs_merged["hidden"] == 32 &&
+        gs_merged["layers"] == json::parse("[[0, 0], [1, 0]]"),
+        "granite_swa merged layout mismatch: " + gs_merged.dump());
+    const json gs_sep = facts(write_arch("granite-swa-sep.gguf", "granite_swa", 2, granite_cfg(4, 32, 32), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(gs_sep.is_object() && gs_sep["hidden"] == 32, "granite_swa separate layout mismatch: " + gs_sep.dump());
+    require(facts(write_arch("granite-swa-nonuniform.gguf", "granite_swa", 2, granite_cfg(4, 32, 64), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 128, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+    }))["experts"].is_null(), "non-uniform granite_swa must report null experts");
+
+    // laguna: dense leading block skipped, separate routed expert tensors on trailing blocks.
+    const json laguna_ok = facts(write_arch("laguna-ok.gguf", "laguna", 3, [](gguf_context * g) {
+        gguf_set_val_u32(g, "laguna.leading_dense_block_count", 1);
+        gguf_set_val_u32(g, "laguna.feed_forward_length", 64);
+        gguf_set_val_u32(g, "laguna.expert_feed_forward_length", 32);
+        gguf_set_val_u32(g, "laguna.expert_count", 4);
+        gguf_set_val_u32(g, "laguna.expert_used_count", 2);
+    }, {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.2.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(laguna_ok.is_object() && laguna_ok["layers"] == json::parse("[[1, 0], [2, 0]]"),
+        "laguna routed layout mismatch: " + laguna_ok.dump());
+
+    // zaya1: merged split-half gate_up with physical expert count 4 alongside 5-slot virtual skip router bias.
+    const json zaya_ok = facts(write_arch("zaya1-ok.gguf", "zaya1", 2, [](gguf_context * g) {
+        gguf_set_val_u32(g, "zaya1.feed_forward_length", 64);
+        gguf_set_val_u32(g, "zaya1.expert_feed_forward_length", 32);
+        gguf_set_val_u32(g, "zaya1.expert_count", 4);
+        gguf_set_val_u32(g, "zaya1.expert_used_count", 1);
+        gguf_set_val_u32(g, "zaya1.ssm.conv_kernel", 2);
+        gguf_set_val_u32(g, "zaya1.router_hidden_size", 16);
+    }, {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_exp_probs_b.bias", GGML_TYPE_F32, { 5, 1, 1 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_exp_probs_b.bias", GGML_TYPE_F32, { 5, 1, 1 } },
+        { "blk.1.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(zaya_ok.is_object() && zaya_ok["count"] == 4 && zaya_ok["used"] == 1 && zaya_ok["hidden"] == 32 &&
+        zaya_ok["layers"] == json::parse("[[0, 0], [1, 0]]"),
+        "zaya1 merged layout mismatch: " + zaya_ok.dump());
+
+    // k2-horizon: dense lead skipped, MoVA attn_v_exps ignored, non-uniform n_ff_exp_arr rejected.
+    auto k2_cfg = [](uint32_t ff2) {
+        return [ff2](gguf_context * g) {
+            gguf_set_val_u32(g, "k2-horizon.leading_dense_block_count", 1);
+            gguf_set_val_u32(g, "k2-horizon.feed_forward_length", 64);
+            const uint32_t ff_arr[3] = { 16, 32, ff2 };
+            gguf_set_arr_data(g, "k2-horizon.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_arr, 3);
+            gguf_set_val_u32(g, "k2-horizon.expert_count", 4);
+            gguf_set_val_u32(g, "k2-horizon.expert_used_count", 2);
+            gguf_set_val_u32(g, "k2-horizon.attention.value_expert_count", 4);
+            gguf_set_val_u32(g, "k2-horizon.attention.value_expert_used_count", 2);
+        };
+    };
+    const json k2_ok = facts(write_arch("k2-horizon-ok.gguf", "k2-horizon", 3, k2_cfg(32), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.attn_v_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.2.attn_v_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.2.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(k2_ok.is_object() && k2_ok["hidden"] == 32 &&
+        k2_ok["layers"] == json::parse("[[1, 0], [2, 0]]"),
+        "k2-horizon routed layout mismatch: " + k2_ok.dump());
+    require(facts(write_arch("k2-horizon-nonuniform.gguf", "k2-horizon", 3, k2_cfg(64), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.2.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
+    }))["experts"].is_null(), "non-uniform k2-horizon must report null experts");
+
+    // mellum: fallback n_ff / n_expert_used when expert_feed_forward_length == 0.
+    auto mellum_cfg = [](uint32_t ff, uint32_t ff_exp, uint32_t used) {
+        return [ff, ff_exp, used](gguf_context * g) {
+            gguf_set_val_u32(g, "mellum.feed_forward_length", ff);
+            gguf_set_val_u32(g, "mellum.expert_feed_forward_length", ff_exp);
+            gguf_set_val_u32(g, "mellum.expert_count", 4);
+            gguf_set_val_u32(g, "mellum.expert_used_count", used);
+        };
+    };
+    const json mellum_ok = facts(write_arch("mellum-fallback.gguf", "mellum", 2, mellum_cfg(64, 0, 2), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"];
+    require(mellum_ok.is_object() && mellum_ok["hidden"] == 32 &&
+        mellum_ok["layers"] == json::parse("[[0, 0], [1, 0]]"),
+        "mellum fallback layout mismatch: " + mellum_ok.dump());
+    require(facts(write_arch("mellum-indivisible.gguf", "mellum", 2, mellum_cfg(63, 0, 2), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    }))["experts"].is_null(), "mellum with indivisible feed_forward_length / expert_used_count must report null experts");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -594,6 +807,7 @@ int main(int argc, char ** argv) {
         ungated_nemotron_h_moe(directory);
         deepseek4_hash_layers_suppressed(directory);
         openai_moe_and_batch6_facts(directory);
+        round8_llama4_and_batch7_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },

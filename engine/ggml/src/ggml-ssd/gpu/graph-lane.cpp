@@ -775,6 +775,7 @@ struct lane {
     struct prepared_decode_job {
         ssd_vram_host_job job;
         std::vector<int32_t> urows;
+        std::vector<float> urow_weights;
         std::vector<decode_route> routes;
         std::vector<size_t> route_urow;
         size_t n_urows = 1;
@@ -1400,6 +1401,7 @@ struct lane {
         };
         uint64_t rows = 0;
         const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
+        const bool weight_before = activation.weight_before_ffn != 0;
         bool has_down_bias = false;
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[out.indices[i]];
@@ -1410,7 +1412,10 @@ struct lane {
             place_weights(up, expert.role[0], scratch, slot);
             place_weights(down, expert.role[2], scratch, slot);
             if (use_gpu_gather) {
-                if (nrows == size_t(ntokens)) {
+                const bool all_tokens = nrows == size_t(ntokens) && (!weight_before || (nrows > 0 &&
+                    expert.rows.front() == 0 && expert.rows.back() == ntokens - 1 &&
+                    std::adjacent_find(expert.rows.begin(), expert.rows.end()) == expert.rows.end()));
+                if (all_tokens) {
                     inputs[i] = layer_input;
                 } else {
                     idxs[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(nrows));
@@ -1425,16 +1430,26 @@ struct lane {
                     throw std::runtime_error("the GPU lane's working memory is too small");
                 }
             }
+            ggml_tensor * pre_w = nullptr;
+            if (weight_before) {
+                pre_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, int64_t(nrows));
+                if (ggml_tallocr_alloc(&scratch, pre_w) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("the GPU lane's working memory is too small");
+                }
+                std::memcpy(slot.host_of(pre_w), expert.weights.data(), nrows * sizeof(float));
+            }
             ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
-            ggml_tensor * u_act = expert.up_bias.empty() ? ups[i] :
-                ggml_add_inplace(ctx, ups[i], place_bias(expert.up_bias.data(), hidden));
+            ggml_tensor * u_act = pre_w ? ggml_mul_inplace(ctx, ups[i], pre_w) :
+                (expert.up_bias.empty() ? ups[i] :
+                ggml_add_inplace(ctx, ups[i], place_bias(expert.up_bias.data(), hidden)));
             ggml_tensor * g_act = nullptr;
             if (!ungated) {
                 ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
                 place_weights(gate, expert.role[1], scratch, slot);
                 gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
-                g_act = expert.gate_bias.empty() ? gates[i] :
-                    ggml_add_inplace(ctx, gates[i], place_bias(expert.gate_bias.data(), hidden));
+                g_act = pre_w ? ggml_mul_inplace(ctx, gates[i], pre_w) :
+                    (expert.gate_bias.empty() ? gates[i] :
+                    ggml_add_inplace(ctx, gates[i], place_bias(expert.gate_bias.data(), hidden)));
             }
             acts[i] = activate(ctx, g_act, u_act, activation);
             mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
@@ -1567,6 +1582,7 @@ struct lane {
         const work_slot & slot = work_slots[b.slot_idx];
         const size_t count = b.indices.size();
         if (count == 0) { return; }
+        const bool weight_before = activation.weight_before_ffn != 0;
         if (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
             for (size_t i = 0; i < count; ++i) {
                 const lane_expert & expert = experts[b.indices[i]];
@@ -1581,7 +1597,7 @@ struct lane {
                     }
                     const size_t token = size_t(expert.rows[row]);
                     float * to = accumulator.data() + token * size_t(latent);
-                    const float weight = expert.weights[row];
+                    const float weight = weight_before ? 1.0f : expert.weights[row];
                     bool first = touched[token] == 0;
                     touched[token] = 1;
                     const auto add = [&](float route_weight) {
@@ -1601,15 +1617,29 @@ struct lane {
         }
         float * bases[max_prefill_experts] = {};
         int min_tok = ntokens, max_tok = -1;
+        bool has_dup_rows = false;
         for (size_t i = 0; i < count; ++i) {
             bases[i] = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
             const auto & r = experts[b.indices[i]].rows;
             if (!r.empty()) {
                 min_tok = std::min(min_tok, int(r.front()));
                 max_tok = std::max(max_tok, int(r.back()));
+                if (weight_before && !has_dup_rows && std::adjacent_find(r.begin(), r.end()) != r.end()) {
+                    has_dup_rows = true;
+                }
             }
         }
         if (max_tok < min_tok) { return; }
+        if (has_dup_rows) {
+            for (size_t i = 0; i < count; ++i) {
+                const lane_expert & expert = experts[b.indices[i]];
+                float * from = bases[i];
+                for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
+                    accumulate_row(from, expert.rows[row], 1.0f, false);
+                }
+            }
+            return;
+        }
 
         const int first_chunk = min_tok / accum_token_chunk;
         const int last_chunk = max_tok / accum_token_chunk;
@@ -1622,7 +1652,7 @@ struct lane {
                 const lane_expert & expert = experts[b.indices[0]];
                 float * from = bases[0];
                 for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
-                    accumulate_row(from, expert.rows[row], expert.weights[row], do_cpu_post_norm);
+                    accumulate_row(from, expert.rows[row], weight_before ? 1.0f : expert.weights[row], do_cpu_post_norm);
                 }
                 return;
             }
@@ -1644,7 +1674,7 @@ struct lane {
                         if (dt < dt_lo) { dt_lo = dt; }
                         if (dt > dt_hi) { dt_hi = dt; }
                         hit_src[dt][k] = bases[i] + row * size_t(latent);
-                        hit_w[dt][k] = expert.weights[row];
+                        hit_w[dt][k] = weight_before ? 1.0f : expert.weights[row];
                         hit_cnt[dt] = uint8_t(k + 1);
                         ++row;
                     }
@@ -1678,7 +1708,7 @@ struct lane {
                     size_t row = size_t(std::lower_bound(rows.begin(), rows.end(), c_lo) - rows.begin());
                     const size_t n = rows.size();
                     while (row < n && rows[row] < c_hi) {
-                        accumulate_row(bases[0] + row * size_t(latent), rows[row], expert.weights[row], do_cpu_post_norm);
+                        accumulate_row(bases[0] + row * size_t(latent), rows[row], weight_before ? 1.0f : expert.weights[row], do_cpu_post_norm);
                         ++row;
                     }
                     continue;
@@ -1696,7 +1726,7 @@ struct lane {
                         if (dt < dt_lo) { dt_lo = dt; }
                         if (dt > dt_hi) { dt_hi = dt; }
                         hit_src[dt][k] = bases[i] + row * size_t(latent);
-                        hit_w[dt][k] = expert.weights[row];
+                        hit_w[dt][k] = weight_before ? 1.0f : expert.weights[row];
                         hit_cnt[dt] = uint8_t(k + 1);
                         ++row;
                     }
@@ -1787,9 +1817,12 @@ struct lane {
                 if (rr.empty()) { continue; }
                 item.routes = rr;
                 item.route_urow.reserve(rr.size());
+                const bool weight_before = decode_activation.weight_before_ffn != 0;
                 for (const auto & r : rr) {
-                    if (item.urows.empty() || item.urows.back() != r.input_row) {
+                    if (item.urows.empty() || item.urows.back() != r.input_row ||
+                            (weight_before && item.urow_weights.back() != r.weight)) {
                         item.urows.push_back(r.input_row);
+                        if (weight_before) { item.urow_weights.push_back(r.weight); }
                     }
                     item.route_urow.push_back(item.urows.size() - 1);
                 }
@@ -1817,9 +1850,12 @@ struct lane {
             (decode_up_bias.empty() ? 0 : size_t(hidden) * sizeof(float)) +
             (decode_gate_bias.empty() ? 0 : size_t(hidden) * sizeof(float)) +
             (decode_down_bias.empty() ? 0 : size_t(latent) * sizeof(float));
+        const bool weight_before = decode_activation.weight_before_ffn != 0;
         while (end < items.size()) {
+            const size_t decode_pre_w = (weight_before && !items[end].single_row) ?
+                items[end].n_urows * sizeof(float) : 0;
             const size_t need = items[end].n_urows * row_bytes() + items[end].copy_bytes +
-                decode_bias_per_expert + tensors_per_expert * pad;
+                decode_bias_per_expert + decode_pre_w + tensors_per_expert * pad;
             if (end > pos && used_bytes + need > work_slots[0].bytes) { break; }
             used_bytes += need;
             sub_copy_bytes += items[end].copy_bytes;
@@ -1873,10 +1909,27 @@ struct lane {
             }
             ups[i] = ggml_mul_mat(ctx, up, inp);
             gates[i] = ggml_mul_mat(ctx, gate, inp);
-            ggml_tensor * u_act = decode_up_bias.empty() ? ups[i] :
-                ggml_add_inplace(ctx, ups[i], place_decode_bias(decode_up_bias, item.job.row, hidden));
-            ggml_tensor * g_act = decode_gate_bias.empty() ? gates[i] :
-                ggml_add_inplace(ctx, gates[i], place_decode_bias(decode_gate_bias, item.job.row, hidden));
+            ggml_tensor * u_act = nullptr;
+            ggml_tensor * g_act = nullptr;
+            if (weight_before) {
+                if (item.single_row) {
+                    u_act = ggml_scale_inplace(ctx, ups[i], item.job.weight);
+                    g_act = ggml_scale_inplace(ctx, gates[i], item.job.weight);
+                } else {
+                    ggml_tensor * pw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, int64_t(item.n_urows));
+                    if (ggml_tallocr_alloc(&scratch, pw) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error("the GPU lane's decode working memory is too small");
+                    }
+                    std::memcpy(host_of(pw), item.urow_weights.data(), item.n_urows * sizeof(float));
+                    u_act = ggml_mul_inplace(ctx, ups[i], pw);
+                    g_act = ggml_mul_inplace(ctx, gates[i], pw);
+                }
+            } else {
+                u_act = decode_up_bias.empty() ? ups[i] :
+                    ggml_add_inplace(ctx, ups[i], place_decode_bias(decode_up_bias, item.job.row, hidden));
+                g_act = decode_gate_bias.empty() ? gates[i] :
+                    ggml_add_inplace(ctx, gates[i], place_decode_bias(decode_gate_bias, item.job.row, hidden));
+            }
             acts[i] = activate(ctx, g_act, u_act, decode_activation);
             mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
             outputs[i] = has_down_bias ?
@@ -1940,12 +1993,13 @@ struct lane {
         const auto out_start = lane_clock::now();
         const size_t row_size = size_t(latent) * sizeof(float);
         const size_t count = in.end - in.pos;
+        const bool weight_before = decode_activation.weight_before_ffn != 0;
         for (size_t i = 0; i < count; ++i) {
             const auto & item = in.items[in.pos + i];
             const float * out_base = reinterpret_cast<const float *>(host_of(in.outputs[i]));
             if (item.single_row) {
                 float * to = decode_out.data() + size_t(item.job.row) * size_t(latent);
-                if (item.job.weight == 1.0f) {
+                if (weight_before || item.job.weight == 1.0f) {
                     std::memcpy(to, out_base, row_size);
                 } else {
                     scale_row(to, out_base, latent, item.job.weight);
@@ -1957,7 +2011,7 @@ struct lane {
                 const auto & r = item.routes[k];
                 const float * from = out_base + item.route_urow[k] * size_t(latent);
                 float * to = decode_out.data() + size_t(r.out_route) * size_t(latent);
-                if (r.weight == 1.0f) {
+                if (weight_before || r.weight == 1.0f) {
                     std::memcpy(to, from, row_size);
                 } else {
                     scale_row(to, from, latent, r.weight);
@@ -2085,7 +2139,8 @@ struct lane {
             const size_t act_out_b = r * (size_t(latent) + size_t(4) * size_t(hidden)) * sizeof(float);
             const size_t copy_b = failure.empty() ? expert_copy_bytes(ex, role_nbytes) : 0;
             const size_t bias_b = (ex.up_bias.size() + ex.gate_bias.size() + ex.down_bias.size()) * sizeof(float);
-            return in_b + idx_b + act_out_b + copy_b + bias_b + tensors_per_expert * pad;
+            const size_t pre_w_b = activation.weight_before_ffn ? r * sizeof(float) : 0;
+            return in_b + idx_b + act_out_b + copy_b + bias_b + pre_w_b + tensors_per_expert * pad;
         };
 
         auto drain_remaining_ssd = [&]() {
@@ -2325,6 +2380,9 @@ struct lane {
             if (ungated && opt_gate_bias) {
                 throw std::runtime_error("the GPU lane cannot apply a gate bias to ungated experts");
             }
+            if (activation.weight_before_ffn && (options->post_norm || opt_up_bias || opt_gate_bias || opt_down_bias)) {
+                throw std::runtime_error("the GPU lane cannot combine weight_before_ffn with bias or post-norm");
+            }
             if (ungated && options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps <= 0)) {
                 throw std::runtime_error("the GPU lane was given an invalid expert RMS epsilon");
             }
@@ -2382,8 +2440,14 @@ struct lane {
                     if (request < 0 || size_t(request) >= expert_of_request.size() || expert_of_request[size_t(request)] < 0) { continue; }
                     auto & expert = experts[size_t(expert_of_request[size_t(request)])];
                     if (!expert.rows.empty() && expert.rows.back() == token) {
-                        if (ungated) { expert.extra_weights.emplace_back(expert.rows.size() - 1, weights[route]); }
-                        else { expert.weights.back() += weights[route]; }
+                        if (activation.weight_before_ffn) {
+                            expert.rows.push_back(token);
+                            expert.weights.push_back(weights[route]);
+                        } else if (ungated) {
+                            expert.extra_weights.emplace_back(expert.rows.size() - 1, weights[route]);
+                        } else {
+                            expert.weights.back() += weights[route];
+                        }
                         continue;
                     }
                     expert.rows.push_back(token);
@@ -2478,6 +2542,9 @@ struct lane {
             if (!rows || input_bytes < row_bytes_f32 || !act) {
                 throw std::runtime_error("invalid GPU lane decode launch input");
             }
+            if (act->weight_before_ffn && (act->up_bias || act->gate_bias || act->down_bias)) {
+                throw std::runtime_error("the GPU lane cannot combine weight_before_ffn with expert bias");
+            }
             decode_input_copy.resize(size_t(latent));
             std::memcpy(decode_input_copy.data(), rows, row_bytes_f32);
             stage_decode_biases(*act);
@@ -2505,6 +2572,9 @@ struct lane {
             const size_t row_bytes_f32 = size_t(latent) * sizeof(float);
             if (!rows || stride < row_bytes_f32 || !route_request || !route_row || !route_weight || !act) {
                 throw std::runtime_error("invalid GPU lane multi-row decode launch input");
+            }
+            if (act->weight_before_ffn && (act->up_bias || act->gate_bias || act->down_bias)) {
+                throw std::runtime_error("the GPU lane cannot combine weight_before_ffn with expert bias");
             }
             decode_req_routes.assign(size_t(decode_nrequests), {});
             int32_t max_row = -1;

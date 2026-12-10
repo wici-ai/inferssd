@@ -128,11 +128,19 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         return;
     }
     // ssd_expert_layout v1 stores one uniform hidden width across all routed layers.
-    const auto arch_req = llama_ssd::describe_experts(ml.get_arch(), hparams, -1);
-    if ((ml.get_arch() == LLM_ARCH_MINIMAX_M3 || ml.get_arch() == LLM_ARCH_INKLING2 ||
-            ml.get_arch() == LLM_ARCH_INKLING2_LOOP || ml.get_arch() == LLM_ARCH_MAION_CODER ||
-            ml.get_arch() == LLM_ARCH_BEAM) &&
+    const llm_arch arch = ml.get_arch();
+    const auto arch_req = llama_ssd::describe_experts(arch, hparams, -1);
+    if ((arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_INKLING2 ||
+            arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_MAION_CODER ||
+            arch == LLM_ARCH_BEAM || arch == LLM_ARCH_K2_HORIZON ||
+            arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_MELLUM ||
+            arch == LLM_ARCH_LLAMA4) &&
             arch_req.activation == llama_ssd::expert_activation::unsupported) {
+        out += "null";
+        return;
+    }
+    if ((arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_K2_HORIZON) &&
+            hparams.n_expert == 0) {
         out += "null";
         return;
     }
@@ -151,6 +159,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
         }
+        bool is_routed = false;
         if (layer.gate_up) {
             ssd_expert_role up_role = {}, gate_role = {};
             if (arch_ungated || arch_interleaved_gate_up || layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] ||
@@ -163,35 +172,63 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
                 return;
             }
             routed.push_back(layer);
-            continue;
-        }
-        layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
-        if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
-            if (arch_require_bias) {
-                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-                    const std::string bias_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.bias";
-                    const std::string scale_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.scale";
-                    const auto * bias_w = ml.get_weight(bias_name.c_str());
-                    const ggml_tensor * bias = bias_w ? bias_w->tensor : nullptr;
-                    const bool float_bias = bias && (bias->type == GGML_TYPE_F32 ||
-                        bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_BF16);
-                    if (!float_bias || !ggml_is_matrix(bias) ||
-                            bias->ne[0] != layer.role[r]->ne[1] || bias->ne[1] != layer.role[r]->ne[2] ||
-                            ml.get_weight(scale_name.c_str()) != nullptr) {
-                        out += "null";
-                        return;
+            is_routed = true;
+        } else {
+            layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
+            if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
+                if (arch_require_bias) {
+                    for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                        const std::string bias_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.bias";
+                        const std::string scale_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.scale";
+                        const auto * bias_w = ml.get_weight(bias_name.c_str());
+                        const ggml_tensor * bias = bias_w ? bias_w->tensor : nullptr;
+                        const bool float_bias = bias && (bias->type == GGML_TYPE_F32 ||
+                            bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_BF16);
+                        if (!float_bias || !ggml_is_matrix(bias) ||
+                                bias->ne[0] != layer.role[r]->ne[1] || bias->ne[1] != layer.role[r]->ne[2] ||
+                                ml.get_weight(scale_name.c_str()) != nullptr) {
+                            out += "null";
+                            return;
+                        }
                     }
                 }
+                routed.push_back(layer);
+                is_routed = true;
+            } else if (layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] || layer.role[SSD_EXPERT_DOWN]) {
+                out += "null";
+                return;
             }
-            routed.push_back(layer);
-        } else if (layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] || layer.role[SSD_EXPERT_DOWN]) {
-            out += "null";
-            return;
+        }
+        if (arch == LLM_ARCH_LLAMA4) {
+            const bool expect_moe = hparams.n_moe_layer_step > 0 && (il + 1) % hparams.n_moe_layer_step == 0;
+            if (is_routed != expect_moe) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_LAGUNA || arch == LLM_ARCH_K2_HORIZON) {
+            if (is_routed != (il >= hparams.n_layer_dense_lead)) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_GRANITE_SWA && is_routed) {
+            const int64_t expected_ff = hparams.n_ff_exp ? hparams.n_ff_exp : hparams.n_ff_arr[0];
+            if (expected_ff > 0 && layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_MELLUM && is_routed) {
+            const int64_t expected_ff = hparams.n_ff_exp ? hparams.n_ff_exp : hparams.n_ff_arr[0] / hparams.n_expert_used;
+            if (expected_ff <= 0 || layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                out += "null";
+                return;
+            }
         }
     }
     if (routed.empty()) { out += "null"; return; }
-    // Every Qwen3-Next and gpt-oss block is routed, so also reject files where any block omits routed tensors altogether.
-    if ((ml.get_arch() == LLM_ARCH_QWEN3NEXT || ml.get_arch() == LLM_ARCH_OPENAI_MOE) &&
+    // Every block of these MoE architectures is routed, so reject files where any block omits routed tensors altogether.
+    if ((arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_OPENAI_MOE ||
+            arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_ZAYA1 ||
+            arch == LLM_ARCH_MELLUM) &&
             routed.size() != hparams.n_layer_all()) {
         out += "null";
         return;

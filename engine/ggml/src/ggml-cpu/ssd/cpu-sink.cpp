@@ -1028,6 +1028,7 @@ struct ssd_cpu_sink {
     float beta = 0, linear_beta = 0;
     const float * post_exp_norm = nullptr;
     const float * up_bias = nullptr, * gate_bias = nullptr, * down_bias = nullptr;
+    bool weight_before_ffn = false;
     int activation_kind = SSD_CPU_SINK_ACTIVATION_SITU;
     float swiglu_limit = 0;
     float * output = nullptr;
@@ -1808,19 +1809,27 @@ struct ssd_cpu_sink {
             auto compute_range = [&](const sink_work_item & w, int begin, int end) {
                 const float * ub = w.up_bias;
                 const float * gb = w.gate_bias;
+                const bool pre_weight = weight_before_ffn;
+                const float pw = w.weight;
                 if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
                     for (int row = begin; row < end; ++row) {
                         float value;
                         dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                        if (ub) { value += ub[row]; }
+                        if (pre_weight) { value *= pw; }
+                        else if (ub) { value += ub[row]; }
                         w.hidden[row] = ssd_cpu_sink_relu_sqr(value);
                     }
                 } else if (!is_down && bf16_up_gate) {
                     const int act_kind = activation_kind;
                     const float limit = swiglu_limit;
                     auto apply_up_gate = [&](int row, float u, float g) {
-                        if (ub) { u += ub[row]; }
-                        if (gb) { g += gb[row]; }
+                        if (pre_weight) {
+                            u *= pw;
+                            g *= pw;
+                        } else {
+                            if (ub) { u += ub[row]; }
+                            if (gb) { g += gb[row]; }
+                        }
                         if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
                             // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
                             // (gate=src0, up=src1): each row is bit-identical to the graph op.
@@ -1864,15 +1873,20 @@ struct ssd_cpu_sink {
                         float u, g;
                         dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                         dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                        if (ub) { u += ub[row]; }
-                        if (gb) { g += gb[row]; }
+                        if (pre_weight) {
+                            u *= pw;
+                            g *= pw;
+                        } else {
+                            if (ub) { u += ub[row]; }
+                            if (gb) { g += gb[row]; }
+                        }
                         const float gate_value = std::min(g, limit);
                         const float up_value = std::clamp(u, -limit, limit);
                         w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
                     }
                 } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
                     // g and u as they are: the coordinator gates the whole row (quantize_activation)
-                    if (!ub && !gb) {
+                    if (!ub && !gb && !pre_weight) {
                         for (int row = begin; row < end; ++row) {
                             dot_up(latent, &w.hidden_up[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                             dot_gate(latent, &w.hidden[row], 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
@@ -1882,8 +1896,15 @@ struct ssd_cpu_sink {
                             float u, g;
                             dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                             dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                            w.hidden_up[row] = ub ? u + ub[row] : u;
-                            w.hidden[row] = gb ? g + gb[row] : g;
+                            if (pre_weight) {
+                                u *= pw;
+                                g *= pw;
+                            } else {
+                                if (ub) { u += ub[row]; }
+                                if (gb) { g += gb[row]; }
+                            }
+                            w.hidden_up[row] = u;
+                            w.hidden[row] = g;
                         }
                     }
                 } else if (!is_down) {
@@ -1891,8 +1912,13 @@ struct ssd_cpu_sink {
                         float u, g;
                         dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                         dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                        if (ub) { u += ub[row]; }
-                        if (gb) { g += gb[row]; }
+                        if (pre_weight) {
+                            u *= pw;
+                            g *= pw;
+                        } else {
+                            if (ub) { u += ub[row]; }
+                            if (gb) { g += gb[row]; }
+                        }
                         const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
                         if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
                         w.hidden[row] = a * u;
@@ -1903,7 +1929,7 @@ struct ssd_cpu_sink {
                         if (db) { value += db[row]; }
                         // Preserve the separate multiply followed by the graph's slot-order
                         // addition even when the compiler enables floating point contraction.
-                        volatile float scaled = post_exp_norm ? value : value * w.weight;
+                        volatile float scaled = (post_exp_norm || pre_weight) ? value : value * w.weight;
                         if (ready_first || first_down) { w.output[row] = scaled; }
                         else { w.output[row] += scaled; }
                     };
@@ -4984,10 +5010,16 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             throw std::runtime_error("invalid CPU expert stream arguments");
         }
         if (sink->poisoned) { throw std::runtime_error("CPU sink ring is poisoned after an I/O failure"); }
+        if (batch->activation.weight_before_ffn && (batch->activation.post_exp_norm != nullptr ||
+                batch->activation.up_bias != nullptr || batch->activation.gate_bias != nullptr ||
+                batch->activation.down_bias != nullptr)) {
+            throw std::runtime_error("CPU expert stream cannot combine weight_before_ffn with bias or post-norm");
+        }
         sink->post_exp_norm = batch->activation.post_exp_norm;
         sink->up_bias = batch->activation.up_bias;
         sink->gate_bias = batch->activation.gate_bias;
         sink->down_bias = batch->activation.down_bias;
+        sink->weight_before_ffn = batch->activation.weight_before_ffn;
         sink->activation_kind = batch->activation.kind;
         sink->beta = batch->activation.situ_beta;
         sink->linear_beta = batch->activation.situ_linear_beta;
@@ -5736,6 +5768,9 @@ extern "C" bool ssd_cpu_sink_cache_prefill_room(struct ssd_cpu_sink * sink, uint
 static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
     if (!activation) { return false; }
     if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR && activation->gate_bias != nullptr) { return false; }
+    if (activation->weight_before_ffn && (activation->post_exp_norm != nullptr ||
+            activation->up_bias != nullptr || activation->gate_bias != nullptr ||
+            activation->down_bias != nullptr)) { return false; }
     switch (activation->kind) {
         case SSD_CPU_SINK_ACTIVATION_SITU:
             return std::isfinite(activation->situ_beta) && activation->situ_beta > 0.0f &&
@@ -5850,6 +5885,7 @@ static bool sink_run_decode(
         sink->up_bias = activation->up_bias;
         sink->gate_bias = activation->gate_bias;
         sink->down_bias = activation->down_bias;
+        sink->weight_before_ffn = activation->weight_before_ffn;
         if (sink->post_exp_norm && (!sink->ready_first || !std::isfinite(activation->post_exp_norm_eps) ||
                 activation->post_exp_norm_eps <= 0.0f)) {
             throw std::runtime_error("per-expert post norm requires READY_FIRST=1 and positive finite epsilon");

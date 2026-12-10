@@ -130,7 +130,7 @@ double activate_exact(const case_activation & a, double up, double gate) {
 std::vector<float> exact_layer(const fixture & f, int layer, int tokens, int nslots, const std::vector<float> & input,
         const std::vector<int32_t> & ids, const std::vector<float> & weights, const case_activation & activation,
         const float * norm, float eps, const float * up_bias = nullptr, const float * gate_bias = nullptr,
-        const float * down_bias = nullptr) {
+        const float * down_bias = nullptr, bool weight_before_ffn = false) {
     const int latent = f.latent, hidden = f.hidden;
     std::vector<std::vector<float>> w(size_t(f.experts) * 3);
     for (int e = 0; e < f.experts; ++e) {
@@ -155,11 +155,17 @@ std::vector<float> exact_layer(const fixture & f, int layer, int tokens, int nsl
             const int e = ids[size_t(t) * nslots + s];
             if (e < 0) { continue; }
             const auto & up = w[size_t(e) * 3], & gate = w[size_t(e) * 3 + 1], & down = w[size_t(e) * 3 + 2];
+            const double rw = double(weights[size_t(t) * nslots + s]);
             for (int r = 0; r < hidden; ++r) {
                 double a = 0, b = 0;
                 for (int k = 0; k < latent; ++k) { a += double(up[size_t(r) * latent + k]) * x[k]; b += double(gate[size_t(r) * latent + k]) * x[k]; }
-                if (up_bias) { a += double(up_bias[size_t(e) * hidden + r]); }
-                if (gate_bias) { b += double(gate_bias[size_t(e) * hidden + r]); }
+                if (weight_before_ffn) {
+                    a *= rw;
+                    b *= rw;
+                } else {
+                    if (up_bias) { a += double(up_bias[size_t(e) * hidden + r]); }
+                    if (gate_bias) { b += double(gate_bias[size_t(e) * hidden + r]); }
+                }
                 h[size_t(r)] = activate_exact(activation, a, b);
             }
             double sum = 0.0;
@@ -172,7 +178,8 @@ std::vector<float> exact_layer(const fixture & f, int layer, int tokens, int nsl
                 sum += v * v;
             }
             const double scale = norm ? 1.0 / std::sqrt(sum / latent + eps) : 1.0;
-            for (int r = 0; r < latent; ++r) { acc[size_t(r)] += y[size_t(r)] * scale * weights[size_t(t) * nslots + s]; }
+            const double out_w = weight_before_ffn ? 1.0 : rw;
+            for (int r = 0; r < latent; ++r) { acc[size_t(r)] += y[size_t(r)] * scale * out_w; }
         }
         for (int r = 0; r < latent; ++r) { out[size_t(t) * latent + r] = float(acc[size_t(r)]); }
     }
@@ -188,6 +195,7 @@ struct grouped_case {
     bool split;      // experts 0..7 on the engine, 8..15 on the CPU lane
     bool host;       // every expert read in place from pageable host memory (only where the GPU reads it)
     bool bias = false;
+    bool weight_before_ffn = false;
 };
 
 // One expert format and shape, its cases, and one engine reused over them (reserve, release, reserve again).
@@ -428,8 +436,9 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
         const float * gb = c.bias ? gate_bias.data() : nullptr;
         const float * db = c.bias ? down_bias.data() : nullptr;
         ssd_cpu_sink_activation cpu_activation = { a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit,
-            c.norm ? norm.data() : nullptr, c.eps, ub, gb, db };
-        vram_group_activation gpu_activation = { { a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit },
+            c.norm ? norm.data() : nullptr, c.eps, ub, gb, db, c.weight_before_ffn };
+        vram_group_activation gpu_activation = {
+            { a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit, nullptr, nullptr, nullptr, c.weight_before_ffn ? 1 : 0 },
             c.norm ? norm.data() : nullptr, c.eps, ub, gb, db };
         auto cpu_run = [&](const std::vector<int32_t> & route_ids) {
             std::vector<float> out(input.size());
@@ -454,7 +463,7 @@ void run_fixture(fixture_inputs & inputs, const vram_group_compute_api * api, co
             got = run_engine(api, engine, first_use, f, 1, c.tokens, nslots, input, ids, weights, gpu, gpu_activation, c.host, checks);
         }
         first_use = false;
-        const auto truth = exact_layer(f, 1, c.tokens, nslots, input, ids, weights, a, c.norm ? norm.data() : nullptr, c.eps, ub, gb, db);
+        const auto truth = exact_layer(f, 1, c.tokens, nslots, input, ids, weights, a, c.norm ? norm.data() : nullptr, c.eps, ub, gb, db, c.weight_before_ffn);
         double lanes = 0.0, mean = 0.0, gpu_exact = 0.0, cpu_exact = 0.0;
         for (int t = 0; t < c.tokens; ++t) {
             for (int i = 0; i < f.latent; ++i) { require(std::isfinite(got[size_t(t) * f.latent + i]), "non-finite engine output"); }
@@ -524,8 +533,10 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
             { "t33-reglu",       33, reglu,  false, eps,   false, false },
             { "t33-post-clamp",  33, post_clamp, false, eps, false, false },
             { "t33-swiglu-oai",      33, swiglu_oai, false, eps, false, false },
-            { "t33-swiglu-oai-bias", 33, swiglu_oai, false, eps, false, false, true },
-            { "t33-split-oai-bias",  33, swiglu_oai, false, eps, true,  false, true },
+            { "t33-swiglu-oai-bias",     33, swiglu_oai, false, eps, false, false, true,  false },
+            { "t33-split-oai-bias",      33, swiglu_oai, false, eps, true,  false, true,  false },
+            { "t33-weight-before",       33, swiglu,     false, eps, false, false, false, true  },
+            { "t33-split-weight-before", 33, swiglu,     false, eps, true,  false, false, true  },
             { "t33-split-norm",  33, swiglu, true,  eps,   true,  false },
             { "t300-split-clamp",300, clamp, false, eps,   true,  false },
             { "t33-host-norm",   33, swiglu, true,  eps,   false, true  },

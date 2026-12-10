@@ -24,6 +24,7 @@ struct expert_requirements {
     bool require_post_norm = false;
     bool require_expert_bias = false;
     bool allow_merged_gate_up = true;
+    bool allow_weight_before_ffn = false;
 };
 
 [[nodiscard]] expert_requirements describe_experts(
@@ -65,6 +66,7 @@ struct expert_execution {
     float post_norm_eps = 0.0f;
     float routed_scale = 1.0f;
     bool expert_bias = false;
+    bool weight_before_ffn = false;
 };
 
 // The first requirement a layer's routed experts do not meet.

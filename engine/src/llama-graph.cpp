@@ -2526,6 +2526,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         descriptor->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
+        // Validate against physical tensor expert count (ne[2]), not logical n_expert,
+        // so callers with virtual router columns (e.g. zaya1's skip-expert class) match cleanly.
+        const ggml_tensor * physical_exps = gate_up_exps ? gate_up_exps : up_exps;
+        GGML_ASSERT(physical_exps && physical_exps->ne[2] == descriptor->runtime->layout.abi()->experts);
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
         switch (execution.activation) {
@@ -2562,6 +2566,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             case llama_ssd::expert_activation::unsupported:
                 GGML_ABORT("invalid accepted SSD expert activation");
         }
+        descriptor->activation.weight_before_ffn = execution.weight_before_ffn;
         descriptor->post_exp_norm = execution.post_norm;
         descriptor->post_exp_norm_eps = execution.post_norm_eps;
         descriptor->up_bias = up_exps_b != nullptr;

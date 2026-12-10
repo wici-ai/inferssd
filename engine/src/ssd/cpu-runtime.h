@@ -806,7 +806,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     activation.up_bias = bind_bias(node.up_bias, 5, hidden);
     activation.gate_bias = bind_bias(node.gate_bias, 6, hidden);
     activation.down_bias = bind_bias(node.down_bias, 7, latent);
-    const bool situ = node.activation.kind == SSD_CPU_SINK_ACTIVATION_SITU;
+    const bool situ = node.activation.kind == SSD_CPU_SINK_ACTIVATION_SITU && !node.activation.weight_before_ffn;
     if (node.prefill) {
         // the next layer's predicted experts for every token, for the sink's read-ahead
         if (const ggml_tensor * hint = dst->src[4]; hint && runtime.prefill_hint) {

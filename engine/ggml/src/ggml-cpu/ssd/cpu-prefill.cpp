@@ -35,6 +35,9 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
     if (!activation || (activation->post_exp_norm &&
             (!std::isfinite(activation->post_exp_norm_eps) || activation->post_exp_norm_eps <= 0.0f))) { return false; }
     if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR && activation->gate_bias != nullptr) { return false; }
+    if (activation->weight_before_ffn && (activation->post_exp_norm != nullptr ||
+            activation->up_bias != nullptr || activation->gate_bias != nullptr ||
+            activation->down_bias != nullptr)) { return false; }
     switch (activation->kind) {
         case SSD_CPU_SINK_ACTIVATION_SITU:
             return std::isfinite(activation->situ_beta) && activation->situ_beta > 0.0f &&
@@ -385,7 +388,9 @@ struct ssd_cpu_prefill {
                 route_request_index[size_t(route)] = index;
                 // Tokens are visited in order, so repeated slots for the same
                 // expert/token are adjacent in this expert's column list.
-                if (group->columns.empty() || group->columns.back().token != token) {
+                if (group->columns.empty() || group->columns.back().token != token ||
+                        (activation_config.weight_before_ffn &&
+                         weights[group->columns.back().slots.front()] != weights[route])) {
                     group->columns.push_back({ token, {} });
                     ++current.expert_token_pairs;
                 }
@@ -428,7 +433,8 @@ struct ssd_cpu_prefill {
                     const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                     float value;
                     self.dot_up(self.latent, &value, 0, up, 0, input, 0, 1);
-                    if (self.up_bias_row) { value += self.up_bias_row[row]; }
+                    if (self.activation_config.weight_before_ffn) { value *= self.weights[columns[column].slots.front()]; }
+                    else if (self.up_bias_row) { value += self.up_bias_row[row]; }
                     self.activation[column * self.hidden + row] = ssd_cpu_sink_relu_sqr(value);
                 }
                 return;
@@ -462,13 +468,21 @@ struct ssd_cpu_prefill {
                             self.dot_gate(self.latent, g + offset, 0, gate, 0, last, 0, 1);
                         }
                     }
-                    if (self.up_bias_row) {
-                        const float ub = self.up_bias_row[row];
-                        for (size_t offset = 0; offset < count; ++offset) { u[offset] += ub; }
-                    }
-                    if (self.gate_bias_row) {
-                        const float gb = self.gate_bias_row[row];
-                        for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
+                    if (self.activation_config.weight_before_ffn) {
+                        for (size_t offset = 0; offset < count; ++offset) {
+                            const float w = self.weights[columns[column + offset].slots.front()];
+                            u[offset] *= w;
+                            g[offset] *= w;
+                        }
+                    } else {
+                        if (self.up_bias_row) {
+                            const float ub = self.up_bias_row[row];
+                            for (size_t offset = 0; offset < count; ++offset) { u[offset] += ub; }
+                        }
+                        if (self.gate_bias_row) {
+                            const float gb = self.gate_bias_row[row];
+                            for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
+                        }
                     }
                     for (size_t offset = 0; offset < count; ++offset) {
                         float value;
@@ -523,7 +537,9 @@ struct ssd_cpu_prefill {
                             for (int route : current.slots) {
                                 // Store each slot's separate multiplication before
                                 // the final ordered additions. Never fuse scale/sum.
-                                volatile float scaled = values[offset] * self.weights[route];
+                                volatile float scaled = self.activation_config.weight_before_ffn
+                                    ? values[offset]
+                                    : values[offset] * self.weights[route];
                                 self.routed_output[static_cast<size_t>(route) * self.latent + row] = scaled;
                             }
                         }
