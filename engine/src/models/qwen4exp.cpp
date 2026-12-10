@@ -2,6 +2,7 @@
 // Graph ported from llama.cpp 2e0d86bebc, with packed projections from 9581154a22.
 #include "models.h"
 #include "llama-impl.h"
+#include "ggml-sigmoid-vec4.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "ssd/ple-reader.h"
@@ -118,6 +119,9 @@ ggml_tensor * llm_build_qwen4exp::build_hc_combine(
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.type == LLM_TYPE_35B_A3B) {
+        ggml_set_sigmoid_hint(w, ggml_sigmoid_hint::qwen4_scatter_vec4);
+    }
     w = ggml_scale(ctx0, w, 2.0f);
 
     ggml_tensor * cur = nullptr;

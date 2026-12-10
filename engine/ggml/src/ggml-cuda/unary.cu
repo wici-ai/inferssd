@@ -1226,6 +1226,35 @@ static __global__ void scale_unary_f32_kernel(
     }
 }
 
+// Four independent elements: identical expression/order and expf to the scalar kernel.
+static __global__ void scale_sigmoid_post_f32_vec4(
+        const float4 * x, float4 * dst, float pre_scale, float post_scale, int64_t k,
+        ggml_sigmoid_vec4_counts * counts) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t i = tid; i < k / 4; i += stride) {
+        float4 v = x[i];
+        v.x = op_sigmoid(pre_scale * v.x);
+        v.y = op_sigmoid(pre_scale * v.y);
+        v.z = op_sigmoid(pre_scale * v.z);
+        v.w = op_sigmoid(pre_scale * v.w);
+        v.x *= post_scale;
+        v.y *= post_scale;
+        v.z *= post_scale;
+        v.w *= post_scale;
+        dst[i] = v;
+    }
+    // This is the sole positive-count writer. A successful synchronized snapshot
+    // establishes completion of the whole launch, including every store above.
+    if (tid == 0) {
+        atomicAdd(&counts->executions, 1ULL);
+        atomicAdd(&counts->elements, (unsigned long long) k);
+        atomicCAS(&counts->min_k, 0ULL, (unsigned long long) k);
+        atomicMin(&counts->min_k, (unsigned long long) k);
+        atomicMax(&counts->max_k, (unsigned long long) k);
+    }
+}
+
 template <float (*op)(float)>
 static void scale_unary_f32_cuda(
         const float * x, float * dst, const float pre_scale, const bool has_post_scale,
@@ -1266,6 +1295,22 @@ void ggml_cuda_op_scale_unary(
             scale_unary_f32_cuda<op_silu>((const float *) src0->data, (float *) dst->data, pre_scale, has_post, post_scale, k, stream);
             break;
         case GGML_UNARY_OP_SIGMOID:
+            if (ggml_sigmoid_vec4_marked(unary_node)) {
+                auto gate = ggml_sigmoid_vec4_check(src0, dst, has_post);
+                if (gate == ggml_sigmoid_vec4_gate::eligible && !ctx.sigmoid_vec4_device) {
+                    gate = ggml_sigmoid_vec4_gate::counter;
+                }
+                if (gate == ggml_sigmoid_vec4_gate::eligible) {
+                    const int block_size = CUDA_SIGMOID_BLOCK_SIZE;
+                    const int64_t blocks = (k / 4 + block_size - 1) / block_size;
+                    const unsigned int grid = (unsigned int) std::min<int64_t>(blocks, 0x7FFFFFFF);
+                    scale_sigmoid_post_f32_vec4<<<grid, block_size, 0, stream>>>(
+                        (const float4 *) src0->data, (float4 *) dst->data, pre_scale, post_scale, k,
+                        ctx.sigmoid_vec4_device);
+                    break;
+                }
+                ++ctx.sigmoid_vec4_host.rejected[static_cast<int>(gate)];
+            }
             scale_unary_f32_cuda<op_sigmoid>((const float *) src0->data, (float *) dst->data, pre_scale, has_post, post_scale, k, stream);
             break;
         default:

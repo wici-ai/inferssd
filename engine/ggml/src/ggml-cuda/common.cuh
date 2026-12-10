@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 #include "graph-cache.h"
+#include "ggml-sigmoid-vec4.h"
 
 #include <cstdint>
 #include <memory>
@@ -1419,6 +1420,12 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+    // Stable across graph capture/replay; allocated only for a marked sigmoid graph.
+    ggml_sigmoid_vec4_counts * sigmoid_vec4_device = nullptr;
+    bool sigmoid_vec4_allocation_tried = false;
+    ggml_sigmoid_vec4_snapshot sigmoid_vec4_host;
+
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
