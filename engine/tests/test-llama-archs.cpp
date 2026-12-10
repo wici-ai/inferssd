@@ -1276,6 +1276,9 @@ static int test_nextn(const llm_arch target_arch, const size_t seed, const ggml_
         if (arch == LLM_ARCH_GEMMA4) {
             continue; // FIXME: ISWA KV cache initialization needs more fixture params
         }
+        if (arch == LLM_ARCH_INKLING2_LOOP) {
+            continue; // inkling2_loop explicitly rejects nextn_predict_layers > 0 matching upstream
+        }
 #if defined(GGML_USE_WEBGPU)
         continue; // FIXME
 #endif // GGML_USE_WEBGPU
