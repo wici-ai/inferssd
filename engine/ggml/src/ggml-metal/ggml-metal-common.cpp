@@ -12,7 +12,7 @@
 // few-row MMA mat-mul
 //
 // Ported from llama.cpp a3a1c4747 (ggml-org/llama.cpp#29869) and 988190680 (ggml-org/llama.cpp#30065).
-// Q2_0, TQ2_0 and NVFP4 are left out: this backend has no Metal dequantizer for them.
+// TQ2_0 and NVFP4 are left out: this backend has no Metal dequantizer for them.
 //
 
 // the most src1 rows of the few-row MMA kernels
@@ -49,6 +49,7 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
@@ -100,6 +101,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_MXFP4:
             return 3;
         default:

@@ -1002,13 +1002,14 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
 }
 
 // The weight types the mat-mul kernels read (ggml_metal_library_get_pipeline_mul_mv and the others pick a kernel by
-// type): Q2_0, TQ1_0, TQ2_0 and NVFP4 have no kernel here, and their products run elsewhere.
+// type): TQ1_0, TQ2_0 and NVFP4 have no kernel here, and their products run elsewhere.
 static bool ggml_metal_mul_mat_type_supported(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1369,6 +1370,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+            if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
+                    op->src[0]->type == GGML_TYPE_Q2_0 && op->src[1]->type != GGML_TYPE_F32) {
+                return false;
+            }
             return has_simdgroup_reduction && ggml_metal_mul_mat_type_supported(op->src[0]->type);
         case GGML_OP_SET:
         case GGML_OP_CPY:
@@ -1410,6 +1415,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                                 return false;
                         }
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_Q2_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
