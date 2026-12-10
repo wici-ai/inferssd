@@ -311,6 +311,11 @@ std::optional<common_chat_reasoning> common_chat_templates_reasoning(const commo
     std::vector<std::string> prompts;
     for (const auto & effort : probe->compared) {
         if (effort == "none") {
+            if (!reasoning.can_turn_off) {
+                vars["reasoning_effort"] = effort;
+                const auto none_prompt = render(vars);
+                reasoning.can_turn_off = none_prompt && *none_prompt != *on;
+            }
             continue; // the request's word for thinking off
         }
         vars["reasoning_effort"] = effort;
@@ -2165,6 +2170,7 @@ enum class common_chat_specialized_kind {
     none,
     ministral_3,
     muse,
+    inkling,
     gpt_oss,
     functionary_v3_2,
     kimi_k2,
@@ -2189,6 +2195,10 @@ static common_chat_specialized_kind common_chat_detect_specialized_template(
 
     if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
         return common_chat_specialized_kind::muse;
+    }
+
+    if (inferssd::chat::is_inkling_template(src)) {
+        return common_chat_specialized_kind::inkling;
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
@@ -2274,6 +2284,9 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
             return common_chat_params_init_ministral_3(tmpl, params);
         case common_chat_specialized_kind::muse:
             return inferssd::chat::muse(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        case common_chat_specialized_kind::inkling:
+            LOG_DBG("Using specialized template: Inkling\n");
+            return inferssd::chat::inkling(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
         case common_chat_specialized_kind::gpt_oss:
             LOG_DBG("Using specialized template: GPT-OSS\n");
             return common_chat_params_init_gpt_oss(tmpl, params);
@@ -2354,6 +2367,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
     }
+    if (inferssd::chat::is_inkling_template(src) && !params.enable_thinking &&
+            !params.extra_context.contains("reasoning_effort")) {
+        params.extra_context["reasoning_effort"] = "none";
+    }
 
     params.add_generation_prompt = inputs.add_generation_prompt;
 
@@ -2403,6 +2420,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                 return probe;
             }
             case common_chat_specialized_kind::muse:
+            case common_chat_specialized_kind::inkling:
             case common_chat_specialized_kind::functionary_v3_2:
             case common_chat_specialized_kind::kimi_k2:
             case common_chat_specialized_kind::lfm2:

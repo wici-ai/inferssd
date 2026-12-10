@@ -133,6 +133,9 @@ source tree.
    from the models' repositories and keep the models' licenses.
    engine/models/templates/README.md lists each one's source, revision and
    license. The other templates there come with llama.cpp (entry 1).
+   engine/models/templates/thinkingmachines-Inkling-2-Mini.jinja is the chat
+   template from https://huggingface.co/thinkingmachines/Inkling-2-Mini
+   (revision b85c3cfa615f), released by Thinking Machines Lab under Apache-2.0.
 
 MIT permission notice for entries 1-5 and the MIT templates of entry 6
 ----------------------------------------------------------------------
