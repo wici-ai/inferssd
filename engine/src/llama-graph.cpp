@@ -13,6 +13,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-mmap.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
@@ -88,8 +89,9 @@ static bool want_range_kq_mask(
         return false;
     }
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
-    // Kimi-K3.1 feeds the dense causal mask directly into the lightning indexer and top-k mask.
-    if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31) {
+    // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
+    if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
+        arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4) {
         return false;
     }
     if (!sched_supports_range_kq_mask(sched)) {
@@ -104,17 +106,18 @@ static ggml_tensor * build_attn_inp_kq_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         llm_arch arch,
-        ggml_backend_sched_t sched) {
+        ggml_backend_sched_t sched,
+        bool force_f16 = false) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
     ggml_tensor * res = nullptr;
-    if (want_range_kq_mask(mctx, ubatch, cparams, arch, sched)) {
+    if (!force_f16 && want_range_kq_mask(mctx, ubatch, cparams, arch, sched)) {
         res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tokens/n_stream, 1, n_stream);
     } else {
-        // flash attention requires an f16 mask
-        const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        // flash attention and the lightning indexer require an f16 mask
+        const auto type = (force_f16 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     }
     ggml_set_input(res);
@@ -130,11 +133,12 @@ static bool can_reuse_kq_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         llm_arch arch,
-        ggml_backend_sched_t sched) {
+        ggml_backend_sched_t sched,
+        bool force_f16 = false) {
     const auto n_kv       = mctx->get_n_kv();
     const auto n_tokens   = ubatch.n_tokens;
     const auto n_stream   = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
-    const bool want_range = want_range_kq_mask(mctx, ubatch, cparams, arch, sched);
+    const bool want_range = !force_f16 && want_range_kq_mask(mctx, ubatch, cparams, arch, sched);
     const bool is_range   = kq_mask->type == GGML_TYPE_I32;
 
     bool res = true;
@@ -608,6 +612,38 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
     res &= self_generation == mctx->get_generation();
 
     res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
+
+    return res;
+}
+
+void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
+    mctx->get_mla()->set_input_k_idxs(self_k_idxs_mla, ubatch);
+
+    // leave unallocated when the top-k layers reuse the indexer mask
+    if (self_kq_mask_mla && self_kq_mask_mla->buffer) {
+        mctx->get_mla()->set_input_kq_mask(self_kq_mask_mla, ubatch, cparams.causal_attn);
+    }
+
+    mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
+    mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+}
+
+bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_dsa_context *>(params.mctx);
+
+    return can_reuse_impl(params);
+}
+
+bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params) {
+    bool res = true;
+
+    res &= self_k_idxs_mla->ne[0] == params.ubatch.n_tokens;
+    res &= self_k_idxs_lid->ne[0] == params.ubatch.n_tokens;
+    res &= self_generation_mla == mctx->get_mla()->get_generation();
+    res &= self_generation_lid == mctx->get_lid()->get_generation();
+
+    res &= can_reuse_kq_mask(self_kq_mask_mla, self_n_kv_mla, mctx->get_mla(), params.ubatch, params.cparams, params.arch, params.sched);
+    res &= can_reuse_kq_mask(self_kq_mask_lid, self_n_kv_lid, mctx->get_lid(), params.ubatch, params.cparams, params.arch, params.sched, true);
 
     return res;
 }
@@ -2456,11 +2492,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (gate_exps) {
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1: same limit, computed by the fused swiglu_clamp op (as upstream)
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_HY_V4) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_DEEPSEEK41) {
+                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_HY_V4) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             ggml_tensor * gate_act = ggml_silu(ctx0, cur);
@@ -3408,6 +3444,138 @@ ggml_tensor * llm_graph_context::build_attn(
         } else {
             cur = build_lora_mm(wo, cur, wo_s);
         }
+    }
+
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
+}
+
+static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
+           ggml_context * ctx0,
+     const llama_ubatch & ubatch,
+    const llama_hparams & hparams,
+    const llama_cparams & cparams,
+               llm_arch   arch,
+   ggml_backend_sched_t   sched,
+    const llama_kv_cache_dsa_context * mctx_cur) {
+
+    auto inp = std::make_unique<llm_graph_input_attn_k_dsa>(hparams, cparams, mctx_cur);
+
+    {
+        inp->self_k_idxs_mla     = mctx_cur->get_mla()->build_input_k_idxs(ctx0, ubatch);
+        inp->self_kq_mask_mla    = build_attn_inp_kq_mask(ctx0, mctx_cur->get_mla(), ubatch, cparams, arch, sched);
+        inp->self_n_kv_mla       = mctx_cur->get_mla()->get_n_kv();
+        inp->self_generation_mla = mctx_cur->get_mla()->get_generation();
+    }
+
+    {
+        inp->self_k_idxs_lid     = mctx_cur->get_lid()->build_input_k_idxs(ctx0, ubatch);
+        inp->self_kq_mask_lid    = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, arch, sched, true);
+        inp->self_n_kv_lid       = mctx_cur->get_lid()->get_n_kv();
+        inp->self_generation_lid = mctx_cur->get_lid()->get_generation();
+    }
+
+    return inp;
+}
+
+llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
+    const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_context *>(mctx);
+
+    auto inp = build_attn_inp_k_dsa_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur);
+
+    return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_top_k_mask(
+        ggml_tensor * kq_mask,
+        ggml_tensor * top_k,
+        ggml_backend_dev_t dev,
+                int   il) const {
+    GGML_UNUSED(il);
+    GGML_ASSERT(kq_mask);
+    GGML_ASSERT(top_k);
+
+    ggml_tensor * top_k_4d = ggml_reshape_4d(ctx0, top_k, top_k->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+    ggml_tensor * fused = ggml_top_k_mask(ctx0, kq_mask, top_k_4d, nullptr, nullptr, nullptr);
+    if (dev != nullptr && ggml_backend_dev_supports_op(dev, fused)) {
+        return fused;
+    }
+
+    // prepare new kq mask - starts filled with -INFINITY
+    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
+    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
+            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+
+    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1,
+            top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+
+    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+    zeros = ggml_fill(ctx0, zeros, 0.0f);
+
+    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
+            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+
+    return ggml_add(ctx0, kq_mask_top_k, kq_mask);
+}
+
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_attn_k_dsa * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * wo_s,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_mla,
+        ggml_tensor * top_k,
+        ggml_backend_dev_t dev,
+            float     kq_scale,
+            int       il) const {
+    ggml_build_forward_expand(gf, q_cur);
+
+    if (v_cur) {
+        ggml_build_forward_expand(gf, v_cur);
+    }
+
+    if (k_cur) {
+        ggml_build_forward_expand(gf, k_cur);
+    }
+
+    const auto * mctx_cur = inp->mctx->get_mla();
+
+    // note: k_cur is null for layers that reuse the KV cache of another layer
+    if (k_cur) {
+        const auto & k_idxs = inp->get_k_idxs_mla();
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    }
+
+    // top_k indexes the cells, and the indexer mask of the same type is built the same way;
+    // reuse it so self_kq_mask_mla stays unallocated when flash attention also uses F16
+    ggml_tensor * kq_mask = inp->self_kq_mask_mla;
+    if (inp->self_kq_mask_lid->type == kq_mask->type) {
+        kq_mask = inp->self_kq_mask_lid;
+    }
+
+    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, dev, il);
+
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+
+    // MLA: V is a view of the first n_embd_v elements of K
+    const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
+    ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask_top_k, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    cb(cur, "kqv_out", il);
+
+    if (wo) {
+        cur = build_lora_mm(wo, cur, wo_s);
     }
 
     if (wo_b) {

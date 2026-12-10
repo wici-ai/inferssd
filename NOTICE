@@ -53,6 +53,18 @@ source tree.
    - HY V3 (hy_v3): by Satinder Grewal, introduced in pull request 25395
      (2969d6d15d67a08e7b83f26164b15350c79c5248), updated through
      a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - DSA KV cache (llama-kv-cache-dsa): by fairydreaming, introduced in pull
+     request 23346 (1f0aa2a6964091c33827b1daae1e2b74118c6fa7), updated through
+     c943331339fb503503b21cc490f08d986bfdb1cf (pull request 32960).
+   - DeepSeek-V3.2 (deepseek32): by fairydreaming, introduced in pull request
+     23346 (1f0aa2a6964091c33827b1daae1e2b74118c6fa7), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - Mistral-Large-4 (mistral-large4): by Xuan-Son Nguyen, introduced in pull
+     request 31376 (78feec062d50ec9e8940244cac918ac4480b60cb), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - HY V4 (hy_v4): by HongHuang, introduced in pull request 28127
+     (49c0dc82b849344f945b14ab997386bd793369ae), updated through
+     8b42ea7ed04fde8e42620ff2267d817b5a758469 (pull request 33644).
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

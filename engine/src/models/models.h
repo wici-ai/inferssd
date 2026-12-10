@@ -1127,3 +1127,68 @@ struct llm_build_minicpm5_moe : public llm_graph_context {
 struct llm_build_hy_v3 : public llm_graph_context {
     llm_build_hy_v3(const llama_model & model, const llm_graph_params & params);
 };
+
+struct llm_build_deepseek32 : public llm_graph_context {
+    llm_build_deepseek32(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_mistral_large4 : public llm_graph_context {
+    llm_build_mistral_large4(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_hy_v4 : public llm_graph_context {
+    llm_build_hy_v4(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+    };
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            int il) const;
+
+    ggml_tensor * build_hc_head(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base) const;
+
+    ggml_tensor * build_attention(
+            llm_graph_input_attn_k * inp_attn,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            float kq_scale,
+            int il) const;
+
+    ggml_tensor * build_indexer_top_k(
+            llm_graph_input_attn_k_dsa * inp_attn_dsa,
+            ggml_tensor * cur,
+            ggml_tensor * qr,
+            ggml_tensor * inp_pos,
+            int il) const;
+
+    struct attn_dsa {
+        ggml_tensor * cur;
+        ggml_tensor * top_k;
+    };
+
+    attn_dsa build_attention_dsa(
+            llm_graph_input_attn_k_dsa * inp_attn_dsa,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            ggml_tensor * last_top_k,
+            float kq_scale,
+            int il) const;
+};

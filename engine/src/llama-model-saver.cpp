@@ -291,8 +291,19 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,      hparams.indexer_n_head);
     add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,      hparams.indexer_head_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
-    if (model->arch == LLM_ARCH_KIMI_K31) {
+    if (model->arch == LLM_ARCH_KIMI_K31 ||
+        model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
+        (model->arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0)) {
         add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,       hparams.is_indexer_full_impl, true);
+    }
+    if (model->arch == LLM_ARCH_MISTRAL_LARGE4) {
+        add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,        hparams.rope_pattern, true);
+        add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP,       hparams.kv_source_impl, true);
+    }
+    if (model->arch == LLM_ARCH_HY_V4) {
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,      hparams.dsv4_hc_eps);
+        add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,    hparams.hc_magnitude);
     }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;

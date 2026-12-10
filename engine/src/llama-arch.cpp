@@ -144,6 +144,9 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_COHERE2MOE,       "cohere2moe"       },
     { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
     { LLM_ARCH_HY_V3,            "hy_v3"            },
+    { LLM_ARCH_DEEPSEEK32,       "deepseek32"       },
+    { LLM_ARCH_MISTRAL_LARGE4,   "mistral-large4"   },
+    { LLM_ARCH_HY_V4,            "hy_v4"            },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -337,6 +340,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_KDA_SAFE_GATE, "%s.kda.safe_gate" },
     { LLM_KV_KDA_GATE_LOWER_BOUND, "%s.kda.gate_lower_bound" },
     { LLM_KV_ATTENTION_INDEXER_TYPES, "%s.attention.indexer.types" },
+    { LLM_KV_ATTENTION_KV_SOURCE_MAP, "%s.attention.kv_source_map" },
+    { LLM_KV_HYPER_CONNECTION_MAGNITUDE, "%s.hyper_connection.magnitude" },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 
@@ -473,6 +478,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_RESID_SCALE,                                "blk.%d.ffn_resid_scale" },
     { LLM_TENSOR_FFN_POST_SHEXP_NORM,                            "blk.%d.ffn_post_shexp_norm" },
     { LLM_TENSOR_FFN_POST_SHEXP_NORM_LEGACY,                     "blk.%d.ffn_post_norm_shexp" },
+    { LLM_TENSOR_ATTN_SSMAX,                                     "blk.%d.attn_ssmax" },
+    { LLM_TENSOR_INDEXER_SSMAX,                                  "blk.%d.indexer.ssmax" },
+    { LLM_TENSOR_OUTPUT_HC_FN,                                   "output_hc_fn" },
+    { LLM_TENSOR_OUTPUT_HC_BASE,                                 "output_hc_base" },
+    { LLM_TENSOR_OUTPUT_HC_SCALE,                                "output_hc_scale" },
     { LLM_TENSOR_FFN_PRE_EXP_NORM,                       "blk.%d.ffn_pre_exp_norm" },
     { LLM_TENSOR_ATTN_RESID_BETA,                        "blk.%d.attn_resid_beta" },
     { LLM_TENSOR_ATTN_RESID_ALPHA,                       "blk.%d.attn_resid_alpha" },
@@ -1023,6 +1033,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_RESID_SCALE,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_POST_SHEXP_NORM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_POST_SHEXP_NORM_LEGACY,{LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ATTN_SSMAX,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_INDEXER_SSMAX,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_OUTPUT_HC_FN,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_OUTPUT_HC_BASE,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
+    {LLM_TENSOR_OUTPUT_HC_SCALE,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
     {LLM_TENSOR_FFN_PRE_EXP_NORM,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_RESID_BETA,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_RESID_ALPHA,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -1154,8 +1169,10 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_HY_V4:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_NEMOTRON_H:
@@ -1165,6 +1182,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
