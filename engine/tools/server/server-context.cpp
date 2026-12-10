@@ -1408,7 +1408,7 @@ private:
         }
         bool saved = false;
         for (server_slot & slot : slots) {
-            if (slot.prompt.n_tokens() == 0 || (slot.task && slot.task->is_child())) {
+            if (slot.prompt.n_tokens() == 0 || (slot.task && (slot.task->is_child() || slot.task->side_job_ready_ms))) {
                 continue;
             }
             SLT_INF(slot, "keeping the slot's state of %d tokens in the prompt cache\n", slot.prompt.n_tokens());
@@ -2135,6 +2135,27 @@ private:
         }
 
         return ret;
+    }
+
+    void reject_background_kv(server_slot & slot) {
+        if (slot.state == SLOT_STATE_DONE_PROMPT) {
+            // The batch was assembled, but its prompt did not finish decoding.
+            slot.state = SLOT_STATE_PROCESSING_PROMPT;
+        }
+        send_error(slot, "No free KV space for background request; retry later", ERROR_TYPE_UNAVAILABLE);
+        slot.release();
+    }
+
+    bool reclaim_background_kv() {
+        bool released = false;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task->side_job_ready_ms || slot.prompt.tokens.empty()) {
+                continue;
+            }
+            reject_background_kv(slot);
+            released = true;
+        }
+        return released;
     }
 
     // return true if at least one slot has been cleared
@@ -4364,8 +4385,9 @@ private:
                         // from here on the slot holds a state of the task's conversation
                         slot.prompt.n_conversation = slot.task->n_conversation_prefix;
 
-                        // this is to signal the client that the request has started processing
-                        if (slot.task->params.stream && !slot.task->sent_prompt_start) {
+                        // A marked stream must still be able to return HTTP 503 until prefill succeeds.
+                        // Its first model output starts the stream.
+                        if (slot.task->params.stream && !slot.task->sent_prompt_start && !slot.task->side_job_ready_ms) {
                             slot.task->sent_prompt_start = true;
                             if (slot.task->params.return_progress) {
                                 send_partial_response(slot, {}, true);
@@ -4498,12 +4520,29 @@ private:
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
                         // process the image
                         size_t n_tokens_out = 0;
-                        int32_t res = input_tokens.process_chunk(ctx, mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out);
+                        bool background_kv_full = false;
+                        int32_t res = input_tokens.process_chunk(ctx, mctx, slot.prompt.n_tokens(),
+                                slot.prompt.tokens.pos_next(), slot.id, n_tokens_out, [&]() {
+                                    if (!params_base.kv_unified) {
+                                        return false;
+                                    }
+                                    if (slot.task->side_job_ready_ms) {
+                                        background_kv_full = true;
+                                        return false;
+                                    }
+                                    return reclaim_background_kv();
+                                });
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
-                            slot.release();
-                            continue;
+                            if (background_kv_full) {
+                                reject_background_kv(slot);
+                            } else {
+                                // A partially decoded media chunk has rows that are not in prompt.tokens.
+                                send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                                slot.release();
+                                slot.prompt_clear(false);
+                            }
+                            break;
                         }
 
                         slot.n_prompt_tokens_processed += n_tokens_out;
@@ -4516,6 +4555,9 @@ private:
 
                         slot.invalidate_prompt_stage();
                         has_mtmd = true;
+                    }
+                    if (!slot.is_processing()) {
+                        continue; // media failed and release() discarded the task and its input tokens
                     }
 
                     // For recurrent/hybrid memories supporting in-batch keep_at, avoid splitting the final 4 tokens
@@ -4879,14 +4921,7 @@ private:
                 if (ret == 1 && params_base.kv_unified) {
                     // A waiting side job may still hold rows from a previous batch.
                     // Reclaim those before the foreground retry can purge an idle conversation.
-                    bool released = false;
-                    for (auto & s : slots) {
-                        if (!s.is_processing() || !s.task->side_job_ready_ms || s.prompt.tokens.empty()) continue;
-                        if (s.state == SLOT_STATE_DONE_PROMPT) s.state = SLOT_STATE_PROCESSING_PROMPT;
-                        send_error(s, "No free KV space for background request; retry later", ERROR_TYPE_UNAVAILABLE);
-                        s.release();
-                        released = true;
-                    }
+                    const bool released = reclaim_background_kv();
                     if (!foreground_batch) break;
                     if (released) continue; // shared KV batches never mix foreground and background rows
                 }
@@ -5020,7 +5055,7 @@ private:
             for (auto & slot : slots) {
                 // optionally send prompt processing progress
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
-                    if (slot.task->params.stream && slot.task->params.return_progress) {
+                    if (!slot.task->side_job_ready_ms && slot.task->params.stream && slot.task->params.return_progress) {
                         send_partial_response(slot, {}, true);
                     }
                 }

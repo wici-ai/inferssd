@@ -220,7 +220,7 @@ public:
                 size_t idx,
                 llama_pos pos,
                 int32_t seq_id,
-                size_t & n_tokens_out) const;
+                size_t & n_tokens_out, std::function<bool()> reclaim_kv) const;
 
     server_tokens clone() const;
 };
