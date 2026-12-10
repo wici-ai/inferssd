@@ -112,6 +112,9 @@ public:
     // the model's indexer pool size
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of consecutive positions (glm5-next)
+    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+
     // Which cells of a sequence make up which pool: kpool consecutive cells in sequence order.
     // It is kept here because it outlives the batch: a ubatch only ever appends to it.
     // Sequence edits drop it, see mem_idx_stale.
@@ -171,6 +174,7 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_keys(ggml_tensor * idxs) const;
+        ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
@@ -245,7 +249,11 @@ public:
     //   new_pool_pos  I32 [4*n_new]        M-RoPE position of each new pool's first member
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * pool_visible,
                          ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         ggml_tensor * new_pool_pos, const llama_ubatch * ubatch) const;
+                         ggml_tensor * new_pool_pos, const llama_ubatch * ubatch, ggml_tensor * sel_mask = nullptr) const;
+    // glm5-next convenience overload: no M-RoPE pool positions, explicit pool_mask and optional unfused sel_mask
+    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                         const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

@@ -244,6 +244,11 @@ struct llama_hparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    bool     indexer_kpool_select_tail = true;
+    // head-size slots per cached indexer row, the last one holds the pooled key (qwen4exp: 2, glm5-next: 3)
+    uint32_t indexer_kpool_row         = 2;
+    // pools are consecutive cells in sequence order (qwen4exp), not runs of consecutive positions (glm5-next)
+    bool     indexer_kpool_by_order    = true;
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;

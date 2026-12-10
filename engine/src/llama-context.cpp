@@ -5968,7 +5968,7 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    if (model.arch == LLM_ARCH_KIMI_K31) {
+    if (model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT) {
         if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
             return std::max<uint32_t>(1024u, 64u * model.n_tensors());
         }
@@ -6023,8 +6023,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
         return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
     }
-    if (model.arch == LLM_ARCH_DEEPSEEK41) {
-        // same bound upstream uses for DeepSeek-V4.1
+    if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
+        // same bound upstream uses for DeepSeek-V4 / DeepSeek-V4.1
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_HY_V4) {

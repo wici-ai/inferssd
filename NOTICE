@@ -65,6 +65,13 @@ source tree.
    - HY V4 (hy_v4): by HongHuang, introduced in pull request 28127
      (49c0dc82b849344f945b14ab997386bd793369ae), updated through
      8b42ea7ed04fde8e42620ff2267d817b5a758469 (pull request 33644).
+   - DeepSeek-V4 (deepseek4): engine/src/models/deepseek4.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - GLM5-Next (glm5-next): engine/src/models/glm5-next.cpp and k-pool row
+     layout/mask compatibility helpers in engine/src/llama-memory-hybrid-idx.{h,cpp},
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp
