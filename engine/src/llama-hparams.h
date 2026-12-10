@@ -78,9 +78,25 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
+    static constexpr std::array<uint32_t, LLAMA_MAX_LAYERS> default_kv_source() {
+        std::array<uint32_t, LLAMA_MAX_LAYERS> out{};
+        for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+            out[il] = il;
+        }
+        return out;
+    }
+
+    static constexpr std::array<uint32_t, LLAMA_MAX_LAYERS> default_rope_pattern() {
+        std::array<uint32_t, LLAMA_MAX_LAYERS> out{};
+        for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+            out[il] = 1;
+        }
+        return out;
+    }
+
     // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
-    std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl;
-    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl = default_kv_source();
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern   = default_rope_pattern();
 
     uint32_t n_layer_dense_lead = 0;
     uint32_t n_lora_q           = 0;
