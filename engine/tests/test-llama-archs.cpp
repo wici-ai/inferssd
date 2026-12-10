@@ -181,6 +181,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer = 3;
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
+    } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        n_embd  = 128;
+        n_head  = 4;
+        n_ff    = 24;
+        n_layer = 3;
     }
 
     if (arch == LLM_ARCH_ERGO || arch == LLM_ARCH_COHERE2MOE) {
@@ -265,6 +270,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
+    } else if (arch == LLM_ARCH_MINIMAX_M3) {
+        // partial rotary: n_rot must not exceed the indexer key length
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   uint32_t(64));
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_DOTS3NOTE
@@ -421,12 +429,19 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             arch == LLM_ARCH_MISTRAL_LARGE4 ||
             arch == LLM_ARCH_HY_V4 ||
             arch == LLM_ARCH_HY_V4_FLASH;
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, is_dsa_batch2 ? uint32_t(64) : uint32_t(1));
+    // minimax-m3 keeps one indexer head per GQA head; DSA fixtures use 64
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,
+              arch == LLM_ARCH_MINIMAX_M3 ? n_head : (is_dsa_batch2 ? uint32_t(64) : uint32_t(1)));
     // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : (is_dsa_batch2 ? uint32_t(128) : uint32_t(64)));
-    // upstream uses a large top-k for DSA fixtures so all KV entries are selected deterministically across backends
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      is_dsa_batch2 ? uint32_t(131072) : uint32_t(8));
+              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : ((is_dsa_batch2 || arch == LLM_ARCH_MINIMAX_M3) ? uint32_t(128) : uint32_t(64)));
+    // upstream uses a large top-k for DSA/MSA fixtures so all KV entries are selected deterministically across backends
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,
+              (is_dsa_batch2 || arch == LLM_ARCH_MINIMAX_M3) ? uint32_t(131072) : uint32_t(8));
+    if (arch == LLM_ARCH_MINIMAX_M3) {
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
+    }
     if (arch == LLM_ARCH_DEEPSEEK4) {
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,          uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,            uint32_t(32));
@@ -582,6 +597,48 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_HY_V3 || arch == LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
     }
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
+        const LLM_KV kv(arch);
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(16));
+        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,           0.25f);
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,     0.1f);
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,   0.1f);
+        // the inkling2_loop core boundaries must be multiples of the block size
+        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(loop ? 1 : 2));
+        if (loop) {
+            // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
+            ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
+            ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+        }
+        ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab + 2);
+        ms.add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,         n_vocab);
+        std::vector<std::string> tokenizer_list(n_vocab);
+        std::vector<float>       tokenizer_scores(n_vocab, 0.0f);
+        for (uint32_t i = 0; i < n_vocab; ++i) {
+            tokenizer_list[i] = "tok_" + std::to_string(i);
+        }
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "llama");
+        ms.add_kv(LLM_KV_TOKENIZER_LIST,              tokenizer_list);
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_TOKENIZER_SCORES).c_str(), GGUF_TYPE_FLOAT32, tokenizer_scores.data(), tokenizer_scores.size());
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        0.2f);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 0.3f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,        8.0f);
+        ms.add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     30.0f);
+        ms.add_kv(LLM_KV_EXPERT_COUNT,                uint32_t(4));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
+        std::vector<uint8_t> values(n_layer);
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            values[i] = (i % 2 == 0) ? 1 : 0;
+        }
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
+    }
     return ret;
 }
 
@@ -698,6 +755,9 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_GROVEMOE:
         case LLM_ARCH_MINIMAX_M2:
+        case LLM_ARCH_MINIMAX_M3:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_RND1:
         case LLM_ARCH_PADDLEOCR:
         case LLM_ARCH_ERGO:

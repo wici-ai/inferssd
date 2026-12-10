@@ -37,6 +37,7 @@ class llama_kv_cache_context;
 class llama_kv_cache_iswa_context;
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
+class llama_kv_cache_msa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
@@ -79,9 +80,12 @@ enum llm_norm_type {
 // DeepSeek-V4.1. Preserve its Gate.forward denominator without changing the
 // historical zero guard used by other architectures.
 inline ggml_tensor * llm_moe_weights_denominator(
-        ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch) {
+        ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch, float expert_weights_norm_eps = 0.0f) {
     if (arch == LLM_ARCH_DEEPSEEK41) {
         return ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
+    }
+    if (expert_weights_norm_eps > 0.0f) {
+        return ggml_scale_bias(ctx, weights_sum, 1.0f, expert_weights_norm_eps);
     }
     return ggml_clamp(ctx, weights_sum, 6.103515625e-5f, std::numeric_limits<float>::infinity());
 }
@@ -381,6 +385,27 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+};
+
+// standard K/V attention input against the base cache, plus destination indices for the MSA indexer key cache
+class llm_graph_input_attn_kv_msa : public llm_graph_input_attn_kv {
+public:
+    llm_graph_input_attn_kv_msa(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_msa_context * mctx);
+    ~llm_graph_input_attn_kv_msa() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * get_k_idxs_idx() const { return self_k_idxs_idx; }
+
+    ggml_tensor * self_k_idxs_idx     = nullptr; // I64 [n_batch]
+    uint32_t      self_generation_idx = 0;
+
+    const llama_kv_cache_msa_context * mctx_msa;
 };
 
 // V-less input for the KV cache
@@ -706,6 +731,46 @@ public:
 
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
+
+    const llama_cparams cparams;
+
+    const llama_memory_hybrid_iswa_context * mctx;
+};
+
+// hybrid ISWA memory with a per-head relative-position attention bias indexed by query-to-cell distance (Inkling2)
+class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
+public:
+    llm_graph_input_mem_hybrid_iswa_rel(
+            const llama_cparams & cparams,
+            std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
+            std::unique_ptr<llm_graph_input_rs>           inp_rs,
+            const llama_memory_hybrid_iswa_context *      mctx,
+            uint32_t extent,
+            uint32_t extent_swa) :
+        inp_attn(std::move(inp_attn)),
+        inp_rs(std::move(inp_rs)),
+        extent(extent),
+        extent_swa(extent_swa),
+        cparams(cparams),
+        mctx(mctx) { }
+    virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
+    std::unique_ptr<llm_graph_input_rs>           inp_rs;
+
+    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
+    llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
+
+    // distance from the query token to the KV cell, clamped to extent for empty, future, or out-of-range cells
+    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
+    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+
+    const uint32_t extent;
+    const uint32_t extent_swa;
 
     const llama_cparams cparams;
 
@@ -1266,6 +1331,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+    llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
@@ -1404,7 +1470,31 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
+    void build_conv_state_store(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * conv_x,
+                int64_t   n_cols,
+                 size_t   offs) const;
+
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
+
+    // extent, extent_swa: the distance cutoffs for the relative-position bias tables of full and SWA layers
+    llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
+            uint32_t extent,
+            uint32_t extent_swa) const;
+
+    ggml_tensor * build_attn(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * bias,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il) const;
 
     //
     // pooling

@@ -6041,8 +6041,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         // same bound upstream uses for DeepSeek-V4 / DeepSeek-V4.1
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
-    if (model.arch == LLM_ARCH_HY_V4) {
-        // matches upstream llama_model_hy_v4::graph_nodes_per_tensor() for 4-stream iHC expansion
+    if (model.arch == LLM_ARCH_HY_V4 ||
+        model.arch == LLM_ARCH_MINIMAX_M3 ||
+        model.arch == LLM_ARCH_INKLING2 ||
+        model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // matches upstream graph_nodes_per_tensor() == 32
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_DFLASH) {

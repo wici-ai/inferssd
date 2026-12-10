@@ -81,6 +81,18 @@ source tree.
    - HY V4 Flash (hy_v4_flash): engine/src/models/hy-v4-flash.cpp and read-only
      F8_E4M3 tensor format handling, adapted from snapshot revision
      d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml authors.
+   - MSA KV cache (llama-kv-cache-msa): engine/src/llama-kv-cache-msa.{h,cpp},
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
+   - MiniMax-M3 (minimax-m3): engine/src/models/minimax-m3.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - Inkling2 (inkling2): engine/src/models/inkling2.cpp, adapted from snapshot
+     revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c) The ggml
+     authors.
+   - Inkling2-Loop (inkling2_loop): engine/src/models/inkling2-loop.cpp,
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp

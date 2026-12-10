@@ -141,6 +141,7 @@ enum llm_type {
     LLM_TYPE_310B_A15B, // /MiMo-V2-Flash
     LLM_TYPE_355B_A32B, // GLM-4.5
     LLM_TYPE_397B_A17B, // Qwen3.5
+    LLM_TYPE_428B_A23B, // MiniMax M3
     LLM_TYPE_744B_A40B, // GLM-5
     LLM_TYPE_E2B,
     LLM_TYPE_E4B,
@@ -600,6 +601,24 @@ struct llama_layer {
     struct ggml_tensor * dflash_wv_ctx          = nullptr;
     struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
 
+    // inkling2
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -710,6 +729,37 @@ struct llama_model {
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+
+    // inkling2 / inkling2_loop
+    struct ggml_tensor * output_res_query = nullptr;
+
+    enum {
+        INKLING2_LOOP_CTRL_Q,
+        INKLING2_LOOP_CTRL_K,
+        INKLING2_LOOP_CTRL_V,
+        INKLING2_LOOP_CTRL_FFN,
+        INKLING2_LOOP_CTRL_COUNT,
+    };
+
+    struct inkling2_loop_layer {
+        struct ggml_tensor * msg_query = nullptr;
+        struct ggml_tensor * ctrl_down[INKLING2_LOOP_CTRL_COUNT]   = {};
+        struct ggml_tensor * ctrl_gain[INKLING2_LOOP_CTRL_COUNT]   = {};
+        struct ggml_tensor * ctrl_forget[INKLING2_LOOP_CTRL_COUNT] = {};
+    };
+
+    int      inkling2_n_phys     = 0;
+    uint32_t inkling2_core_start = 0;
+    uint32_t inkling2_core_end   = 0;
+    uint32_t inkling2_n_passes   = 0;
+    uint32_t inkling2_gate_rank  = 0;
+    bool     inkling2_varying    = false;
+
+    std::vector<inkling2_loop_layer> inkling2_loop_layers;
+
+    int inkling2_layer_phys(int il) const {
+        return il < inkling2_n_phys ? il : (int) inkling2_core_start + (il - inkling2_n_phys) % (int) (inkling2_core_end - inkling2_core_start);
+    }
 
     // DeepSeek-V4.1 engram hash constants (upstream keeps these on its per-model class)
     uint32_t              engram_n_layer = 0;

@@ -79,6 +79,7 @@ struct llama_hparams {
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    uint32_t n_sconv_channels     = 0;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -117,9 +118,11 @@ struct llama_hparams {
     uint32_t n_group_used       = 0;
     uint32_t n_group_experts    = 0;
 
-    float    expert_group_scale   = 0.05f;
-    float    expert_weights_scale = 0.0f;
-    bool     expert_weights_norm  = false;
+    float    expert_group_scale      = 0.05f;
+    float    expert_weights_scale    = 0.0f;
+    float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
+    bool     expert_weights_norm     = false;
+    bool     expert_router_f32       = false; // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -246,9 +249,11 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> xielu_eps;
 
     // DSA (deepseek sparse attention)
-    uint32_t indexer_n_head    = 0;
-    uint32_t indexer_head_size = 0;
-    uint32_t indexer_top_k     = 0;
+    uint32_t indexer_n_head       = 0;
+    uint32_t indexer_head_size    = 0;
+    uint32_t indexer_top_k        = 0;
+    uint32_t indexer_block_size   = 0;
+    uint32_t indexer_local_blocks = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key (qwen4exp: 2, glm5-next: 3)
@@ -312,6 +317,16 @@ struct llama_hparams {
 
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;
+
+    // inkling2 / inkling2_loop
+    uint32_t n_relative        = 0;
+    uint32_t n_relative_extent = 0;
+    uint32_t n_vocab_unpadded  = 0;
+    uint32_t n_vocab_padded    = 0;
+    uint32_t n_log_scale_floor = 0;
+    float    f_log_scale_alpha = 0.0f;
+    float    f_qk_clip         = 0.0f;
+    float    f_relative_clip   = 0.0f;
 
     // DFlash / DFlash2 / DSpark block-diffusion draft models
     uint32_t dflash_block_size       = 16;

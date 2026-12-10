@@ -27,6 +27,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_EXAONE_MOE:
@@ -205,7 +206,10 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_GENERAL_SOURCE_URL,                ???);
     // add_kv(LLM_KV_GENERAL_SOURCE_HF_REPO,            ???);
 
-    add_kv(LLM_KV_VOCAB_SIZE,                        vocab.n_tokens());
+    add_kv(LLM_KV_VOCAB_SIZE,                        hparams.n_vocab_padded ? hparams.n_vocab_padded : vocab.n_tokens());
+    if (hparams.n_vocab_unpadded > 0) {
+        add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,           hparams.n_vocab_unpadded);
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
@@ -216,6 +220,10 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     if (model->arch == LLM_ARCH_ERGO) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_ergo, true);
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+    } else if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, true);
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
     } else {
@@ -295,8 +303,21 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_KIMI_K31 ||
         model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
         model->arch == LLM_ARCH_DOTS3NOTE ||
+        model->arch == LLM_ARCH_MINIMAX_M3 ||
         (model->arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0)) {
         add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,       hparams.is_indexer_full_impl, true);
+    }
+    if (model->arch == LLM_ARCH_MINIMAX_M3) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   hparams.indexer_block_size);
+        add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, hparams.indexer_local_blocks);
+    }
+    if (hparams.n_relative > 0) {
+        add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);
+        add_kv(LLM_KV_ATTENTION_QK_CLIP,             hparams.f_qk_clip);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,       hparams.f_relative_clip);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,     hparams.n_log_scale_floor);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,     hparams.f_log_scale_alpha);
     }
     if (model->arch == LLM_ARCH_DOTS3NOTE) {
         add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA,     hparams.n_lora_kv_swa);
@@ -369,12 +390,14 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
 
-    if (model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31) {
+    if (model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 || model->arch == LLM_ARCH_INKLING2) {
         add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         hparams.attn_res_block_size);
-        add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
+        if (model->arch != LLM_ARCH_INKLING2) {
+            add_kv(LLM_KV_EXPERT_LATENT_LENGTH,    hparams.n_expert_latent);
+        }
         add_kv(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
         add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
-        if (hparams.kda_gate_lower_bound > -INFINITY) {
+        if (model->arch != LLM_ARCH_INKLING2 && hparams.kda_gate_lower_bound > -INFINITY) {
             add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
         }
     }
@@ -462,6 +485,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_norm);
     add_tensor(model->output_norm_b);
     add_tensor(model->output_res_score);
+    add_tensor(model->output_res_query);
     add_tensor(model->output);
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
