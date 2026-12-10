@@ -170,6 +170,8 @@ struct common_speculative_state {
 
     virtual void begin(const llama_tokens & prompt) = 0;
 
+    virtual void clear() {}
+
     virtual bool process(const llama_batch & batch, llama_seq_id target_seq_id) {
         GGML_UNUSED(batch);
         GGML_UNUSED(target_seq_id);
@@ -759,6 +761,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
     }
 
     void begin(const llama_tokens &) override {}
+
+    void clear() override {
+        if (draft_context) {
+            llama_memory_seq_rm(llama_get_memory(draft_context.get()), 0, -1, -1);
+        }
+        last_process_graph_rebuilt = false;
+    }
 
     bool process(const llama_batch & batch, llama_seq_id target_seq_id) override {
         last_process_graph_rebuilt = false;
@@ -1947,6 +1956,16 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_clear(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->clear();
     }
 }
 

@@ -1528,7 +1528,13 @@ bool server_prompt_cache::load(
         int64_t                      n_reuse_slot,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type, bool prewarm, bool prefer_longest) {
+        common_context_seq_rm_type   seq_rm_type,
+        bool                         prewarm,
+        bool                         prefer_longest,
+        bool                       * modified) {
+    if (modified) {
+        *modified = false;
+    }
     if (!prompt.adapter_key) {
         return true;
     }
@@ -1549,6 +1555,9 @@ bool server_prompt_cache::load(
         }
         const auto result = take(it_best, checkpoint_best, n_tokens_best, prompt, ctx, id_slot);
         if (result == take_result::restored) {
+            if (modified) {
+                *modified = true;
+            }
             return true;
         }
         if (result == take_result::stale_index) {
@@ -1562,6 +1571,9 @@ bool server_prompt_cache::load(
             refused.push_back(&*it_best);
         }
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
+        if (modified) {
+            *modified = true;
+        }
         prompt.tokens.clear();
         prompt.checkpoints.clear();
         prompt.n_in_place = -1;

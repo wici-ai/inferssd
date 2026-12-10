@@ -587,7 +587,10 @@ struct server_prompt_cache {
             int64_t                      n_reuse_slot,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type, bool prewarm = false, bool prefer_longest = false);
+            common_context_seq_rm_type   seq_rm_type,
+            bool                         prewarm = false,
+            bool                         prefer_longest = false,
+            bool                       * modified = nullptr);
 
     // Validated published entry tokens and sorted restorable checkpoint token counts (< tokens.size()).
     struct published_entry {

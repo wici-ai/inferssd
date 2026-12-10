@@ -411,7 +411,11 @@ struct server_slot {
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm, bool prefer_longest = false) {
         invalidate_prompt_stage();
-        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm, prefer_longest);
+        bool modified = false;
+        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm, prefer_longest, &modified);
+        if (modified && can_speculate()) {
+            common_speculative_clear(spec.get());
+        }
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -431,6 +435,9 @@ struct server_slot {
         llama_memory_seq_rm(llama_get_memory(ctx), id, -1, -1);
         prompt.tokens.clear();
         prompt.n_in_place = -1;
+        if (can_speculate()) {
+            common_speculative_clear(spec.get());
+        }
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -940,6 +947,9 @@ struct server_slot {
 
         llama_memory_seq_rm(llama_get_memory(ctx), other.id,     -1, -1);
         llama_memory_seq_cp(llama_get_memory(ctx), id, other.id, -1, -1);
+        if (other.can_speculate()) {
+            common_speculative_clear(other.spec.get());
+        }
 
         other.n_decoded   = n_decoded;
         other.n_remaining = n_remaining;
@@ -3961,6 +3971,9 @@ private:
 
                 llama_memory_seq_rm (llama_get_memory(ctx), slot.id, n_keep            , n_keep + n_discard);
                 llama_memory_seq_add(llama_get_memory(ctx), slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
+                if (slot.can_speculate()) {
+                    common_speculative_clear(slot.spec.get());
+                }
 
                 // Shifted rows still depend on the discarded tokens, and earlier checkpoints
                 // hold rows at positions now occupied by shifted tokens.
@@ -4200,6 +4213,9 @@ private:
 
                                             llama_memory_seq_rm (llama_get_memory(ctx), slot.id, head_p, head_c);
                                             llama_memory_seq_add(llama_get_memory(ctx), slot.id, head_c, head_c + n_match, kv_shift);
+                                            if (slot.can_speculate()) {
+                                                common_speculative_clear(slot.spec.get());
+                                            }
 
                                             for (size_t i = 0; i < n_match; i++) {
                                                 slot.prompt.tokens.set_token(head_p + i, slot.prompt.tokens[head_c + i]);
@@ -5241,7 +5257,8 @@ private:
                                     i_batch);
                             spec_probs.push_back(std::move(row));
                         }
-                        if (i == n_draft || slot.spec_draft[i] != id) {
+                        const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
+                        if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == n_draft || slot.spec_draft[i] != id) {
                             break;
                         }
                     }
@@ -5320,8 +5337,6 @@ private:
 
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
-                // update how many tokens out of those tested were accepted
-                slot.n_draft_accepted += ids.size() - 1;
                 slot.n_draft_total += n_draft;
 
                 // Recurrent targets have already rebuilt their committed prefix
@@ -5350,7 +5365,19 @@ private:
                     // counted as it is sent, as a step without drafts counts its token: the limit stops the block at
                     // its last token, not at its first
                     slot.n_decoded += 1;
+                    if (i > 0) {
+                        slot.n_draft_accepted += 1;
+                    }
                     if (!process_token(result, slot, (int) (ids.size() - 1 - i))) {
+                        const size_t n_extra = (ids.size() - 1) - i;
+                        if (n_extra > 0 && slot.ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                                slot.prompt.tokens.size() >= n_extra) {
+                            const size_t keep_n = slot.prompt.tokens.size() - n_extra;
+                            const llama_pos rm_pos = slot.prompt.tokens.pos_next((int64_t) keep_n);
+                            if (llama_memory_seq_rm(llama_get_memory(slot.ctx), slot.id, rm_pos, -1)) {
+                                slot.prompt.tokens.keep_first(keep_n);
+                            }
+                        }
                         slot.print_timings();
                         send_final_response(slot);
                         metrics.on_prediction(slot);

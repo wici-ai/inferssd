@@ -861,6 +861,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const bool stop_eog = !gsmpl->params.ignore_eos && vocab != nullptr;
+
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
@@ -872,12 +875,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         result.push_back(id);
 
-        if (draft[i] != id) {
+        if ((stop_eog && llama_vocab_is_eog(vocab, id)) || draft[i] != id) {
             break;
         }
     }
 
-    if (i == draft.size()) {
+    if (i == draft.size() && (result.empty() || !stop_eog || !llama_vocab_is_eog(vocab, result.back()))) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
         common_sampler_accept(gsmpl, id, true);
