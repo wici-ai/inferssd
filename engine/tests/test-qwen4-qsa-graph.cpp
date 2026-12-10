@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <random>
 #include <cstdlib>
 #include <cstring>
@@ -243,12 +244,18 @@ struct mask_probe {
         if (!t) {
             return;
         }
-        const char * hash = std::strchr(t->name, '#');
-        const char * base = hash ? hash + 1 : t->name;
-        if (std::strcmp(base, "qwen4_kpool_visible") == 0) {
+        // ggml_backend_sched names cross-backend copies "<backend>#<name>#<copy_idx>".
+        std::string_view base(t->name);
+        if (const size_t p = base.find('#'); p != std::string_view::npos) {
+            base.remove_prefix(p + 1);
+            if (const size_t q = base.find('#'); q != std::string_view::npos) {
+                base = base.substr(0, q);
+            }
+        }
+        if (base == "qwen4_kpool_visible") {
             saw_visible = true;
         }
-        if (std::strcmp(base, "qwen4_kpool_mask") == 0) {
+        if (base == "qwen4_kpool_mask") {
             saw_full = true;
         }
         if ((t->op == GGML_OP_ROW_MASK || (t->op == GGML_OP_LIGHTNING_INDEXER_SELECT && t->src[3] != nullptr && t->src[3]->type == GGML_TYPE_I32))) {
