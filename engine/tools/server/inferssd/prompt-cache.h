@@ -439,10 +439,17 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // the last of those in the user's context inside it when it can (llama_state_seq_keep_at,
 // server_prompt_points::context_branch_in).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
-                                      int64_t n_batch, bool at_branch = false, bool stop_at_end = true) {
+                                      int64_t n_batch, bool at_branch = false, bool stop_at_end = true,
+                                      bool skip_optional_split = false) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
+    if (at_branch && n_done >= 64 && n_done < n_end && points.has(n_done)) {
+        return true;
+    }
+    if (skip_optional_split) {
+        return false;
+    }
     return (stop_at_end && n_done == n_end && n_end >= 64) ||
-           (n_done >= 64 && n_done < n_end && (at_branch ? points.has(n_done) : points.kept(n_done)));
+           (n_done >= 64 && n_done < n_end && points.kept(n_done));
 }
 
 // For a memory that saves an earlier state after the batch that went past it (llama_state_seq_at_align): whether the

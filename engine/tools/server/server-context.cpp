@@ -4485,10 +4485,18 @@ private:
 
                     // A disk cache for memory that can only save its current state stops at the base-model shared
                     // prefix. Save it as soon as that batch decodes, before the next batch or a cancellation.
-                    const int64_t n_shared = slot.task->points.n_shared;
+                    // On SSD-streamed expert models, each split batch streams all routed layers a second time, so
+                    // skip optional between-batch splits (such as n_end = n_prompt - 4) when the uncached prefill
+                    // on this slot is short (< 1024 tokens), while preserving persist_at shared-prefix capture,
+                    // long prefills (>= 1024 uncached), explicit branch points, and natural batch boundaries.
+                    const bool    ssd_streamed        = llama_ssd_options_has_experts(params_base.ssd_options.get());
+                    const int64_t n_uncached          = slot.task->n_tokens() - slot.n_prompt_tokens_cache;
+                    const bool    skip_optional_split = ssd_streamed && n_uncached < 1024;
+                    const int64_t n_shared            = slot.task->points.n_shared;
                     const int64_t persist_at = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
-                        input_tokens.get_tokens_if_text_only() != nullptr && n_shared >= 64 && slot.n_prompt_tokens_cache < n_shared &&
+                        input_tokens.get_tokens_if_text_only() != nullptr && n_shared >= 64 &&
+                        slot.n_prompt_tokens_cache < n_shared &&
                         slot.prompt.adapter_key && slot.prompt.adapter_key->empty() ? n_shared : 0;
 
                     // If using an alora, there may be uncached tokens that come
@@ -4629,7 +4637,8 @@ private:
                             (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), n_prompt,
                                                                         slot.task->points, n_batch,
                                                                         params_base.checkpoint_branch_points,
-                                                                        /*stop_at_end=*/!want_keep_end))) {
+                                                                        /*stop_at_end=*/!want_keep_end,
+                                                                        skip_optional_split))) {
                             break;
                         }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went
@@ -4651,7 +4660,8 @@ private:
                     // the batch starts at one of the prompt's points, where the one before it stopped; at the end
                     // of the shared or the context prefix, the state goes to the prompt cache too
                     const int64_t n_batch_start = slot.prompt.n_tokens() - n_tokens_cur;
-                    const bool    at_point      = do_checkpoint && n_batch_start >= 64 && slot.task->points.has(n_batch_start);
+                    const bool    at_point      = do_checkpoint && n_batch_start >= 64 &&
+                                                  slot.task->points.has(n_batch_start);
                     const int64_t n_at_shared   = at_point && slot.task->points.kept(n_batch_start) ? n_batch_start : 0;
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);

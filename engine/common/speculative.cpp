@@ -2783,8 +2783,12 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
 
     if (n_warm < n_lens) {
         // When at least 3 lengths exist (e.g. 0..3), warm {n_max, n_max - 1} first and exit
-        // warm-up early if acceptance and marginal row cost are healthy, avoiding extra verify
-        // CUDA graph captures on cold decode. Unprobed lower lengths stay eligible for re-probe.
+        // warm-up early if n_max beats/ties n_max - 1 with healthy acceptance, avoiding extra
+        // verify CUDA graph captures on cold decode. If shorter already outperforms longer
+        // (r_lo > r_hi, e.g. SSD-streamed MoE where extra verify rows add expert misses), keep
+        // descending so lower lengths (n_max - 2, ...) are measured immediately instead of
+        // getting stuck at n_max - 1. Once n_max - 2 is measured (n_warm == 3) and loses to
+        // n_max - 1 with healthy acceptance, exit early at the confirmed local peak n_max - 1.
         if (warm_high_first && n_lens >= 3 && n_warm == 2) {
             const int hi    = n_max;
             const int lo_hi = n_max - 1;
@@ -2797,12 +2801,19 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
                 const bool poor_acc =
                     n_len[lo_hi] < 1.0 + 0.35 * lo_hi &&
                     n_len[hi]    < 1.0 + 0.35 * hi;
-                const bool shorter_wins_low_acc =
-                    r_lo > r_hi && n_len[lo_hi] < 1.0 + 0.55 * lo_hi;
-                const bool rows_cost_dominated =
-                    r_lo > r_hi && t_len[hi] > t_len[lo_hi] &&
-                    n_len[lo_hi] * (t_len[hi] - t_len[lo_hi]) > t_len[lo_hi];
-                if (!poor_acc && !shorter_wins_low_acc && !rows_cost_dominated) {
+                if (!poor_acc && r_hi >= r_lo) {
+                    n_warm = n_lens;
+                }
+            }
+        } else if (warm_high_first && n_lens >= 4 && n_warm == 3) {
+            const int mid = n_max - 1;
+            const int lo  = n_max - 2;
+            const bool pair_measured =
+                size_t(mid) < t_len.size() && t_len[mid] > 0.0 && cn_len[mid] > 0 &&
+                size_t(lo)  < t_len.size() && t_len[lo]  > 0.0 && cn_len[lo]  > 0;
+            if (pair_measured) {
+                const bool healthy_mid = n_len[mid] >= 1.0 + 0.35 * mid;
+                if (healthy_mid && rate_of(mid) >= rate_of(lo)) {
                     n_warm = n_lens;
                 }
             }

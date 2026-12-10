@@ -1249,6 +1249,196 @@ static void test_cross_build_writable_restart(common_params params, const fs::pa
     }
 }
 
+static void write_ssd_moe_model(const fs::path & path) {
+    constexpr uint32_t n_embd   = 256;
+    constexpr uint32_t n_ff     = 256;
+    constexpr uint32_t n_head   = 4;
+    constexpr uint32_t n_kv     = 2;
+    constexpr uint32_t head_dim = n_embd / n_head;
+    constexpr uint32_t n_layer  = 2;
+    constexpr uint32_t n_expert = 2;
+    constexpr uint32_t n_used   = 1;
+    const int32_t rope_sections[4] = { 11, 11, 10, 0 };
+    constexpr int64_t key_dim   = head_dim * n_kv;
+    constexpr int64_t value_dim = head_dim * n_head;
+    constexpr int64_t conv_dim  = key_dim * 2 + value_dim;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ size_t(32) << 20, nullptr, false }), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+    require(w && gguf, "could not create SSD MoE model fixture");
+
+    gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", 1024);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_shared_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.value_length", head_dim);
+    gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.rope.dimension_count", head_dim);
+    gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.time_step_rank", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.group_count", n_kv);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
+
+    std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+    for (unsigned i = 0; i < 256; ++i) {
+        char word[7];
+        std::snprintf(word, sizeof(word), "<0x%02X>", i);
+        words.emplace_back(word);
+    }
+    words.emplace_back("yy");
+    std::vector<const char *> tokens;
+    for (const auto & word : words) {
+        tokens.push_back(word.c_str());
+    }
+    std::vector<int32_t> types(vocab_size, 6);
+    types[0] = 2;
+    types[1] = types[2] = 3;
+    types[merged_token] = 1;
+    const std::vector<float> scores(vocab_size, 0.0f);
+    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+
+    const auto add1 = [&](const std::string & name, int64_t ne0, float value = 0.0f) {
+        auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name.c_str());
+        auto * p = static_cast<float *>(t->data);
+        std::fill(p, p + ggml_nelements(t), value);
+        gguf_add_tensor(gguf.get(), t);
+        return p;
+    };
+    const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+        return static_cast<float *>(t->data);
+    };
+    const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+
+    // Place routed expert tensors before the dense tensors so page-aligned direct reads never pass EOF.
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
+    }
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add1(p + "attn_norm.weight", n_embd, 1.0f);
+        add1(p + "post_attention_norm.weight", n_embd, 1.0f);
+        if (il == 0) {
+            add2(p + "attn_qkv.weight", n_embd, conv_dim);
+            add2(p + "attn_gate.weight", n_embd, value_dim);
+            add2(p + "ssm_conv1d.weight", 4, conv_dim);
+            add1(p + "ssm_dt.bias", n_head);
+            add1(p + "ssm_a", n_head);
+            add2(p + "ssm_beta.weight", n_embd, n_head);
+            add2(p + "ssm_alpha.weight", n_embd, n_head);
+            add1(p + "ssm_norm.weight", head_dim, 1.0f);
+            add2(p + "ssm_out.weight", value_dim, n_embd);
+        } else {
+            add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
+            add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_output.weight", head_dim * n_head, n_embd);
+            add1(p + "attn_q_norm.weight", head_dim, 1.0f);
+            add1(p + "attn_k_norm.weight", head_dim, 1.0f);
+        }
+        add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
+        add1(p + "ffn_gate_inp_shexp.weight", n_embd);
+        add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
+    }
+
+    auto * embd = add2("token_embd.weight", n_embd, vocab_size);
+    for (int i = 0; i < vocab_size; ++i) {
+        embd[i * n_embd] = 1.0f;
+    }
+    add1("output_norm.weight", n_embd, 1.0f);
+    auto * output = add2("output.weight", n_embd, vocab_size);
+    output[base_token * n_embd] = 1.0f;
+    require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "could not write SSD MoE model fixture");
+}
+
+static void test_ssd_streamed_short_chats_persist_shared_prefix(const common_params & base_params, const fs::path & work) {
+    const fs::path model = work / "model-ssd-short-chats.gguf";
+    const fs::path cache = work / "ssd-short-chats-cache";
+    write_ssd_moe_model(model);
+
+    std::string escaped;
+    for (char c : model.string()) {
+        if (c == '\\' || c == '"') {
+            escaped.push_back('\\');
+        }
+        escaped.push_back(c);
+    }
+    const std::string source_json = "[\"" + escaped + "\"]";
+    const llama_ssd_override ovs[] = {
+        { "expert.source", source_json.c_str() },
+    };
+    char err[256] = {};
+    std::shared_ptr<llama_ssd_options> ssd_opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    require(ssd_opts && llama_ssd_options_has_experts(ssd_opts.get()),
+            "could not create SSD options with expert source");
+
+    common_params params = base_params;
+    params.model.path = model.string();
+    params.n_ctx = 1024;
+    params.n_batch = params.n_ubatch = 1024;
+    params.cache_disk = cache.string();
+    params.cache_disk_mib = 16;
+    params.ssd_options = std::move(ssd_opts);
+
+    constexpr int n_shared = 747;
+    constexpr int n_total  = 796;
+    auto make_short_chat = [&](llama_token suffix) {
+        llama_tokens prompt(n_total, suffix);
+        std::fill_n(prompt.begin(), n_shared, base_token);
+        return prompt;
+    };
+
+    // Two successive 796-token chats (< 1024 uncached) sharing a 747-token prefix on an
+    // SSD-streamed MoE model: chat 1 must still stop at persist_at=747 and persist the
+    // shared prefix to disk so chat 2 hits all 747 tokens even across a restart.
+    {
+        server_run run(params);
+        require_completion(first_token(run.server, make_short_chat(3 + 'y'), {}, -1, 0, n_shared),
+                0, base_token, "first short SSD-streamed chat failed");
+        require(wait_for_prompt_file(cache),
+                "short SSD-streamed chat did not persist shared prefix at persist_at");
+    }
+    {
+        server_run run(params);
+        require_completion(first_token(run.server, make_short_chat(3 + 'z'), {}, -1, 0, n_shared),
+                n_shared, base_token,
+                "second short SSD-streamed chat did not reuse the 747-token persisted shared prefix");
+    }
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -1279,6 +1469,7 @@ static void test_restart(const fs::path & work) {
     test_swa_full_restores_compact_swa_cache(work);
     test_settings_binding_and_writable_replacement(params, work);
     test_cross_build_writable_restart(params, work);
+    test_ssd_streamed_short_chats_persist_shared_prefix(params, work);
     test_async_disk_write_ram_hit_and_eviction(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,

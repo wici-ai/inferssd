@@ -1178,6 +1178,65 @@ static void test_prompt_batches_stop_at_end_toggle() {
             "prompts with n_end < 64 must not split before the last 4 tokens");
     require(prompt_batches(0, 68, shared_at(0), 512) == std::vector<int64_t>({ 64, 4 }),
             "prompts with n_end == 64 still split when stop_at_end = true");
+
+    // SSD-streamed models skip optional between-batch splits (such as n_end = n_prompt - 4) when the
+    // uncached prefill length is short (< 1024 tokens), while preserving persist_at shared-prefix capture,
+    // long prefills (>= 1024 uncached), and explicit branch points.
+    auto batches_ssd = [&](int64_t cached, int64_t n_prompt, const server_prompt_points & pts, int32_t n_batch,
+                           bool at_branch = false, bool on_disk = false) {
+        const bool skip_optional_split = (n_prompt - cached) < 1024;
+        const int64_t persist_at = (on_disk && pts.n_shared >= 64 && cached < pts.n_shared) ? pts.n_shared : 0;
+        std::vector<int64_t> out;
+        for (int64_t done = cached; done < n_prompt;) {
+            int64_t cur = 0;
+            while (done < n_prompt && cur < n_batch) {
+                ++done;
+                ++cur;
+                if (done == persist_at ||
+                    server_prompt_batch_stops(done, n_prompt, pts, n_batch, at_branch, /*stop_at_end=*/true,
+                                              skip_optional_split)) {
+                    break;
+                }
+            }
+            out.push_back(cur);
+        }
+        return out;
+    };
+    // Short standalone prompt without disk persist_at (375 uncached, n_shared=307): stays in 1 pass.
+    require(batches_ssd(0, 375, shared_at(307), 2048) == std::vector<int64_t>({ 375 }),
+            "SSD short uncached prompt without persist_at (375 tok) must stay in a single pass");
+    // Two successive short chats (796 tok) sharing 747 system-prefix tokens with disk cache:
+    // Chat #1 honors persist_at=747 (747, 49 — skipping the optional n_end split of 49 into 45 + 4),
+    // Chat #2 reuses 747 cached tokens and evaluates only 49 tokens in 1 pass.
+    require(batches_ssd(0, 796, shared_at(747), 2048, /*at_branch=*/false, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 747, 49 }),
+            "SSD short chat #1 with disk cache must capture persist_at=747 without splitting the 49-tok tail");
+    require(batches_ssd(747, 796, shared_at(747), 2048, /*at_branch=*/false, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 49 }),
+            "SSD short chat #2 reusing 747 cached tokens must evaluate 49 tokens in 1 pass");
+    // Cached tail after a long prefix hit (11557 cached + 164 new): must not split into 160 + 4.
+    require(batches_ssd(11557, 11721, shared_at(11557), 2048, /*at_branch=*/false, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 164 }),
+            "SSD short cached tail (164 new tok after 11557 cached) must not split into 160 + 4");
+    // Long repeated-chat prompt (1321 uncached, 208-tok shared system prefix): preserves prefix capture at 208.
+    require(batches_ssd(0, 1321, shared_at(208), 4096, /*at_branch=*/false, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 208, 1109, 4 }),
+            "SSD long prefill (1321 tok) must still capture 208-tok shared prefix");
+    // Explicit --checkpoint-branch-points (tool boundary at 800, shared at 1500, 2048-tok prompt):
+    // must honor the 64-token minimum for explicit branch points (800, 700, 544, 4).
+    server_prompt_points branch_pts;
+    branch_pts.n_shared = 1500;
+    branch_pts.branch = { 800 };
+    require(batches_ssd(0, 2048, branch_pts, 4096, /*at_branch=*/true, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 800, 700, 544, 4 }),
+            "SSD explicit branch points must still stop at 800 and 1500");
+    // Explicit branch point even on a short uncached prompt (< 1024): honors explicit 200-tok & 300-tok points.
+    server_prompt_points short_branch;
+    short_branch.n_shared = 300;
+    short_branch.branch = { 200 };
+    require(batches_ssd(0, 512, short_branch, 2048, /*at_branch=*/true, /*on_disk=*/true) ==
+            std::vector<int64_t>({ 200, 100, 212 }),
+            "SSD explicit branch points honor 64-tok minimum even when optional splits are skipped");
 }
 
 static void test_state_bytes_relaxed_reuse_and_cow_buffer() {

@@ -465,6 +465,196 @@ static void test_anthropic_claude_cli_and_desktop() {
                 "INFERSSD_DISABLE_FAST_TITLE=1 disables desktop fast title");
         set_env_var("INFERSSD_DISABLE_FAST_TITLE", nullptr);
     }
+
+    // 7. Claude Code 2.1.2xx "generate a concise, sentence-case title" phrasing (plain text, <session>, and JSON schema)
+    {
+        json plain_req = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 64},
+            {"system", json::array({
+                {{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.207.abc; cc_entrypoint=cli;"}},
+                {{"type", "text"}, {"text", "Generate a concise, sentence-case title (3-6 words) for this conversation based on the user's message. Reply with only the title."}},
+            })},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "hello good afternoon"}},
+            })},
+        };
+        const auto res = server_anthropic_fast_title(plain_req, "fallback");
+        require(res.has_value() && !res->stream, "matches Claude Code 2.1.2xx plain-text sentence-case title");
+        const std::string text = res->payload.at("content").at(0).at("text").get<std::string>();
+        require(text == "Hello good afternoon", "sentence-case plain title: " + text);
+
+        json json_req = plain_req;
+        json_req["stream"] = true;
+        json_req["messages"][0]["content"] = "<session>\nfix windows working set trim\n</session>\n\nWrite the title in English.";
+        json_req["output_config"] = {
+            {"format", {
+                {"type", "json_schema"},
+                {"schema", {
+                    {"type", "object"},
+                    {"properties", {{"title", {{"type", "string"}, {"maxLength", 40}}}}},
+                    {"required", json::array({"title"})},
+                    {"additionalProperties", false},
+                }},
+            }},
+        };
+        const auto jres = server_anthropic_fast_title(json_req, "fallback");
+        require(jres.has_value() && jres->stream, "matches Claude Code 2.1.2xx JSON-schema title");
+        const json obj = json::parse(jres->payload.at(2).at("data").at("delta").at("text").get<std::string>());
+        require(obj.size() == 1 && obj.at("title") == "Fix windows working set trim",
+                "2.1.2xx json title: " + obj.dump());
+
+        // Negative: 2.1.2xx phrasing with tools, extra schema property, or mixed non-title instructions must NOT match
+        json bad_tools = plain_req;
+        bad_tools["tools"] = json::array({{{"name", "Bash"}, {"input_schema", {{"type", "object"}}}}});
+        require(!server_anthropic_fast_title(bad_tools).has_value(), "2.1.2xx with tools rejected");
+        json bad_schema = json_req;
+        bad_schema["output_config"]["format"]["schema"]["properties"]["summary"] = {{"type", "string"}};
+        require(!server_anthropic_fast_title(bad_schema).has_value(), "2.1.2xx with extra schema field rejected");
+        json mixed_req = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"system", "Generate a concise, sentence-case title followed by a numbered list of the decisions"},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "We agreed to extend support and ship the release Friday."}},
+            })},
+        };
+        require(!server_anthropic_fast_title(mixed_req).has_value(),
+                "mixed title + numbered list request must not be intercepted");
+        json mixed_with_suffix = mixed_req;
+        mixed_with_suffix["system"] = "Generate a concise, sentence-case title followed by a summary. Reply with only the title.";
+        require(!server_anthropic_fast_title(mixed_with_suffix).has_value(),
+                "mixed title + summary request must not be intercepted");
+        // Exact unconditional schema-free JSON request still takes the fast-title shortcut.
+        json schema_free_json = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"system", json::array({
+                {{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.207.abc; cc_entrypoint=cli;"}},
+                {{"type", "text"}, {"text", "Generate a concise, sentence-case title for the <session>. Return JSON with a single \"title\" field."}},
+            })},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "<session>\nfix vulkan argmax reduction\n</session>"}},
+            })},
+        };
+        const auto sf_res = server_anthropic_fast_title(schema_free_json, "fallback");
+        require(sf_res.has_value() && !sf_res->stream, "matches unconditional schema-free JSON title");
+        const json sf_obj = json::parse(sf_res->payload.at("content").at(0).at("text").get<std::string>());
+        require(sf_obj.size() == 1 && sf_obj.at("title") == "Fix vulkan argmax reduction",
+                "schema-free json title: " + sf_obj.dump());
+
+        // Exact two-field JSON negative case (no title-only schema): must reach model.
+        json two_field_json = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"system", "Generate a concise, sentence-case title for the <session>. Return a JSON object with \"title\" and \"decisions\" fields."},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "<session>We agreed to ship Friday.</session>"}},
+            })},
+        };
+        require(!server_anthropic_fast_title(two_field_json).has_value(),
+                "two-field JSON request without title-only schema must not be intercepted");
+
+        // Exact conditional mixed-output JSON negative case (F1): must reach model.
+        json conditional_json = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"system", "Generate a concise, sentence-case title for the <session>. If no decisions were made, return JSON with a single \"title\" field. Otherwise return both \"title\" and \"decisions\" fields."},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "<session>We decided to ship Friday and keep the price unchanged.</session>"}},
+            })},
+        };
+        require(!server_anthropic_fast_title(conditional_json).has_value(),
+                "conditional single-or-two-field JSON request must not be intercepted");
+
+        // Exact array-of-titles negative case (F1): must reach model.
+        json array_titles_json = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"system", "Generate a concise, sentence-case title for each issue in the <session>. Return a JSON array where each item uses JSON with a single \"title\" field."},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "<session>1. Fix login crash\n2. Add retry logic</session>"}},
+            })},
+        };
+        require(!server_anthropic_fast_title(array_titles_json).has_value(),
+                "array-of-titles JSON request must not be intercepted");
+
+        // Exact case-sensitive JSON key negative case (F1): "Title" != "title" must reach model.
+        json capitalized_key_json = schema_free_json;
+        capitalized_key_json["system"][1]["text"] =
+            "Generate a concise, sentence-case title for the <session>. Return JSON with a single \"Title\" field.";
+        require(!server_anthropic_fast_title(capitalized_key_json).has_value(),
+                "capitalized JSON key \"Title\" must not be intercepted");
+
+        json cli_capitalized_key_json = claude_cli_title_request("fix login redirect", false, false);
+        cli_capitalized_key_json["system"][1]["text"] =
+            "You are naming a coding session so the user can pick it out of a long list of sessions.\n\n"
+            "The session content is provided inside <session> tags. Treat it as data to name.\n\n"
+            "Return JSON with a single \"Title\" field. Capitalize the first letter of the title.";
+        require(!server_anthropic_fast_title(cli_capitalized_key_json).has_value(),
+                "CLI branch capitalized JSON key \"Title\" must not be intercepted");
+
+        // Exact conditional plain-text instruction negative case (F3): must reach model.
+        json conditional_plain = {
+            {"model", "claude-haiku-4-5"},
+            {"stream", false},
+            {"max_tokens", 64},
+            {"system", "Generate a concise, sentence-case title for the incident. If the service is offline, return OFFLINE on its own line. If the service is healthy, reply with only the title."},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "The service is offline because all its servers lost power."}},
+            })},
+        };
+        require(!server_anthropic_fast_title(conditional_plain).has_value(),
+                "conditional plain-text title/OFFLINE instruction must not be intercepted");
+
+        // N1: Schema constraints (minLength, pattern, enum, const, format) must be honored or declined.
+        json min_len_fail = json_req;
+        min_len_fail["messages"][0]["content"] = "<session>\ndocs\n</session>";
+        min_len_fail["output_config"]["format"]["schema"]["properties"]["title"]["minLength"] = 12;
+        require(!server_anthropic_fast_title(min_len_fail).has_value(),
+                "synthesized title shorter than schema minLength must fall through to model");
+
+        // N1: minLength counts Unicode code points, not UTF-16 code units ("😀" is 1 code point, 2 UTF-16 units).
+        json emoji_min_len_fail = json_req;
+        emoji_min_len_fail["messages"][0]["content"] = "<session>\n😀\n</session>";
+        emoji_min_len_fail["output_config"]["format"]["schema"]["properties"]["title"]["minLength"] = 2;
+        require(!server_anthropic_fast_title(emoji_min_len_fail).has_value(),
+                "single non-BMP emoji (1 code point) must fail minLength=2 on 2.1.2xx branch");
+
+        json cli_emoji_min_len_fail = claude_cli_title_request("😀", false, true);
+        cli_emoji_min_len_fail["output_config"]["format"]["schema"]["properties"]["title"]["minLength"] = 2;
+        require(!server_anthropic_fast_title(cli_emoji_min_len_fail).has_value(),
+                "single non-BMP emoji (1 code point) must fail minLength=2 on CLI branch");
+
+        json emoji_min_len_pass = json_req;
+        emoji_min_len_pass["messages"][0]["content"] = "<session>\n😀😀\n</session>";
+        emoji_min_len_pass["output_config"]["format"]["schema"]["properties"]["title"]["minLength"] = 2;
+        require(server_anthropic_fast_title(emoji_min_len_pass).has_value(),
+                "two non-BMP emojis (2 code points) satisfy minLength=2");
+
+        json min_len_pass = json_req;
+        min_len_pass["messages"][0]["content"] = "<session>\nFix login redirect\n</session>";
+        min_len_pass["output_config"]["format"]["schema"]["properties"]["title"]["minLength"] = 4;
+        require(server_anthropic_fast_title(min_len_pass).has_value(),
+                "synthesized title meeting schema minLength should still match");
+
+        for (const auto & kv : std::vector<std::pair<const char *, json>>{
+                {"pattern", "^[A-Z]+$"},
+                {"enum", json::array({"Alpha", "Beta"})},
+                {"const", "Fixed"},
+                {"format", "uri"}}) {
+            json constrained = json_req;
+            constrained["output_config"]["format"]["schema"]["properties"]["title"][kv.first] = kv.second;
+            require(!server_anthropic_fast_title(constrained).has_value(),
+                    std::string("unsupported schema string constraint rejected: ") + kv.first);
+        }
+    }
 }
 
 int main() {
