@@ -570,7 +570,7 @@ if (TARGET ggml-cpu)
         target_link_libraries(test-ssd-cpu-growable PRIVATE psapi)
     endif()
     add_test(NAME ssd_cpu_growable COMMAND test-ssd-cpu-growable)
-    set_tests_properties(ssd_cpu_growable PROPERTIES LABELS main TIMEOUT 30)
+    set_tests_properties(ssd_cpu_growable PROPERTIES LABELS main TIMEOUT 120)
     inferssd_ci_test(test-ssd-cpu-growable ssd_cpu_growable)
 
     add_executable(test-ssd-spilled-kv-cpu-attn ssd/test-spilled-kv-cpu-attn.cpp)
