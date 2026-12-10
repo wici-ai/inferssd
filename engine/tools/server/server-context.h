@@ -101,6 +101,7 @@ struct server_context {
 
 // forward declarations
 struct server_res_generator;
+struct server_messages_admission;
 
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);
@@ -145,7 +146,8 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage = nullptr);
+            server_usage_request_ptr usage = nullptr,
+            server_messages_admission * admission = nullptr);
     // the usage record of a request to a counted route, or nullptr when usage events are off
     server_usage_request_ptr begin_usage(const server_http_req & req) const;
     // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on

@@ -1042,6 +1042,32 @@ int main(int argc, char ** argv) {
         require(q.has_pending_foreground_task(), "deferred completion counts as foreground task");
     }
 
+    // A runnable foreground task passes a staggered side job. When no other
+    // work remains the queue wakes at the deadline without another post.
+    {
+        server_queue q;
+        server_task bg(SERVER_TASK_TYPE_COMPLETION);
+        bg.id = q.get_new_id();
+        bg.side_job_ready_ms = ggml_time_ms() + 150;
+        q.post(std::move(bg));
+        require(!q.has_pending_foreground_task(), "side job does not interrupt prewarm");
+
+        server_task fg(SERVER_TASK_TYPE_COMPLETION);
+        fg.id = q.get_new_id();
+        q.post(std::move(fg));
+        std::vector<int> order;
+        q.on_new_task([&](server_task && task) {
+            order.push_back(task.id);
+            if (task.side_job_ready_ms) {
+                require(ggml_time_ms() >= task.side_job_ready_ms, "side job admitted before its deadline");
+                q.terminate();
+            }
+        });
+        q.on_update_slots([] {});
+        q.start_loop();
+        require(order == std::vector<int>({1, 0}), "foreground admitted ahead of side job");
+    }
+
     // 10. Responses request declaring tools solely via input `additional_tools` (Codex Desktop style)
     //     produces a valid pinned prefix splice against a published cache with a closed-system checkpoint.
     {

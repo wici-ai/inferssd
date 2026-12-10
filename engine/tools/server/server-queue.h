@@ -88,7 +88,7 @@ public:
         return queue_tasks_deferred.size();
     }
 
-    // Returns true if any non-prewarm inference task is waiting in either queue.
+    // Returns true if foreground inference (excluding prewarm and side jobs) is waiting.
     bool has_pending_foreground_task();
 
     // Lock-free fast check for in-flight llama_decode abort callbacks.

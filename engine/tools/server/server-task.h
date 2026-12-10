@@ -226,6 +226,7 @@ struct server_task {
     // and the places inside them where a prompt of another user or setup is likely to part from this one
     server_prompt_points points;
     bool prewarm = false; // idle-only, stops after evaluating the prefix
+    int64_t side_job_ready_ms = 0; // nonzero for a non-evicting background request
     std::string published_prefix; // SHA-256 digest in the published prefix index
     server_adaptive_prefill adaptive;
     std::optional<task_params> adaptive_trimmed_params; // shown-only reply syntax when context tools are dropped

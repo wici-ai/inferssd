@@ -153,6 +153,16 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         return (now - time_last_task) >= idle_sleep_ms;
     };
 
+    // Caller holds mutex_tasks. Foreground work has deadline zero, including a
+    // turn that arrived while decode ran past a side job's admission deadline.
+    const auto next_task = [&]() {
+        auto first = queue_tasks.begin();
+        if (first == queue_tasks.end() || !first->side_job_ready_ms) return first;
+        return std::min_element(first, queue_tasks.end(), [](const server_task & a, const server_task & b) {
+            return a.side_job_ready_ms < b.side_job_ready_ms;
+        });
+    };
+
     while (true) {
         QUE_DBG("%s", "processing new tasks\n");
 
@@ -162,12 +172,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 QUE_DBG("%s", "terminate\n");
                 return;
             }
-            if (queue_tasks.empty()) {
-                lock.unlock();
+            auto next = next_task();
+            if (next == queue_tasks.end() || (next->side_job_ready_ms && next->side_job_ready_ms > ggml_time_ms())) {
                 break;
             }
-            server_task task = std::move(queue_tasks.front());
-            queue_tasks.pop_front();
+            server_task task = std::move(*next);
+            queue_tasks.erase(next);
             if (task.type == SERVER_TASK_TYPE_CANCEL) {
                 pending_cancel_count.fetch_sub(1, std::memory_order_release);
             }
@@ -191,8 +201,14 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         bool idle_notified = false;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
-                break; // go back to process new tasks or terminate
+            if (!running) break;
+            auto next = next_task();
+            if (next != queue_tasks.end()) {
+                if (!next->side_job_ready_ms) break;
+                const auto remaining = next->side_job_ready_ms - ggml_time_ms();
+                if (remaining <= 0) break;
+                condition_tasks.wait_for(lock, std::chrono::milliseconds(remaining));
+                continue; // a foreground post, cancellation or shutdown can wake us early
             }
 
             if (!idle_notified && callback_on_idle) {
@@ -239,7 +255,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
 bool server_queue::has_pending_foreground_task() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     const auto is_foreground = [](const server_task & task) {
-        return !task.prewarm && (
+        return !task.prewarm && !task.side_job_ready_ms && (
             task.type == SERVER_TASK_TYPE_COMPLETION ||
             task.type == SERVER_TASK_TYPE_INFILL ||
             task.type == SERVER_TASK_TYPE_EMBEDDING ||
