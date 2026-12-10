@@ -416,9 +416,11 @@ llama_context::llama_context(
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
+                const bool arch_ungated =
+                    llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
                 for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
                     const auto & layer = model.layers[il];
-                    const bool ungated = model.arch == LLM_ARCH_ERGO && !layer.ffn_gate_exps;
+                    const bool ungated = arch_ungated && !layer.ffn_gate_exps;
                     if (layer.ffn_up_exps && (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),

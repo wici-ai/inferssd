@@ -288,6 +288,57 @@ static void merged_and_partial_experts(const std::filesystem::path & directory) 
         "leading dense layer alongside separate routed layer");
 }
 
+// Ungated nemotron_h_moe routed layers (up and down without gate) report a grouped layout with zero-byte gate role.
+static void ungated_nemotron_h_moe(const std::filesystem::path & directory) {
+    const std::filesystem::path path = directory / "nemotron-h-moe.gguf";
+    ggml_init_params params = { 1u << 20, nullptr, false };
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(gguf.get(), "general.architecture", "nemotron_h_moe");
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.block_count", 2);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.context_length", 64);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.embedding_length", 64);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.feed_forward_length", 32);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.expert_feed_forward_length", 32);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.attention.head_count", 2);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.attention.head_count_kv", 1);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.expert_count", 4);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.expert_used_count", 2);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.ssm.conv_kernel", 4);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.ssm.inner_size", 64);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.ssm.state_size", 16);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.ssm.time_step_rank", 4);
+    gguf_set_val_u32(gguf.get(), "nemotron_h_moe.ssm.group_count", 1);
+    gguf_set_val_f32(gguf.get(), "nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    const std::vector<tensor> tensors = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.attn_q.weight", GGML_TYPE_F32, { 64, 64, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    for (const auto & in : tensors) {
+        ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
+                                       : ggml_new_tensor_2d(ctx.get(), in.type, in.ne[0], in.ne[1]);
+        ggml_set_name(t, in.name);
+        std::memset(t->data, 1, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    }
+    require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+    const json model = facts(path.string());
+    require(model["architecture"] == "nemotron_h_moe", "nemotron_h_moe architecture");
+    const json & experts = model["experts"];
+    require(experts.is_object(), "nemotron_h_moe ungated layout was null");
+    require(experts["count"] == 4 && experts["used"] == 2 && experts["latent"] == 64 && experts["hidden"] == 32,
+        "nemotron_h_moe expert geometry: " + experts.dump());
+    const json expected_formats = json::parse(R"([
+        {"up": {"type": "q8_0", "bytes": 2176}, "gate": {"type": "none", "bytes": 0}, "down": {"type": "q8_0", "bytes": 2176}}
+    ])");
+    require(experts["formats"] == expected_formats, "nemotron_h_moe formats: " + experts["formats"].dump());
+    require(experts["layers"] == json::parse("[[1, 0]]"), "nemotron_h_moe layers: " + experts["layers"].dump());
+    require(experts["read_bytes"]["gate"] == 0 && experts["expert_bytes"] == 2 * 2176,
+        "nemotron_h_moe expert bytes: " + experts.dump());
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -302,6 +353,7 @@ int main(int argc, char ** argv) {
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
         merged_and_partial_experts(directory);
+        ungated_nemotron_h_moe(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },

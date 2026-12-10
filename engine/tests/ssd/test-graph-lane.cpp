@@ -1869,15 +1869,28 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
     }
 }
 
-void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services) {
-    constexpr int width = 64, expanded = 96, all_experts = 5, rows = 3, slots = 3;
+void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
+        bool with_post_norm, const char * label) {
+    constexpr int width = 64, expanded = 96, all_experts = 5, rows = 4, slots = 3;
     constexpr size_t elements = size_t(width) * expanded;
     constexpr float eps = 1e-5f;
+    constexpr float untouched_sentinel = 7.25f;
     const std::array<int32_t, 2> ids = {4, 2};
-    const auto input = normal(size_t(rows) * width, 5621);
+    const std::array<std::vector<float>, 2> inputs = {
+        normal(size_t(rows) * width, 5621),
+        normal(size_t(rows) * width, 6197),
+    };
     const auto norm = normal(size_t(all_experts) * width, 5839);
-    const std::array<int32_t, rows * slots> route = {0, 1, 0, 1, 0, -1, 1, 1, 0};
-    const std::array<float, rows * slots> weight = {0.23f, 0.3f, 0.17f, 0.5f, 0.15f, 0.0f, 0.9f, 0.03f, 0.11f};
+    // Include duplicate expert slots for the same token (exercising extra_weights right after first touch)
+    // and leave the final row unrouted in pass 2 to confirm stale pass-1 entries never surface there either.
+    const std::array<std::array<int32_t, rows * slots>, 2> routes = {{
+        {0, 1, 0,  1, 0, -1,  1, 1, 0,  0, 1, -1},
+        {0, 0, 1,  1, 0,  1,  0, -1, 1, -1, -1, -1},
+    }};
+    const std::array<std::array<float, rows * slots>, 2> weights = {{
+        {0.23f, 0.30f, 0.17f,  0.50f, 0.15f, 0.00f,  0.90f, 0.03f, 0.11f,  0.41f, 0.29f, 0.00f},
+        {0.35f, 0.19f, 0.27f,  0.42f, 0.13f, 0.08f,  0.64f, 0.00f, 0.22f,  0.00f, 0.00f, 0.00f},
+    }};
     std::array<std::vector<float>, 2> up, down;
     std::array<ssd_vram_request, 2> requests = {};
     std::array<ssd_vram_prefill_transient, 2> transients = {};
@@ -1893,47 +1906,83 @@ void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime
     char error[512] = {};
     auto * lane = provider.settings->create(nullptr, &services, error, sizeof(error));
     if (!lane) { fail(error); }
-    int plan[2] = {};
-    const ssd_vram_prefill_launch options = {{SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0}, norm.data(), eps, 0};
-    std::vector<float> actual(input.size()), expected(input.size()), u, d;
     if (provider.api->declare(lane, &layout.c, error, sizeof(error)) ||
-            provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error)) ||
-            provider.prefill->prepare(lane, requests.data(), int(requests.size()), plan, error, sizeof(error)) ||
-            !provider.prefill->transient_available(lane) ||
-            provider.prefill->launch(lane, input.data(), size_t(width) * sizeof(float), route.data(), weight.data(),
-                slots, rows, transients.data(), int(transients.size()), &options, error, sizeof(error)) ||
-            provider.prefill->finish(lane, actual.data(), width, nullptr, error, sizeof(error))) { fail(error); }
-    provider.api->destroy(lane);
+            provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error))) { fail(error); }
+    const ssd_vram_prefill_launch options = {
+        {SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0},
+        with_post_norm ? norm.data() : nullptr,
+        with_post_norm ? eps : 0.0f,
+        0,
+    };
 
-    for (int row = 0; row < rows; ++row) {
-        for (int slot = 0; slot < slots; ++slot) {
-            const int r = row * slots + slot;
-            const int e = route[r];
-            if (e < 0) { continue; }
-            multiply(GGML_TYPE_F32, up[e].data(), expanded, width, input.data() + row * width, u);
-            for (float & value : u) {
-                const float positive = std::max(0.0f, value);
-                value = positive * positive;
-            }
-            multiply(GGML_TYPE_F32, down[e].data(), width, expanded, u.data(), d);
-            double squares = 0;
-            for (float value : d) { squares += double(value * value); }
-            const float scale = 1.0f / std::sqrt(float(squares / width) + eps);
-            for (int i = 0; i < width; ++i) {
-                const float normalized = (d[i] * scale) * norm[size_t(ids[e]) * width + i];
-                expected[size_t(row) * width + i] += normalized * weight[r];
+    for (size_t pass = 0; pass < 2; ++pass) {
+        int plan[2] = {};
+        std::vector<float> actual(size_t(rows) * width, 0.0f);
+        std::vector<float> expected(size_t(rows) * width, 0.0f);
+        if (pass == 1) {
+            std::fill(actual.begin() + 3 * width, actual.end(), untouched_sentinel);
+            std::fill(expected.begin() + 3 * width, expected.end(), untouched_sentinel);
+        }
+        if (provider.prefill->prepare(lane, requests.data(), int(requests.size()), plan, error, sizeof(error)) ||
+                !provider.prefill->transient_available(lane) ||
+                provider.prefill->launch(lane, inputs[pass].data(), size_t(width) * sizeof(float),
+                    routes[pass].data(), weights[pass].data(), slots, rows,
+                    transients.data(), int(transients.size()), &options, error, sizeof(error)) ||
+                provider.prefill->finish(lane, actual.data(), width, nullptr, error, sizeof(error))) { fail(error); }
+        std::vector<float> u, d;
+        for (int row = 0; row < rows; ++row) {
+            for (int slot = 0; slot < slots; ++slot) {
+                const int r = row * slots + slot;
+                const int e = routes[pass][r];
+                if (e < 0) { continue; }
+                multiply(GGML_TYPE_F32, up[e].data(), expanded, width, inputs[pass].data() + row * width, u);
+                for (float & value : u) {
+                    const float positive = std::max(0.0f, value);
+                    value = positive * positive;
+                }
+                multiply(GGML_TYPE_F32, down[e].data(), width, expanded, u.data(), d);
+                if (with_post_norm) {
+                    double squares = 0;
+                    for (float value : d) { squares += double(value * value); }
+                    const float scale = 1.0f / std::sqrt(float(squares / width) + eps);
+                    for (int i = 0; i < width; ++i) {
+                        d[i] = (d[i] * scale) * norm[size_t(ids[e]) * width + i];
+                    }
+                }
+                for (int i = 0; i < width; ++i) {
+                    expected[size_t(row) * width + i] += d[i] * weights[pass][r];
+                }
             }
         }
+        if (pass == 1) {
+            for (int i = 0; i < width; ++i) {
+                if (actual[size_t(3) * width + i] != untouched_sentinel) {
+                    fail("ungated ReLU² overwrote untouched token on second prefill pass");
+                }
+            }
+        }
+        double squared_error = 0, reference = 0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            const double difference = double(actual[i]) - expected[i];
+            squared_error += difference * difference;
+            reference += double(expected[i]) * expected[i];
+        }
+        const double relative = std::sqrt(squared_error / reference);
+        if (!(relative < 2e-5)) {
+            std::fprintf(stderr, "test-graph-lane: %s post_norm=%d pass=%zu relative_l2=%.7g\n",
+                label, int(with_post_norm), pass + 1, relative);
+            fail("ungated ReLU² prefill parity");
+        }
+        std::printf("GRAPH_LANE_RELU_SQR_PASS label=%s post_norm=%d pass=%zu relative_l2=%.7g\n",
+            label, int(with_post_norm), pass + 1, relative);
     }
-    double squared_error = 0, reference = 0;
-    for (size_t i = 0; i < actual.size(); ++i) {
-        const double difference = double(actual[i]) - expected[i];
-        squared_error += difference * difference;
-        reference += double(expected[i]) * expected[i];
-    }
-    const double relative = std::sqrt(squared_error / reference);
-    if (!(relative < 2e-5)) { fail("ungated ReLU² with selected-expert RMS parity"); }
-    std::printf("GRAPH_LANE_ERGO_UNGATED_PASS relative_l2=%.7g\n", relative);
+    provider.api->destroy(lane);
+}
+
+void ungated_relu_sqr_suite(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
+        const char * label) {
+    ungated_relu_sqr(provider, services, true, label);
+    ungated_relu_sqr(provider, services, false, label);
 }
 } // namespace
 
@@ -1963,6 +2012,16 @@ int main() {
 #endif
     if (synthetic_provider) {
         run_synthetic_uma_tests(synthetic_provider);
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = synthetic_provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0) { fail("graph lane must accept synthetic UMA device for ungated ReLU² test"); }
+        ssd::runtime_services synthetic_services;
+        synthetic_services.gpu = synthetic_provider;
+        synthetic_services.gpu_device = ord;
+        ungated_relu_sqr_suite(*synthetic_provider, synthetic_services, "synthetic");
     }
     if (!provider) {
         std::printf("GRAPH_LANE_SKIP no device the lane serves\n");
@@ -2524,7 +2583,7 @@ int main() {
         provider->api->destroy(sub_lane);
         std::printf("SUBALIGN_%s_PASS registered=%d\n", ggml_type_name(wtype), int(registered));
     }
-    ungated_relu_sqr(*provider, services);
+    ungated_relu_sqr_suite(*provider, services, "device");
     std::printf("GRAPH_LANE_PASS\n");
     return 0;
 }

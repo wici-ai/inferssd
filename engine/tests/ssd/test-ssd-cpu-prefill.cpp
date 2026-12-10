@@ -337,6 +337,36 @@ static void ungated_expert_test(int threads, int ring) {
     require(!ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
         ntokens, &invalid, actual.data(), &decode, error, sizeof(error)) && decode.read_requests == 0,
         "an ungated SSD source must reject a gated activation without issuing I/O");
+
+    // Ungated ReLU² without per-expert post-norm (as nemotron_h_moe uses), covering grouped prefill,
+    // ready-first multi-row decode, and non-ready-first single-token decode.
+    expected.clear();
+    for (int t = 0; t < ntokens; ++t) {
+        const auto x = b.x.begin() + size_t(t) * f.latent;
+        const auto ids = b.ids.begin() + size_t(t) * nslots;
+        const auto weights = b.weights.begin() + size_t(t) * nslots;
+        const auto row = reference(f, 1, {x, x + f.latent}, {ids, ids + nslots}, {weights, weights + nslots},
+            0.0f, 0.0f, nullptr);
+        expected.insert(expected.end(), row.begin(), row.end());
+    }
+    const ssd_cpu_sink_activation unnorm{ SSD_CPU_SINK_ACTIVATION_RELU_SQR, 0, 0, 0, nullptr, 0.0f };
+    require(ssd_cpu_prefill_run_activation(exec.prefill.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+        ntokens, &unnorm, actual.data(), &prefill, error, sizeof(error)), std::string("ungated unnorm prefill: ") + error);
+    compare();
+    require(ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+        ntokens, &unnorm, actual.data(), &decode, error, sizeof(error)), std::string("ungated unnorm decode: ") + error);
+    compare();
+    fixture_inputs ordered_inputs = inputs;
+    ordered_inputs.set("ready_first", "0");
+    ordered_inputs.set("nonblocking_down_sched", "0");
+    executor ordered_exec(ordered_inputs, f, threads, ring);
+    for (int t = 0; t < ntokens; ++t) {
+        require(ssd_cpu_sink_run_rows(ordered_exec.sink.get(), 1, b.x.data() + size_t(t) * f.latent,
+            b.ids.data() + size_t(t) * nslots, b.weights.data() + size_t(t) * nslots, nslots,
+            1, &unnorm, actual.data() + size_t(t) * f.latent, &decode, error, sizeof(error)),
+            std::string("ungated unnorm ordered decode: ") + error);
+    }
+    compare();
 }
 
 static std::vector<float> reference_batch(fixture & f, int layer, const batch & b, float linear_beta = 25) {

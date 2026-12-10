@@ -1519,12 +1519,14 @@ struct lane {
                     const size_t token = size_t(expert.rows[row]);
                     float * to = accumulator.data() + token * size_t(latent);
                     const float weight = expert.weights[row];
+                    bool first = touched[token] == 0;
                     touched[token] = 1;
                     const auto add = [&](float route_weight) {
                         for (int c = 0; c < latent; ++c) {
                             volatile float contribution = from[c] * route_weight;
-                            to[c] += contribution;
+                            to[c] = first ? contribution : to[c] + contribution;
                         }
+                        first = false;
                     };
                     add(weight);
                     while (extra < expert.extra_weights.size() && expert.extra_weights[extra].first == row) {

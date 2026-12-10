@@ -8,6 +8,7 @@
 #include "llama-arch.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#include "model-adapter.h"
 #include "ggml-ssd/store/expert-layout.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
@@ -121,6 +122,8 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
 // files.
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+    const bool arch_ungated =
+        llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
         const std::string gate_up = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
@@ -134,7 +137,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
         }
-        layer.ungated = ml.get_arch() == LLM_ARCH_ERGO && !layer.role[SSD_EXPERT_GATE];
+        layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
         if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
             routed.push_back(layer);
         } else if (layer.role[SSD_EXPERT_UP] || layer.role[SSD_EXPERT_GATE] || layer.role[SSD_EXPERT_DOWN]) {

@@ -12,7 +12,10 @@ expert_requirements describe_experts(
     switch (architecture) {
         case LLM_ARCH_ERGO:
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
+        case LLM_ARCH_NEMOTRON_H_MOE:
+            return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, false};
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
@@ -23,6 +26,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
+        case LLM_ARCH_COHERE2MOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_DEEPSEEK:
         case LLM_ARCH_DEEPSEEK2:
@@ -36,6 +40,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_GRANITE_HYBRID:
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_HUNYUAN_MOE:
+        case LLM_ARCH_HY_V3:
         case LLM_ARCH_JAMBA:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_LFM2MOE:
@@ -43,6 +48,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_MINICPM:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_MISTRAL4:
@@ -63,11 +69,12 @@ expert_requirements describe_experts(
 
 namespace {
 
-bool separate_contiguous_experts(const expert_inputs & in, bool ungated) noexcept {
+bool separate_contiguous_experts(const expert_inputs & in, bool ungated, bool require_post_norm) noexcept {
     if (!in.up || !in.down || in.gate_up) { return false; }
     if (ungated) {
-        if (in.gate || !in.post_norm || in.post_norm->ne[0] != in.n_embd ||
-                in.post_norm->ne[1] != in.up->ne[2] || !ggml_is_matrix(in.post_norm)) { return false; }
+        if (in.gate || (require_post_norm && !in.post_norm)) { return false; }
+        if (in.post_norm && (in.post_norm->ne[0] != in.n_embd ||
+                in.post_norm->ne[1] != in.up->ne[2] || !ggml_is_matrix(in.post_norm))) { return false; }
     } else if (!in.gate || !ggml_is_contiguous(in.gate) || !ggml_are_same_shape(in.up, in.gate)) {
         return false;
     }
@@ -90,7 +97,8 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
         return expert_refusal::unsupported_model;
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
-    if (!separate_contiguous_experts(in, requirements.activation == expert_activation::relu_sqr)) { return expert_refusal::layout; }
+    if (!separate_contiguous_experts(in, requirements.activation == expert_activation::relu_sqr,
+            requirements.require_post_norm)) { return expert_refusal::layout; }
     if (has_extra_parameters(in)) { return expert_refusal::extra_parameters; }
     if (in.has_lora) { return expert_refusal::lora; }
     if (!in.gate_matches_model) { return expert_refusal::incompatible_gate; }

@@ -181,8 +181,8 @@ void qwen_experts(llm_arch arch, ggml_type up_gate, ggml_type down, int64_t n_em
     CHECK(compare(arch, 0.0f, mixed)); // the executor checks the gate's type
 }
 
-void kimi_k3_quantized_experts() {
-    const auto requirements = llama_ssd::describe_experts(LLM_ARCH_KIMI_K3, llama_hparams{}, 1);
+void kimi_k3_quantized_experts(llm_arch arch) {
+    const auto requirements = llama_ssd::describe_experts(arch, llama_hparams{}, 1);
     for (const auto up : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}) {
         for (const auto down : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}) {
             fixture f;
@@ -196,11 +196,68 @@ void kimi_k3_quantized_experts() {
                 in.prefill = tokens > 1;
                 const auto validated = llama_ssd::validate_experts(requirements, in);
                 CHECK(validated.accepted() && validated.execution.activation == llama_ssd::expert_activation::situ);
+                ++comparisons;
             }
             in.gate_matches_model = false;
             CHECK(llama_ssd::validate_experts(requirements, in).refusal == llama_ssd::expert_refusal::incompatible_gate);
+            ++comparisons;
         }
     }
+}
+
+void ungated_relu_sqr_admission() {
+    using refusal = llama_ssd::expert_refusal;
+    llama_hparams hparams{};
+    const auto nemotron_req = llama_ssd::describe_experts(LLM_ARCH_NEMOTRON_H_MOE, hparams, 0);
+    CHECK(nemotron_req.quantization == llama_ssd::expert_quantization::executor_checked);
+    CHECK(nemotron_req.activation == llama_ssd::expert_activation::relu_sqr);
+    CHECK(nemotron_req.clamp == 0.0f && !nemotron_req.finite_clamp && !nemotron_req.require_post_norm);
+
+    const auto ergo_req = llama_ssd::describe_experts(LLM_ARCH_ERGO, hparams, 0);
+    CHECK(ergo_req.quantization == llama_ssd::expert_quantization::executor_checked);
+    CHECK(ergo_req.activation == llama_ssd::expert_activation::relu_sqr);
+    CHECK(ergo_req.clamp == 0.0f && !ergo_req.finite_clamp && ergo_req.require_post_norm);
+
+    fixture f;
+    auto in = f.inputs();
+    in.gate = nullptr;
+    in.post_norm = nullptr;
+    in.post_norm_eps = 0.0f;
+    for (bool prefill : {false, true}) {
+        auto run = in;
+        run.prefill = prefill;
+        run.n_tokens = prefill ? 16 : 1;
+        const auto ok = llama_ssd::validate_experts(nemotron_req, run);
+        CHECK(ok.accepted() && ok.execution.activation == llama_ssd::expert_activation::relu_sqr &&
+            !ok.execution.post_norm && ok.execution.routed_scale == 1.0f);
+        ++comparisons;
+    }
+    auto with_gate = in;
+    with_gate.gate = &f.gate;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_gate).refusal == refusal::layout);
+
+    const ggml_tensor scale = tensor(GGML_TYPE_F32, 4, 1, 1);
+    auto with_up_scale = in;
+    with_up_scale.up_scale = &scale;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_up_scale).refusal == refusal::extra_parameters);
+
+    const ggml_tensor bad_norm = tensor(GGML_TYPE_F32, 256, 3, 1);
+    auto with_bad_norm = in;
+    with_bad_norm.post_norm = &bad_norm;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_bad_norm).refusal == refusal::layout);
+
+    auto with_wrong_gate = in;
+    with_wrong_gate.gate_matches_model = false;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_wrong_gate).refusal == refusal::incompatible_gate);
+
+    CHECK(!llama_ssd::validate_experts(ergo_req, in).accepted());
+    auto ergo_ok = in;
+    ergo_ok.post_norm = &f.norm;
+    ergo_ok.post_norm_eps = 1e-5f;
+    const auto validated_ergo = llama_ssd::validate_experts(ergo_req, ergo_ok);
+    CHECK(validated_ergo.accepted() && validated_ergo.execution.activation == llama_ssd::expert_activation::relu_sqr &&
+        validated_ergo.execution.post_norm);
+    comparisons += 6;
 }
 
 void layout_refusals() {
@@ -353,6 +410,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_ARCTIC,
         LLM_ARCH_BAILINGMOE,
         LLM_ARCH_BAILINGMOE2,
+        LLM_ARCH_COHERE2MOE,
         LLM_ARCH_DBRX,
         LLM_ARCH_DEEPSEEK,
         LLM_ARCH_DEEPSEEK2,
@@ -366,6 +424,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_GRANITE_HYBRID,
         LLM_ARCH_GRANITE_MOE,
         LLM_ARCH_HUNYUAN_MOE,
+        LLM_ARCH_HY_V3,
         LLM_ARCH_JAMBA,
         LLM_ARCH_KIMI_LINEAR,
         LLM_ARCH_LFM2MOE,
@@ -373,6 +432,7 @@ void standard_silu_moe_admission() {
         LLM_ARCH_LLAMA,
         LLM_ARCH_MIMO2,
         LLM_ARCH_MINICPM,
+        LLM_ARCH_MINICPM5_MOE,
         LLM_ARCH_MINIMAX_M2,
         LLM_ARCH_MISTRAL3,
         LLM_ARCH_MISTRAL4,
@@ -441,9 +501,10 @@ void standard_silu_moe_admission() {
         CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
     }
 
-    // Unsupported activations, non-standard routing/tensor contracts, embedding/dense-only archs, and deferred
-    // ungated nemotron_h_moe remain explicitly refused.
+    // Unsupported activations, non-standard routing/tensor contracts, and embedding/dense-only archs
+    // remain explicitly refused.
     const llm_arch excluded[] = {
+        LLM_ARCH_BAILINGMOE3,
         LLM_ARCH_GEMMA4,
         LLM_ARCH_OPENAI_MOE,
         LLM_ARCH_LLAMA4,
@@ -454,7 +515,6 @@ void standard_silu_moe_admission() {
         LLM_ARCH_BERT,
         LLM_ARCH_NOMIC_BERT_MOE,
         LLM_ARCH_NEMOTRON_H,
-        LLM_ARCH_NEMOTRON_H_MOE,
         LLM_ARCH_LFM2,
         LLM_ARCH_PHI3,
         LLM_ARCH_LLAMA_EMBED,
@@ -473,7 +533,9 @@ int main() {
     model_and_numeric_boundaries();
     qwen_experts(LLM_ARCH_QWEN4EXP, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2560, 640, 512);
     qwen_experts(LLM_ARCH_QWEN35MOE, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 2048, 512, 256);
-    kimi_k3_quantized_experts();
+    kimi_k3_quantized_experts(LLM_ARCH_KIMI_K3);
+    kimi_k3_quantized_experts(LLM_ARCH_KIMI_K31);
+    ungated_relu_sqr_admission();
     layout_refusals();
     quantization_contract();
     refusal_reasons();
