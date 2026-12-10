@@ -219,6 +219,10 @@ void llama_model_saver::add_kv_from_model() {
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+        if (model->arch == LLM_ARCH_COHERE2MOE) {
+            add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                    std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
+        }
     }
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
     add_kv(LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,  hparams.n_ff_chexp);
@@ -287,6 +291,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,      hparams.indexer_n_head);
     add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,      hparams.indexer_head_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
+    if (model->arch == LLM_ARCH_KIMI_K31) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,       hparams.is_indexer_full_impl, true);
+    }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;
 
@@ -321,7 +328,7 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
 
-    if (model->arch == LLM_ARCH_KIMI_K3) {
+    if (model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31) {
         add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         hparams.attn_res_block_size);
         add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
         add_kv(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
@@ -329,6 +336,10 @@ void llama_model_saver::add_kv_from_model() {
         if (hparams.kda_gate_lower_bound > -INFINITY) {
             add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
         }
+    }
+    if (model->arch == LLM_ARCH_BAILINGMOE3) {
+        add_kv(LLM_KV_KDA_SAFE_GATE,        hparams.kda_safe_gate);
+        add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
     }
 
     add_kv(LLM_KV_WKV_HEAD_SIZE,                     hparams.wkv_head_size);

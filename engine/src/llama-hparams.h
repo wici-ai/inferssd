@@ -161,6 +161,7 @@ struct llama_hparams {
     // Kimi K3
     uint32_t n_expert_latent      = 0;
     uint32_t attn_res_block_size  = 0;
+    bool     kda_safe_gate        = false;
     float    kda_gate_lower_bound = -INFINITY;
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;
@@ -224,6 +225,7 @@ struct llama_hparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.
@@ -398,6 +400,8 @@ struct llama_hparams {
 
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
+
+    bool is_indexer_full(uint32_t il) const;
 
     uint32_t n_embd_head_k_mla() const;
     uint32_t n_embd_head_v_mla() const;

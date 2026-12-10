@@ -87,8 +87,9 @@ static bool want_range_kq_mask(
     if (!cparams.flash_attn) {
         return false;
     }
-    // T5 passes kq_b != nullptr to build_attn_mha, which disables flash attention
-    if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER) {
+    // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
+    // Kimi-K3.1 feeds the dense causal mask directly into the lightning indexer and top-k mask.
+    if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31) {
         return false;
     }
     if (!sched_supports_range_kq_mask(sched)) {
@@ -1747,7 +1748,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             if (gate && type_gate == LLM_FFN_PAR) {
                 // Step35: HF clamps gate (after SiLU) and up before multiplication
                 // DeepSeek-V4.1: same limit on the shared expert, computed by the fused swiglu_clamp op (as upstream)
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
@@ -2455,7 +2456,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (gate_exps) {
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1: same limit, computed by the fused swiglu_clamp op (as upstream)
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {

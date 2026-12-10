@@ -36,6 +36,24 @@ source tree.
    backported from llama.cpp pull request 33485 at revision
    c2f3eee984da93dd421d02f392d3fe8f987e48c7. The same MIT license applies.
 
+   Additional MoE decoder architectures in the bundled engine are adapted from
+   llama.cpp (snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c; the
+   same MIT license applies):
+   - Kimi-K3.1 (kimi-k31): by usrlocalben, introduced in pull request 31779
+     (bcb0152876e8f0b684ba70d3defcab6cdf35adb5), updated through
+     aa631e031e8043809cc9e79ad0a1488dcd80c4db (pull request 33178).
+   - BailingMoE3 (bailingmoe3): by Toby, introduced in pull request 26608
+     (373336672029b12e09f272bc027cc801345a3fd6), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - Cohere2 MoE (cohere2moe): by Michael Wand, introduced in pull request 24260
+     (4988f6e866057afd130c1515ecef0c9bab9a15f8), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - MiniCPM5 MoE (minicpm5_moe): by cyxu0401, introduced in pull request 32644
+     (e18d1b21505423004e48b85403e3c699407e97c1).
+   - HY V3 (hy_v3): by Satinder Grewal, introduced in pull request 25395
+     (2969d6d15d67a08e7b83f26164b15350c79c5248), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp
    Ported from Nicholas Sparks' MIT-licensed fork. Copyright (c) 2023-2026

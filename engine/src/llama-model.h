@@ -144,6 +144,9 @@ enum llm_type {
     LLM_TYPE_744B_A40B, // GLM-5
     LLM_TYPE_E2B,
     LLM_TYPE_E4B,
+    LLM_TYPE_7_9B_A1_3B,
+    LLM_TYPE_124B_A5_1B,
+    LLM_TYPE_2_8T_A50B,
 };
 
 std::string llama_rope_scaling_type_name(llama_rope_scaling_type rope_scaling_type);

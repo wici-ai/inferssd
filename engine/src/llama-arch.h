@@ -145,6 +145,11 @@ enum llm_arch {
     LLM_ARCH_DFLASH = 130,
     LLM_ARCH_UNKNOWN = 131,
     LLM_ARCH_ERGO = 132,
+    LLM_ARCH_KIMI_K31 = 133,
+    LLM_ARCH_BAILINGMOE3 = 134,
+    LLM_ARCH_COHERE2MOE = 135,
+    LLM_ARCH_MINICPM5_MOE = 136,
+    LLM_ARCH_HY_V3 = 137,
 };
 
 enum llm_kv {
@@ -401,6 +406,9 @@ enum llm_kv {
     LLM_KV_DENSE_2_FEAT_OUT,
     LLM_KV_DENSE_3_FEAT_IN,
     LLM_KV_DENSE_3_FEAT_OUT,
+
+    LLM_KV_ATTENTION_INDEXER_TYPES,
+    LLM_KV_KDA_SAFE_GATE,
 };
 
 enum llm_tensor {

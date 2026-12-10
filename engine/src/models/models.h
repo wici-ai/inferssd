@@ -1031,3 +1031,99 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
 struct llm_build_ergo : public llm_graph_context {
     llm_build_ergo(const llama_model & model, const llm_graph_params & params);
 };
+
+struct llm_build_kimi_k31 : public llm_build_delta_net_base {
+    llm_build_kimi_k31(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    ggml_tensor * resi_stack = nullptr;
+
+    void res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
+    ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w, int64_t n_tokens, int il);
+
+    ggml_tensor * build_kda_conv1d(
+        llm_graph_input_rs * inp_rs,
+              ggml_tensor * conv_states_all,
+              ggml_tensor * conv_state_all,
+                  int64_t   qkv,
+              ggml_tensor * projected,
+              ggml_tensor * conv_w,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head_kda,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs);
+
+    ggml_tensor * build_kda_layer(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+        llm_graph_input_rs * inp_rs,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head_kda,
+                  int64_t   d_inner,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs,
+                      int   il);
+
+    struct dsa_out {
+        ggml_tensor * out;
+        ggml_tensor * sel;
+    };
+
+    ggml_tensor * build_top_k_mask(
+              ggml_tensor * kq_mask,
+              ggml_tensor * top_k,
+                      int   il) const;
+
+    dsa_out build_dsa_layer(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+        const llama_kv_cache_context * mctx_idx,
+        llm_graph_input_attn_k * inp_attn,
+              ggml_tensor * prev_sel,
+                  int64_t   n_embd_head_k_mla,
+                  int64_t   kv_lora_rank,
+                  int64_t   n_embd_head_qk_rope,
+                  int64_t   n_embd_head_qk_nope,
+                    float   kq_scale,
+                      int   il);
+
+    ggml_tensor * build_latent_moe(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+                  int64_t   n_embd_latent,
+                      int   il);
+};
+
+struct llm_build_bailingmoe3 : public llm_build_delta_net_base {
+    llm_build_bailingmoe3(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    ggml_tensor * build_causal_conv1d(
+        llm_graph_input_rs * inp_rs,
+              ggml_tensor * conv_states_all,
+              ggml_tensor * conv_state_all,
+                  int64_t   qkv,
+              ggml_tensor * projected,
+              ggml_tensor * conv_w,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs);
+};
+
+struct llm_build_cohere2moe : public llm_graph_context {
+    llm_build_cohere2moe(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_minicpm5_moe : public llm_graph_context {
+    llm_build_minicpm5_moe(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_hy_v3 : public llm_graph_context {
+    llm_build_hy_v3(const llama_model & model, const llm_graph_params & params);
+};

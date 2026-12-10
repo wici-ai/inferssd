@@ -139,6 +139,11 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_KIMI_K3,          "kimi-k3"          },
     { LLM_ARCH_DFLASH,           "dflash"           },
     { LLM_ARCH_ERGO,             "ergo"             },
+    { LLM_ARCH_KIMI_K31,         "kimi-k31"         },
+    { LLM_ARCH_BAILINGMOE3,      "bailingmoe3"      },
+    { LLM_ARCH_COHERE2MOE,       "cohere2moe"       },
+    { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
+    { LLM_ARCH_HY_V3,            "hy_v3"            },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -329,7 +334,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_DT_B_C_RMS,     "%s.ssm.dt_b_c_rms"     },
 
     { LLM_KV_KDA_HEAD_DIM, "%s.kda.head_dim" },
+    { LLM_KV_KDA_SAFE_GATE, "%s.kda.safe_gate" },
     { LLM_KV_KDA_GATE_LOWER_BOUND, "%s.kda.gate_lower_bound" },
+    { LLM_KV_ATTENTION_INDEXER_TYPES, "%s.attention.indexer.types" },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 
@@ -1109,6 +1116,8 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN35MOE:
@@ -1158,6 +1167,8 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_BAILINGMOE3:
             return false;
         default:
             return true;
