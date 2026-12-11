@@ -41,6 +41,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1848,7 +1849,7 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
         gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
         gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
         gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 1);
+        gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
         gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
         gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
         gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
@@ -1885,12 +1886,25 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
             const std::string p = "blk." + std::to_string(il) + ".";
             add1(p + "attn_norm.weight", n_embd);
             add1(p + "post_attention_norm.weight", n_embd);
-            add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
-            add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
-            add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
-            add2(p + "attn_output.weight", head_dim * n_head, n_embd);
-            add1(p + "attn_q_norm.weight", head_dim);
-            add1(p + "attn_k_norm.weight", head_dim);
+            if (il % 2 == 0) {
+                const int64_t conv_dim = 2 * n_kv * head_dim + n_embd;
+                add2(p + "attn_qkv.weight", n_embd, conv_dim);
+                add2(p + "attn_gate.weight", n_embd, n_embd);
+                add2(p + "ssm_conv1d.weight", 4, conv_dim);
+                add1(p + "ssm_dt.bias", n_head);
+                add1(p + "ssm_a", n_head);
+                add2(p + "ssm_beta.weight", n_embd, n_head);
+                add2(p + "ssm_alpha.weight", n_embd, n_head);
+                add1(p + "ssm_norm.weight", head_dim);
+                add2(p + "ssm_out.weight", n_embd, n_embd);
+            } else {
+                add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
+                add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
+                add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
+                add2(p + "attn_output.weight", head_dim * n_head, n_embd);
+                add1(p + "attn_q_norm.weight", head_dim);
+                add1(p + "attn_k_norm.weight", head_dim);
+            }
             add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
             add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
             add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
@@ -1991,6 +2005,47 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
     ok = require(ctx->reserve_graph_ubatch(4, 256),
                  "8: GPU-clean ubatch=4 (n_head*4=16 <= 16) succeeds after KV Q8 compression") && ok;
 
+    // The op limit refuses the actual 32-row graph. The caller must be able to retry
+    // at the same position and all smaller submissions must reuse the four-row prefix.
+    ctx.reset();
+    cp.n_ubatch = 32;
+    ctx.reset(llama_init_from_model(model.get(), cp));
+    if (!require(bool(ctx), "create context for an actual prompt graph refusal")) { return false; }
+    constexpr int prefix = 4, append = 32;
+    std::vector<llama_token> tokens(prefix + append, 1);
+    std::vector<llama_pos> positions(tokens.size());
+    std::iota(positions.begin(), positions.end(), 0);
+    const auto decode = [&](int offset, int count) {
+        auto batch = llama_batch_get_one(tokens.data() + offset, count);
+        batch.pos = positions.data() + offset;
+        return llama_decode(ctx.get(), batch);
+    };
+
+    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix, prefix) == prefix && decode(0, prefix) == 0 &&
+                llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "evaluate the prefix before a graph refusal")) {
+        return false;
+    }
+    const int baseline = llama_perf_context(ctx.get()).n_p_eval;
+    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + append, append) == append,
+                "initial KV pass should admit all 32 new rows")) { return false; }
+    const int rc = decode(prefix, append);
+    const uint32_t limit = llama_n_ubatch(ctx.get());
+    if (!require(rc == 1 && limit > 0 && limit <= 16 &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == prefix - 1,
+                "a refused prompt graph must leave the prefix and all new rows available for retry")) {
+        return false;
+    }
+    ok = require(llama_perf_context(ctx.get()).n_p_eval == baseline,
+            "a refused prompt graph must not be counted as evaluated") && ok;
+    for (int offset = 0; offset < append; ) {
+        const auto n = std::min<int>(limit, append - offset);
+        if (!require(decode(prefix + offset, n) == 0, "retry each admitted prompt graph")) { return false; }
+        offset += n;
+    }
+    llama_synchronize(ctx.get());
+    ok = require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == prefix + append - 1 &&
+                llama_perf_context(ctx.get()).n_p_eval == baseline + append,
+                "split retries must publish and count the 32 appended rows once") && ok;
     return ok;
 }
 
