@@ -231,7 +231,7 @@ result<void> linux_ring::unregister_buffers() noexcept {
     return boundary<void>([&] { if (state_) { state_->unregister_buffers(); } });
 }
 result<void> linux_ring::register_files(const std::vector<int> &) noexcept {
-    return result<void>::ok();
+    return {};
 }
 result<void> linux_ring::queue(const read_range & source, void * data, uint64_t tag, bool fixed) noexcept {
     return boundary<void>([&] { if (!state_) { throw std::runtime_error("ring not initialized"); } state_->queue(source, data, tag, fixed); });
