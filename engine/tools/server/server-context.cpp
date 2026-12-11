@@ -4470,16 +4470,24 @@ private:
 
                     // The cache decision can change again when sequence removal fails.
                     // Reserve only after the remaining prompt length is final.
+                    int32_t slot_batch_end = n_batch;
                     if (slot.task->need_sampling()) {
                         const uint32_t prompt_tokens = static_cast<uint32_t>(slot.task->n_tokens());
                         const uint32_t prefill_tokens = prompt_tokens -
                             static_cast<uint32_t>(slot.prompt.n_tokens());
-                        if (!server_moe_workspace_transition(
-                                slot.ctx, "request_begin", slot.task->id, prompt_tokens, prefill_tokens)) {
+                        uint32_t limit = n_batch;
+                        if (slot.can_split() && !input_tokens.has_mtmd) {
+                            limit = llama_ssd_prefill_begin_batch(slot.ctx, prompt_tokens, prefill_tokens);
+                        } else if (!server_moe_workspace_transition(slot.ctx, "request_begin",
+                                slot.task->id, prompt_tokens, prefill_tokens)) {
+                            limit = 0;
+                        }
+                        if (!limit) {
                             send_error(slot, "failed to prepare GPU memory for prompt processing", ERROR_TYPE_SERVER);
                             slot.release();
                             continue;
                         }
+                        slot_batch_end = int32_t(std::min<int64_t>(n_batch, int64_t(batch.n_tokens) + limit));
                         n_ubatch = llama_n_ubatch(ctx);
                     }
 
@@ -4604,7 +4612,7 @@ private:
                         monitor_start_done      = slot.n_prompt_tokens_processed;
                         force_single_slot_batch = true;
                     }
-                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < n_batch) {
+                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < slot_batch_end) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4838,6 +4846,7 @@ private:
         }
 
         int32_t i_next = 0;
+        int32_t refit_limit = n_batch;
 
         // process the created batch of tokens
         for (int32_t i = 0; i < batch.n_tokens; i = i_next) {
@@ -4903,6 +4912,7 @@ private:
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
+            const uint32_t previous_ubatch = llama_n_ubatch(ctx);
             const int ret = decode_cancel.check() ? 2 : llama_decode(ctx, batch_view);
             decode_cancel.end();
             if (eval_guard.active) {
@@ -4943,6 +4953,11 @@ private:
             }
 
             if (ret != 0) {
+                const uint32_t ubatch = llama_n_ubatch(ctx);
+                if (ret == 1 && ubatch < previous_ubatch && ubatch < uint32_t(n_tokens)) {
+                    refit_limit = n_batch = int32_t(ubatch);
+                    continue;
+                }
 
                 if (ret == 1 && params_base.kv_unified) {
                     // A waiting side job may still hold rows from a previous batch.
@@ -5053,7 +5068,7 @@ private:
             }
 
             // on successful decode, restore the original batch size
-            n_batch = llama_n_batch(ctx);
+            n_batch = refit_limit;
             // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
             for (auto & slot : slots) {
                 if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {

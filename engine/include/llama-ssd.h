@@ -49,6 +49,11 @@ LLAMA_API bool llama_ssd_model_facts(const char * const * paths, size_t n_paths,
 LLAMA_API bool llama_ssd_prefill_phase(struct llama_context * ctx, bool active,
     uint32_t prompt_tokens, uint32_t prefill_tokens);
 
+// Begin a splittable text batch after prefix reuse. Returns the submission limit, or zero on failure.
+// If llama_decode returns 1 and llama_n_ubatch has fallen below the submitted size, no rows
+// were submitted. Retry at the same offset with at most the new llama_n_ubatch rows.
+LLAMA_API uint32_t llama_ssd_prefill_begin_batch(struct llama_context * ctx, uint32_t prompt_tokens, uint32_t prefill_tokens);
+
 // Token count of the physical ubatch currently running inside llama_decode (including after
 // prefill_refit shrinks n_ubatch mid-call), or 0 when no ubatch is executing.
 LLAMA_API uint32_t llama_ssd_active_ubatch_tokens(const struct llama_context * ctx);

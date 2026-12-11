@@ -3227,7 +3227,51 @@ void llama_context::finish_ssd_kv_pass(bool allow_defer) {
     }
 }
 
-bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
+bool llama_context::fit_prefill_cells(uint32_t count) {
+    if (sched) { synchronize(); }
+    refresh_kv_host_limit();
+    const uint32_t generation = memory->get_generation();
+    const bool fitted = memory->fit_cells(count);
+    if (memory->get_generation() != generation) {
+        host_note_memory_change();
+        update_ssd_kv_page_cache_policy(/*force=*/true);
+        if (gf_res_prev) { gf_res_prev->reset(); }
+        clear_gf_cache();
+    }
+    if (!fitted) {
+        LLAMA_LOG_ERROR("%s: no memory for the KV cache of %u more tokens\n", __func__, count);
+        return false;
+    }
+    // the cells past the prompt gave their memory back: the GPU holds again the layers it has room for
+    hold_dense_layers();
+    if (memory->get_generation() != generation || expert_homes_bound) {
+        hold_expert_layers(/*reserve_after=*/!cpu_prefill_actual_shape_enabled);
+    }
+    if (memory->get_generation() != generation && ple_warmer) {
+        ple_warmer->resume();
+    }
+    return true;
+}
+
+uint32_t llama_context::prefill_horizon_for(uint32_t end) const {
+    if (!reserve_horizon_enabled) { return 0u; }
+    if (!end) { return reserve_horizon_bucket(memory_n_pos() + reserve_horizon_min); }
+    const uint64_t rounded = GGML_PAD(uint64_t(end), 256u);
+    return rounded < cparams.n_ctx ? uint32_t(rounded) : 0u;
+}
+
+bool llama_context::fit_prefill_pass(uint32_t rows) {
+    cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon_for(*prefill_batch_prefix + rows);
+    if (memory->cells_short(rows)) {
+        drop_scheduler(/*keep_kv_stage=*/true);
+    }
+    if (!fit_prefill_cells(rows)) { return false; }
+    memory_generation_reserved = memory->get_generation();
+    return true;
+}
+
+bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens,
+        uint32_t * batch_limit) {
     const int64_t transition_start_us = ggml_time_us();
     if (drop_expert_mmap_pages_pending) {
         drop_expert_mmap_pages_pending = false;
@@ -3291,29 +3335,11 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     // The prompt's cells come before its graph is reserved, while the expert caches can give room for both (a discrete
     // GPU's tier gives blocks back only until that reserve completes); the cells past them, which hold nothing (the
     // request starts a shorter conversation), go back to the expert caches.
-    if (active && memory) {
-        if (sched) { synchronize(); }
-        refresh_kv_host_limit();
-        const uint32_t generation = memory->get_generation();
-        const bool fitted = memory->fit_cells(prefill_tokens);
-        if (memory->get_generation() != generation) {
-            host_note_memory_change();
-            update_ssd_kv_page_cache_policy(/*force=*/true);
-            if (gf_res_prev) { gf_res_prev->reset(); }
-            clear_gf_cache();
-        }
-        if (!fitted) {
-            LLAMA_LOG_ERROR("%s: no memory for the KV cache of %u more tokens\n", __func__, prefill_tokens);
-            return false;
-        }
-        // the cells past the prompt gave their memory back: the GPU holds again the layers it has room for
-        hold_dense_layers();
-        if (memory->get_generation() != generation || expert_homes_bound) {
-            hold_expert_layers(/*reserve_after=*/!cpu_prefill_actual_shape_enabled);
-        }
-        if (memory->get_generation() != generation && ple_warmer) {
-            ple_warmer->resume();
-        }
+    const bool fit_pass = batch_limit && cpu_prefill_actual_shape_enabled && memory && memory->get_can_grow();
+    prefill_batch_prefix.reset();
+    if (fit_pass) { prefill_batch_prefix = requested_tokens - prefill_tokens; }
+    if (active && memory && !fit_pass && !fit_prefill_cells(prefill_tokens)) {
+        return false;
     }
     if (active) {
         prefill_phase_active = true;
@@ -3340,9 +3366,23 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
 
     // A prefill graph covers the whole prompt it was sized for; the single-token
     // decode graph covers what the prefill left in memory and grows in decode().
-    const uint32_t prefill_horizon = !reserve_horizon_enabled ? 0 :
-        requested_tokens ? (GGML_PAD(requested_tokens, 256u) < cparams.n_ctx ? GGML_PAD(requested_tokens, 256u) : 0) :
-        reserve_horizon_bucket(memory_n_pos() + reserve_horizon_min);
+    const uint32_t prefill_horizon = prefill_horizon_for(requested_tokens);
+    auto admit_batch = [&]() {
+        if (!fit_pass) { return true; }
+        const uint32_t pass = std::min(prefill_tokens, cparams.n_ubatch);
+        if (!fit_prefill_pass(pass)) {
+            // Probe KV and graph together after the rejected scheduler has returned its
+            // buffers. Only the winning pass is submitted.
+            cparams.n_ubatch = pass;
+            if (!prefill_refit()) { return false; }
+        } else if (!sched) {
+            make_scheduler(graph_max_nodes(cparams.n_ubatch));
+            dense_graph_cache_begin_phase(1);
+            sched_need_reserve = false; // process_ubatch reserves the actual graph
+        }
+        *batch_limit = cparams.n_ubatch;
+        return true;
+    };
     auto reserve_ubatch = [&](uint32_t ubatch) {
         return reserve_graph_ubatch(ubatch, active && ubatch > 1 ? prefill_horizon :
             reserve_horizon_bucket(memory_n_pos() + 1));
@@ -3354,8 +3394,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 // A later batch of the prompt (the server reports the start of each): its first ubatch may need a
                 // graph of another shape, reserved as the prompt's first was, so the tier's prefill phase completes
                 // once that graph has its memory (process_ubatch), its reclaimer armed for the reserve.
+                if (fit_pass) { cpu_prefill_requested_tokens = prefill_tokens; }
                 cpu_prefill_reserve_pending = true;
-                return true;
+                return admit_batch();
             }
             const llama_expert_homes * homes = model.expert_homes();
             const int n_trunk = int(model.hparams.n_layer);
@@ -3459,7 +3500,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 (ggml_time_us() - transition_start_us) / 1000.0);
             // the VRAM tier's prefill phase completes once the graph is reserved: completing it disarms the
             // reclaimer that gives the graph its device memory
-            return true;
+            return admit_batch();
         }
 
         if (!cpu_prefill_actual_shape_active) {
@@ -3752,7 +3793,11 @@ bool llama_context::prefill_refit() {
     const bool freed_graph_mem = trimmed_instances > 0 || (have_refreshed_mem && free_after_trim > free_before_trim);
 
     auto try_reserve = [&](uint32_t ubatch) {
-        return reserve_graph_ubatch(ubatch, ubatch > 1 ? cpu_prefill_horizon :
+        if (prefill_batch_prefix) {
+            drop_scheduler(/*keep_kv_stage=*/true);
+            if (!fit_prefill_pass(ubatch)) { return false; }
+        }
+        return reserve_graph_ubatch(ubatch, ubatch > 1 || prefill_batch_prefix ? cpu_prefill_horizon :
             reserve_horizon_bucket(memory_n_pos() + 1));
     };
 
@@ -5049,6 +5094,22 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    if (prefill_batch_prefix && batch_inp.n_tokens > int32_t(cparams.n_ubatch)) { return 1; }
+    for (;;) {
+        bool refit_pass = false;
+        const int result = decode_batch(batch_inp, refit_pass);
+        if (!refit_pass) { return result; }
+        // The attempt submitted no rows. Its memory context is gone, so each probe
+        // can resize KV and the graph together without invalidating prepared slots.
+        cparams.n_ubatch = std::min(cparams.n_ubatch, uint32_t(batch_inp.n_tokens));
+        if (!prefill_refit()) { return -2; }
+        if (cparams.n_ubatch < uint32_t(batch_inp.n_tokens)) {
+            return 1; // the caller retries with the new physical pass size
+        }
+    }
+}
+
+int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass) {
     GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
 
     if (!memory) {
@@ -5147,10 +5208,22 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
-    if (t_compute_start_us == 0) {
-        t_compute_start_us = ggml_time_us();
+    if (prefill_batch_prefix) {
+        // A refit can split an already assembled server batch into several submissions.
+        *prefill_batch_prefix = uint32_t(balloc->get_batch().pos[0]);
+        cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon_for(*prefill_batch_prefix + n_tokens_all);
+        cpu_prefill_reserve_pending = true;
     }
-    n_queued_tokens += n_tokens_all;
+
+    // A splittable pass can be refused before submission. Reservation synchronizes
+    // the scheduler, so queue these rows only once their actual graph succeeds.
+    const int64_t pass_start_us = prefill_batch_prefix ? ggml_time_us() : 0;
+    if (!prefill_batch_prefix) {
+        if (t_compute_start_us == 0) {
+            t_compute_start_us = ggml_time_us();
+        }
+        n_queued_tokens += n_tokens_all;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
@@ -5177,6 +5250,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
             LLAMA_LOG_WARN("%s: the prompt graph for ubatch=%u was refused: %s\n", __func__, cparams.n_ubatch,
                 error.what());
+            if (prefill_batch_prefix) {
+                refit_pass = true;
+                return false;
+            }
             if (!prefill_refit()) {
                 throw;
             }
@@ -5526,9 +5603,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 // a prompt whose own graph does not fit: the batch split again with a smaller ubatch. Before submit
                 // every memory type restores its metadata exactly, so this holds on every model; the removal above
                 // runs only after a submit (or a failed restore), when the states may already be written.
-                if (status == GGML_STATUS_ALLOC_FAILED && restored && n_tokens_prev == 0 && prefill_refit()) {
-                    refit = true;
-                    break;
+                if (status == GGML_STATUS_ALLOC_FAILED && restored && n_tokens_prev == 0) {
+                    if (prefill_batch_prefix) {
+                        refit_pass = true;
+                        return 1;
+                    }
+                    if (prefill_refit()) {
+                        refit = true;
+                        break;
+                    }
                 }
 
                 switch (status) {
@@ -5537,6 +5620,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     case GGML_STATUS_FAILED:       return -3;
                     case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
                 }
+            }
+
+            if (prefill_batch_prefix) {
+                if (t_compute_start_us == 0) { t_compute_start_us = pass_start_us; }
+                n_queued_tokens += ubatch.n_tokens;
             }
 
             if (step_tuner_flip) {
@@ -8410,6 +8498,15 @@ bool llama_ssd_prefill_phase(llama_context * ctx, bool active,
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD phase transition failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD phase transition failed\n"); }
     return false;
+}
+
+uint32_t llama_ssd_prefill_begin_batch(llama_context * ctx, uint32_t prompt_tokens, uint32_t prefill_tokens) {
+    if (!ctx || prefill_tokens > prompt_tokens) { return 0; }
+    uint32_t limit = ctx->n_batch();
+    try { return ctx->moe_prefill_phase_workspace(true, prompt_tokens, prefill_tokens, &limit) ? limit : 0; }
+    catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD prefill admission failed: %s\n", failure.what()); }
+    catch (...) { LLAMA_LOG_ERROR("SSD prefill admission failed\n"); }
+    return 0;
 }
 
 uint32_t llama_ssd_active_ubatch_tokens(const llama_context * ctx) {
