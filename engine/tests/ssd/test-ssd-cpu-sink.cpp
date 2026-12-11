@@ -5489,6 +5489,7 @@ int main(int argc, char ** argv) {
         if (cache_mode) {
             require(!registered_lifecycle && pack.empty() && prefix.empty() && options.jsonl.empty() && options.resident_dir.empty(),
                     "cache tests cannot be combined with other test modes or real-pack measurement");
+            production_cache_admission_test();
             cache_tests(inputs, options.threads, ring_set ? options.ring_experts : 2);
         } else if (registered_lifecycle) {
             require(pack.empty() && prefix.empty() && options.jsonl.empty() && options.resident_dir.empty(), "registered lifecycle cannot be combined with real-pack measurement");
@@ -5502,7 +5503,6 @@ int main(int argc, char ** argv) {
 #endif
             tierless_budget_tests();
             production_large_q8_ring_depth_test();
-            production_cache_admission_test();
             synthetic_tests(inputs, options.threads, ring_set ? options.ring_experts : 2);
         }
         else { require(!prefix.empty(), "real pack requires fixture prefix"); real_test(inputs, pack, prefix, options); }
