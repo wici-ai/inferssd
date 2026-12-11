@@ -37,6 +37,6 @@
 
 ## Development
 
-- [Before opening a pull request](pre-pr-checklist.md) covers local checks and the evidence to include for each kind of change.
+- [Before opening a pull request](../AGENTS.md) covers local checks and the evidence to include for each kind of change.
 - [GPU prefill overhead](development/prefill-overhead.md): the placement cost model for batched GPU work.
 
