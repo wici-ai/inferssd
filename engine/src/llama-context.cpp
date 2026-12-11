@@ -5215,10 +5215,15 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         cpu_prefill_reserve_pending = true;
     }
 
-    if (t_compute_start_us == 0) {
-        t_compute_start_us = ggml_time_us();
+    // A splittable pass can be refused before submission. Reservation synchronizes
+    // the scheduler, so queue these rows only once their actual graph succeeds.
+    const int64_t pass_start_us = prefill_batch_prefix ? ggml_time_us() : 0;
+    if (!prefill_batch_prefix) {
+        if (t_compute_start_us == 0) {
+            t_compute_start_us = ggml_time_us();
+        }
+        n_queued_tokens += n_tokens_all;
     }
-    n_queued_tokens += n_tokens_all;
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
@@ -5615,6 +5620,11 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                     case GGML_STATUS_FAILED:       return -3;
                     case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
                 }
+            }
+
+            if (prefill_batch_prefix) {
+                if (t_compute_start_us == 0) { t_compute_start_us = pass_start_us; }
+                n_queued_tokens += ubatch.n_tokens;
             }
 
             if (step_tuner_flip) {
