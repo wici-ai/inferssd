@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#include "generic_head.glsl"
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) readonly buffer T {uint data_t[];};
+layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;
+
+shared FLOAT_TYPE tmpmax[BLOCK_SIZE];
+shared uint tmp[BLOCK_SIZE];
+
+void main() {
+    const uint row      = gl_WorkGroupID.x;
+    const uint col      = gl_LocalInvocationID.x;
+    const uint n_chunks = p.KY;
+
+    const uint k_invalid = 0xFFFFFFFFu;
+    A_TYPE amax = A_TYPE(uintBitsToFloat(0xFF800000u));
+    uint acol = k_invalid;
+
+    const uint base = row * n_chunks;
+    for (uint c = col; c < n_chunks; c += BLOCK_SIZE) {
+        const uint in_idx = (base + c) * 2u;
+        const A_TYPE val  = A_TYPE(uintBitsToFloat(data_t[in_idx + 0u]));
+        const uint   idx  = data_t[in_idx + 1u];
+        if (idx != k_invalid && (acol == k_invalid || val > amax || (val == amax && idx < acol))) {
+            amax = val;
+            acol = idx;
+        }
+    }
+
+    tmp[col] = acol;
+    tmpmax[col] = amax;
+
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (col < s) {
+            const A_TYPE omax = tmpmax[col + s];
+            const uint   ocol = tmp[col + s];
+            if (ocol != k_invalid && (tmp[col] == k_invalid || omax > tmpmax[col] || (omax == tmpmax[col] && ocol < tmp[col]))) {
+                tmpmax[col] = omax;
+                tmp[col] = ocol;
+            }
+        }
+        barrier();
+    }
+
+    if (col == 0) {
+        const uint best = tmp[0];
+        data_d[row] = D_TYPE((best == k_invalid || (p.KX > 0 && isnan(data_a[row * p.KX]))) ? 0u : best);
+    }
+}

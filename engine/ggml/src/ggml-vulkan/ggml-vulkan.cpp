@@ -83,6 +83,12 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 #define YIELD()
 #endif
 
+#if defined(_WIN32)
+# include <windows.h>
+#else
+# include <sys/mman.h>
+#endif
+
 #if defined(__linux__)
 #include <chrono>
 #include <dirent.h>
@@ -848,6 +854,8 @@ struct vk_device_struct {
     uint32_t shader_core_count;
     bool uma;
     bool uma_host_accessible;
+    bool uma_growable_host_accessible;
+    uint32_t uma_growable_memory_type;
     bool rebar;
     bool prefer_host_memory;
     bool float_controls_rte_fp16;
@@ -1072,6 +1080,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_multipass1_f32;
+    vk_pipeline pipeline_argmax_multipass2_f32;
     vk_pipeline pipeline_count_equal_i32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
@@ -1196,9 +1206,11 @@ struct vk_buffer_struct {
     // A growable buffer: a sparse residency buffer over all its addresses, with one allocation bound after another to
     // the prefix it holds memory for (ggml_vk_buffer_set_committed)
     bool sparse = false;
+    bool sparse_host_backed = false;
     uint32_t sparse_memory_type = 0;
     uint32_t sparse_memory_heap = 0;
     size_t sparse_block = 0;
+    size_t sparse_host_reserved = 0;
     size_t committed = 0;
     std::vector<std::pair<vk::DeviceMemory, size_t>> sparse_memory; // each allocation and the bytes it binds
 
@@ -1214,6 +1226,14 @@ struct vk_buffer_struct {
             device->device.destroyBuffer(buffer);
             for (const auto & memory : sparse_memory) {
                 device->device.freeMemory(memory.first);
+            }
+            if (sparse_host_backed && ptr != nullptr) {
+#if defined(_WIN32)
+                VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+                munmap(ptr, sparse_host_reserved);
+#endif
+                ptr = nullptr;
             }
             return;
         }
@@ -3395,8 +3415,52 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bo
     return buf;
 }
 
+static void * ggml_vk_host_va_reserve(size_t size) {
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void * p = mmap(NULL, size, PROT_NONE, flags, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+static bool ggml_vk_host_va_commit(void * ptr, size_t size) {
+#if defined(_WIN32)
+    return VirtualAlloc(ptr, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(ptr, size, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+static void ggml_vk_host_va_decommit(void * ptr, size_t size) {
+#if defined(_WIN32)
+    VirtualFree(ptr, size, MEM_DECOMMIT);
+#else
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    mmap(ptr, size, PROT_NONE, flags, -1, 0);
+#endif
+}
+
+static void ggml_vk_host_va_release(void * ptr, size_t reserved) {
+#if defined(_WIN32)
+    (void) reserved;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, reserved);
+#endif
+}
+
 // A growable buffer: its addresses, and so every tensor in it, are fixed at once; memory comes as
-// ggml_vk_buffer_set_committed binds it. Never mapped: reads and writes go through the GPU's copies.
+// ggml_vk_buffer_set_committed binds it. On UMA devices that support importing host allocations into
+// sparse residency buffers (uma_growable_host_accessible), each committed prefix is backed by a single
+// contiguous reserved/committed host VA range so both GPU and CPU access it in place with zero copy.
 static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) {
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -3411,32 +3475,74 @@ static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) 
     if (device->buffer_device_address) {
         usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
     }
-    buf->buffer = device->device.createBuffer({
+    vk::BufferCreateInfo bci{
         vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency, size, usage_flags,
-        vk::SharingMode::eExclusive, 0, nullptr });
+        vk::SharingMode::eExclusive, 0, nullptr };
+    vk::ExternalMemoryBufferCreateInfo ext_bci;
+    const bool want_host_backed = device->uma_growable_host_accessible;
+    if (want_host_backed) {
+        ext_bci.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+        bci.setPNext(&ext_bci);
+    }
+    buf->buffer = device->device.createBuffer(bci);
 
     // the memory the device's own buffers take, only bound as the buffer grows
     vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
     vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
-    std::vector<uint32_t> memory_types;
-    for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
-        memory_types = ggml_vk_find_memory_properties(&mem_props, &mem_req, flags);
-        if (!memory_types.empty()) {
-            break;
+    uint32_t chosen_memory_type = UINT32_MAX;
+    bool host_backed = false;
+    if (want_host_backed &&
+        device->uma_growable_memory_type < mem_props.memoryTypeCount &&
+        (mem_req.memoryTypeBits & (1u << device->uma_growable_memory_type))) {
+        chosen_memory_type = device->uma_growable_memory_type;
+        host_backed = true;
+    } else {
+        if (want_host_backed) {
+            device->device.destroyBuffer(buf->buffer);
+            bci.setPNext(nullptr);
+            buf->buffer = device->device.createBuffer(bci);
+            mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
+        }
+        std::vector<uint32_t> memory_types;
+        for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
+            memory_types = ggml_vk_find_memory_properties(&mem_props, &mem_req, flags);
+            if (!memory_types.empty()) {
+                chosen_memory_type = memory_types.front();
+                break;
+            }
         }
     }
-    if (memory_types.empty()) {
+    if (chosen_memory_type == UINT32_MAX) {
         device->device.destroyBuffer(buf->buffer);
         throw vk::OutOfDeviceMemoryError("No memory type for a sparse buffer");
     }
 
+    size_t block = mem_req.alignment;
+    if (host_backed && device->min_imported_host_pointer_alignment > block) {
+        block = device->min_imported_host_pointer_alignment;
+    }
+
+    void * host_base = nullptr;
+    size_t host_reserved = 0;
+    if (host_backed) {
+        host_reserved = ((size + block - 1) / block) * block;
+        host_base = ggml_vk_host_va_reserve(host_reserved);
+        if (host_base == nullptr) {
+            device->device.destroyBuffer(buf->buffer);
+            throw vk::OutOfDeviceMemoryError("Failed to reserve host VA for growable UMA buffer");
+        }
+    }
+
     buf->sparse = true;
-    buf->sparse_memory_type = memory_types.front();
+    buf->sparse_host_backed = host_backed;
+    buf->sparse_memory_type = chosen_memory_type;
     buf->sparse_memory_heap = mem_props.memoryTypes[buf->sparse_memory_type].heapIndex;
-    buf->sparse_block = mem_req.alignment;
-    // reached through the GPU only, whatever the memory type: nothing maps it
-    buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
-    buf->ptr = nullptr;
+    buf->sparse_block = block;
+    buf->sparse_host_reserved = host_reserved;
+    buf->memory_property_flags = host_backed
+        ? mem_props.memoryTypes[buf->sparse_memory_type].propertyFlags
+        : vk::MemoryPropertyFlagBits::eDeviceLocal;
+    buf->ptr = host_base;
     buf->device = device;
     buf->size = size;
 
@@ -3471,6 +3577,7 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     const size_t block = buf->sparse_block;
     const size_t target = std::min(buf->size, (bytes + block - 1) / block * block);
 
+    const size_t prev_committed = buf->committed;
     std::vector<vk::SparseMemoryBind> unbinds;
     std::vector<vk::DeviceMemory> unbound;
     while (!buf->sparse_memory.empty() && buf->committed - buf->sparse_memory.back().second >= target) {
@@ -3483,6 +3590,13 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
         ggml_vk_bind_sparse(buf, unbinds);
         for (const auto & memory : unbound) {
             device->device.freeMemory(memory);
+        }
+        if (buf->sparse_host_backed && prev_committed > buf->committed) {
+            const size_t prev_host_end = ((prev_committed + block - 1) / block) * block;
+            const size_t new_host_end = ((buf->committed + block - 1) / block) * block;
+            if (prev_host_end > new_host_end) {
+                ggml_vk_host_va_decommit((uint8_t *) buf->ptr + new_host_end, prev_host_end - new_host_end);
+            }
         }
     }
     if (target <= buf->committed) {
@@ -3510,10 +3624,27 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
         if (cur_alloc_size > alloc_size) {
             continue;
         }
+        void * chunk_ptr = nullptr;
         try {
-            memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &mem_flags_info });
+            if (buf->sparse_host_backed) {
+                chunk_ptr = (uint8_t *) buf->ptr + buf->committed;
+                if (!ggml_vk_host_va_commit(chunk_ptr, cur_alloc_size)) {
+                    throw vk::OutOfHostMemoryError("Failed to commit host VA for growable UMA buffer");
+                }
+                vk::ImportMemoryHostPointerInfoEXT import_info;
+                import_info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+                import_info.pHostPointer = chunk_ptr;
+                import_info.setPNext(&mem_flags_info);
+                memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &import_info });
+            } else {
+                memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &mem_flags_info });
+            }
             break;
         } catch (const vk::SystemError& e) {
+            if (chunk_ptr != nullptr) {
+                ggml_vk_host_va_decommit(chunk_ptr, cur_alloc_size);
+                chunk_ptr = nullptr;
+            }
             size_t freed = 0;
             guard.unlock();
             const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, more, &freed);
@@ -5431,6 +5562,12 @@ static void ggml_vk_load_shaders(vk_device& device) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    if (device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256 &&
+        256 * (sizeof(float) + sizeof(uint32_t)) <= device->properties.limits.maxComputeSharedMemorySize) {
+        ggml_vk_create_pipeline(device, device->pipeline_argmax_multipass1_f32, "argmax_multipass1_f32", argmax_multipass1_f32_len, argmax_multipass1_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { 256 }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_argmax_multipass2_f32, "argmax_multipass2_f32", argmax_multipass2_f32_len, argmax_multipass2_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 256 }, 1);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
 
@@ -6548,6 +6685,97 @@ static vk_device ggml_vk_get_device(size_t idx) {
         };
 
         device->fence = device->device.createFence({});
+
+        device->uma_growable_host_accessible = false;
+        device->uma_growable_memory_type = UINT32_MAX;
+        if (device->uma_host_accessible && device->external_memory_host && device->sparse_queue != nullptr) {
+            vk::Buffer probe_buf = VK_NULL_HANDLE;
+            vk::DeviceMemory probe_mem = VK_NULL_HANDLE;
+            void * probe_va = nullptr;
+            size_t probe_reserved = 0;
+            try {
+                const vk::BufferCreateFlags probe_flags =
+                    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+                vk::BufferUsageFlags probe_usage = vk::BufferUsageFlagBits::eStorageBuffer |
+                    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+                if (device->buffer_device_address) {
+                    probe_usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+                }
+                const vk::PhysicalDeviceExternalBufferInfo ext_buf_info {
+                    probe_flags,
+                    probe_usage,
+                    vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT
+                };
+                const vk::ExternalBufferProperties ext_buf_props =
+                    device->physical_device.getExternalBufferProperties(ext_buf_info);
+                if (ext_buf_props.externalMemoryProperties.externalMemoryFeatures & vk::ExternalMemoryFeatureFlagBits::eImportable) {
+                    vk::ExternalMemoryBufferCreateInfo ext_bci;
+                    ext_bci.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+                    vk::BufferCreateInfo bci{
+                        probe_flags,
+                        1048576, probe_usage, vk::SharingMode::eExclusive, 0, nullptr };
+                    bci.setPNext(&ext_bci);
+                    probe_buf = device->device.createBuffer(bci);
+                    vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(probe_buf);
+                    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+                    const size_t block = std::max<size_t>(mem_req.alignment, device->min_imported_host_pointer_alignment);
+                    probe_reserved = ((1048576 + block - 1) / block) * block;
+                    probe_va = ggml_vk_host_va_reserve(probe_reserved);
+                    if (probe_va && ggml_vk_host_va_commit(probe_va, block)) {
+                        auto host_props = device->device.getMemoryHostPointerPropertiesEXT(
+                            vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, probe_va);
+                        const auto cached_flags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+                            vk::MemoryPropertyFlagBits::eHostVisible |
+                            vk::MemoryPropertyFlagBits::eHostCoherent |
+                            vk::MemoryPropertyFlagBits::eHostCached;
+                        uint32_t mtype = UINT32_MAX;
+                        for (uint32_t mt : ggml_vk_find_memory_properties(&mem_props, &mem_req, cached_flags)) {
+                            if (host_props.memoryTypeBits & (1u << mt)) {
+                                mtype = mt;
+                                break;
+                            }
+                        }
+                        if (mtype != UINT32_MAX) {
+                            vk::MemoryAllocateFlagsInfo flags_info {
+                                device->buffer_device_address ? vk::MemoryAllocateFlags(vk::MemoryAllocateFlagBits::eDeviceAddress) : vk::MemoryAllocateFlags() };
+                            vk::ImportMemoryHostPointerInfoEXT import_info;
+                            import_info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+                            import_info.pHostPointer = probe_va;
+                            import_info.setPNext(&flags_info);
+                            probe_mem = device->device.allocateMemory({ block, mtype, &import_info });
+                            const vk::SparseMemoryBind bind { 0, block, probe_mem, 0 };
+                            const vk::SparseBufferMemoryBindInfo bbi(probe_buf, 1, &bind);
+                            vk::BindSparseInfo bsi;
+                            bsi.setBufferBinds(bbi);
+                            device->sparse_queue->queue.bindSparse(bsi, device->fence);
+                            VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "probe bindSparse");
+                            device->device.resetFences({ device->fence });
+                            const vk::SparseMemoryBind unbind { 0, block, nullptr, 0 };
+                            const vk::SparseBufferMemoryBindInfo ubbi(probe_buf, 1, &unbind);
+                            vk::BindSparseInfo ubsi;
+                            ubsi.setBufferBinds(ubbi);
+                            device->sparse_queue->queue.bindSparse(ubsi, device->fence);
+                            VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "probe unbindSparse");
+                            device->device.resetFences({ device->fence });
+                            device->uma_growable_memory_type = mtype;
+                            device->uma_growable_host_accessible = true;
+                        }
+                    }
+                } else {
+                    GGML_LOG_INFO("ggml_vulkan: sparse buffers do not report IMPORTABLE for host pointers on %s; using device-only sparse\n", device->name.c_str());
+                }
+            } catch (const vk::SystemError& e) {
+                GGML_LOG_INFO("ggml_vulkan: host-backed growable UMA probe unsupported (%s); using device-only sparse\n", e.what());
+                device->uma_growable_host_accessible = false;
+                device->uma_growable_memory_type = UINT32_MAX;
+            }
+            if (probe_buf) { device->device.destroyBuffer(probe_buf); }
+            if (probe_mem) { device->device.freeMemory(probe_mem); }
+            if (probe_va)  { ggml_vk_host_va_release(probe_va, probe_reserved); }
+            if (device->uma_growable_host_accessible) {
+                GGML_LOG_INFO("ggml_vulkan: host-backed growable UMA buffers enabled on %s\n", device->name.c_str());
+            }
+        }
 
         device->idx = idx;
 
@@ -13721,7 +13949,43 @@ static void ggml_vk_cumsum(ggml_backend_vk_context * ctx, vk_context& subctx, co
 }
 
 static void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f });
+    const uint32_t kx = (uint32_t)src0->ne[0];
+    const uint32_t nr = (uint32_t)ggml_nrows(src0);
+    // Single-workgroup argmax runs only one subgroup per row; for large vocab rows with small batch
+    // (e.g. greedy/speculative argmax over 32k-256k logits), spread each row across workgroups in two passes.
+    if (kx >= 32768 && nr <= 8 && ctx->device->pipeline_argmax_multipass1_f32 && ctx->device->pipeline_argmax_multipass2_f32) {
+        const uint32_t n_chunks = std::min<uint32_t>(256u, CEIL_DIV(kx, 256u));
+        const size_t temp_size = size_t(nr) * size_t(n_chunks) * 2u * sizeof(uint32_t);
+        if (ctx->prealloc_size_split_k < temp_size) {
+            ctx->prealloc_size_split_k = temp_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+
+        vk_pipeline pipeline1 = ctx->device->pipeline_argmax_multipass1_f32;
+        vk_pipeline pipeline2 = ctx->device->pipeline_argmax_multipass2_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline1, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline2, 1);
+
+        vk_subbuffer src_buf  = ggml_vk_tensor_subbuffer(ctx, src0);
+        vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+        vk_subbuffer temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+
+        if (ctx->prealloc_split_k_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+
+        const vk_op_push_constants pc1 = { kx, nr,       0.0f, 0.0f, 0.0f, 0.0f };
+        const vk_op_push_constants pc2 = { kx, n_chunks, 0.0f, 0.0f, 0.0f, 0.0f };
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline1, { src_buf, temp_buf }, pc1, { n_chunks, nr, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline2, { src_buf, temp_buf, dst_buf }, pc2, { nr, 1, 1 });
+
+        ctx->prealloc_split_k_need_sync = true;
+        return;
+    }
+
+    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { kx, nr, 0.0f, 0.0f, 0.0f, 0.0f });
 }
 
 static void ggml_vk_count_equal(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -15708,7 +15972,8 @@ static void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
     if (ctx && ctx->dev_buffer && ctx->dev_buffer->device &&
         ctx->dev_buffer->device->uma_host_accessible &&
-        !ctx->dev_buffer->sparse && ctx->dev_buffer->ptr != nullptr) {
+        (!ctx->dev_buffer->sparse || ctx->dev_buffer->sparse_host_backed) &&
+        ctx->dev_buffer->ptr != nullptr) {
         return ctx->dev_buffer->ptr;
     }
     return vk_ptr_base;
@@ -18952,11 +19217,20 @@ bool vk_prefill_scatter_add_async(ggml_backend_t backend,
 }} // namespace ssd::gpu
 
 static bool ggml_backend_vk_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
-    if (buft == nullptr || buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+    if (buft == nullptr) {
         return false;
     }
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
-    return ctx != nullptr && ctx->device != nullptr && ctx->device->uma_host_accessible;
+    if (ctx == nullptr || ctx->device == nullptr || !ctx->device->uma_host_accessible) {
+        return false;
+    }
+    if (buft->iface.alloc_buffer == ggml_backend_vk_buffer_type_alloc_buffer) {
+        return true;
+    }
+    if (buft->iface.alloc_buffer == ggml_backend_vk_buffer_type_growable_alloc_buffer) {
+        return ctx->device->uma_growable_host_accessible;
+    }
+    return false;
 }
 
 static size_t ggml_backend_vk_ssd_dev_weight_alignment(ggml_backend_dev_t dev, enum ggml_type type) {
