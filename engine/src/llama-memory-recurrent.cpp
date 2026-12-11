@@ -1193,8 +1193,12 @@ bool llama_memory_recurrent::state_can_keep_at() const {
     return keep_supported && !hparams.no_alloc;
 }
 
+bool llama_memory_recurrent::state_prepare_keep(llama_seq_id seq_id) {
+    return keep_supported && seq_id >= 0 && (uint32_t) seq_id < size && alloc_keep();
+}
+
 bool llama_memory_recurrent::state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
-    if (!keep_supported || seq_id < 0 || (uint32_t) seq_id >= size || n_tokens <= 0 || !alloc_keep()) {
+    if (n_tokens <= 0 || !state_prepare_keep(seq_id)) {
         return false;
     }
     keep = { seq_id, n_tokens, false };

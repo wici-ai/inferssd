@@ -4468,26 +4468,14 @@ private:
 
                     if (adapt_slow_prefill(slot)) continue;
 
-                    // The cache decision can change again when sequence removal fails.
-                    // Reserve only after the remaining prompt length is final.
-                    int32_t slot_batch_end = n_batch;
-                    if (slot.task->need_sampling()) {
-                        const uint32_t prompt_tokens = static_cast<uint32_t>(slot.task->n_tokens());
-                        const uint32_t prefill_tokens = prompt_tokens -
-                            static_cast<uint32_t>(slot.prompt.n_tokens());
-                        uint32_t limit = n_batch;
-                        if (slot.can_split() && !input_tokens.has_mtmd) {
-                            limit = llama_ssd_prefill_begin_batch(slot.ctx, prompt_tokens, prefill_tokens);
-                        } else if (!server_moe_workspace_transition(slot.ctx, "request_begin",
-                                slot.task->id, prompt_tokens, prefill_tokens)) {
-                            limit = 0;
-                        }
-                        if (!limit) {
+                    const bool admit_text_batch = slot.task->need_sampling() && slot.can_split() && !input_tokens.has_mtmd;
+                    if (slot.task->need_sampling() && !admit_text_batch) {
+                        if (!server_moe_workspace_transition(slot.ctx, "request_begin", slot.task->id,
+                                slot.task->n_tokens(), slot.task->n_tokens() - slot.prompt.n_tokens())) {
                             send_error(slot, "failed to prepare GPU memory for prompt processing", ERROR_TYPE_SERVER);
                             slot.release();
                             continue;
                         }
-                        slot_batch_end = int32_t(std::min<int64_t>(n_batch, int64_t(batch.n_tokens) + limit));
                         n_ubatch = llama_n_ubatch(ctx);
                     }
 
@@ -4507,20 +4495,8 @@ private:
                         slot.n_prompt_tokens_cache < n_shared &&
                         slot.prompt.adapter_key && slot.prompt.adapter_key->empty() ? n_shared : 0;
 
-                    // If using an alora, there may be uncached tokens that come
-                    // before the invocation sequence. When this happens, the
-                    // tokens before the invocation sequence need to be
-                    // processed without the adapter in a separate batch, then
-                    // the adapter needs to be enabled for the remaining tokens.
-                    if (lora_all_alora(slot.lora) && slot.alora_invocation_start - 1 > slot.prompt.n_tokens()) {
-                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
-                        const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
-                        GGML_ASSERT(enabled_loras.size() == 1);
-                        alora_scale = slot.lora[enabled_loras[0]].scale;
-                        slot.lora[enabled_loras[0]].scale = 0.0f;
-                        alora_disabled_id = enabled_loras[0];
-                    }
-
+                    const bool before_alora = lora_all_alora(slot.lora) &&
+                        slot.alora_invocation_start - 1 > slot.prompt.n_tokens();
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !slot.task->side_job_ready_ms;
 
                     // make checkpoints only for completion tasks
@@ -4604,6 +4580,63 @@ private:
                         n_tokens_prev == 0 && n_end >= 64 && n_end > n_slot_start &&
                         llama_state_seq_can_keep_at(ctx);
 
+                    const bool at_point = do_checkpoint && n_slot_start >= 64 && slot.task->points.has(n_slot_start);
+                    const int64_t n_at_shared = at_point && slot.task->points.kept(n_slot_start) ? n_slot_start : 0;
+
+                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
+                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
+
+                    // Save the shared/context prefix BEFORE arming keep_at for this batch so any GPU-held
+                    // context_branch checkpoint from the previous batch is queued and filled before keep is reused.
+                    if (n_at_shared > 0 && n_at_shared != persist_at &&
+                        slot.n_prompt_tokens_cache < n_at_shared && pos_min >= 0 && !has_mtmd) {
+                        keep_shared_prefix(slot, n_at_shared, true);
+                    }
+
+                    int64_t slot_end = std::min<int64_t>(n_prompt, n_slot_start + n_batch - n_tokens_prev);
+                    if (persist_at > n_slot_start) { slot_end = std::min(slot_end, persist_at); }
+                    const int64_t alora_end = slot.alora_invocation_start - 1;
+                    if ((before_alora || alora_scale > 0) && alora_end >= n_slot_start) {
+                        slot_end = std::min(slot_end, alora_end);
+                    }
+                    if (do_checkpoint) {
+                        slot_end = server_prompt_batch_end(n_slot_start, slot_end, n_prompt, slot.task->points,
+                                n_batch, params_base.checkpoint_branch_points, !want_keep_end, skip_optional_split);
+                    }
+
+                    // A recurrent memory can checkpoint n_end inside the final batch. If a context branch
+                    // needs the same buffer or the keep allocation fails, stop at n_end before reserving KV.
+                    if (want_keep_end && slot_end > n_end &&
+                            (slot.task->points.context_branch_in(n_slot_start, slot_end) >= 64 ||
+                             !llama_state_seq_prepare_keep(ctx, slot.id))) {
+                        slot_end = n_end;
+                    }
+                    if (admit_text_batch && slot_end > n_slot_start) {
+                        const uint32_t limit = llama_ssd_prefill_begin_batch(slot.ctx, n_prompt,
+                                n_prompt - n_slot_start, slot_end - n_slot_start);
+                        if (!limit) {
+                            send_error(slot, "failed to prepare GPU memory for prompt processing", ERROR_TYPE_SERVER);
+                            slot.release();
+                            continue;
+                        }
+                        slot_end = n_slot_start + limit;
+                        n_ubatch = llama_n_ubatch(ctx);
+                    }
+
+                    // If using an alora, there may be uncached tokens that come
+                    // before the invocation sequence. When this happens, the
+                    // tokens before the invocation sequence need to be
+                    // processed without the adapter in a separate batch, then
+                    // the adapter needs to be enabled for the remaining tokens.
+                    if (before_alora) {
+                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
+                        const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
+                        GGML_ASSERT(enabled_loras.size() == 1);
+                        alora_scale = slot.lora[enabled_loras[0]].scale;
+                        slot.lora[enabled_loras[0]].scale = 0.0f;
+                        alora_disabled_id = enabled_loras[0];
+                    }
+
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
                     if (n_tokens_prev == 0 && !monitor_slot && slot.prompt.n_tokens() < n_prompt &&
@@ -4612,19 +4645,11 @@ private:
                         monitor_start_done      = slot.n_prompt_tokens_processed;
                         force_single_slot_batch = true;
                     }
-                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < slot_batch_end) {
+                    while (slot.prompt.n_tokens() < slot_end) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
                             break; // end of text chunk
-                        }
-
-                        // if this is an alora request with pre-invocation
-                        // tokens that are not cached, we need to stop filling
-                        // this batch at those pre-invocation tokens.
-                        if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
-                            SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
-                            break;
                         }
 
                         // embedding requires all tokens in the batch to be output
@@ -4637,18 +4662,6 @@ private:
 
                         slot.n_prompt_tokens_processed++;
 
-                        // A memory that can only be checkpointed between batches stops the batch at the places
-                        // checkpoint_decoded_prompt() keeps. Upstream also stops n_ubatch tokens earlier
-                        // (ggml-org/llama.cpp#20288), for a checkpoint that the end one replaces at once with
-                        // --ctx-checkpoints 1; each extra prompt batch streams the experts again.
-                        if (slot.prompt.n_tokens() == persist_at ||
-                            (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), n_prompt,
-                                                                        slot.task->points, n_batch,
-                                                                        params_base.checkpoint_branch_points,
-                                                                        /*stop_at_end=*/!want_keep_end,
-                                                                        skip_optional_split))) {
-                            break;
-                        }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went
                         // past it is the batch's last.
                         if (checkpoint_after_decode) {
@@ -4660,64 +4673,25 @@ private:
                     }
 
                     // the number of tokens added to the batch for the current slot
-                    auto n_tokens_cur = batch.n_tokens - n_tokens_prev;
+                    const auto n_tokens_cur = batch.n_tokens - n_tokens_prev;
                     if (n_tokens_cur > 0) {
                         slot.invalidate_prompt_stage();
                     }
 
-                    // the batch starts at one of the prompt's points, where the one before it stopped; at the end
-                    // of the shared or the context prefix, the state goes to the prompt cache too
-                    const int64_t n_batch_start = slot.prompt.n_tokens() - n_tokens_cur;
-                    const bool    at_point      = do_checkpoint && n_batch_start >= 64 &&
-                                                  slot.task->points.has(n_batch_start);
-                    const int64_t n_at_shared   = at_point && slot.task->points.kept(n_batch_start) ? n_batch_start : 0;
-
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
-
-                    // Save the shared/context prefix BEFORE arming keep_at for this batch so any GPU-held
-                    // context_branch checkpoint from the previous batch is queued and filled before keep is reused.
-                    if (n_at_shared > 0 && n_at_shared != persist_at &&
-                        slot.n_prompt_tokens_cache < n_at_shared && pos_min >= 0 && !has_mtmd) {
-                        keep_shared_prefix(slot, n_at_shared, true);
-                    }
-
-                    auto trim_to_end = [&]() {
-                        const int64_t trim = slot.prompt.n_tokens() - n_end;
-                        batch.n_tokens -= trim;
-                        slot.prompt.tokens.keep_first(n_end);
-                        slot.n_prompt_tokens_processed -= trim;
-                        n_tokens_cur = batch.n_tokens - n_tokens_prev;
-                    };
-
-                    // A memory checkpointed only between batches does not stop the batch where the user's context
-                    // parts (another mode, commands the user approved), or at n_end (final 4 tokens), which would
-                    // cost a pass over the weights: it keeps the state there inside the batch when it can.
                     slot.prompt_batch.n_kept = 0;
                     slot.prompt_batch.kept_materialize_on_save = false;
-                    if (want_keep_end && slot.prompt.n_tokens() > n_end && n_batch_start < n_end) {
-                        const int64_t n_ctx_branch = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
-                        if (n_ctx_branch >= 64) {
-                            // A context_branch point also falls in this batch; fall back to stopping at n_end so
-                            // this batch keeps n_ctx_branch in-batch and the next batch checkpoints n_end.
-                            trim_to_end();
-                        } else {
-                            if (prompt_cache) {
-                                prompt_cache->fill_kept(ctx, -1);
-                            }
-                            materialize_all_end_checkpoints();
-                            if (llama_state_seq_keep_at(ctx, slot.id, n_end)) {
-                                slot.prompt_batch.n_kept                   = n_end;
-                                slot.prompt_batch.kept_row_end             = batch.n_tokens;
-                                slot.prompt_batch.kept_materialize_on_save = true;
-                                force_single_slot_batch                    = true;
-                            } else {
-                                trim_to_end();
-                            }
-                        }
+                    if (want_keep_end && slot.prompt.n_tokens() > n_end) {
+                        if (prompt_cache) { prompt_cache->fill_kept(ctx, -1); }
+                        materialize_all_end_checkpoints();
+                        // The buffer was reserved before admission and remains owned by this memory.
+                        GGML_ASSERT(llama_state_seq_keep_at(ctx, slot.id, n_end));
+                        slot.prompt_batch.n_kept                   = n_end;
+                        slot.prompt_batch.kept_row_end             = batch.n_tokens;
+                        slot.prompt_batch.kept_materialize_on_save = true;
+                        force_single_slot_batch                    = true;
                     }
                     if (slot.prompt_batch.n_kept == 0 && do_checkpoint && n_tokens_cur > 0 && !has_mtmd) {
-                        const int64_t n_kept = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
+                        const int64_t n_kept = slot.task->points.context_branch_in(n_slot_start, slot.prompt.n_tokens());
                         if (n_kept >= 64) {
                             if (prompt_cache) {
                                 prompt_cache->fill_kept(ctx, -1);

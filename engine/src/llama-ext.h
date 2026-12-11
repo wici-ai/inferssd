@@ -140,3 +140,6 @@ LLAMA_API bool     llama_model_dspark_has_markov_context(const struct llama_mode
 
 // Whether llama_state_seq_keep_at() is supported by this context's memory and model graph.
 LLAMA_API bool     llama_state_seq_can_keep_at(const struct llama_context * ctx);
+
+// Reserve its checkpoint buffer without replacing the state held for a previous batch.
+LLAMA_API bool     llama_state_seq_prepare_keep(struct llama_context * ctx, llama_seq_id seq_id);

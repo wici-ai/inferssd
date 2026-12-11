@@ -75,6 +75,7 @@ public:
     // the recurrence up to it and on from it, and copies the state there into the *_keep rows, so the
     // prompt is checkpointed there without ending a batch. Only where the model's graph does it (keep_supported).
     bool state_can_keep_at() const override;
+    bool state_prepare_keep(llama_seq_id seq_id) override;
     bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;

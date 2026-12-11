@@ -3364,23 +3364,41 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         }
     }
 
-    // A prefill graph covers the whole prompt it was sized for; the single-token
-    // decode graph covers what the prefill left in memory and grows in decode().
     const uint32_t prefill_horizon = prefill_horizon_for(requested_tokens);
-    auto admit_batch = [&]() {
-        if (!fit_pass) { return true; }
-        const uint32_t pass = std::min(prefill_tokens, cparams.n_ubatch);
-        if (!fit_prefill_pass(pass)) {
-            // Probe KV and graph together after the rejected scheduler has returned its
-            // buffers. Only the winning pass is submitted.
-            cparams.n_ubatch = pass;
-            if (!prefill_refit()) { return false; }
-        } else if (!sched) {
-            make_scheduler(graph_max_nodes(cparams.n_ubatch));
-            dense_graph_cache_begin_phase(1);
-            sched_need_reserve = false; // process_ubatch reserves the actual graph
+    auto admit_batch = [&](bool first) {
+        if (fit_pass) {
+            // Keep the request's selected ceiling for the next batch. This graph and its
+            // KV only cover the rows the caller can submit before its next boundary.
+            cparams.n_ubatch = std::min(cpu_prefill_selected_ubatch, *batch_limit);
+            if (!fit_prefill_pass(cparams.n_ubatch)) {
+                if (!prefill_refit()) { return false; }
+                *batch_limit = cparams.n_ubatch;
+                return true;
+            }
+            *batch_limit = cparams.n_ubatch;
+        } else if (first) {
+            cparams.n_ubatch = cpu_prefill_selected_ubatch;
+            cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon;
+        } else {
+            return true;
         }
-        *batch_limit = cparams.n_ubatch;
+
+        const size_t prompt_nodes = graph_max_nodes(cparams.n_ubatch);
+        if (!sched || sched_max_nodes < prompt_nodes) {
+            drop_scheduler(/*keep_kv_stage=*/true);
+            if (cpu_sink_runtime) {
+                cpu_sink_runtime->release_workspace();
+                cpu_sink_runtime->release_pass();
+            }
+            make_scheduler(prompt_nodes);
+            sched_need_reserve = false; // process_ubatch reserves the actual graph
+        } else if (first) {
+            synchronize();
+            dense_graph_cache_end_phase();
+        } else {
+            return true;
+        }
+        dense_graph_cache_begin_phase(1);
         return true;
     };
     auto reserve_ubatch = [&](uint32_t ubatch) {
@@ -3396,7 +3414,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 // once that graph has its memory (process_ubatch), its reclaimer armed for the reserve.
                 if (fit_pass) { cpu_prefill_requested_tokens = prefill_tokens; }
                 cpu_prefill_reserve_pending = true;
-                return admit_batch();
+                return admit_batch(false);
             }
             const llama_expert_homes * homes = model.expert_homes();
             const int n_trunk = int(model.hparams.n_layer);
@@ -3464,27 +3482,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             // prompt, after its input rows' reads are issued (llm_graph_input_i::prefetch). Until then the context
             // keeps the decode graph's scheduler. A graph that does not fit takes a smaller ubatch there, the batch
             // split again (prefill_refit).
-            cparams.n_ubatch = target;
-            sched_reserve_n_ctx = prefill_horizon;
-            cpu_prefill_horizon = prefill_horizon;
             cpu_prefill_requested_tokens = prefill_tokens;
-            // The scheduler holds the prompt's graph: where the decode graph's one holds fewer nodes than a graph of
-            // the prompt's size may have (graph_max_nodes), a scheduler of that capacity, still unreserved.
-            const size_t prompt_nodes = graph_max_nodes(target);
-            if (!sched || sched_max_nodes < prompt_nodes) {
-                drop_scheduler(/*keep_kv_stage=*/true);
-                if (cpu_sink_runtime) {
-                    cpu_sink_runtime->release_workspace();
-                    cpu_sink_runtime->release_pass();
-                }
-                make_scheduler(prompt_nodes);
-                sched_need_reserve       = false;
-                sampler_reserve_deferred = false;
-            } else {
-                synchronize();
-                dense_graph_cache_end_phase();
-            }
-            dense_graph_cache_begin_phase(1);
             cpu_prefill_compute_retained = false;
             cpu_prefill_used_sink = false;
             cpu_prefill_actual_shape_active = true;
@@ -3500,7 +3498,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 (ggml_time_us() - transition_start_us) / 1000.0);
             // the VRAM tier's prefill phase completes once the graph is reserved: completing it disarms the
             // reclaimer that gives the graph its device memory
-            return admit_batch();
+            return admit_batch(true);
         }
 
         if (!cpu_prefill_actual_shape_active) {
@@ -8500,9 +8498,10 @@ bool llama_ssd_prefill_phase(llama_context * ctx, bool active,
     return false;
 }
 
-uint32_t llama_ssd_prefill_begin_batch(llama_context * ctx, uint32_t prompt_tokens, uint32_t prefill_tokens) {
-    if (!ctx || prefill_tokens > prompt_tokens) { return 0; }
-    uint32_t limit = ctx->n_batch();
+uint32_t llama_ssd_prefill_begin_batch(llama_context * ctx, uint32_t prompt_tokens, uint32_t prefill_tokens,
+        uint32_t max_batch_tokens) {
+    if (!ctx || !max_batch_tokens || !prefill_tokens || prefill_tokens > prompt_tokens) { return 0; }
+    uint32_t limit = std::min({ctx->n_batch(), prefill_tokens, max_batch_tokens});
     try { return ctx->moe_prefill_phase_workspace(true, prompt_tokens, prefill_tokens, &limit) ? limit : 0; }
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD prefill admission failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD prefill admission failed\n"); }
@@ -9037,6 +9036,13 @@ bool llama_state_seq_can_save_at(llama_context * ctx, llama_seq_id seq_id, int32
 
 bool llama_state_seq_can_keep_at(const llama_context * ctx) {
     return ctx && ctx->state_seq_can_keep_at();
+}
+
+bool llama_state_seq_prepare_keep(llama_context * ctx, llama_seq_id seq_id) {
+    try { return ctx && ctx->get_memory() && ctx->get_memory()->state_prepare_keep(seq_id); }
+    catch (const std::exception & failure) { LLAMA_LOG_ERROR("Checkpoint allocation failed: %s\n", failure.what()); }
+    catch (...) { LLAMA_LOG_ERROR("Checkpoint allocation failed\n"); }
+    return false;
 }
 
 bool llama_state_seq_keep_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {

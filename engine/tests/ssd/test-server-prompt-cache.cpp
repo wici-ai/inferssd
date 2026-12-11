@@ -226,17 +226,24 @@ static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, s
 // The batches update_slots fills for a prompt of n_prompt tokens from n_start, for a memory that is checkpointed only
 // between batches; with at_branch (--checkpoint-branch-points), at the branch points too.
 static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, const server_prompt_points & points,
-                                           int64_t n_batch, bool at_branch = false) {
+                                           int64_t n_batch, bool at_branch = false, bool stop_at_end = true,
+                                           bool skip_optional_split = false, int64_t persist_at = 0) {
     std::vector<int64_t> batches;
     for (int64_t n_done = n_start; n_done < n_prompt;) {
+        int64_t limit = std::min(n_done + n_batch, n_prompt);
+        if (persist_at > n_done) { limit = std::min(limit, persist_at); }
+        const int64_t planned = server_prompt_batch_end(n_done, limit, n_prompt, points, n_batch,
+                at_branch, stop_at_end, skip_optional_split);
         int64_t n = 0;
         while (n_done < n_prompt && n < n_batch) {
             ++n_done;
             ++n;
-            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch, at_branch)) {
+            if (n_done == persist_at || server_prompt_batch_stops(n_done, n_prompt, points, n_batch,
+                        at_branch, stop_at_end, skip_optional_split)) {
                 break;
             }
         }
+        require(planned == n_done, "planned checkpoint boundary must match token-by-token batch assembly");
         batches.push_back(n);
     }
     return batches;
@@ -1154,24 +1161,9 @@ static void test_prompt_batches_stop_at_end_toggle() {
     const server_prompt_points points = shared_at(200, 300);
     // With stop_at_end = false (in-batch keep_at for n_end), batches still stop at shared/context prefixes
     // but do NOT split the final 4 tokens into a separate pass.
-    auto batches_no_end = [&](int64_t start, int64_t n_prompt, const server_prompt_points & pts, int32_t n_batch) {
-        std::vector<int64_t> out;
-        for (int64_t done = start; done < n_prompt;) {
-            int64_t cur = 0;
-            while (done < n_prompt && cur < n_batch) {
-                ++done;
-                ++cur;
-                if (server_prompt_batch_stops(done, n_prompt, pts, n_batch, false, /*stop_at_end=*/false)) {
-                    break;
-                }
-            }
-            out.push_back(cur);
-        }
-        return out;
-    };
-    require(batches_no_end(0, 461, shared_at(0), 512) == std::vector<int64_t>({ 461 }),
+    require(prompt_batches(0, 461, shared_at(0), 512, false, /*stop_at_end=*/false) == std::vector<int64_t>({ 461 }),
             "stop_at_end=false keeps a 461-token prompt in a single batch");
-    require(batches_no_end(0, 461, points, 512) == std::vector<int64_t>({ 200, 100, 161 }),
+    require(prompt_batches(0, 461, points, 512, false, /*stop_at_end=*/false) == std::vector<int64_t>({ 200, 100, 161 }),
             "stop_at_end=false still stops at shared/context prefixes but not at n_end");
     // Short prompts (< 68 tokens -> n_end < 64) never split at n_end even with stop_at_end = true.
     require(prompt_batches(0, 66, shared_at(0), 512) == std::vector<int64_t>({ 66 }),
@@ -1186,21 +1178,7 @@ static void test_prompt_batches_stop_at_end_toggle() {
                            bool at_branch = false, bool on_disk = false) {
         const bool skip_optional_split = (n_prompt - cached) < 1024;
         const int64_t persist_at = (on_disk && pts.n_shared >= 64 && cached < pts.n_shared) ? pts.n_shared : 0;
-        std::vector<int64_t> out;
-        for (int64_t done = cached; done < n_prompt;) {
-            int64_t cur = 0;
-            while (done < n_prompt && cur < n_batch) {
-                ++done;
-                ++cur;
-                if (done == persist_at ||
-                    server_prompt_batch_stops(done, n_prompt, pts, n_batch, at_branch, /*stop_at_end=*/true,
-                                              skip_optional_split)) {
-                    break;
-                }
-            }
-            out.push_back(cur);
-        }
-        return out;
+        return prompt_batches(cached, n_prompt, pts, n_batch, at_branch, /*stop_at_end=*/true, skip_optional_split, persist_at);
     };
     // Short standalone prompt without disk persist_at (375 uncached, n_shared=307): stays in 1 pass.
     require(batches_ssd(0, 375, shared_at(307), 2048) == std::vector<int64_t>({ 375 }),

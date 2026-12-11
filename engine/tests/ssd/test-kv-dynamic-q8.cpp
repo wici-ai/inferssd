@@ -1783,7 +1783,7 @@ bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_
         if (!require(memory && memory->cells_short(prompt), "fixture must start below 16384 committed cells")) {
             return false;
         }
-        const uint32_t admitted = llama_ssd_prefill_begin_batch(ctx.get(), prompt, prompt);
+        const uint32_t admitted = llama_ssd_prefill_begin_batch(ctx.get(), prompt, prompt, prompt);
         ok = require(admitted == pass, "admit the configured pass, including one larger than the KV increment") && ok;
         ok = require(!memory->cells_short(pass), "commit the KV for the admitted pass") && ok;
         ok = require(memory->cells_short(prompt) == (pass < prompt),
@@ -1800,10 +1800,10 @@ bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_
                 ++refused;
                 return false;
             });
-            ok = require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + 16, 16) == 16 && !refused,
+            ok = require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + 16, 16, 16) == 16 && !refused,
                     "a cached prefix must not be charged again when the append already fits") && ok;
             ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "end the fitting append") && ok;
-            const uint32_t smaller = llama_ssd_prefill_begin_batch(ctx.get(), prefix + 32, 32);
+            const uint32_t smaller = llama_ssd_prefill_begin_batch(ctx.get(), prefix + 32, 32, 32);
             memory->set_commit({});
             ok = require(refused > 0 && smaller > 0 && smaller <= 16 && !memory->cells_short(smaller),
                     "a refused KV growth must retry a physical pass that fits") && ok;
@@ -2021,12 +2021,12 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
         return llama_decode(ctx.get(), batch);
     };
 
-    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix, prefix) == prefix && decode(0, prefix) == 0 &&
+    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix, prefix, prefix) == prefix && decode(0, prefix) == 0 &&
                 llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "evaluate the prefix before a graph refusal")) {
         return false;
     }
     const int baseline = llama_perf_context(ctx.get()).n_p_eval;
-    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + append, append) == append,
+    if (!require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + append, append, append) == append,
                 "initial KV pass should admit all 32 new rows")) { return false; }
     const int rc = decode(prefix, append);
     const uint32_t limit = llama_n_ubatch(ctx.get());

@@ -452,6 +452,26 @@ inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const se
            (n_done >= 64 && n_done < n_end && points.kept(n_done));
 }
 
+// First checkpoint boundary in (n_start, limit], or limit if the batch can run to its capacity.
+inline int64_t server_prompt_batch_end(int64_t n_start, int64_t limit, int64_t n_prompt,
+                                       const server_prompt_points & points, int64_t n_batch, bool at_branch,
+                                       bool stop_at_end, bool skip_optional_split) {
+    const auto stop = [&](int64_t n) {
+        if (n > n_start && n < limit && server_prompt_batch_stops(n, n_prompt, points, n_batch,
+                at_branch, stop_at_end, skip_optional_split)) {
+            limit = n;
+        }
+    };
+    stop(n_prompt - std::min<int64_t>(n_batch, 4));
+    stop(points.n_shared);
+    stop(points.n_context);
+    if (at_branch) {
+        const auto it = std::upper_bound(points.branch.begin(), points.branch.end(), std::max<int64_t>(63, n_start));
+        if (it != points.branch.end()) { stop(*it); }
+    }
+    return limit;
+}
+
 // For a memory that saves an earlier state after the batch that went past it (llama_state_seq_at_align): whether the
 // batch ends after n_in_batch of its tokens, once it holds one of the prompt's points (past_point). Such a state is
 // there only while the batch's last ubatch is the one that went past it: a sliding window gives the cells the state

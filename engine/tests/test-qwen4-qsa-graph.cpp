@@ -4,7 +4,8 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "llama.h"
+#include "llama-cpp.h"
+#include "llama-ssd.h"
 #include "llama-context.h"
 #include "llama-graph.h"
 #include "llama-memory.h"
@@ -21,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,23 +80,32 @@ struct gguf_builder {
         return (float) bits / (float) (1u << 24) * 2.0f - 1.0f;
     }
 
-    void add_f32(const std::string & name, std::initializer_list<int64_t> dims, float scale, float offset = 0.0f) {
+    void add_weight(const std::string & name, std::initializer_list<int64_t> dims, float scale, float offset, ggml_type type) {
         int64_t ne[4] = { 1, 1, 1, 1 };
         int n_dims = 0;
         for (int64_t d : dims) {
             ne[n_dims++] = d;
         }
-        ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, n_dims, ne);
+        ggml_tensor * t = ggml_new_tensor(gctx, type, n_dims, ne);
         ggml_set_name(t, name.c_str());
 
         const size_t n = (size_t) ggml_nelements(t);
-        storage.emplace_back(n * sizeof(float));
-        auto * dst = reinterpret_cast<float *>(storage.back().data());
+        storage.emplace_back(ggml_nbytes(t));
+        auto * dst = storage.back().data();
         for (size_t i = 0; i < n; ++i) {
-            dst[i] = offset + scale * next_uniform();
+            const float value = offset + scale * next_uniform();
+            if (type == GGML_TYPE_F16) {
+                reinterpret_cast<ggml_fp16_t *>(dst)[i] = ggml_fp32_to_fp16(value);
+            } else {
+                reinterpret_cast<float *>(dst)[i] = value;
+            }
         }
         t->data = dst;
         gguf_add_tensor(ctx, t);
+    }
+
+    void add_f32(const std::string & name, std::initializer_list<int64_t> dims, float scale, float offset = 0.0f) {
+        add_weight(name, dims, scale, offset, GGML_TYPE_F32);
     }
 
     bool write(const std::filesystem::path & path) {
@@ -130,7 +142,8 @@ bool write_qwen4exp_qsa_gguf(
         int32_t n_layer,
         uint32_t n_ctx_train,
         int32_t idx_dim,
-        uint32_t idx_top_k) {
+        uint32_t idx_top_k,
+        ggml_type expert_type = GGML_TYPE_F32) {
     gguf_builder b;
     gguf_set_val_str(b.ctx, "general.architecture", "qwen4exp");
     gguf_set_val_str(b.ctx, "general.name", "tiny-qwen4exp-qsa");
@@ -217,9 +230,9 @@ bool write_qwen4exp_qsa_gguf(
         }
 
         b.add_f32(p + "ffn_gate_inp.weight",       { kEmbd, kExperts },         0.10f);
-        b.add_f32(p + "ffn_gate_exps.weight",      { kEmbd, kFfExp, kExperts }, 0.08f);
-        b.add_f32(p + "ffn_up_exps.weight",        { kEmbd, kFfExp, kExperts }, 0.08f);
-        b.add_f32(p + "ffn_down_exps.weight",      { kFfExp, kEmbd, kExperts }, 0.08f);
+        b.add_weight(p + "ffn_gate_exps.weight",      { kEmbd, kFfExp, kExperts }, 0.08f, 0.0f, expert_type);
+        b.add_weight(p + "ffn_up_exps.weight",        { kEmbd, kFfExp, kExperts }, 0.08f, 0.0f, expert_type);
+        b.add_weight(p + "ffn_down_exps.weight",      { kFfExp, kEmbd, kExperts }, 0.08f, 0.0f, expert_type);
         b.add_f32(p + "ffn_gate_inp_shexp.weight", { kEmbd },                   0.08f);
         b.add_f32(p + "ffn_gate_shexp.weight",     { kEmbd, kFfShexp },         0.08f);
         b.add_f32(p + "ffn_up_shexp.weight",       { kEmbd, kFfShexp },         0.08f);
@@ -762,11 +775,91 @@ static void test_tiled_select_op_parity(bool use_gpu, const char * label) {
     ggml_backend_free(backend);
 }
 
+bool test_prefill_scheduler(const std::filesystem::path & path) {
+    ggml_backend_dev_t devices[] = { nullptr };
+    auto mp = llama_model_default_params();
+    mp.devices = devices;
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_load_from_file(path.string().c_str(), mp));
+    std::ostringstream source;
+    source << '[' << std::quoted(path.string()) << ']';
+    const auto json = source.str();
+    const llama_ssd_override ov = { "expert.source", json.c_str() };
+    char err[256] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, &ov, 1, nullptr, err, sizeof(err)), llama_ssd_options_free);
+    if (!model || !opts) {
+        std::fprintf(stderr, "FAIL: SSD fixture setup: %s\n", err);
+        return false;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.ssd_options = opts.get();
+    cp.n_ctx = 262144;
+    cp.n_batch = cp.n_ubatch = 1024;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    int64_t short_nodes = 0;
+    for (uint32_t suffix : { 1024u, 250000u }) {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx || !ctx->get_memory()->get_can_grow()) {
+            std::fprintf(stderr, "FAIL: expected growable Qwen4 KV\n");
+            return false;
+        }
+        const uint32_t rows = llama_ssd_prefill_begin_batch(ctx.get(), suffix, suffix, 1024);
+        if (rows != 1024 || !ctx->get_gf_res_reserve()) {
+            std::fprintf(stderr, "FAIL: expected admission for 1024 rows, got %u\n", rows);
+            return false;
+        }
+        const int64_t nodes = ctx->get_gf_res_reserve()->get_max_nodes();
+        std::printf("prefill admission: suffix=%u rows=%u scheduler_nodes=%lld\n", suffix, rows, (long long) nodes);
+        if (suffix == 1024) {
+            short_nodes = nodes;
+        } else if (short_nodes != nodes) {
+            std::fprintf(stderr, "FAIL: equal physical passes reserved different scheduler node capacities\n");
+            return false;
+        }
+    }
+    // Both batches fit the same initial KV allocation. The larger follow-up can
+    // still require a larger tiled graph than the first checkpoint's scheduler.
+    cp.n_batch = cp.n_ubatch = 8192;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx || llama_ssd_prefill_begin_batch(ctx.get(), 8100, 8100, 100) != 100) {
+        std::fprintf(stderr, "FAIL: expected admission for the 100-row checkpoint\n");
+        return false;
+    }
+    decode_seq(ctx.get(), 0, std::vector<llama_token>(100, 3), 0, false);
+    const int64_t before = ctx->get_gf_res_reserve()->get_max_nodes();
+    if (ctx->get_memory()->cells_short(8000) || llama_ssd_prefill_begin_batch(ctx.get(), 8100, 8000, 8000) != 8000) {
+        std::fprintf(stderr, "FAIL: expected an 8000-row follow-up in the existing KV allocation\n");
+        return false;
+    }
+    const int64_t after = ctx->get_gf_res_reserve()->get_max_nodes();
+    const int64_t needed = ctx->graph_max_nodes(8000);
+    std::printf("prefill follow-up: rows=100+8000 scheduler_nodes=%lld/%lld needed=%lld\n",
+        (long long) before, (long long) after, (long long) needed);
+    if (after < needed) {
+        std::fprintf(stderr, "FAIL: scheduler is too small for the follow-up graph\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     llama_backend_init();
+
+    if (argc == 2 && std::string_view(argv[1]) == "--prefill-admission") {
+        const char * sparse = std::getenv("GGML_FA_SPARSE_IDX");
+        const auto fixture = std::filesystem::temp_directory_path() /
+            (std::string("inferssd-qwen4-prefill-") + (sparse && std::string_view(sparse) == "0" ? "tiled" : "fused") + ".gguf");
+        const bool ok = write_qwen4exp_qsa_gguf(fixture, 4, 262144, 128, 2048, GGML_TYPE_F16) && test_prefill_scheduler(fixture);
+        std::filesystem::remove(fixture);
+        llama_backend_free();
+        return ok ? 0 : 1;
+    }
 
     const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "inferssd-test-qwen4-qsa-graph";
     std::filesystem::create_directories(tmp);

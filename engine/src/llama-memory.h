@@ -520,6 +520,11 @@ struct llama_memory_i {
         return false;
     }
 
+    virtual bool state_prepare_keep(llama_seq_id seq_id) {
+        GGML_UNUSED(seq_id);
+        return false;
+    }
+
     virtual bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
         GGML_UNUSED(seq_id);
         GGML_UNUSED(n_tokens);

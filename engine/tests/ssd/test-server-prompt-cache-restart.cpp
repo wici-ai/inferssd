@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-prompt-cache-fixture.h"
 #include "inferssd/prompt-cache.h"
+#include "llama-memory.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -1269,7 +1270,7 @@ static void write_ssd_moe_model(const fs::path & path) {
 
     gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
-    gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", 1024);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", 32768);
     gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
     gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
     gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
@@ -1382,6 +1383,42 @@ static void write_ssd_moe_model(const fs::path & path) {
     require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "could not write SSD MoE model fixture");
 }
 
+static void test_checkpoint_prefill_admission(common_params params, const fs::path & cache) {
+    struct probe {
+        llama_context * ctx = nullptr;
+        std::vector<std::pair<uint32_t, uint32_t>> passes;
+    } observed;
+    params.n_ctx = 32768;
+    params.n_batch = params.n_ubatch = 16384;
+    params.cache_disk = cache.string();
+    params.cb_eval_user_data = &observed;
+    params.cb_eval = [](ggml_tensor *, bool ask, void * data) {
+        auto & obs = *static_cast<probe *>(data);
+        const uint32_t rows = llama_ssd_active_ubatch_tokens(obs.ctx);
+        if (ask && rows > 1 && (obs.passes.empty() || obs.passes.back().first != rows)) {
+            obs.passes.emplace_back(rows, llama_get_memory(obs.ctx)->get_generation());
+        }
+        return false;
+    };
+    server_run run(params);
+    observed.ctx = run.server.get_llama_context();
+    const uint32_t initial = llama_get_memory(observed.ctx)->get_generation();
+    constexpr int n_shared = 747;
+    constexpr int n_total = 8300;
+    require_completion(first_token(run.server, llama_tokens(n_total, base_token), {}, -1, 0, n_shared),
+            0, base_token, "checkpoint-split prefill did not complete");
+    require(wait_for_prompt_file(cache), "checkpoint-split prefill did not persist the shared prefix");
+    run.stop();
+    std::fprintf(stderr, "checkpoint prefill: initial KV generation %u\n", initial);
+    for (const auto & pass : observed.passes) {
+        std::fprintf(stderr, "checkpoint prefill: %u rows, KV generation %u\n", pass.first, pass.second);
+    }
+    require(observed.passes.size() == 2 && observed.passes[0].first == n_shared &&
+            observed.passes[1].first == n_total - n_shared, "expected two physical passes at the shared checkpoint");
+    require(observed.passes[0].second == initial, "first checkpoint pass grew KV for the suffix");
+    require(observed.passes[1].second > initial, "second pass did not grow KV on crossing 8192 rows");
+}
+
 static void test_ssd_streamed_short_chats_persist_shared_prefix(const common_params & base_params, const fs::path & work) {
     const fs::path model = work / "model-ssd-short-chats.gguf";
     const fs::path cache = work / "ssd-short-chats-cache";
@@ -1437,6 +1474,7 @@ static void test_ssd_streamed_short_chats_persist_shared_prefix(const common_par
                 n_shared, base_token,
                 "second short SSD-streamed chat did not reuse the 747-token persisted shared prefix");
     }
+    test_checkpoint_prefill_admission(params, work / "ssd-checkpoint-admission-cache");
 }
 
 static void test_restart(const fs::path & work) {

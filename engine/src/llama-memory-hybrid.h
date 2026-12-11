@@ -105,6 +105,7 @@ public:
     // the state the recurrent memory kept inside a ubatch (llama_memory_recurrent::state_keep_at), with the attention
     // cache up to its place
     bool state_can_keep_at() const override;
+    bool state_prepare_keep(llama_seq_id seq_id) override;
     bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     // whether the attention cells of the sequence below position n_tokens are positions 0 .. n_tokens - 1, one each
