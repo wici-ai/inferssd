@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -147,7 +148,8 @@ struct llama_context {
 
     // Request-scoped scheduler/cache exchange used by the default-off K3
     // grouped-prefill capacity ladder.
-    bool moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens);
+    bool moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens,
+                                    uint32_t * batch_limit = nullptr);
     // The first ubatch of a prompt whose own graph does not fit: a smaller ubatch for the batch's next split.
     bool prefill_refit();
     // at load, after the load's passes: the expert caches filled from the drive (llama_ssd_preload)
@@ -435,6 +437,10 @@ private:
     void hold_expert_layers(bool reserve_after = true);
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
     bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
+    bool fit_prefill_cells(uint32_t rows);
+    bool fit_prefill_pass(uint32_t rows);
+    uint32_t prefill_horizon_for(uint32_t end) const;
+    int decode_batch(const llama_batch & batch_inp, bool & refit_pass);
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     bool expert_homes_bound = false;
@@ -526,6 +532,7 @@ private:
     // a prompt of this many tokens.
     bool cpu_prefill_reserve_pending = false;
     size_t sched_max_nodes = 0; // the graphs the scheduler and its graph results hold (make_scheduler)
+    std::optional<uint32_t> prefill_batch_prefix; // splittable text only, after prefix reuse
     uint32_t cpu_prefill_horizon = 0;
     uint32_t cpu_prefill_requested_tokens = 0;
     // Graph reserves cover the positions in use instead of the whole n_ctx

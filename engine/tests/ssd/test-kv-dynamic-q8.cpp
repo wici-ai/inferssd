@@ -15,6 +15,7 @@
 //    llama_context::fit_context dynamic Q8_0 admission + numeric 4096 unaffected check.
 
 #include "llama-batch.h"
+#include "llama-cpp.h"
 #include "llama-context.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
@@ -484,8 +485,8 @@ std::unique_ptr<llama_model, decltype(&llama_model_free)> make_real_tiny_llama(
         llama_model_free);
 }
 
-// Helper: commit tokens [p0, p0 + n_tokens) into a unified single-stream llama_kv_cache via init_batch/apply.
-bool apply_tokens(llama_kv_cache & kv, const llama_vocab & vocab, uint32_t n_embd, llama_pos p0, int32_t n_tokens) {
+// Commit tokens [p0, p0 + n_tokens) into a single stream via init_batch/apply.
+bool apply_tokens(llama_memory_i & memory, const llama_vocab & vocab, uint32_t n_embd, llama_pos p0, int32_t n_tokens) {
     std::vector<float> embd(size_t(n_tokens) * n_embd, 0.0f);
     std::vector<llama_pos> pos(static_cast<size_t>(n_tokens));
     std::vector<int32_t> n_seq_id(size_t(n_tokens), 1);
@@ -498,10 +499,10 @@ bool apply_tokens(llama_kv_cache & kv, const llama_vocab & vocab, uint32_t n_emb
     }
     llama_batch batch = { n_tokens, nullptr, embd.data(), pos.data(), n_seq_id.data(), seq_id.data(), output.data() };
     llama_batch_allocr balloc(1);
-    if (!balloc.init(batch, vocab, &kv, int32_t(n_embd), 1, false)) {
+    if (!balloc.init(batch, vocab, &memory, int32_t(n_embd), 1, false)) {
         return false;
     }
-    auto mctx = kv.init_batch(balloc, uint32_t(n_tokens), false);
+    auto mctx = memory.init_batch(balloc, uint32_t(n_tokens), false);
     if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
         return false;
     }
@@ -1755,14 +1756,65 @@ bool test_ssd_q8_retention_and_recovery(ggml_backend_t cpu, fake_gpu_growable & 
     return ok;
 }
 
-// Test 9: Regression for report c45b7fc3 (Root Cause B):
-//   When a prompt graph moves decode-GPU ops onto the CPU (e.g. Vulkan storage-buffer/op limit at large ubatch),
-//   reserve_with_recovery() must NOT invoke compress_one_device_f16_layer() (which clears decode_gpu_nodes via
-//   spill_budget->synchronize and previously masked the CPU-fallback guard). Even after an independent KV Q8
-//   compression clears decode_gpu_nodes, the next prompt graph_reserve() must refresh decode_gpu_nodes from a
-//   split-only decode graph and still refuse the CPU-fallback ubatch while accepting a GPU-clean ubatch.
-bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & directory) {
+// A routed prompt should be admitted a physical pass at a time. Use the same generated
+// GGUF on the CPU so admission observes real growable KV without reserving a device.
+bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_ssd_options * opts) {
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    ggml_backend_dev_t devs[] = { nullptr };
+    mp.devices = devs;
+    llama_model_ptr model(llama_model_load_from_file(model_path.string().c_str(), mp));
+    if (!require(bool(model), "load CPU model for prompt admission")) { return false; }
+
+    const uint32_t prompt = 16384;
     bool ok = true;
+    for (uint32_t pass : {512u, prompt}) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 32768;
+        cp.n_batch = prompt;
+        cp.n_ubatch = pass;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.ssd_options = opts;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!require(bool(ctx), "create growable CPU context for prompt admission")) { return false; }
+        auto * memory = ctx->get_memory();
+        if (!require(memory && memory->cells_short(prompt), "fixture must start below 16384 committed cells")) {
+            return false;
+        }
+        const uint32_t admitted = llama_ssd_prefill_begin_batch(ctx.get(), prompt, prompt);
+        ok = require(admitted == pass, "admit the configured pass, including one larger than the KV increment") && ok;
+        ok = require(!memory->cells_short(pass), "commit the KV for the admitted pass") && ok;
+        ok = require(memory->cells_short(prompt) == (pass < prompt),
+                "a short physical pass must leave the rest of the logical prompt uncommitted") && ok;
+        if (pass == 512) {
+            // Leave sixteen free rows after prefix reuse, then refuse the next KV commitment.
+            // A fitting append must reuse those rows, a larger append must refit to them.
+            constexpr uint32_t prefix = 8192 - 16;
+            if (!require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0) &&
+                        apply_tokens(*memory, model->vocab, model->hparams.n_embd, 0, prefix),
+                        "prepare a cached prefix for pass admission")) { return false; }
+            unsigned refused = 0;
+            memory->set_commit([&](size_t, size_t, bool, const std::function<bool()> &) {
+                ++refused;
+                return false;
+            });
+            ok = require(llama_ssd_prefill_begin_batch(ctx.get(), prefix + 16, 16) == 16 && !refused,
+                    "a cached prefix must not be charged again when the append already fits") && ok;
+            ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "end the fitting append") && ok;
+            const uint32_t smaller = llama_ssd_prefill_begin_batch(ctx.get(), prefix + 32, 32);
+            memory->set_commit({});
+            ok = require(refused > 0 && smaller > 0 && smaller <= 16 && !memory->cells_short(smaller),
+                    "a refused KV growth must retry a physical pass that fits") && ok;
+            ok = require(memory->seq_pos_max(0) == prefix - 1, "refit must preserve the cached prefix") && ok;
+        }
+    }
+    return ok;
+}
+
+bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+
+bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
     {
         constexpr uint32_t n_embd   = 256;
@@ -1853,7 +1905,6 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & direct
         }
     }
 
-    fake_fit_gpu igpu("FakeRefitUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(24) << 20, size_t(256) << 20);
     std::string escaped;
     for (char c : moe_path.string()) {
         if (c == '\\' || c == '"') { escaped.push_back('\\'); }
@@ -1867,9 +1918,20 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & direct
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
         llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
-    ok = require(opts != nullptr, "8: ssd options with expert.source created") && ok;
-    if (!opts) { return false; }
+    if (!require(bool(opts), "SSD options with expert source created")) { return false; }
+    const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
+    return test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get()) && pass_kv;
+}
 
+// Test 9: Regression for report c45b7fc3 (Root Cause B):
+//   When a prompt graph moves decode-GPU ops onto the CPU (e.g. Vulkan storage-buffer/op limit at large ubatch),
+//   reserve_with_recovery() must NOT invoke compress_one_device_f16_layer() (which clears decode_gpu_nodes via
+//   spill_budget->synchronize and previously masked the CPU-fallback guard). Even after an independent KV Q8
+//   compression clears decode_gpu_nodes, the next prompt graph_reserve() must refresh decode_gpu_nodes from a
+//   split-only decode graph and still refuse the CPU-fallback ubatch while accepting a GPU-clean ubatch.
+bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    bool ok = true;
+    fake_fit_gpu igpu("FakeRefitUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(24) << 20, size_t(256) << 20);
     llama_model_params mp = llama_model_default_params();
     ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
     mp.devices      = devs;
@@ -1888,7 +1950,7 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & direct
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.n_threads       = 1;
     cp.n_threads_batch = 1;
-    cp.ssd_options     = opts.get();
+    cp.ssd_options     = opts;
 
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), cp), llama_free);
@@ -1929,8 +1991,6 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & direct
     ok = require(ctx->reserve_graph_ubatch(4, 256),
                  "8: GPU-clean ubatch=4 (n_head*4=16 <= 16) succeeds after KV Q8 compression") && ok;
 
-    std::error_code ec;
-    std::filesystem::remove(moe_path, ec);
     return ok;
 }
 
@@ -2129,7 +2189,7 @@ int main() {
         ok = test_ineligible_caches_and_fit_context() && ok;
         ok = test_quota_coordination_and_proactive_q8(cpu, gpu, directory) && ok;
         ok = test_ssd_q8_retention_and_recovery(cpu, gpu, directory) && ok;
-        ok = test_cpu_fallback_guard_survives_kv_q8(directory) && ok;
+        ok = test_ssd_moe_admission(directory) && ok;
         ok = test_q8_restore_rollback_fallback(cpu, gpu, directory) && ok;
     }
 
