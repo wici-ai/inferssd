@@ -7,6 +7,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DIRECTORIES = {"engine", "framework", "bench", "tests", "scripts", "docs", ".github"}
 FILES = {
+    ".agents/skills/pr-checklist/SKILL.md",
     ".clang-format", ".clang-tidy", ".dockerignore", ".editorconfig", ".gitattributes",
     ".gitignore", ".gitleaks.toml", ".gitleaksignore",
     "CHANGELOG.md", "CMakeLists.txt", "CMakePresets.json", "CONTRIBUTING.md", "LICENSE",
@@ -16,8 +17,10 @@ tracked = set(subprocess.check_output(
     ["git", "-C", str(ROOT), "ls-files"], text=True).splitlines())
 errors = []
 for path in sorted(tracked):
-    first = path.split("/", 1)[0]
-    if ("/" in path and first not in DIRECTORIES) or ("/" not in path and path not in FILES):
+    if path in FILES:
+        continue
+    first, separator, _ = path.partition("/")
+    if not separator or first not in DIRECTORIES:
         errors.append("unexpected root item: " + path)
 # Native tests belong with their build; retained old commands are test fixtures only.
 for path in tracked:
