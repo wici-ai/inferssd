@@ -1988,6 +1988,22 @@ private:
         task.tokens = server_tokens(tokens, false);
     }
 
+    void observe_shared_prefix(server_task & task, const server_slot & slot, const server_task_lora & task_lora) {
+        if (params_base.shared_prefix_checkpoint && params_base.n_ctx_checkpoints > 0 &&
+                task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && !task.prewarm &&
+                slot.cache_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                (llama_model_is_hybrid(model) || llama_model_is_recurrent(model)) &&
+                task_lora.key && task_lora.invocation_start < 0 && task.tokens.get_tokens_if_text_only()) {
+            // Inspect the final tokens before loading a cached state can replace the slot and consume a RAM entry.
+            // Matching tokens only choose a capture position; the current request computes the state.
+            int64_t junction = prompt_cache ? prompt_cache->shared_prefix_junction(task.tokens, *task_lora.key) : 0;
+            for (const auto & other : slots) {
+                junction = std::max(junction, other.prompt.shared_prefix_junction(task.tokens, *task_lora.key));
+            }
+            task.points.n_junction = junction;
+        }
+    }
+
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
         const bool side_job = task.side_job_ready_ms != 0;
         const bool reserve_primary = side_job && (preparing_messages.load() != 0 || queue_tasks.has_pending_foreground_task());
@@ -2002,6 +2018,7 @@ private:
             if (!ret || ret->is_processing()) return ret;
             if (!adaptive) {
                 if (task_lora.reuse_text && ret->prompt_lora_can_reuse(task_lora)) reuse_cached_text(*ret, task);
+                observe_shared_prefix(task, *ret, task_lora);
                 return ret;
             }
         }
@@ -2087,6 +2104,7 @@ private:
                 reuse_cached_text(*ret, task);
             }
 
+            observe_shared_prefix(task, *ret, task_lora);
             const auto & tokens = ret->prompt.tokens;
 
             // cache prompts only for completion tasks
@@ -4365,10 +4383,13 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next
+                                // An exact recurrent checkpoint includes the token at pos_max.
+                                // The first replaced token is at pos_next, including a fork only one token back.
+                                const bool exact = slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                                   slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next) {
+                                    if (cur.pos_max > pos_next || (exact && cur.n_tokens > n_past)) {
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.data.size() / 1024 / 1024);
                                         llama_ssd_host_note_memory_change(ctx);
                                         it = slot.prompt.checkpoints.erase(it);
