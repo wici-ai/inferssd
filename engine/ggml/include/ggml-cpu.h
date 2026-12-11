@@ -112,12 +112,15 @@ extern "C" {
 
     typedef void (*ggml_vec_dot_t)  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT x, size_t bx,
                                        const void * GGML_RESTRICT y, size_t by, int nrc);
+    typedef void (*ggml_vec_dot_rows_t)(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+                                        const void * const * vy, float * const * out, int n_cols);
 
     struct ggml_type_traits_cpu {
         ggml_from_float_t        from_float;
         ggml_vec_dot_t           vec_dot;
         enum ggml_type           vec_dot_type;
         int64_t                  nrows; // number of rows to process simultaneously
+        ggml_vec_dot_rows_t      vec_dot_rows; // optional multi-column (1..4) row-range dot kernel
     };
 
     GGML_BACKEND_API const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type);
