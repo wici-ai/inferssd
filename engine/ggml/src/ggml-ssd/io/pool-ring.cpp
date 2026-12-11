@@ -182,6 +182,9 @@ result<void> pool_ring::register_buffers(const std::vector<buffer_span> & buffer
 result<void> pool_ring::unregister_buffers() noexcept {
     return detail::boundary<void>([&] { if (state_) { state_->unregister_buffers(); } });
 }
+result<void> pool_ring::register_files(const std::vector<int> & fds) noexcept {
+    return detail::boundary<void>([&] { if (!state_) { throw std::runtime_error("ring not initialized"); } state_->register_files(fds); });
+}
 result<void> pool_ring::queue(const read_range & source, void * data, uint64_t tag, bool fixed) noexcept {
     return detail::boundary<void>([&] { if (!state_) { throw std::runtime_error("ring not initialized"); } state_->queue(source, data, tag, fixed); });
 }
@@ -201,5 +204,8 @@ uint64_t pool_ring::pending() const noexcept { return state_ ? state_->pending()
 uint64_t pool_ring::completed() const noexcept { return state_ ? state_->completed() : 0; }
 bool pool_ring::read_fixed() const noexcept { return state_ && state_->read_fixed(); }
 bool pool_ring::buffers_registered() const noexcept { return state_ && state_->buffers_registered(); }
+size_t pool_ring::registered_files() const noexcept { return state_ ? state_->registered_files() : 0; }
+bool pool_ring::default_read_fixed() noexcept { return false; }
+bool pool_ring::prefers_registered_buffers() const noexcept { return false; }
 const char * pool_ring::backend_name() const noexcept { return state_ ? state_->backend_name() : "none"; }
 }} // namespace ssd::io

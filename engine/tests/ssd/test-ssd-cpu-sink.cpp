@@ -430,11 +430,14 @@ static void check_io_targets(fixture_inputs & inputs, const ssd_cpu_sink_stats &
 
 // The RAM cache's slot for a triplet of reads: a slot that gives its own pages back (elastic or partial reclaim)
 // starts on a page, which makes it larger only on pages above 4 KiB.
-static uint64_t cache_slot_bytes(const fixture_inputs & inputs, uint64_t triplet) {
-    const auto on = [&](const char * key) { const char * value = inputs.get(key); return value && !std::strcmp(value, "1"); };
-    if (!on("cache_elastic") && !on("cache_partial_reclaim")) { return triplet; }
+static uint64_t page_aligned_slot_bytes(uint64_t triplet) {
     const uint64_t page = ssd::platform::page_size();
     return (triplet + page - 1) / page * page;
+}
+
+static uint64_t cache_slot_bytes(const fixture_inputs & inputs, uint64_t triplet) {
+    const auto on = [&](const char * key) { const char * value = inputs.get(key); return value && !std::strcmp(value, "1"); };
+    return on("cache_elastic") || on("cache_partial_reclaim") ? page_aligned_slot_bytes(triplet) : triplet;
 }
 
 static sample_result run_checked(fixture_inputs & inputs, const char * name, fixture & f, ssd_cpu_sink * sink, tensors & meta,
@@ -3991,6 +3994,106 @@ static void tierless_budget_tests() {
     std::printf("TIERLESS_BUDGET_OK\n");
 }
 
+// Production depth (expert_ring_depth = 8) must keep large 4096x4096 Q8_0 experts (51 MiB each)
+// within the 768 MiB ring payload limit and decode cleanly.
+static void production_large_q8_ring_depth_test() {
+    fixture big;
+    big.latent = big.hidden = 4096;
+    big.type = big.down_type = GGML_TYPE_Q8_0;
+    big.experts = 1;
+    big.layer_ids = { 1 };
+    make_synthetic(big);
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto client = owner->make_client();
+    require(bool(client), "production large Q8_0: host client registration");
+    const ssd::runtime_services services{ nullptr, nullptr, client.value.get() };
+    const auto settings = ssd::settings::parse("", "", { { "vram.budget", "auto" } });
+    require(bool(settings), settings.error);
+    char error[512] = {};
+    const auto layout = big.layout(error, sizeof(error));
+    require(bool(layout), error);
+    sink_ptr sink(ssd::cpu::create_configured(&settings.value, &services, layout->abi(), error, sizeof(error)), layout);
+    require(bool(sink), std::string("production large Q8_0 create failed: ") + error);
+    tensors meta(big, 1);
+    std::vector<float> input(big.latent, 0.05f);
+    std::vector<float> output(big.latent, 0.0f);
+    const int32_t id = 0;
+    const float weight = 1.0f;
+    ssd_cpu_sink_stats stats = {};
+    const bool ok = ssd_cpu_sink_run(sink.get(), meta.layer, input.data(), &id, &weight, 1,
+                                     4, 25, output.data(), &stats, error, sizeof(error));
+    require(ok && stats.read_errors == 0 && stats.read_requests == 3,
+            std::string("production large Q8_0 decode failed: ") + error);
+    require(stats.ring_bytes > 0 && stats.ring_bytes <= (768ULL << 20),
+            "production large Q8_0 ring payload exceeded 768 MiB limit");
+    std::printf("case=production_large_q8_ring_depth ring_bytes=%llu reads=%llu status=PASS\n",
+                (unsigned long long) stats.ring_bytes, (unsigned long long) stats.read_requests);
+}
+
+// Production cache admission path: admissions read directly into cache slots (zero copy time),
+// while ordinary bypass ring reads still use registered fixed buffers where enabled.
+static void production_cache_admission_test() {
+    fixture f;
+    f.experts = 8;
+    make_synthetic(f);
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto client = owner->make_client();
+    require(bool(client), "production cache admission: host client registration");
+    const ssd::runtime_services services{ nullptr, nullptr, client.value.get() };
+    const auto settings = ssd::settings::parse("", "", { { "vram.budget", "auto" } });
+    require(bool(settings), settings.error);
+    char error[512] = {};
+    const auto layout = f.layout(error, sizeof(error));
+    require(bool(layout), error);
+    sink_ptr sink(ssd::cpu::create_configured(&settings.value, &services, layout->abi(), error, sizeof(error)), layout);
+    require(bool(sink), std::string("production cache admission create failed: ") + error);
+    const uint64_t unit = page_aligned_slot_bytes(triplet_bytes(f)); // production enables partial reclaim
+    configure_cache(sink.get(), 4 * unit, { 1 }, 4);
+    std::mt19937 rng(93);
+    std::normal_distribution<float> sample(0.0f, 0.3f);
+    std::vector<float> input(f.latent);
+    for (auto & v : input) { v = sample(rng); }
+    const std::vector<int32_t> cold_ids = { 0, 1, 2, 3 };
+    const std::vector<float> weights = { 0.1f, 0.2f, 0.3f, 0.4f };
+    const auto ref = reference(f, 1, input, cold_ids, weights, 4, 25);
+    tensors meta(f, 1);
+
+    begin_cache(sink.get(), 1, 1);
+    std::vector<float> output(f.latent, 0.0f);
+    ssd_cpu_sink_stats cold = {};
+    require(ssd_cpu_sink_run(sink.get(), meta.layer, input.data(), cold_ids.data(), weights.data(),
+                             int(cold_ids.size()), 4, 25, output.data(), &cold, error, sizeof(error)),
+            std::string("production cache admission cold run failed: ") + error);
+    double max_abs = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) { max_abs = std::max(max_abs, double(std::fabs(output[i] - ref[i]))); }
+    require(max_abs < 1e-4, "production cache admission cold output mismatch");
+    require(cold.cache_admitted == 4 && cold.cache_fill_read_requests == 12 && cold.ring_read_requests == 0,
+            "production cache admission counters mismatch");
+    require(cold.fixed_read_requests == 0 && cold.cache_copy_us == 0.0,
+            "direct cache admission used READ_FIXED or performed a payload copy");
+
+    // Warm hits for the 4 cached experts + 1 bypass ring read (exercises READ_FIXED on Windows IoRing).
+    const std::vector<int32_t> warm_ids = { 3, 2, 1, 0, 4 };
+    const std::vector<float> warm_weights = { 0.3f, 0.25f, 0.2f, 0.15f, 0.1f };
+    const auto warm_ref = reference(f, 1, input, warm_ids, warm_weights, 4, 25);
+    begin_cache(sink.get(), 1, 2);
+    ssd_cpu_sink_stats warm = {};
+    require(ssd_cpu_sink_run(sink.get(), meta.layer, input.data(), warm_ids.data(), warm_weights.data(),
+                             int(warm_ids.size()), 4, 25, output.data(), &warm, error, sizeof(error)),
+            std::string("production cache admission warm run failed: ") + error);
+    double warm_abs = 0.0;
+    for (size_t i = 0; i < warm_ref.size(); ++i) { warm_abs = std::max(warm_abs, double(std::fabs(output[i] - warm_ref[i]))); }
+    require(warm_abs < 1e-4, "production cache admission warm output mismatch");
+    require(warm.cache_hits == 4 && warm.ring_read_requests == 3 && warm.cache_fill_read_requests == 0 && warm.cache_copy_us == 0.0,
+            "production cache admission warm hit + ring bypass counters mismatch");
+#if defined(_WIN32)
+    require(warm.fixed_read_requests == 3,
+            "Windows production ring bypass did not use registered fixed buffers");
+#endif
+    std::printf("case=production_cache_admission direct_copy_us=%.3f hits=%llu ring_fixed=%llu status=PASS\n",
+                cold.cache_copy_us, (unsigned long long) warm.cache_hits, (unsigned long long) warm.fixed_read_requests);
+}
+
 // The production shape of a call: graphs of sink nodes that every thread of a ggml threadpool enters, ith 0 as the
 // coordinator that opens, runs and closes the call and the others as its participants, as
 // llama_ssd_cpu_sink_compute does. Chained decode layers with a dense op between them, a grouped prefill and a run
@@ -5398,6 +5501,8 @@ int main(int argc, char ** argv) {
             std::printf("case=host_ledger status=SKIP reason=linux_ledger_injection\n");
 #endif
             tierless_budget_tests();
+            production_large_q8_ring_depth_test();
+            production_cache_admission_test();
             synthetic_tests(inputs, options.threads, ring_set ? options.ring_experts : 2);
         }
         else { require(!prefix.empty(), "real pack requires fixture prefix"); real_test(inputs, pack, prefix, options); }

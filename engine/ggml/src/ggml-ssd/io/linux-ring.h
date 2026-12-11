@@ -20,6 +20,7 @@ public:
     void close_ring() noexcept;
     [[nodiscard]] result<void> register_buffers(const std::vector<buffer_span> & buffers) noexcept;
     [[nodiscard]] result<void> unregister_buffers() noexcept;
+    [[nodiscard]] result<void> register_files(const std::vector<int> & fds) noexcept;
     [[nodiscard]] result<void> queue(const read_range &, void *, uint64_t, bool) noexcept;
     [[nodiscard]] result<void> submit(unsigned count) noexcept;
     [[nodiscard]] result<bool> pop(completion &) noexcept;
@@ -29,6 +30,9 @@ public:
     uint64_t completed() const noexcept;
     bool read_fixed() const noexcept;
     bool buffers_registered() const noexcept;
+    size_t registered_files() const noexcept;
+    static bool default_read_fixed() noexcept;
+    bool prefers_registered_buffers() const noexcept;
 private:
     struct impl;
     std::unique_ptr<impl> state_;

@@ -212,11 +212,14 @@ template<class Ring> void exercise(const char * label, const fixture & f, bool p
         ring.close_ring();
     }
     {
-        // Fixed buffers: register, read by index, then unregister and register
-        // a resized set, as the sink does when its slots grow.
+        // Fixed buffers: register files + buffers, read by index, then unregister and register
+        // a resized set, as the sink does when its slots grow (file registration must survive).
         Ring ring;
         CHECK(ring.init(8, true));
         CHECK(ring.read_fixed() && !ring.buffers_registered());
+        CHECK(ring.register_files({f.fd}));
+        const size_t expected_files = ring.prefers_registered_buffers() ? 1u : 0u;
+        CHECK(ring.registered_files() == expected_files);
         std::vector<buffer_span> spans;
         for (unsigned i = 0; i < 8; ++i) { spans.push_back({slot(i), slot_bytes}); }
         CHECK(ring.register_buffers(spans));
@@ -241,6 +244,7 @@ template<class Ring> void exercise(const char * label, const fixture & f, bool p
         spans.clear();
         for (unsigned i = 0; i < 4; ++i) { spans.push_back({slot(8 + 2 * i), 2 * slot_bytes}); }
         CHECK(ring.register_buffers(spans));
+        CHECK(ring.registered_files() == expected_files);
         std::vector<expectation> resized(4);
         for (unsigned i = 0; i < 4; ++i) {
             const uint64_t offset = (rng() % blocks) * block;

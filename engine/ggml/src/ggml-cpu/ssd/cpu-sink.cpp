@@ -805,6 +805,7 @@ struct ssd_cpu_sink {
     // The ring's counters when a run's own reads ended, before any read-ahead (io_mutex): a grouped-prefill call reports
     // its completions from them, as the next layer's read-ahead runs on the ring beside its tail.
     uint64_t io_completed_end = 0, io_pending_end = 0;
+    uint64_t lookahead_completed_in_run = 0;
 
     // The grouped prefill's cross-layer read-ahead (prefill.lookahead). In a prompt pass the drive idles from the end
     // of a layer's own reads (io_end) to the first read of the next layer's call, while the call finishes its compute
@@ -1107,19 +1108,19 @@ struct ssd_cpu_sink {
                 }
             }
         }
+        std::vector<int> layout_fds;
         {
             // the layout's sources, each checked once: direct reads, whole units (ssd_expert_read_of)
-            std::vector<int> fds;
             for (int i = 0; i < layout.n_layers; ++i) {
                 const auto * x = layout.layers[i].extents;
                 const auto & format = layout.formats[layout.layers[i].format];
                 for (size_t j = 0; j < size_t(layout.experts) * SSD_EXPERT_ROLES; ++j) {
                     if (!format.role[j % SSD_EXPERT_ROLES].bytes) { continue; }
-                    if (std::find(fds.begin(), fds.end(), x[j].fd) == fds.end()) { fds.push_back(x[j].fd); }
+                    if (std::find(layout_fds.begin(), layout_fds.end(), x[j].fd) == layout_fds.end()) { layout_fds.push_back(x[j].fd); }
                 }
             }
             sink_direct_check direct;
-            for (int fd : fds) {
+            for (int fd : layout_fds) {
                 if (!direct(fd)) { throw std::runtime_error("CPU sink requires direct-read expert sources"); }
             }
         }
@@ -1179,6 +1180,10 @@ struct ssd_cpu_sink {
         // Fixed reads index registered buffers by the three-role completion tag.
         const bool fixed = configuration.policy.read_fixed && reads[SSD_EXPERT_GATE] != 0;
         sink_io_value(ring.init(static_cast<unsigned>(3 * depth), fixed));
+        if (!layout_fds.empty()) {
+            // Layout descriptors stay open for the lifetime of this sink.
+            (void) ring.register_files(layout_fds);
+        }
         try {
             io_thread = std::thread([this] {
                 (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
@@ -2886,11 +2891,14 @@ struct ssd_cpu_sink {
         if (slot_imports.decode_disabled || slot_imports.decode_layer_regs >= 1 || uncovered_slots.empty()) {
             return;
         }
-        // Stop paying driver host-import overhead when measured GPU fixed launch latency alone exceeds
-        // running the full layer on CPU (e.g., many-core CPU on compact quantized weights).
-        if (learning.cpu_expert_us > 0.0 && costs.host_call_us > 0.0 &&
-                costs.host_call_us >= double(std::max<size_t>(1, requests.size())) * learning.cpu_expert_us * 1.5) {
-            return;
+        // Stop paying driver host-import overhead when measured GPU fixed launch + per-expert compute
+        // latency exceeds running the full layer on CPU (e.g., many-core CPU on compact quantized weights).
+        if (learning.cpu_expert_us > 0.0 && costs.host_call_us > 0.0) {
+            const double n_req = double(std::max<size_t>(1, requests.size()));
+            const double gpu_layer_us = costs.host_call_us + n_req * std::max(0.0, costs.host_expert_us);
+            if (gpu_layer_us >= n_req * learning.cpu_expert_us * 1.5) {
+                return;
+            }
         }
 
         uint32_t threshold = 2;
@@ -2899,6 +2907,15 @@ struct ssd_cpu_sink {
                 (double(slot_imports.decode_register_bytes) / 1e6);
             const double ratio = std::ceil(us_per_mb / 50.0);
             threshold = ratio >= 16.0 ? 16u : (ratio <= 2.0 ? 2u : uint32_t(ratio));
+        }
+        if (slot_imports.decode_registered >= 4) {
+            // Feed observed GPU reuse per decode registration into the per-window hit threshold so
+            // low-reuse regimes avoid registration churn without permanently disabling future hot windows.
+            const double reuse = double(slot_imports.decode_hits + 1) / double(slot_imports.decode_registered + 1);
+            if (reuse < 1.0) {
+                const uint32_t scaled = uint32_t(std::min(32.0, std::ceil(double(threshold) / reuse)));
+                threshold = std::max(threshold, scaled);
+            }
         }
 
         size_t best_slot = std::numeric_limits<size_t>::max();
@@ -3610,8 +3627,11 @@ struct ssd_cpu_sink {
             lock.lock();
             if (profile_enabled) { current.io_cpu_us = sink_thread_cpu_us() - cpu_start; }
             const auto ended = sink_clock::now();
-            io_completed_end = ring.completed();
-            io_pending_end = ring.pending();
+            // Exclude lookahead reads overlapped onto the ring during tail drain so this run's
+            // read_completions and pending_reads reflect only its own demand reads.
+            const uint64_t ring_pending = ring.pending();
+            io_completed_end = ring.completed() - lookahead_completed_in_run;
+            io_pending_end = ring_pending >= lookahead.inflight ? ring_pending - lookahead.inflight : 0;
             // A grouped-prefill call's reads are over: the drive's idle window opens, and the next layer's read-ahead
             // starts unless the run failed or was cancelled. Its first reads go out before the run is told its reads
             // are over, so that the next call always finds them; the rest follow while the run computes its tail.
@@ -3622,14 +3642,16 @@ struct ssd_cpu_sink {
                 lookahead.job_layer = -1;
             }
             const bool ahead = lookahead.active && !lookahead.stop && !io_stop && !io_failed && !poisoned;
-            if (lookahead.active && !ahead) { lookahead.active = false; }
+            const bool drain_ahead = !ahead && lookahead.active && lookahead.inflight > 0 && !poisoned;
+            if (drain_ahead) { lookahead.stop = true; }
+            if (lookahead.active && !ahead && !drain_ahead) { lookahead.active = false; }
             if (ahead) {
                 lock.unlock();
                 lookahead_step(false); // the run waits for io_end: no slot is paged in before it
                 lock.lock();
             }
             io_end(ended);
-            if (ahead && lookahead.active) {
+            if ((ahead || drain_ahead) && lookahead.active) {
                 lock.unlock();
                 lookahead_run();
                 lock.lock();
@@ -3642,7 +3664,9 @@ struct ssd_cpu_sink {
     void io_break(const std::exception & e) {
         try {
             sink_io_value(ring.drain(this, [](void * userdata, const sink_completion & cqe) {
-                static_cast<ssd_cpu_sink *>(userdata)->account_read_bytes(cqe);
+                auto * self = static_cast<ssd_cpu_sink *>(userdata);
+                if (cqe.user_data >= sink_lookahead_tag) { ++self->lookahead_completed_in_run; return; }
+                self->account_read_bytes(cqe);
             }));
         } catch (const std::exception & drain_error) {
             GGML_LOG_INFO("[ssd_cpu_sink] cannot drain I/O after %s: %s; aborting\n",
@@ -3653,6 +3677,13 @@ struct ssd_cpu_sink {
         io_inflight = 0;
         io_failed = true;
         std::lock_guard<std::mutex> error_lock(io_mutex);
+        if (lookahead.inflight) {
+            lookahead.inflight = 0;
+            for (auto & read : lookahead.plan) {
+                if (read.issued && read.remaining) { read.remaining = 0; read.failed = true; ++lookahead.failed; }
+            }
+        }
+        lookahead.active = false;
         poisoned = true;
         io_error = e.what();
         ++current.read_errors;
@@ -3673,8 +3704,14 @@ struct ssd_cpu_sink {
         io_next = 0;
         io_inflight = 0;
         io_failed = false;
+        lookahead_completed_in_run = 0;
         while (io_next < io_requests.size() || io_inflight) {
             io_issue();
+            // Once all current-layer demand reads are queued onto the ring, backfill freed
+            // ring slots with next-layer lookahead reads during tail drain (no fresh page-in).
+            if (!io_failed && io_next == io_requests.size() && io_inflight) {
+                lookahead_issue(false, io_inflight);
+            }
             const bool consumed = io_reap();
             if (io_failed && !io_inflight) { return; }
             if (io_inflight && !consumed) {
@@ -3760,9 +3797,12 @@ struct ssd_cpu_sink {
         bool consumed = false;
         while (sink_io_value(ring.pop(cqe))) {
             consumed = true;
-            // A run's reads never share the ring with a read-ahead (each entry stops it first): still, one is the
-            // read-ahead's, never this run's.
-            if (cqe.user_data >= sink_lookahead_tag) { lookahead_completion(cqe); continue; }
+            // During tail drain, overlapped lookahead completions share the ring with the current layer's last reads.
+            if (cqe.user_data >= sink_lookahead_tag) {
+                ++lookahead_completed_in_run;
+                lookahead_completion(cqe);
+                continue;
+            }
             if (!io_inflight || cqe.user_data >= 3 * slots.size()) {
                 throw std::runtime_error("invalid CPU sink CQE");
             }
@@ -3876,57 +3916,64 @@ struct ssd_cpu_sink {
     // so that the drive reads the reads before it meanwhile and the next entry waits for one page-in at most, and only
     // when `may_page` (not in the step before the run is told its reads are over, which would wait for it). False when
     // nothing happened.
-    bool lookahead_step(bool may_page = true) {
+    // Issues lookahead reads into the remaining free ring slots (`depth - reserve_inflight - lookahead.inflight`).
+    // Does not pop CQEs so it can run safely both during io_execute() tail drain (may_page=false) and in lookahead_step().
+    bool lookahead_issue(bool may_page, size_t reserve_inflight) {
         auto & batch = lookahead.batch;
         batch.clear();
         size_t paging = SIZE_MAX; // the plan's read whose fresh slot this step pages in
+        {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            if (!lookahead.active || lookahead.stop || io_stop || io_failed || poisoned) { return false; }
+            const size_t depth = 3 * slots.size(); // the depth the layers' own reads reach
+            while (!lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size() &&
+                    reserve_inflight + lookahead.inflight + batch.size() + 3 <= depth) {
+                auto & read = lookahead.plan[lookahead.next];
+                if (read.fresh && (!may_page || !batch.empty())) { break; }
+                read.issued = true;
+                read.remaining = 0;
+                for (int role = 0; role < 3; ++role) {
+                    if (!read.role[role].nbytes) { read.ready_roles |= 1u << role; continue; }
+                    batch.push_back({ lookahead.next, role });
+                    ++read.remaining;
+                }
+                ++lookahead.next;
+                ++lookahead.issued;
+                if (read.fresh) { paging = lookahead.next - 1; break; }
+            }
+        }
+        if (paging != SIZE_MAX) {
+            // the slot is inflight: nothing else touches it, and the arena stays until this read is over
+            auto & read = lookahead.plan[paging];
+            const bool paged = cache.page_in(size_t(read.entry));
+            std::lock_guard<std::mutex> lock(io_mutex);
+            read.paged = paged;
+            if (!paged) {
+                // as a read that failed: the slot goes back empty, without pages
+                GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=page_in_failed layer=%d expert=%d\n",
+                    lookahead.layer, read.expert);
+                read.remaining = 0;
+                read.failed = true;
+                ++lookahead.failed;
+                batch.clear();
+            }
+        }
+        // the plan does not change while the read-ahead runs, and an issued read's slot is inflight in the cache
+        for (const auto & item : batch) {
+            const auto & read = lookahead.plan[item.first];
+            const auto & source = read.role[item.second];
+            sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
+                sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
+        }
+        if (!batch.empty()) {
+            sink_io_value(ring.submit(unsigned(batch.size())));
+            lookahead.inflight += unsigned(batch.size());
+        }
+        return !batch.empty() || paging != SIZE_MAX;
+    }
+    bool lookahead_step(bool may_page = true) {
         try {
-            {
-                std::lock_guard<std::mutex> lock(io_mutex);
-                const size_t depth = 3 * slots.size(); // the depth the layers' own reads reach
-                while (!lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size() &&
-                        lookahead.inflight + batch.size() + 3 <= depth) {
-                    auto & read = lookahead.plan[lookahead.next];
-                    if (read.fresh && (!may_page || !batch.empty())) { break; }
-                    read.issued = true;
-                    read.remaining = 0;
-                    for (int role = 0; role < 3; ++role) {
-                        if (!read.role[role].nbytes) { read.ready_roles |= 1u << role; continue; }
-                        batch.push_back({ lookahead.next, role });
-                        ++read.remaining;
-                    }
-                    ++lookahead.next;
-                    ++lookahead.issued;
-                    if (read.fresh) { paging = lookahead.next - 1; break; }
-                }
-            }
-            if (paging != SIZE_MAX) {
-                // the slot is inflight: nothing else touches it, and the arena stays until this read is over
-                auto & read = lookahead.plan[paging];
-                const bool paged = cache.page_in(size_t(read.entry));
-                std::lock_guard<std::mutex> lock(io_mutex);
-                read.paged = paged;
-                if (!paged) {
-                    // as a read that failed: the slot goes back empty, without pages
-                    GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=page_in_failed layer=%d expert=%d\n",
-                        lookahead.layer, read.expert);
-                    read.remaining = 0;
-                    read.failed = true;
-                    ++lookahead.failed;
-                    batch.clear();
-                }
-            }
-            // the plan does not change while the read-ahead runs, and an issued read's slot is inflight in the cache
-            for (const auto & item : batch) {
-                const auto & read = lookahead.plan[item.first];
-                const auto & source = read.role[item.second];
-                sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
-                    sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
-            }
-            if (!batch.empty()) {
-                sink_io_value(ring.submit(unsigned(batch.size())));
-                lookahead.inflight += unsigned(batch.size());
-            }
+            const bool issued = lookahead_issue(may_page, 0);
             sink_completion cqe;
             bool consumed = false;
             while (sink_io_value(ring.pop(cqe))) {
@@ -3935,7 +3982,7 @@ struct ssd_cpu_sink {
                 lookahead_completion(cqe);
             }
             // a slot that failed to page in settled its read: progress, which may leave nothing in flight to wait for
-            return consumed || !batch.empty() || paging != SIZE_MAX;
+            return consumed || issued;
         } catch (const std::exception & e) {
             lookahead_break(e);
             return false;
@@ -5471,6 +5518,7 @@ sink_configuration configured(const settings::snapshot * input, const runtime_se
     }
     auto & p = out.policy;
     p.ready_first = p.early_up_gate = p.role_major = p.nonblocking_down_sched = p.dynamic_rows = true;
+    p.read_fixed = ssd::io::read_ring::default_read_fixed();
     p.dynamic_chunk_rows = 64;
     p.decode_participants = int(participants);
     p.prefetch_depth = int(prefetch);

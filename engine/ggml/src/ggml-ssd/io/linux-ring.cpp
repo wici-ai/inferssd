@@ -230,6 +230,9 @@ result<void> linux_ring::register_buffers(const std::vector<buffer_span> & buffe
 result<void> linux_ring::unregister_buffers() noexcept {
     return boundary<void>([&] { if (state_) { state_->unregister_buffers(); } });
 }
+result<void> linux_ring::register_files(const std::vector<int> &) noexcept {
+    return result<void>::ok();
+}
 result<void> linux_ring::queue(const read_range & source, void * data, uint64_t tag, bool fixed) noexcept {
     return boundary<void>([&] { if (!state_) { throw std::runtime_error("ring not initialized"); } state_->queue(source, data, tag, fixed); });
 }
@@ -249,4 +252,7 @@ uint64_t linux_ring::pending() const noexcept { return state_ ? state_->pending 
 uint64_t linux_ring::completed() const noexcept { return state_ ? state_->completed : 0; }
 bool linux_ring::read_fixed() const noexcept { return state_ && state_->read_fixed; }
 bool linux_ring::buffers_registered() const noexcept { return state_ && state_->buffers_registered; }
+size_t linux_ring::registered_files() const noexcept { return 0; }
+bool linux_ring::default_read_fixed() noexcept { return false; }
+bool linux_ring::prefers_registered_buffers() const noexcept { return false; }
 }} // namespace ssd::io

@@ -68,6 +68,7 @@ struct ioring_api {
     decltype(&::SetIoRingCompletionEvent) set_completion_event = nullptr;
     decltype(&::BuildIoRingReadFile) build_read = nullptr;
     decltype(&::BuildIoRingRegisterBuffers) build_register_buffers = nullptr;
+    decltype(&::BuildIoRingRegisterFileHandles) build_register_files = nullptr;
     decltype(&::SubmitIoRing) submit = nullptr;
     decltype(&::PopIoRingCompletion) pop = nullptr;
     decltype(&::CloseIoRing) close = nullptr;
@@ -93,6 +94,9 @@ const ioring_api * ioring() {
             resolve(module, "SubmitIoRing", value.submit) &&
             resolve(module, "PopIoRingCompletion", value.pop) &&
             resolve(module, "CloseIoRing", value.close);
+        if (value.complete) {
+            (void) resolve(module, "BuildIoRingRegisterFileHandles", value.build_register_files);
+        }
         return value;
     }();
     return api.complete ? &api : nullptr;
@@ -130,6 +134,29 @@ public:
     ~ioring_backend() override { close(); }
 
     const char * name() const noexcept override { return "ioring"; }
+    bool prefers_registered_buffers() const noexcept override { return true; }
+
+    size_t registered_files() const noexcept override { return registered_handles_.size(); }
+
+    void register_files(const std::vector<int> & fds) override {
+        if (inflight_ || unsubmitted_) { return; }
+        std::vector<HANDLE> next;
+        next.reserve(fds.size());
+        for (int fd : fds) {
+            const HANDLE h = static_cast<HANDLE>(platform::native_handle(fd));
+            if (h == INVALID_HANDLE_VALUE) { continue; }
+            if (std::find(next.begin(), next.end(), h) == next.end()) {
+                next.push_back(h);
+            }
+        }
+        if (next.size() > max_registered_files_) { return; }
+        caller_handles_ = std::move(next);
+        if (caller_handles_.empty()) { return; }
+        if (files_disabled_) { return; }
+        if (!ring_) { open(); return; } // open() applies caller_handles_ on the fresh ring
+        if (!files_supported_ || !api_.build_register_files || caller_handles_ == registered_handles_) { return; }
+        apply_caller_files();
+    }
 
     void start(const detail::staged_read & read) override {
         if (!ring_) { open(); }
@@ -138,13 +165,21 @@ public:
             rejected_.push_back({read.tag, -EBADF, 0});
             return;
         }
+        IORING_HANDLE_REF file_ref = IoRingHandleRefFromHandle(handle);
+        for (size_t i = 0; i < registered_handles_.size(); ++i) {
+            if (registered_handles_[i] == handle) {
+                file_ref = IoRingHandleRefFromIndex(static_cast<UINT32>(i));
+                break;
+            }
+        }
         const IORING_BUFFER_REF buffer = read.fixed ?
             IoRingBufferRefFromIndexAndOffset(static_cast<UINT32>(read.tag), 0) : IoRingBufferRefFromPointer(read.data);
-        const HRESULT hr = api_.build_read(ring_, IoRingHandleRefFromHandle(handle), buffer,
+        const HRESULT hr = api_.build_read(ring_, file_ref, buffer,
                                            static_cast<UINT32>(read.source.nbytes), read.source.offset,
                                            static_cast<UINT_PTR>(read.tag), IOSQE_FLAGS_NONE);
         if (FAILED(hr)) { throw hr_error("BuildIoRingReadFile", hr); }
         ++unsubmitted_;
+        ++inflight_;
     }
 
     void flush() override {
@@ -167,9 +202,10 @@ public:
         if (stashed_) {
             entry = stash_;
             stashed_ = false;
-        } else if (!next(entry)) {
+        } else if (!next_cqe(entry)) {
             return false;
         }
+        if (inflight_) { --inflight_; }
         const int32_t res = SUCCEEDED(entry.ResultCode) ? static_cast<int32_t>(entry.Information) : hresult_result(entry.ResultCode);
         out = {static_cast<uint64_t>(entry.UserData), res, 0};
         return true;
@@ -179,7 +215,7 @@ public:
         // Popping before each wait makes the event's edge irrelevant: a
         // completion posted after the pop signals it.
         while (rejected_.empty() && !stashed_) {
-            if (next(stash_)) { stashed_ = true; return; }
+            if (next_cqe(stash_)) { stashed_ = true; return; }
             if (WaitForSingleObject(event_, INFINITE) != WAIT_OBJECT_0) { throw win_error("WaitForSingleObject", GetLastError()); }
         }
     }
@@ -199,18 +235,27 @@ public:
         hr = api_.submit(ring_, 1, INFINITE, &submitted);
         if (FAILED(hr)) { throw hr_error("SubmitIoRing (register buffers)", hr); }
         IORING_CQE entry {};
-        if (!next(entry) || entry.UserData != registration_tag) {
+        if (!next_cqe(entry) || entry.UserData != registration_tag) {
             throw std::runtime_error("IoRing buffer registration did not complete");
         }
         if (FAILED(entry.ResultCode)) { throw hr_error("IoRing buffer registration (no fallback)", entry.ResultCode); }
+        registered_buffers_ = buffers;
+        buffers_registered_ = true;
     }
 
     // IoRing has no unregister operation. Closing the ring drops the
     // registration; the next read or registration opens a new ring.
-    void unregister_buffers() override { close(); }
+    void unregister_buffers() override {
+        buffers_registered_ = false;
+        registered_buffers_.clear();
+        close();
+    }
 
 private:
     static constexpr UINT_PTR registration_tag = ~UINT_PTR(0);
+    static constexpr UINT_PTR file_registration_tag = ~UINT_PTR(1);
+    static constexpr size_t max_registered_files_ = 256;
+    static inline std::atomic<bool> g_files_logged_{false};
 
     ioring_backend(const ioring_api & api, unsigned depth, IORING_VERSION version)
         : api_(api), depth_(depth), version_(version) {}
@@ -224,6 +269,8 @@ private:
             close();
             throw std::runtime_error("IoRing lacks read or buffer registration");
         }
+        files_supported_ = !files_disabled_ && api_.build_register_files &&
+            api_.op_supported(ring_, IORING_OP_REGISTER_FILES);
         event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event_) {
             const DWORD code = GetLastError();
@@ -235,6 +282,48 @@ private:
             close();
             throw hr_error("SetIoRingCompletionEvent", hr);
         }
+        if (!caller_handles_.empty() && files_supported_ && !files_disabled_) {
+            apply_caller_files();
+            if (!ring_) { open(); }
+        }
+    }
+
+    void apply_caller_files() {
+        if (files_disabled_ || !files_supported_ || !api_.build_register_files || !ring_ || caller_handles_.empty()) {
+            return;
+        }
+        HRESULT hr = api_.build_register_files(ring_, static_cast<UINT32>(caller_handles_.size()), caller_handles_.data(), file_registration_tag);
+        if (FAILED(hr)) {
+            files_disabled_ = true;
+            return;
+        }
+        UINT32 submitted = 0;
+        hr = api_.submit(ring_, 1, INFINITE, &submitted);
+        if (FAILED(hr)) {
+            files_disabled_ = true;
+            const auto saved = registered_buffers_;
+            const bool had_buffers = buffers_registered_;
+            close();
+            if (had_buffers && !saved.empty()) {
+                register_buffers(saved);
+            }
+            return;
+        }
+        IORING_CQE entry {};
+        if (!next_cqe(entry) || entry.UserData != file_registration_tag || FAILED(entry.ResultCode)) {
+            files_disabled_ = true;
+            const auto saved = registered_buffers_;
+            const bool had_buffers = buffers_registered_;
+            close();
+            if (had_buffers && !saved.empty()) {
+                register_buffers(saved);
+            }
+            return;
+        }
+        registered_handles_ = caller_handles_;
+        if (!g_files_logged_.exchange(true)) {
+            std::fprintf(stderr, "[ssd_cpu_sink_io] ioring registered_files=%zu\n", registered_handles_.size());
+        }
     }
 
     void close() noexcept {
@@ -243,9 +332,13 @@ private:
         ring_ = nullptr;
         event_ = nullptr;
         unsubmitted_ = 0;
+        inflight_ = 0;
+        stashed_ = false;
+        files_supported_ = false;
+        registered_handles_.clear();
     }
 
-    bool next(IORING_CQE & entry) {
+    bool next_cqe(IORING_CQE & entry) {
         if (!ring_) { return false; }
         const HRESULT hr = api_.pop(ring_, &entry);
         if (hr == S_OK) { return true; }
@@ -259,8 +352,17 @@ private:
     HIORING ring_ = nullptr;
     HANDLE event_ = nullptr;
     unsigned unsubmitted_ = 0;
+    unsigned inflight_ = 0;
     bool stashed_ = false;            // one completion block() popped for collect()
+    bool files_supported_ = false;
+    bool files_disabled_ = false;
+    bool buffers_registered_ = false;
     IORING_CQE stash_ {};
+    // Caller-owned direct-I/O file handles preserved across IoRing recreation (e.g. buffer resize).
+    std::vector<HANDLE> caller_handles_;
+    // Handles currently registered on the active HIORING instance (cleared on close()).
+    std::vector<HANDLE> registered_handles_;
+    std::vector<buffer_span> registered_buffers_;
     std::deque<completion> rejected_; // reads that never reached the ring
 };
 
@@ -391,6 +493,9 @@ result<void> win_ring::register_buffers(const std::vector<buffer_span> & buffers
 result<void> win_ring::unregister_buffers() noexcept {
     return detail::boundary<void>([&] { if (state_) { state_->unregister_buffers(); } });
 }
+result<void> win_ring::register_files(const std::vector<int> & fds) noexcept {
+    return detail::boundary<void>([&] { if (!state_) { throw std::runtime_error("ring not initialized"); } state_->register_files(fds); });
+}
 result<void> win_ring::queue(const read_range & source, void * data, uint64_t tag, bool fixed) noexcept {
     return detail::boundary<void>([&] {
         if (!state_) { throw std::runtime_error("ring not initialized"); }
@@ -418,5 +523,8 @@ uint64_t win_ring::pending() const noexcept { return state_ ? state_->pending() 
 uint64_t win_ring::completed() const noexcept { return state_ ? state_->completed() : 0; }
 bool win_ring::read_fixed() const noexcept { return state_ && state_->read_fixed(); }
 bool win_ring::buffers_registered() const noexcept { return state_ && state_->buffers_registered(); }
+size_t win_ring::registered_files() const noexcept { return state_ ? state_->registered_files() : 0; }
+bool win_ring::default_read_fixed() noexcept { return true; }
+bool win_ring::prefers_registered_buffers() const noexcept { return state_ && state_->prefers_registered_buffers(); }
 const char * win_ring::backend_name() const noexcept { return state_ ? state_->backend_name() : "none"; }
 }} // namespace ssd::io

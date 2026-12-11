@@ -42,6 +42,10 @@ class ring_backend {
 public:
     virtual ~ring_backend() = default;
     virtual const char * name() const noexcept = 0;
+    virtual bool prefers_registered_buffers() const noexcept { return false; }
+    // Optional explicit file registration for caller-owned descriptors guaranteed open for the ring's lifetime.
+    virtual void register_files(const std::vector<int> & /*fds*/) {}
+    virtual size_t registered_files() const noexcept { return 0; }
     virtual void start(const staged_read & read) = 0;
     // Hands every started read to the device.
     virtual void flush() = 0;
@@ -102,6 +106,12 @@ public:
         std::fprintf(stderr, "[ssd_cpu_sink_io] read_fixed=1 registered=%zu bytes=%zu register_count=%llu unregister_count=%llu\n",
                      fixed_buffers_.size(), bytes, static_cast<unsigned long long>(register_count_),
                      static_cast<unsigned long long>(unregister_count_));
+    }
+
+    void register_files(const std::vector<int> & fds) {
+        require();
+        if (pending_) { throw std::runtime_error("cannot register read ring files with pending I/O"); }
+        backend_->register_files(fds);
     }
 
     void unregister_buffers() {
@@ -179,6 +189,8 @@ public:
     uint64_t completed() const noexcept { return completed_; }
     bool read_fixed() const noexcept { return read_fixed_; }
     bool buffers_registered() const noexcept { return registered_; }
+    size_t registered_files() const noexcept { return backend_ ? backend_->registered_files() : 0; }
+    bool prefers_registered_buffers() const noexcept { return backend_ && backend_->prefers_registered_buffers(); }
     const char * backend_name() const noexcept { return backend_ ? backend_->name() : "closed"; }
 
 private:

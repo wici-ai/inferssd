@@ -73,6 +73,7 @@ struct options {
     double max_seconds = 5.0;
     uint64_t repeats = 2;
     uint64_t seed = 1;
+    bool fixed = false;
 };
 
 // Bytes [begin, end) of a file that reads may cover.
@@ -109,6 +110,7 @@ void print_usage(std::FILE * out) {
         "                               (default 5)\n"
         "  --repeats N                  sweeps over all points (default 2)\n"
         "  --seed N                     seed of the random offsets (default 1)\n"
+        "  --fixed                      use registered fixed read buffers\n"
         "  --help                       show this help\n"
         "\n"
         "Exit status: 0 success, 1 bad arguments, 2 a file cannot be opened for\n"
@@ -190,6 +192,10 @@ options parse(const std::vector<std::string> & args) {
         if (name == "--help" || name == "-h") {
             print_usage(stdout);
             std::exit(0);
+        }
+        if (name == "--fixed") {
+            opt.fixed = true;
+            continue;
         }
         if (i + 1 >= args.size()) { fail(exit_usage, "unknown option or missing value: " + name + " (see --help)"); }
         const char * value = args[++i].c_str();
@@ -405,7 +411,7 @@ bool measure(const measurement & m, const offset_sampler & offsets, uint64_t byt
             size_t f = 0;
             uint64_t offset = 0;
             offsets.draw(random, f, offset);
-            auto queued = m.ring.queue({m.files[f].fd, offset, size_t(bytes)}, m.buffers + s * m.stride, s, false);
+            auto queued = m.ring.queue({m.files[f].fd, offset, size_t(bytes)}, m.buffers + s * m.stride, s, m.opt.fixed);
             if (!queued) { return abandon("queueing a read failed: " + queued.error); }
             idle.pop_back();
             slots[s].file = f;
@@ -481,10 +487,12 @@ void print_json_string(const std::string & text) {
     std::fputc('"', stdout);
 }
 
-void print_report(const char * reader, uint64_t alignment, const std::vector<source> & files,
+void print_report(const char * reader, const char * buffer_mode, uint64_t alignment, const std::vector<source> & files,
                   const std::vector<point> & points) {
     std::printf("{\"schema\": \"inferssd-ssdprobe/1\",\n \"reader\": ");
     print_json_string(reader);
+    std::printf(", \"buffer_mode\": ");
+    print_json_string(buffer_mode);
     std::printf(", \"alignment_bytes\": %llu, \"qd_cap\": ", static_cast<unsigned long long>(alignment));
     if (reader_cap) { std::printf("%u", reader_cap); } else { std::printf("null"); }
     std::printf(",\n \"files\": [");
@@ -619,14 +627,28 @@ int main(int argc, char ** argv) {
 
     std::vector<point> points;
     std::string reader;
+    const char * buffer_mode = "unregistered";
     {
         ssd::io::read_ring ring;
-        auto ready = ring.init(depth, false);
+        auto ready = ring.init(depth, opt.fixed);
         if (!ready) { fail(exit_io, "cannot start the read ring: " + ready.error); }
+        std::vector<int> probe_fds;
+        probe_fds.reserve(files.size());
+        for (const source & file : files) { probe_fds.push_back(file.fd); }
+        (void) ring.register_files(probe_fds);
+        if (opt.fixed) {
+            std::vector<ssd::io::buffer_span> spans;
+            spans.reserve(depth);
+            for (unsigned s = 0; s < depth; ++s) { spans.push_back({buffers + uint64_t(s) * largest, size_t(largest)}); }
+            auto reg = ring.register_buffers(spans);
+            if (!reg) { fail(exit_io, "cannot register fixed read buffers: " + reg.error); }
+        }
 #if defined(__linux__)
         reader = reader_name_fixed;
+        buffer_mode = (opt.fixed && ring.buffers_registered()) ? "fixed" : "unregistered";
 #else
         reader = ring.backend_name();
+        buffer_mode = (opt.fixed && ring.buffers_registered() && ring.prefers_registered_buffers()) ? "fixed" : "unregistered";
 #endif
         for (uint64_t size : opt.sizes) {
             for (unsigned qd : qds) { points.push_back({size, qd, {}}); }
@@ -655,6 +677,6 @@ int main(int argc, char ** argv) {
     ssd::platform::aligned_free(buffers);
     for (const source & file : files) { ssd::platform::close_fd(file.fd); }
 
-    print_report(reader.c_str(), alignment, files, points);
+    print_report(reader.c_str(), buffer_mode, alignment, files, points);
     return std::fflush(stdout) == 0 && !std::ferror(stdout) ? 0 : exit_io;
 }
