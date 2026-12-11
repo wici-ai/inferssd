@@ -66,6 +66,26 @@ are absent.
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and
 `.gguf`. The cache directory is `~/Library/Caches/inferssd` on macOS and `%LOCALAPPDATA%\inferssd` on Windows.
 
+### Experimental Qwen4 recurrent checkpoint replay
+
+Set `INFSSD_QWEN4_REPLAY=1` before starting the server to try short-window replay
+for an in-batch Qwen4 checkpoint. For a single-sequence fused GDN prefill, the
+model computes the ordinary full-width forward and replays the first 1–1024
+recurrent updates from that ubatch's incoming state, using its live graph
+operands. The recurrent state at the requested position goes into the existing
+checkpoint alongside the matching convolution and PLE history. The server uses
+its ordinary KV and index restore path. The operands live only for the current
+graph evaluation. Later requests can restore the checkpoint positions the
+server actually saved.
+
+This is an opt-in experiment based on
+[FrontierReplay](https://arxiv.org/abs/2611.26020). It reuses per-layer
+in-graph operands and does not require a persistent token log. The default
+path splits only the GDN operation at an in-batch boundary; the mainline
+server already keeps the surrounding model graph uncut for these checkpoints.
+A comparison should charge the extra recurrent work on the producing request
+as well as timing subsequent restores.
+
 ## The list
 
 The published prefix caches are listed at `https://appapi.wici.ai/versioning/inferssd/config/prefix-cache.json`:
