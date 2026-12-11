@@ -892,8 +892,8 @@ std::optional<server_fast_title_result> server_anthropic_fast_title(
     std::string title;
     std::string content_text;
 
-    const std::string lower_sys      = ascii_lower(sys_text);
-    const std::string norm_quoted_sys = ascii_lower_outside_quotes(normalize_single_line(sys_text));
+    const std::string lower_sys  = ascii_lower(sys_text);
+    const std::string quoted_sys = ascii_lower_outside_quotes(sys_text);
     static constexpr std::string_view desktop_sys =
         "You write short session titles. Reply with only the tagged fields the prompt asks for.";
 
@@ -927,9 +927,9 @@ std::optional<server_fast_title_result> server_anthropic_fast_title(
         } else {
             content_text = "<title>" + title + "</title>";
         }
-    } else if (contains_icase(norm_quoted_sys, "you are naming a coding session") &&
-               contains_icase(norm_quoted_sys, "<session>") &&
-               contains_icase(norm_quoted_sys, "return json with a single \"title\" field")) {
+    } else if (contains_icase(quoted_sys, "you are naming a coding session") &&
+               contains_icase(quoted_sys, "<session>") &&
+               contains_icase(quoted_sys, "return json with a single \"title\" field")) {
         // Claude Code CLI generate_session_title
         size_t title_min_units = 0;
         size_t title_max_units = 60;
@@ -974,6 +974,7 @@ std::optional<server_fast_title_result> server_anthropic_fast_title(
         if (out_fmt != nullptr && !has_title_schema) {
             return std::nullopt;
         }
+        const std::string norm_quoted_sys = normalize_single_line(quoted_sys);
         static constexpr std::string_view k_schema_free_json_prompts[] = {
             "generate a concise, sentence-case title for the <session>. return json with a single \"title\" field.",
             "generate a concise, sentence-case title for the <session>. return json with a single \"title\" field. capitalize the first letter of the title.",

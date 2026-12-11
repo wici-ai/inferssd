@@ -600,6 +600,13 @@ static void test_anthropic_claude_cli_and_desktop() {
         require(!server_anthropic_fast_title(cli_capitalized_key_json).has_value(),
                 "CLI branch capitalized JSON key \"Title\" must not be intercepted");
 
+        json wrapped_cli = claude_cli_title_request("We decided to ship Friday and keep the price unchanged.", false, false);
+        wrapped_cli["system"][1]["text"] =
+            "You are naming a coding session. Review the <session>. If no decisions were made, return JSON with a single\n"
+            "\"title\" field. Otherwise return both \"title\" and \"decisions\" fields.";
+        require(!server_anthropic_fast_title(wrapped_cli).has_value(),
+                "line-wrapped conditional CLI instruction must reach the model");
+
         // Exact conditional plain-text instruction negative case (F3): must reach model.
         json conditional_plain = {
             {"model", "claude-haiku-4-5"},
