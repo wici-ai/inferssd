@@ -2360,6 +2360,40 @@ static void ggml_compute_forward_concat_f32(
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = src0->ne[dim];
 
+    if (nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
+        const int64_t nr = ne3 * ne2 * ne1;
+        int64_t ir0, ir1;
+        const int64_t q = nr / nth;
+        const int64_t r = nr % nth;
+        ir0 = q * ith + MIN((int64_t) ith, r);
+        ir1 = ir0 + q + (ith < r ? 1 : 0);
+
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i3 = ir / (ne2 * ne1);
+            const int64_t i2 = (ir - i3 * ne2 * ne1) / ne1;
+            const int64_t i1 = ir - i3 * ne2 * ne1 - i2 * ne1;
+
+            char * y = (char *) dst->data + i1 * nb1 + i2 * nb2 + i3 * nb3;
+            if (dim == 0) {
+                const char * x0 = (const char *) src0->data + i1 * nb01 + i2 * nb02 + i3 * nb03;
+                const char * x1 = (const char *) src1->data + i1 * nb11 + i2 * nb12 + i3 * nb13;
+                if (ne00 > 0) {
+                    memcpy(y, x0, (size_t) ne00 * sizeof(float));
+                }
+                if (ne0 > ne00) {
+                    memcpy(y + (size_t) ne00 * sizeof(float), x1, (size_t) (ne0 - ne00) * sizeof(float));
+                }
+            } else if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                const char * x0 = (const char *) src0->data + i1 * nb01 + i2 * nb02 + i3 * nb03;
+                memcpy(y, x0, (size_t) ne0 * sizeof(float));
+            } else {
+                const char * x1 = (const char *) src1->data + (i1 - o[1]) * nb11 + (i2 - o[2]) * nb12 + (i3 - o[3]) * nb13;
+                memcpy(y, x1, (size_t) ne0 * sizeof(float));
+            }
+        }
+        return;
+    }
+
     const float * x;
 
     // TODO: smarter multi-theading
@@ -5273,6 +5307,29 @@ static void ggml_compute_forward_get_rows_f32(
     assert(ne02 == ne11);
     assert(nb00 == sizeof(float));
     assert(ggml_nrows(dst) == nr);
+
+    if (nr < params->nth && nc >= 4096 && nb0 == sizeof(float)) {
+        const int64_t n_blocks = (nc + 15) / 16;
+        int64_t b0, b1;
+        ggml_get_rows_thread_range(n_blocks, params->ith, params->nth, &b0, &b1);
+        const int64_t c0 = MIN(b0 * 16, nc);
+        const int64_t c1 = MIN(b1 * 16, nc);
+        if (c0 < c1) {
+            for (int64_t i = 0; i < nr; ++i) {
+                const int64_t i12 = i/(ne11*ne10);
+                const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+                const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+                const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+                GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+                ggml_vec_cpy_f32(c1 - c0,
+                        (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + c0,
+                        (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03) + c0);
+            }
+        }
+        return;
+    }
 
     int64_t ir0, ir1;
     ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
@@ -12052,9 +12109,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // with planes, each token's plane, the first token's here
         float * s_out = planes ? plane(n_tokens - 1) : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
-        // copy input state into output buffer and operate in-place
-        const float * s_in = state_in_base + (iv3 * H + iv1) * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        const float * s_src = state_in_base + (iv3 * H + iv1) * S_v * S_v;
+        if (n_tokens == 0) {
+            memcpy(s_out, s_src, S_v * S_v * sizeof(float));
+        }
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
@@ -12067,46 +12125,61 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
 
-            if (planes && t > 0) {
-                // the token updates the state in its own plane, from the state of the token before
-                float * s_t = plane(n_tokens - 1 - t);
-                memcpy(s_t, s_out, S_v * S_v * sizeof(float));
-                s_out = s_t;
+            if (t > 0) {
+                s_src = s_out;
+                if (planes) {
+                    // the token updates the state in its own plane, from the state of the token before
+                    s_out = plane(n_tokens - 1 - t);
+                }
             }
 
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
-            // so row j of s_out = column j of S (contiguous access)
-
+            // so row j of s_out = column j of S (contiguous access).
+            // Fuse copy + decay + dot(k) + mad(k, delta) + dot(q) per row j so each
+            // row stays in L1D (512 bytes for S_v=128) instead of streaming the 64 KiB
+            // state matrix across L2/DRAM five separate times.
             if (kda) {
-                // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
                     delta[i] = expf(g_d[i]);
                 }
-                // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
                 for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+                    const float * row_in  = s_src + j * S_v;
+                    float       * row_out = s_out + j * S_v;
+                    ggml_vec_mul_f32(S_v, row_out, row_in, delta);
+
+                    float sum_k = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum_k, 0, row_out, 0, k_d, 0, 1);
+                    const float dj = (v_d[j] - sum_k) * beta_val;
+
+                    ggml_vec_mad_f32(S_v, row_out, k_d, dj);
+
+                    float sum_q = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum_q, 0, row_out, 0, q_d, 0, 1);
+                    attn_data[j] = sum_q * scale;
                 }
             } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-            }
+                const float decay = expf(g_d[0]);
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float * row_in  = s_src + j * S_v;
+                    float       * row_out = s_out + j * S_v;
+                    if (row_out != row_in) {
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            row_out[i] = row_in[i] * decay;
+                        }
+                    } else {
+                        ggml_vec_scale_f32(S_v, row_out, decay);
+                    }
 
-            // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
+                    float sum_k = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum_k, 0, row_out, 0, k_d, 0, 1);
+                    const float dj = (v_d[j] - sum_k) * beta_val;
 
-            // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
+                    ggml_vec_mad_f32(S_v, row_out, k_d, dj);
 
-            // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
-                attn_data[j] = sum * scale;
+                    float sum_q = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum_q, 0, row_out, 0, q_d, 0, 1);
+                    attn_data[j] = sum_q * scale;
+                }
             }
 
             attn_data += S_v * H; // advance to next token
