@@ -2015,9 +2015,9 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
     std::vector<llama_token> tokens(prefix + append, 1);
     std::vector<llama_pos> positions(tokens.size());
     std::iota(positions.begin(), positions.end(), 0);
-    const auto decode = [&](int offset, int count) {
+    const auto decode = [&](int offset, int count, bool auto_position = false) {
         auto batch = llama_batch_get_one(tokens.data() + offset, count);
-        batch.pos = positions.data() + offset;
+        batch.pos = auto_position ? nullptr : positions.data() + offset;
         return llama_decode(ctx.get(), batch);
     };
 
@@ -2039,7 +2039,8 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
             "a refused prompt graph must not be counted as evaluated") && ok;
     for (int offset = 0; offset < append; ) {
         const auto n = std::min<int>(limit, append - offset);
-        if (!require(decode(prefix + offset, n) == 0, "retry each admitted prompt graph")) { return false; }
+        // Native callers can continue from memory with implicit positions after a retry.
+        if (!require(decode(prefix + offset, n, offset != 0) == 0, "retry each admitted prompt graph")) { return false; }
         offset += n;
     }
     llama_synchronize(ctx.get());

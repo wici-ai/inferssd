@@ -5208,9 +5208,9 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
-    if (prefill_batch_prefix && batch_inp.pos) {
+    if (prefill_batch_prefix) {
         // A refit can split an already assembled server batch into several submissions.
-        *prefill_batch_prefix = uint32_t(batch_inp.pos[0]);
+        *prefill_batch_prefix = uint32_t(balloc->get_batch().pos[0]);
         cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon_for(*prefill_batch_prefix + n_tokens_all);
         cpu_prefill_reserve_pending = true;
     }
