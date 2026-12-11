@@ -3921,6 +3921,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     case GGML_TYPE_Q8_0: {
         if (Btype != GGML_TYPE_Q8_0)
            return false;
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        // For small decode/speculative verify batches (n <= 4), let ggml-cpu's
+        // dynamic-chunked multi-col AVX2 Q8_0 kernel handle it in 1 weight pass
+        // with hybrid P/E work-stealing (avoids tinyBLAS static split & 2-pass n=3).
+        if (n <= 4)
+           return false;
+#endif
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
         tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{
             k, (const block_q8_0 *)A, lda,
