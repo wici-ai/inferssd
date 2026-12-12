@@ -259,13 +259,12 @@ jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
     needs: macos-build
-    runs-on: ${{ matrix.shard >= 4 && vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # 5 test shards fit within GitHub's 5-concurrent free macOS-15 limit (0s queue);
-        # shards 4-5 use the faster M2 runner so test wall-clock stays <= 100s after macos-build.
+        # 5 test-only shards fit within GitHub's 5-concurrent free macos-15 limit with zero queue.
         shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -479,7 +479,7 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
     assert "push" not in ci["on"]
     assert "INFERSSD_MACOS_CI_BUILD_RUNNER" in ci["jobs"]["macos-build"]["runs-on"]
     assert ci["jobs"]["macos"]["needs"] == "macos-build"
-    assert "matrix.shard >= 4" in ci["jobs"]["macos"]["runs-on"]
+    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" not in ci["jobs"]["macos"]["runs-on"]
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
     assert 1 <= len(shards) <= 5
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
