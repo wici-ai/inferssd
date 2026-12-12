@@ -474,7 +474,34 @@ void test_sector_dedup_and_async_paths() {
         }
     }
 
-    // 6. Leave reads in flight at reader destruction to verify clean drain (no abort).
+    // 6. Hot-row cache across repeated decode steps (without reset_stats()).
+    {
+        reader.reset_stats();
+        std::vector<int32_t> hot(16);
+        for (int i = 0; i < 16; ++i) {
+            hot[size_t(i)] = (i + 5) * 32; // 16 distinct 4 KiB sectors
+        }
+        std::vector<float> out1(hot.size() * size_t(ne0));
+        reader.gather_f32(&table, 0, hot.data(), hot.size(), out1.data(), size_t(ne0));
+        verify_rows_exact(type, ne0, raw, hot, out1, size_t(ne0), "hot-row-cache-cold");
+        const uint64_t reads_after_first = reader.stats().direct_reads;
+        if (has_direct) {
+            require(reads_after_first == 16, "expected 16 direct reads on initial cold gather");
+        }
+
+        // Subsequent submit_async + gather_f32 on the same rows must hit the 4 MiB hot-row cache with 0 NVMe reads.
+        require(reader.submit_async(0, hot.data(), hot.size()), "submit_async on cached rows should succeed");
+        std::vector<float> out2(hot.size() * size_t(ne0));
+        reader.gather_f32(&table, 0, hot.data(), hot.size(), out2.data(), size_t(ne0));
+        verify_rows_exact(type, ne0, raw, hot, out2, size_t(ne0), "hot-row-cache-hit");
+        if (has_direct) {
+            const auto st = reader.stats();
+            require(st.direct_reads == reads_after_first, "cached hot rows must issue 0 extra direct reads");
+            require(st.dedup_hits >= 16, "expected >= 16 cache/dedup hits on repeated hot rows");
+        }
+    }
+
+    // 7. Leave reads in flight at reader destruction to verify clean drain (no abort).
     {
         std::vector<int32_t> tail = { 100, 200, 300, 400 };
         (void) reader.submit_async(0, tail.data(), tail.size());

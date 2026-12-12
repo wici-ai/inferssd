@@ -196,6 +196,19 @@ struct ple_reader::impl {
         size_t   read_len    = 0;
     };
 
+    static constexpr size_t k_row_cache_ways      = 4;
+    static constexpr size_t k_row_cache_max_bytes = 4u * 1024u * 1024u;
+    static constexpr size_t k_row_cache_max_sets  = 16384u;
+    static constexpr size_t k_row_cache_max_row   = 16384u;
+
+    struct row_cache_entry {
+        uint64_t file_off   = 0;
+        uint32_t region_idx = 0;
+        uint32_t stamp      = 0;
+        uint16_t len        = 0;
+        uint8_t  valid      = 0;
+    };
+
     mutable std::mutex         mutex;
     std::vector<region_state>  regions;
     std::vector<op_context>    op_ctxs;
@@ -231,6 +244,13 @@ struct ple_reader::impl {
     std::vector<hit_row>  hits;
     std::vector<miss_row> misses;
     std::vector<hit_row>  wave_rows;
+
+    // Lazily allocated, strictly bounded (<= 4 MiB) 4-way LRU cache for cold PLE rows.
+    size_t                       row_cache_stride = 0;
+    size_t                       row_cache_sets   = 0;
+    uint32_t                     row_cache_clock  = 0;
+    std::vector<row_cache_entry> row_cache_meta;
+    std::vector<uint8_t>         row_cache_data;
 
     ple_reader_stats stats;
 
@@ -448,6 +468,118 @@ struct ple_reader::impl {
         slot_bytes = 0;
         n_slots    = 0;
         slots.clear();
+        release_row_cache_locked();
+    }
+
+    static size_t row_cache_set_index(size_t region_idx, uint64_t file_off, size_t n_sets) noexcept {
+        uint64_t h = file_off ^ (uint64_t(region_idx) * 0x9e3779b97f4a7c15ULL);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return size_t(h & uint64_t(n_sets - 1));
+    }
+
+    void clear_row_cache_locked() noexcept {
+        if (!row_cache_meta.empty()) {
+            std::fill(row_cache_meta.begin(), row_cache_meta.end(), row_cache_entry{});
+        }
+        row_cache_clock = 0;
+    }
+
+    void release_row_cache_locked() noexcept {
+        row_cache_meta.clear();
+        row_cache_meta.shrink_to_fit();
+        row_cache_data.clear();
+        row_cache_data.shrink_to_fit();
+        row_cache_stride = 0;
+        row_cache_sets   = 0;
+        row_cache_clock  = 0;
+    }
+
+    bool ensure_row_cache_locked(size_t row_bytes) noexcept {
+        if (row_bytes == 0 || row_bytes > k_row_cache_max_row) {
+            return false;
+        }
+        if (row_cache_sets > 0 && row_bytes <= row_cache_stride) {
+            return true;
+        }
+        const size_t max_sets = k_row_cache_max_bytes / (k_row_cache_ways * row_bytes);
+        if (max_sets == 0) {
+            return false;
+        }
+        size_t sets = 1;
+        while ((sets << 1) <= max_sets && (sets << 1) <= k_row_cache_max_sets) {
+            sets <<= 1;
+        }
+        try {
+            row_cache_meta.assign(sets * k_row_cache_ways, row_cache_entry{});
+            row_cache_data.resize(sets * k_row_cache_ways * row_bytes);
+        } catch (...) {
+            release_row_cache_locked();
+            return false;
+        }
+        row_cache_stride = row_bytes;
+        row_cache_sets   = sets;
+        row_cache_clock  = 0;
+        return true;
+    }
+
+    const uint8_t * row_cache_lookup_locked(size_t region_idx, uint64_t file_off, size_t row_bytes) noexcept {
+        if (row_cache_sets == 0 || row_bytes == 0 || row_bytes > row_cache_stride ||
+                region_idx > UINT32_MAX || row_bytes > UINT16_MAX) {
+            return nullptr;
+        }
+        const size_t base = row_cache_set_index(region_idx, file_off, row_cache_sets) * k_row_cache_ways;
+        for (size_t w = 0; w < k_row_cache_ways; ++w) {
+            row_cache_entry & e = row_cache_meta[base + w];
+            if (e.valid && e.file_off == file_off && e.region_idx == uint32_t(region_idx) &&
+                    e.len == uint16_t(row_bytes)) {
+                e.stamp = ++row_cache_clock;
+                return row_cache_data.data() + (base + w) * row_cache_stride;
+            }
+        }
+        return nullptr;
+    }
+
+    void row_cache_insert_locked(size_t region_idx, uint64_t file_off, const uint8_t * src, size_t row_bytes) noexcept {
+        if (!src || region_idx > UINT32_MAX || row_bytes > UINT16_MAX) {
+            return;
+        }
+        if (!ensure_row_cache_locked(row_bytes)) {
+            return;
+        }
+        const size_t base = row_cache_set_index(region_idx, file_off, row_cache_sets) * k_row_cache_ways;
+        const uint32_t now = ++row_cache_clock;
+        size_t victim = 0;
+        uint32_t max_age = 0;
+        bool found_empty = false;
+        for (size_t w = 0; w < k_row_cache_ways; ++w) {
+            row_cache_entry & e = row_cache_meta[base + w];
+            if (e.valid && e.file_off == file_off && e.region_idx == uint32_t(region_idx)) {
+                victim = w;
+                found_empty = true;
+                break;
+            }
+            if (!e.valid && !found_empty) {
+                victim = w;
+                found_empty = true;
+            } else if (!found_empty) {
+                const uint32_t age = now - e.stamp;
+                if (w == 0 || age > max_age) {
+                    max_age = age;
+                    victim = w;
+                }
+            }
+        }
+        row_cache_entry & dst_e = row_cache_meta[base + victim];
+        dst_e.file_off   = file_off;
+        dst_e.region_idx = uint32_t(region_idx);
+        dst_e.stamp      = now;
+        dst_e.len        = uint16_t(row_bytes);
+        dst_e.valid      = 1;
+        std::memcpy(row_cache_data.data() + (base + victim) * row_cache_stride, src, row_bytes);
     }
 
     bool ensure_region_open_locked(size_t region_idx) noexcept {
@@ -718,9 +850,11 @@ struct ple_reader::impl {
             if (s.state == slot_state::completed &&
                 s.res >= 0 &&
                 uint64_t(s.res) >= uint64_t(item.in_slot_off) + uint64_t(row_bytes)) {
+                const uint8_t * row_ptr = slot_ptr_locked(item.slot_idx) + item.in_slot_off;
+                row_cache_insert_locked(s.region_idx, s.aligned_off + uint64_t(item.in_slot_off), row_ptr, row_bytes);
                 convert_row_to_f32(
                     table->type, to_float, table->ne[0],
-                    slot_ptr_locked(item.slot_idx) + item.in_slot_off, out);
+                    row_ptr, out);
             } else {
                 ++stats.fallback_rows;
                 convert_from_mmap(table, to_float, item.row, out);
@@ -902,7 +1036,8 @@ bool ple_reader::submit_async(size_t region_idx, const int32_t * rows, size_t co
             warm = rcache.row_resident(ptr, row_bytes, impl_->os_page);
         }
 #endif
-        if (!warm) {
+        if (!warm &&
+            impl_->row_cache_lookup_locked(region_idx, reg.desc.file_offset + reg_off, row_bytes) == nullptr) {
             first_cold = i;
             break;
         }
@@ -951,6 +1086,10 @@ bool ple_reader::submit_async(size_t region_idx, const int32_t * rows, size_t co
             }
         }
         const uint64_t file_off    = reg.desc.file_offset + reg_off;
+        if (i != first_cold &&
+            impl_->row_cache_lookup_locked(region_idx, file_off, row_bytes) != nullptr) {
+            continue;
+        }
         const uint64_t aligned_off = align_down_u64(file_off, io_align);
         const uint64_t span        = (file_off - aligned_off) + uint64_t(row_bytes);
         const size_t   read_len    = size_t(align_up_u64(span, io_align));
@@ -1035,6 +1174,22 @@ void ple_reader::gather_f32(
         if (impl_->used_count > 0) {
             impl_->clear_all_slots_locked();
         }
+        if (impl_->row_cache_sets > 0) {
+            bool all_regions_warm = true;
+            for (size_t ri = 0; ri < impl_->regions.size(); ++ri) {
+                const auto & r = impl_->regions[ri];
+                const uint64_t rw = impl_->query_warmed_locked(ri);
+                const uint64_t rb = r.desc.warm_rel_start;
+                const uint64_t re = (rw > UINT64_MAX - rb) ? UINT64_MAX : (rb + rw);
+                if (!impl_->is_fully_warm_locked(r, rw) || rb != 0 || re < r.desc.bytes) {
+                    all_regions_warm = false;
+                    break;
+                }
+            }
+            if (all_regions_warm) {
+                impl_->release_row_cache_locked();
+            }
+        }
         return;
     }
 
@@ -1095,6 +1250,15 @@ void ple_reader::gather_f32(
         }
 
         ++impl_->stats.cold_rows;
+
+        if (reg_off <= reg.desc.bytes && uint64_t(row_bytes) <= reg.desc.bytes - reg_off) {
+            const uint64_t cached_file_off = reg.desc.file_offset + reg_off;
+            if (const uint8_t * cached = impl_->row_cache_lookup_locked(region_idx, cached_file_off, row_bytes)) {
+                convert_row_to_f32(table->type, to_float, table->ne[0], cached, dst + i * dst_row_elems);
+                ++impl_->stats.dedup_hits;
+                continue;
+            }
+        }
 
         if (!ensure_direct() || reg_off > reg.desc.bytes || uint64_t(row_bytes) > reg.desc.bytes - reg_off) {
             impl_->convert_from_mmap(table, to_float, r, dst + i * dst_row_elems);
@@ -1236,6 +1400,7 @@ ple_reader_stats ple_reader::stats() const noexcept {
 void ple_reader::reset_stats() noexcept {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->stats = {};
+    impl_->clear_row_cache_locked();
 }
 
 const char * ple_reader::backend_name() const noexcept {

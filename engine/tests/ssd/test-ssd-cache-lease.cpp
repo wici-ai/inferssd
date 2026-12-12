@@ -432,8 +432,20 @@ int main() {
         c.entries[0].protected_now = true;
         require(!c.replace_idle_slot(0, 0, victim2, true, src));
         c.entries[0].protected_now = false;
+        // Enable O(1) slot_index and verify replace_idle_slot() updates index_unbind/index_bind cleanly.
+        c.layer_experts = 16;
+        c.layer_id_map.fill(-1);
+        c.layer_id_map[3] = 0;
+        c.layer_id_map_ready = true;
+        c.reset_index();
+        c.index_bind(0);
+        c.index_bind(1);
+        c.active = true;
+        require(c.index_ready() && c.holds(3, 0) && !c.holds(3, 14) && c.index_get(0, 0) == 0 && c.index_get(0, 14) == -1);
         require(c.replace_idle_slot(0, 0, victim2, true, src));
         require(c.entries[0].valid && c.entries[0].id == 14 && c.stats.valid_bytes == 2 * c.stride &&
+                c.holds(3, 14) && c.holds_retained(3, 14) && !c.holds(3, 0) && !c.holds_retained(3, 0) &&
+                c.index_get(0, 14) == 0 && c.index_get(0, 0) == -1 &&
                 static_cast<unsigned char>(c.data(0, 0)[0]) == 0x44 &&
                 static_cast<unsigned char>(c.data(0, 1)[0]) == 0x55 &&
                 static_cast<unsigned char>(c.data(0, 2)[0]) == 0x66);
