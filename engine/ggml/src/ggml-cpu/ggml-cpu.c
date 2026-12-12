@@ -38,6 +38,9 @@
 #include <syscall.h>
 #include <sys/mman.h>
 #endif
+#if !defined(_WIN32) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+#include <sched.h>
+#endif
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
@@ -593,6 +596,16 @@ static inline void ggml_thread_cpu_relax(void) {
 static inline void ggml_thread_cpu_relax(void) {;}
 #endif
 
+static inline void ggml_thread_yield(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    sched_yield();
+#else
+    ggml_thread_cpu_relax();
+#endif
+}
+
 //
 // NUMA support
 //
@@ -639,30 +652,30 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
-    // enter barrier (full seq-cst fence)
-    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
+    // enter barrier (release-acquire forms a release sequence across all arriving threads)
+    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_acq_rel);
 
     if (n_barrier == (n_threads - 1)) {
         // last thread
         atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
 
-        // exit barrier (full seq-cst fence)
-        atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+        // publish completion to waiters without an extra atomic RMW
+        atomic_store_explicit(&tp->n_barrier_passed, n_passed + 1, memory_order_release);
         return;
     }
 
-    // wait for other threads
-    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
-        ggml_thread_cpu_relax();
+    // fast spin with pause, then periodic cooperative yield so a preempted worker on
+    // Windows/hybrid CPUs is scheduled immediately instead of starving for a scheduler tick.
+    uint32_t spins = 0;
+    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
+        if (++spins < 2048u) {
+            ggml_thread_cpu_relax();
+        } else if ((spins & 255u) == 0u) {
+            ggml_thread_yield();
+        } else {
+            ggml_thread_cpu_relax();
+        }
     }
-
-    // exit barrier (full seq-cst fence)
-    // TSAN doesn't support standalone fence yet, we use a dummy read-modify-write instead
-    #ifdef GGML_TSAN_ENABLED
-    atomic_fetch_add_explicit(&tp->n_barrier_passed, 0, memory_order_seq_cst);
-    #else
-    atomic_thread_fence(memory_order_seq_cst);
-    #endif
 #endif
 }
 
@@ -1426,11 +1439,21 @@ UseGgmlGemm1:;
     // Now select a reasonable chunk size.
     int chunk_size = 16;
 
-    // Keep enough chunks for dynamic work-stealing across hybrid P/E cores on small/medium decode projections.
-    if (nr0 == 1 || nr1 == 1) {
-        chunk_size = (nr0 >= 4096 || src1->type == vec_dot_type) ? 64 : (nr0 >= 1024 ? 32 : 16);
-    } else if (src1->type != vec_dot_type && nr0 <= 512 && nr1 <= 4) {
-        chunk_size = 8;
+    // Keep enough chunks for dynamic work-stealing across hybrid P/E cores on small/medium decode
+    // and speculative verify projections (nr1 <= 4), while avoiding 15K+ atomic chunks on huge
+    // vocabulary projections (output.weight: nr0 ~ 250K).
+    if (nr0 == 1 || nr1 <= 4) {
+        if (nr0 >= 32768) {
+            chunk_size = 256;
+        } else if (nr0 >= 4096 || src1->type == vec_dot_type) {
+            chunk_size = 64;
+        } else if (nr0 >= 1024) {
+            chunk_size = 32;
+        } else if (nr0 > 512) {
+            chunk_size = 16;
+        } else {
+            chunk_size = 8;
+        }
     }
 
     // distribute the work across the inner or outer loop based on which one is larger
@@ -1603,7 +1626,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     ggml_vec_dot_rows_t const vec_dot_rows = type_traits_cpu[type].vec_dot_rows;
     enum ggml_type      const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
-    if (vec_dot_rows != NULL && nb0 == sizeof(float) && (ir1_end - ir1_start) >= 2) {
+    if (vec_dot_rows != NULL && nb0 == sizeof(float) && (ir1_end - ir1_start) >= 1) {
         const int n_rows = (int) (ir0_end - ir0_start);
         const char * src0_base = src0_cur + ir0_start * nb01;
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
@@ -2532,19 +2555,35 @@ static struct ggml_node_plan ggml_plan_node(const struct ggml_tensor * node, int
             } break;
         case GGML_OP_SILU_BACK:
         case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
-        case GGML_OP_DSV4_HC_COMB:
-        case GGML_OP_DSV4_HC_PRE:
-        case GGML_OP_DSV4_HC_POST:
         case GGML_OP_OUT_PROD:
             {
                 plan.n_tasks = n_threads;
             } break;
+        case GGML_OP_CONCAT:
+            {
+                plan.n_tasks = (ne <= 16384) ? 1 : n_threads;
+                plan.single_thread_coalesce = (plan.n_tasks == 1);
+            } break;
+        case GGML_OP_DSV4_HC_COMB:
+            {
+                plan.n_tasks = (node->ne[2] <= 4) ? 1 : n_threads;
+                plan.single_thread_coalesce = (plan.n_tasks == 1);
+            } break;
+        case GGML_OP_DSV4_HC_PRE:
+            {
+                plan.n_tasks = (ne <= 4096 && ggml_get_op_params_i32(node, 1) == 0) ? 1 : n_threads;
+                plan.single_thread_coalesce = (plan.n_tasks == 1);
+            } break;
+        case GGML_OP_DSV4_HC_POST:
+            {
+                plan.n_tasks = (ne <= 8192) ? 1 : n_threads;
+                plan.single_thread_coalesce = (plan.n_tasks == 1);
+            } break;
         case GGML_OP_GET_ROWS:
             {
-                // Parallelize large row gathers (prefill embeddings, Engram, PLE) and wide f32 rows
+                // Parallelize large row gathers (prefill embeddings, Engram, PLE) and wide f32/i32 rows
                 // across threads while keeping tiny decode/router gathers single-threaded.
                 const int64_t nr = ggml_nelements(node->src[1]);
                 const int64_t n_bytes = ggml_nbytes(node);
@@ -2552,7 +2591,9 @@ static struct ggml_node_plan ggml_plan_node(const struct ggml_tensor * node, int
                 if (n_threads > 1 && nr >= 2 && n_bytes >= 2 * min_bytes_per_task) {
                     const int64_t tasks = MIN(nr, n_bytes / min_bytes_per_task);
                     plan.n_tasks = (int) MIN((int64_t) n_threads, tasks);
-                } else if (n_threads > 1 && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                } else if (n_threads > 1 &&
+                           (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_I32) &&
+                           node->type == node->src[0]->type &&
                            node->ne[0] >= 4096 && node->nb[0] == sizeof(float) && n_bytes >= 2 * min_bytes_per_task) {
                     const int64_t tasks = MIN((node->ne[0] + 15) / 16, n_bytes / min_bytes_per_task);
                     plan.n_tasks = (int) MIN((int64_t) n_threads, tasks);
@@ -2630,9 +2671,13 @@ static struct ggml_node_plan ggml_plan_node(const struct ggml_tensor * node, int
         case GGML_OP_UPSCALE:
         case GGML_OP_PAD_REFLECT_1D:
         case GGML_OP_TIMESTEP_EMBEDDING:
+        case GGML_OP_SSM_CONV:
+            {
+                plan.n_tasks = (ne <= 16384) ? 1 : n_threads;
+                plan.single_thread_coalesce = (plan.n_tasks == 1);
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
-        case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
             {
                 plan.n_tasks = n_threads;

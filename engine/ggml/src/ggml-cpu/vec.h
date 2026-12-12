@@ -1581,7 +1581,69 @@ inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
     }
     float max = x[0];
     int idx = 0;
-    for (int i = 1; i < n; ++i) {
+    int i = 1;
+#if defined(__AVX2__)
+    if (!(max == max)) {
+        // NaN at index 0: scalar `x[i] > NaN` is always false, so index 0 wins.
+        *s = 0;
+        return;
+    }
+    if (n >= 32) {
+        __m256 vmax0 = _mm256_set1_ps(max);
+        __m256 vmax1 = vmax0;
+        __m256 vmax2 = vmax0;
+        __m256 vmax3 = vmax0;
+        __m256i vidx0 = _mm256_setzero_si256();
+        __m256i vidx1 = vidx0;
+        __m256i vidx2 = vidx0;
+        __m256i vidx3 = vidx0;
+        const __m256i vstep = _mm256_set1_epi32(32);
+        __m256i cur0 = _mm256_setr_epi32( 0,  1,  2,  3,  4,  5,  6,  7);
+        __m256i cur1 = _mm256_setr_epi32( 8,  9, 10, 11, 12, 13, 14, 15);
+        __m256i cur2 = _mm256_setr_epi32(16, 17, 18, 19, 20, 21, 22, 23);
+        __m256i cur3 = _mm256_setr_epi32(24, 25, 26, 27, 28, 29, 30, 31);
+        i = 0;
+        for (; i + 31 < n; i += 32) {
+            const __m256 v0 = _mm256_loadu_ps(x + i);
+            const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 v2 = _mm256_loadu_ps(x + i + 16);
+            const __m256 v3 = _mm256_loadu_ps(x + i + 24);
+            const __m256 m0 = _mm256_cmp_ps(v0, vmax0, _CMP_GT_OQ);
+            const __m256 m1 = _mm256_cmp_ps(v1, vmax1, _CMP_GT_OQ);
+            const __m256 m2 = _mm256_cmp_ps(v2, vmax2, _CMP_GT_OQ);
+            const __m256 m3 = _mm256_cmp_ps(v3, vmax3, _CMP_GT_OQ);
+            vmax0 = _mm256_blendv_ps(vmax0, v0, m0);
+            vmax1 = _mm256_blendv_ps(vmax1, v1, m1);
+            vmax2 = _mm256_blendv_ps(vmax2, v2, m2);
+            vmax3 = _mm256_blendv_ps(vmax3, v3, m3);
+            vidx0 = _mm256_blendv_epi8(vidx0, cur0, _mm256_castps_si256(m0));
+            vidx1 = _mm256_blendv_epi8(vidx1, cur1, _mm256_castps_si256(m1));
+            vidx2 = _mm256_blendv_epi8(vidx2, cur2, _mm256_castps_si256(m2));
+            vidx3 = _mm256_blendv_epi8(vidx3, cur3, _mm256_castps_si256(m3));
+            cur0 = _mm256_add_epi32(cur0, vstep);
+            cur1 = _mm256_add_epi32(cur1, vstep);
+            cur2 = _mm256_add_epi32(cur2, vstep);
+            cur3 = _mm256_add_epi32(cur3, vstep);
+        }
+        float   vals[32];
+        int32_t idxs[32];
+        _mm256_storeu_ps(vals,      vmax0);
+        _mm256_storeu_ps(vals + 8,  vmax1);
+        _mm256_storeu_ps(vals + 16, vmax2);
+        _mm256_storeu_ps(vals + 24, vmax3);
+        _mm256_storeu_si256((__m256i *)(idxs),      vidx0);
+        _mm256_storeu_si256((__m256i *)(idxs + 8),  vidx1);
+        _mm256_storeu_si256((__m256i *)(idxs + 16), vidx2);
+        _mm256_storeu_si256((__m256i *)(idxs + 24), vidx3);
+        for (int k = 0; k < 32; ++k) {
+            if (vals[k] > max || (vals[k] == max && idxs[k] < idx)) {
+                max = vals[k];
+                idx = idxs[k];
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         if (x[i] > max) {
             max = x[i];
             idx = i;
