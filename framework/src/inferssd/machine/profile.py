@@ -265,18 +265,60 @@ def curve_threads(count: int) -> list[int]:
 
 
 def probe_threads(cpu: CPU, limit: Optional[int] = None) -> list[int]:
-    """1, 2, 4, ... up to every logical CPU, the performance-cluster size, and every CPU but one.
+    """Thread counts to benchmark across the CPU, keeping profiling time bounded.
 
-    A prompt pass runs on the measured count that computes fastest of those that
-    leave the sink's I/O threads a CPU, so every CPU but one is measured as well.
+    Uniform CPUs use the power-of-two curve 1, 2, 4, ... plus total - 1 (leaving
+    one CPU for the sink's I/O thread) and total. Hybrid CPUs (performance cluster
+    smaller than total) keep the same point budget (<= the uniform/power-of-two
+    count, so profiling takes no longer) by stepping geometrically by 4x below the
+    performance-cluster size and distributing the freed points on a geometric (log)
+    scale across the (performance, total - 1) P+E transition band.
     """
     total = len(cpu["logical"])
     if limit is not None:
         total = min(total, limit, MAX_PROBE_THREADS)
-    fast = next(
-        (len(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), total
+    fast = min(
+        next((len(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), total),
+        total,
     )
-    return sorted({*curve_threads(total), min(fast, total), *([total - 1] if total > 1 else [])})
+    base = sorted({*curve_threads(total), fast, *([total - 1] if total > 1 else [])})
+    if fast <= 0 or fast >= total or total <= 2:
+        return base
+    budget = len(base)
+    pts = {1, fast, total - 1, total}
+    # Coarse 4x geometric steps below fast keep low-end coverage while freeing points
+    # for the (fast, total - 1) P+E transition band without increasing probe count.
+    n = 4
+    while n < fast and len(pts) < budget:
+        pts.add(n)
+        n *= 4
+    rem = budget - len(pts)
+    lo, hi = fast, total - 1
+    if rem > 0 and hi - lo >= 2:
+        for k in range(1, rem + 1):
+            val = lo * ((hi / lo) ** (k / (rem + 1)))
+            cand = int(round(val))
+            if cand % 2 == 1:
+                up, dn = cand + 1, cand - 1
+                if (
+                    up < hi
+                    and up not in pts
+                    and (dn <= lo or dn in pts or abs(up - val) <= abs(dn - val) + 0.5)
+                ):
+                    cand = up
+                elif dn > lo and dn not in pts:
+                    cand = dn
+            if lo < cand < hi:
+                pts.add(cand)
+    # If the hybrid band was narrow (e.g. 12P+4E), backfill unused budget below fast
+    # from the original power-of-two curve (closest to fast first).
+    if len(pts) < budget:
+        for c in reversed(curve_threads(fast)):
+            if len(pts) >= budget:
+                break
+            if c < fast:
+                pts.add(c)
+    return sorted(pts)
 
 
 def pinned_sets(cpu: CPU) -> list[list[int]]:
