@@ -1281,7 +1281,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
-    if (vec_dot_rows != NULL && num_rows_per_vec_dot == 1 && nb0 == sizeof(float) && (ir1_end - ir1_start) >= 2) {
+    if (vec_dot_rows != NULL && num_rows_per_vec_dot == 1 && nb0 == sizeof(float)) {
         const int n_rows = (int) (ir0_end - ir0_start);
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
             const int64_t i13 = ir1 / (ne12 * ne1);
@@ -3329,7 +3329,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (need_barrier) {
             ggml_barrier(state->threadpool);
             need_barrier = false;
-            if (atomic_load_explicit(&tp->abort, memory_order_relaxed) != -1) {
+            const int abort_node = atomic_load_explicit(&tp->abort, memory_order_relaxed);
+            if (abort_node >= 0 && abort_node <= node_n) {
                 break;
             }
         }
@@ -3337,7 +3338,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const struct ggml_node_plan plan = ggml_plan_node(node, params.nth);
         const bool run_st = params.nth > 1 && plan.single_thread_coalesce;
 
-        if ((!run_st || state->ith == 0) && atomic_load_explicit(&tp->abort, memory_order_relaxed) == -1) {
+        const int abort_node = atomic_load_explicit(&tp->abort, memory_order_relaxed);
+        if ((!run_st || state->ith == 0) && (abort_node < 0 || node_n < abort_node)) {
             struct ggml_compute_params node_params = params;
             if (run_st) {
                 node_params.nth = 1;

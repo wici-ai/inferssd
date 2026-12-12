@@ -16,6 +16,7 @@
 #include "ggml-cpu.h"
 #include "ggml-metal-common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -514,12 +515,129 @@ bool test_metal_mem_ranges_half_open() {
     return ok;
 }
 
+struct abort_at_state {
+    int calls = 0;
+    int abort_on = 1;
+};
+
+bool abort_on_nth_call(void * userdata) {
+    auto * st = static_cast<abort_at_state *>(userdata);
+    return (++st->calls) >= st->abort_on;
+}
+
+bool test_cpu_multithread_cancel_and_reuse() {
+    bool ok = true;
+
+    // Build a graph with parallel -> serial (coalesced) -> serial -> parallel transitions:
+    //   1) MUL_MAT (parallel)
+    //   2) tiny RMS_NORM (serial coalesced, 256 elems <= ST threshold)
+    //   3) tiny SCALE    (serial coalesced, 256 elems)
+    //   4) wide MUL_MAT  (parallel)
+    //   5) tiny ADD      (serial coalesced)
+    //   6) wide MUL_MAT  (parallel)
+    const int64_t K = 256;
+    const int64_t N = 256;
+    const size_t mem_size = 32ULL * 1024 * 1024;
+    ggml_init_params params{ mem_size, nullptr, false };
+    ggml_context * ctx = ggml_init(params);
+    if (!require(ctx != nullptr, "ggml_init for multithread cancel+reuse test")) {
+        return false;
+    }
+
+    ggml_tensor * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * w3 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+    auto fill = [](ggml_tensor * t, float scale) {
+        float * p = static_cast<float *>(t->data);
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) {
+            p[i] = std::sin((float) (i + 1) * scale) * 0.1f;
+        }
+    };
+    fill(w1, 0.013f);
+    fill(w2, 0.019f);
+    fill(w3, 0.023f);
+    fill(x,  0.031f);
+
+    ggml_tensor * p1  = ggml_mul_mat(ctx, w1, x);        // parallel
+    ggml_tensor * s1  = ggml_rms_norm(ctx, p1, 1e-5f);   // serial coalesced
+    ggml_tensor * s2  = ggml_scale(ctx, s1, 1.25f);      // serial coalesced
+    ggml_tensor * p2  = ggml_mul_mat(ctx, w2, s2);       // parallel
+    ggml_tensor * s3  = ggml_add(ctx, p2, s2);           // serial coalesced
+    ggml_tensor * out = ggml_mul_mat(ctx, w3, s3);       // parallel
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_threadpool_params tpp = ggml_threadpool_params_default(4);
+    tpp.poll   = 50;
+    tpp.paused = false;
+    ggml_threadpool * tp = ggml_threadpool_new(&tpp);
+    if (!require(tp != nullptr, "ggml_threadpool_new(4) for cancel+reuse test")) {
+        ggml_free(ctx);
+        return false;
+    }
+
+    ggml_cplan plan = ggml_graph_plan(gf, 4, tp);
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+
+    ok = require(ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS,
+        "cancel+reuse reference compute succeeded") && ok;
+    std::vector<float> ref(N);
+    std::memcpy(ref.data(), out->data, sizeof(float) * N);
+
+    // Repeatedly abort at every node boundary (parallel, first serial, second serial, later parallel)
+    // and immediately reuse the exact same threadpool for a full compute.
+    for (int iter = 0; iter < 60; ++iter) {
+        for (int abort_on = 1; abort_on <= 6; ++abort_on) {
+            abort_at_state st{ 0, abort_on };
+            ggml_cplan abort_plan = ggml_graph_plan(gf, 4, tp);
+            abort_plan.work_data           = work.data();
+            abort_plan.abort_callback      = abort_on_nth_call;
+            abort_plan.abort_callback_data = &st;
+
+            const ggml_status rc = ggml_graph_compute(gf, &abort_plan);
+            ok = require(rc == GGML_STATUS_ABORTED, "multithread cancel returned GGML_STATUS_ABORTED") && ok;
+            if (!ok) {
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+        std::memset(out->data, 0, sizeof(float) * N);
+        ggml_cplan reuse_plan = ggml_graph_plan(gf, 4, tp);
+        reuse_plan.work_data = work.data();
+        const ggml_status rc_reuse = ggml_graph_compute(gf, &reuse_plan);
+        ok = require(rc_reuse == GGML_STATUS_SUCCESS, "threadpool reuse after cancel succeeded") && ok;
+        const float * got = static_cast<const float *>(out->data);
+        float max_diff = 0.0f;
+        for (int64_t i = 0; i < N; ++i) {
+            max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+        }
+        ok = require(max_diff == 0.0f, "threadpool reuse after cancel matches reference bitwise") && ok;
+        if (!ok) {
+            break;
+        }
+    }
+
+    ggml_threadpool_free(tp);
+    ggml_free(ctx);
+    return ok;
+}
+
 } // namespace
 
 int main() {
     bool ok = true;
     ok = test_cpu_single_thread_bypass() && ok;
     std::printf("  cpu_single_thread_bypass: %s\n", ok ? "OK" : "FAIL");
+
+    const bool ok_cancel = test_cpu_multithread_cancel_and_reuse();
+    std::printf("  cpu_multithread_cancel_and_reuse: %s\n", ok_cancel ? "OK" : "FAIL");
+    ok = ok && ok_cancel;
 
     const bool ok_alloc = test_gallocr_wave_deferred_free();
     std::printf("  gallocr_wave_deferred_free: %s\n", ok_alloc ? "OK" : "FAIL");
