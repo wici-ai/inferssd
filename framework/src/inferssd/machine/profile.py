@@ -265,18 +265,38 @@ def curve_threads(count: int) -> list[int]:
 
 
 def probe_threads(cpu: CPU, limit: Optional[int] = None) -> list[int]:
-    """1, 2, 4, ... up to every logical CPU, the performance-cluster size, and every CPU but one.
+    """Thread counts to benchmark across the CPU, keeping profiling time bounded.
 
-    A prompt pass runs on the measured count that computes fastest of those that
-    leave the sink's I/O threads a CPU, so every CPU but one is measured as well.
+    Uses the power-of-two curve 1, 2, 4, ... plus the performance cluster's size,
+    total - 1 (leaving one CPU for the sink's I/O thread), and total. On hybrid CPUs
+    whose base grid leaves a wide unprobed gap (>= 5 threads and >= 1.5x) right before
+    total - 1, replaces the low-end 2-thread point with one even geometric midpoint
+    inside that gap, preserving the exact point budget.
     """
     total = len(cpu["logical"])
     if limit is not None:
         total = min(total, limit, MAX_PROBE_THREADS)
-    fast = next(
-        (len(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), total
+    fast = min(
+        next((len(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), total),
+        total,
     )
-    return sorted({*curve_threads(total), min(fast, total), *([total - 1] if total > 1 else [])})
+    base = sorted({*curve_threads(total), fast, *([total - 1] if total > 1 else [])})
+    if fast <= 0 or fast >= total or total <= 2:
+        return base
+    # On hybrid CPUs whose power-of-two curve leaves a wide (>= 5 threads and >= 1.5x)
+    # unprobed gap right before `total - 1` (e.g. 6P+10E -> 8..15, 16P+16E -> 16..31),
+    # replace the low-end `2` point with one even geometric midpoint inside that gap so
+    # decode and prefill can observe the P+E transition without increasing probe count or
+    # adding tightly-spaced points next to `total - 1` on narrow hybrid topologies.
+    hi = total - 1
+    prev = max(c for c in base if c < hi)
+    if prev >= fast and hi - prev >= 5 and hi * 2 >= prev * 3 and 2 in base and 2 < fast:
+        mid = int(round((prev * hi) ** 0.5))
+        if mid % 2 == 1:
+            mid = mid + 1 if mid + 1 < hi else mid - 1
+        if prev + 1 < mid < hi - 1:
+            return sorted((set(base) - {2}) | {mid})
+    return base
 
 
 def pinned_sets(cpu: CPU) -> list[list[int]]:

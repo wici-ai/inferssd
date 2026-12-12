@@ -172,9 +172,10 @@ def decode_threads(rows: Sequence[ComputeRow], name: str, most: int) -> Optional
     the CPUs run out. Past that a thread adds no rate, and at every layer the
     sink's call closes only once each thread of the pool joined it and ggml's
     barrier after the node waits for each one. A count reaches the best rate
-    when its fastest quarter of calls streams as fast as the best count's
-    slowest quarter. A best rate at the most threads measured, short of MOST,
-    may still rise: decode then takes MOST. None when nothing was measured.
+    when its fastest quarter of calls streams at least as fast as the highest
+    slowest-quarter rate across the measured counts. A best rate at the most threads
+    measured, short of MOST, may still rise: decode then takes MOST. None when nothing
+    was measured.
     """
     rates: dict[int, tuple[float, float, float]] = {}
     for row in rows:
@@ -196,10 +197,23 @@ def decode_threads(rows: Sequence[ComputeRow], name: str, most: int) -> Optional
             f"{name} streams fastest at one token on the most threads measured, "
             f"{best} ({rates[best][0] / GB:.1f} GB/s), fewer than {most}"
         )
-    count = min(count for count, (_, _, fast) in rates.items() if fast >= rates[best][1])
+    # Floor by the highest slowest-quarter rate across all measured counts so a noisy high-thread
+    # cliff (slightly higher median, collapsed q3) cannot drag selection down to a much slower low
+    # thread count when a stable intermediate count clears a much higher slowest-quarter floor.
+    ref = max(rates, key=lambda count: (rates[count][1], rates[count][0], -count))
+    count = min(
+        (c for c, (_, _, fast) in rates.items() if fast >= rates[ref][1]),
+        default=ref,
+    )
     if count == best:
         rate = rates[best][0] / GB
         return count, f"{name} streams fastest at one token on {best} threads ({rate:.1f} GB/s)"
+    if count == ref:
+        return count, (
+            f"{name} streams fastest stably at one token on {count} threads "
+            f"({rates[count][0] / GB:.1f} GB/s, slowest quarter {rates[count][1] / GB:.1f} GB/s "
+            f"against {best}'s {rates[best][1] / GB:.1f} GB/s)"
+        )
     return count, (
         f"the fewest threads that stream {name} at one token as fast as the best: {count} "
         f"({rates[count][0] / GB:.1f} GB/s) against {best} ({rates[best][0] / GB:.1f} GB/s)"

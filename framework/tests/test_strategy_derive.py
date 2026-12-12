@@ -458,6 +458,19 @@ def test_decode_takes_the_fewest_threads_at_the_best_rate():
     rates = {n: X86_CURVE["MXFP4"][n] for n in (1, 2, 4, 8)}
     assert decode_threads(curve_rows("MXFP4", rates), "MXFP4", 12)[0] == 12
     assert decode_threads(curve_rows("MXFP4", rates), "Q8_0", 12) is None
+    # Hybrid P+E cliff: 14 threads has a slightly higher median than 12 but a collapsed slowest
+    # quarter (q3); the stable 12-thread floor rejects 8 and selects 12 instead of falling back.
+    hybrid_q4k = {
+        6: (56.5, 52.2, 57.8),
+        8: (63.0, 58.7, 64.9),
+        10: (66.8, 61.6, 68.9),
+        12: (74.1, 71.2, 75.5),
+        14: (74.7, 58.2, 76.2),
+        15: (52.1, 36.7, 54.4),
+    }
+    count, why = decode_threads(curve_rows("Q4_K", hybrid_q4k), "Q4_K", 16)
+    assert count == 12
+    assert "stably" in why and "71.2 GB/s" in why
 
 
 def test_decode_on_the_threads_the_curve_saturates_at(models):

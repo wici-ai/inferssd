@@ -555,14 +555,14 @@ def test_darwin_profile_end_to_end(tmp_path):
 @pytest.mark.parametrize(
     "total,levels,expected,expected_threads",
     [
-        # M1-M4: Performance + Efficiency
+        # M1-M4: Performance + Efficiency (narrow top gap -> unchanged)
         (
             12,
             [("Performance", 8), ("Efficiency", 4)],
             [("performance", 8), ("efficiency", 4)],
             [1, 2, 4, 8, 11, 12],
         ),
-        # M5 base: Super + Efficiency
+        # M5 base: Super + Efficiency (narrow top gap -> unchanged)
         (
             10,
             [("Super", 4), ("Efficiency", 6)],
@@ -571,19 +571,40 @@ def test_darwin_profile_end_to_end(tmp_path):
         ),
         # M5 Pro / Max: Super + Performance (no efficiency cores) -> single uniform cluster
         (18, [("Super", 6), ("Performance", 12)], [("uniform", 18)], [1, 2, 4, 8, 16, 17, 18]),
-        # Hypothetical 3-level chip: Super + Performance + Efficiency
+        # Hypothetical 3-level chip: Super + Performance + Efficiency (narrow top gap -> unchanged)
         (
             22,
             [("Super", 6), ("Performance", 12), ("Efficiency", 4)],
             [("performance", 18), ("efficiency", 4)],
             [1, 2, 4, 8, 16, 18, 21, 22],
         ),
-        # Future renamed fast tier + High Efficiency
+        # Future renamed fast tier + High Efficiency (narrow top gap -> unchanged)
         (
             16,
             [("ULTRA", 4), ("super", 8), ("High Efficiency", 4)],
             [("performance", 12), ("efficiency", 4)],
             [1, 2, 4, 8, 12, 15, 16],
+        ),
+        # Hybrid 6P + 10E (e.g. Core Ultra 7 255H): wide 8..15 top gap replaces 2 with 12
+        (
+            16,
+            [("Performance", 6), ("Efficiency", 10)],
+            [("performance", 6), ("efficiency", 10)],
+            [1, 4, 6, 8, 12, 15, 16],
+        ),
+        # Hybrid 4P + 4E (e.g. Core Ultra 5 325): narrow 4..7 gap stays [1, 2, 4, 7, 8]
+        (
+            8,
+            [("Performance", 4), ("Efficiency", 4)],
+            [("performance", 4), ("efficiency", 4)],
+            [1, 2, 4, 7, 8],
+        ),
+        # Hybrid 8P + 16E (e.g. 24-thread mobile): 16..23 ratio < 1.5 stays [1, 2, 4, 8, 16, 23, 24]
+        (
+            24,
+            [("Performance", 8), ("Efficiency", 16)],
+            [("performance", 8), ("efficiency", 16)],
+            [1, 2, 4, 8, 16, 23, 24],
         ),
         # Single performance level
         (8, [("Performance", 8)], [("uniform", 8)], [1, 2, 4, 7, 8]),
@@ -610,6 +631,38 @@ def test_darwin_topology_uses_perflevel_names(tmp_path, total, levels, expected,
             0 if i < fast_count else 1 for i in range(total)
         ]
     assert probe_threads(cpu) == expected_threads
+
+
+def test_probe_threads_hybrid_keeps_power_of_two_budget():
+    topologies = [
+        (8, 4),
+        (10, 4),
+        (14, 10),
+        (16, 6),
+        (16, 12),
+        (22, 18),
+        (24, 8),
+        (32, 16),
+        (64, 8),
+    ]
+    for total, fast in topologies:
+        cpu = {
+            "logical": [{"id": i, "cluster": 0 if i < fast else 1} for i in range(total)],
+            "clusters": [
+                {"kind": "performance", "cpus": list(range(fast))},
+                {"kind": "efficiency", "cpus": list(range(fast, total))},
+            ],
+        }
+        pow2 = {1}
+        n = 1
+        while n < total:
+            pow2.add(n)
+            n *= 2
+        orig_len = len(pow2 | {fast, total - 1, total})
+        got = probe_threads(cpu)
+        assert len(got) <= orig_len
+        assert {1, fast, total - 1, total}.issubset(got)
+        assert got == sorted(set(got))
 
 
 @pytest.mark.parametrize(
