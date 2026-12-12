@@ -476,14 +476,17 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+    assert "push" not in ci["on"]
+    assert "INFERSSD_MACOS_CI_BUILD_RUNNER" in ci["jobs"]["macos-build"]["runs-on"]
+    assert ci["jobs"]["macos"]["needs"] == "macos-build"
+    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" not in ci["jobs"]["macos"]["runs-on"]
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
-    assert 1 <= len(shards) <= 4
-    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
-    assert "needs" not in ci["jobs"]["macos"]
+    assert 1 <= len(shards) <= 6
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
     assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
+    assert "matrix.shard == 1" in ci["jobs"]["cpu-unit-shard"]["runs-on"]
     assert ci["jobs"]["windows"]["needs"] == "windows-build"
-    assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
+    assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 2
     assert "cpu-smoke" not in ci["jobs"]
     assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
     assert ci["jobs"]["linux-build"]["uses"].split("@") == [
@@ -498,6 +501,7 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         (ROOT / ".github/workflows/cuda.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+    assert "push" not in cuda["on"]
     assert cuda["jobs"]["accelerator"]["uses"].split("@") == [
         "wici-ai/inferssd/.github/workflows/accelerator-build.yml",
         "main",
