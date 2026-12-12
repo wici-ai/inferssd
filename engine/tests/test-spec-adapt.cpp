@@ -413,6 +413,89 @@ void test_draft_mtp_p_min_and_fast_step() {
         llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
     }
 
+    // 7. Cost-aware adaptive draft-mtp p_min (disabled on fast GPUs < 2 ms/step, scales up to 0.65 on
+    // slow CPU/SSD-MoE draft steps) + decoupled hybrid suffix with live false-match acceptance gate.
+    {
+        // (a) Slow CPU/SSD-MoE draft step (12 ms/step): scales to ~0.65 stop-next, skipping low-conf step 1.
+        common_speculative_adapt a_gate;
+        a_gate.n_warm = 4; // warm-up complete
+        a_gate.t_len  = { 100.0, 95.0, 80.0, 90.0 };
+        a_gate.n_len  = { 1.0,   1.8,  2.6,  2.7  };
+        a_gate.c_len  = { 5,     5,    5,    5    };
+        a_gate.cn_len = { 5,     5,    5,    5    };
+        a_gate.on_draft_step(12.0);
+        require(a_gate.mtp_p_min(2) >= 0.60 && a_gate.mtp_p_min(2) <= 0.65,
+                "slow 12 ms MTP step derives ~0.65 stop-next threshold");
+        int chosen_len = -1;
+        // Synthetic prompt has no 4-gram suffix repeat -> falls through to adaptive draft-mtp (chosen_len=2).
+        const llama_tokens d_adapt = common_speculative_draft(
+                spec, sparams, prompt, id_last, &a_gate, /*n_draft_cap=*/3, &chosen_len, (llama_pos) prompt.size());
+        require(chosen_len == 2, "adaptive draft-mtp chooses best length 2");
+        require(d_adapt.size() == 1 && d_adapt[0] == draft_default[0],
+                "slow-draft adaptive draft-mtp keeps step 0 and early-stops low-confidence step 1");
+
+        // (b) Fast discrete GPU draft step (0.8 ms/step, e.g. RTX 5090): p_min == 0.0 -> drafts full chosen_len=2!
+        common_speculative_adapt a_fast = a_gate;
+        a_fast.draft_step_ms = 0.8;
+        a_fast.draft_step_samples = 5;
+        require(a_fast.mtp_p_min(2) == 0.0, "fast GPU <2 ms MTP step disables early-stop (p_min=0)");
+        int chosen_fast = -1;
+        const llama_tokens d_fast = common_speculative_draft(
+                spec, sparams, prompt, id_last, &a_fast, /*n_draft_cap=*/3, &chosen_fast, (llama_pos) prompt.size());
+        require(chosen_fast == 2 && d_fast.size() == 2 &&
+                d_fast[0] == draft_default[0] && d_fast[1] == draft_default[1],
+                "fast GPU adaptive draft-mtp drafts full chosen_len=2 without early-stop");
+
+        // (c) Explicit p_min=0.0 overrides adaptive default even on slow hosts and drafts full chosen_len=2 tokens.
+        int chosen_p0 = -1;
+        const llama_tokens d_adapt_p0 = common_speculative_draft(
+                spec, p0, prompt, id_last, &a_gate, /*n_draft_cap=*/3, &chosen_p0, (llama_pos) prompt.size());
+        require(chosen_p0 == 2 && d_adapt_p0.size() == 2 &&
+                d_adapt_p0[0] == draft_default[0] && d_adapt_p0[1] == draft_default[1],
+                "explicit p_min=0.0 overrides adaptive default gating");
+
+        // (d) Decoupled hybrid suffix: healthy suffix drafts min(impl_max, 3) = 3 tokens even when
+        // adapt->best == 1; after 2 false-match zero-accept calls, falls back to best_len == 1,
+        // and recovers to width 3 once suffix acceptance turns healthy again.
+        common_speculative_adapt a_suf;
+        a_suf.n_warm = 4;
+        a_suf.t_len  = { 100.0, 70.0, 120.0, 150.0 };
+        a_suf.n_len  = { 1.0,   1.8,  2.1,   2.2   };
+        a_suf.c_len  = { 5,     5,    5,     5     };
+        a_suf.cn_len = { 5,     5,    5,     5     };
+        require(a_suf.best(0, 3) == 1, "bandit prefers n=1 for MTP");
+        const llama_tokens rep_prompt = { 1, 2, 8, 9, 10, 11, 12, 13, 21, 22, 23, 30, 31, 8, 9, 10, 11, 12 };
+        int suf_chosen = -1;
+        const llama_tokens d_suf1 = common_speculative_draft(
+                spec, sparams, rep_prompt, /*id_last=*/13, &a_suf, /*n_draft_cap=*/3, &suf_chosen, (llama_pos) prompt.size());
+        require(suf_chosen == -1, "hybrid suffix bypassed MTP bandit choose");
+        require(d_suf1 == llama_tokens({ 21, 22, 23 }),
+                "healthy hybrid suffix drafts 3 tokens even when MTP bandit prefers n=1");
+        common_speculative_accept(spec, 0);
+
+        const llama_tokens d_suf2 = common_speculative_draft(
+                spec, sparams, rep_prompt, /*id_last=*/13, &a_suf, /*n_draft_cap=*/3, &suf_chosen, (llama_pos) prompt.size());
+        require(d_suf2 == llama_tokens({ 21, 22, 23 }), "2nd suffix call still tests full width");
+        common_speculative_accept(spec, 0);
+
+        // After 2 false-match calls (EMA == 0.0 < 0.50), suffix throttles back to best_len == 1!
+        const llama_tokens d_suf_throttled = common_speculative_draft(
+                spec, sparams, rep_prompt, /*id_last=*/13, &a_suf, /*n_draft_cap=*/3, &suf_chosen, (llama_pos) prompt.size());
+        require(suf_chosen == -1 && d_suf_throttled == llama_tokens({ 21 }),
+                "false-match hybrid suffix throttles back to best_len=1");
+        common_speculative_accept(spec, 1);
+        for (int k = 0; k < 2; ++k) {
+            const llama_tokens d_rec = common_speculative_draft(
+                    spec, sparams, rep_prompt, /*id_last=*/13, &a_suf, /*n_draft_cap=*/3, &suf_chosen, (llama_pos) prompt.size());
+            require(suf_chosen == -1 && !d_rec.empty(), "throttled suffix still probes 1 token");
+            common_speculative_accept(spec, (uint16_t) d_rec.size());
+        }
+        const llama_tokens d_suf_recovered = common_speculative_draft(
+                spec, sparams, rep_prompt, /*id_last=*/13, &a_suf, /*n_draft_cap=*/3, &suf_chosen, (llama_pos) prompt.size());
+        require(suf_chosen == -1 && d_suf_recovered == llama_tokens({ 21, 22, 23 }),
+                "hybrid suffix recovers back to width 3 once acceptance turns healthy");
+    }
+
     llama_batch_free(step_batch);
     llama_batch_free(batch);
     common_speculative_free(spec);
@@ -962,6 +1045,164 @@ int main() {
             require(ok2 >= 22, "stochastic phase 2 (code p=0.75) adapts up to len>=2");
             require(ok3 >= 18, "stochastic phase 3 (prose p=0.40) adapts back down to len=1");
         }
+    }
+
+    // 25. Transient SSD cache-miss timing spikes must not prematurely drop healthy MTP to len=0,
+    //     while a genuine sustained slowdown still cleanly drops to len=0.
+    {
+        // (a) Warmup step-1 cold miss outlier on n=1 (400 ms then 105 ms) + steady-state 420 ms spike.
+        common_speculative_adapt a;
+        int n1_steps = 0;
+        for (int i = 0; i < 40; ++i) {
+            const int n = a.choose(0, 1);
+            double ms = (n == 0) ? 80.0 : 105.0;
+            if (n == 1 && (i == 1 || i == 15)) {
+                ms = 420.0; // transient SSD cache-miss spike
+            }
+            if (n == 0) {
+                a.on_plain(ms);
+            } else {
+                a.on_block(n, 1, ms);
+                if (i >= 10) {
+                    ++n1_steps;
+                }
+            }
+        }
+        require(a.best(0, 1) == 1 && n1_steps >= 28,
+                "single transient 420 ms spike must not drop healthy mtp1 to spec=0");
+
+        // (b) Genuine sustained slowdown on n=1 (105 ms -> 240 ms) still drops to len=0 promptly.
+        for (int i = 0; i < 12; ++i) {
+            const int n = a.choose(0, 1);
+            if (n == 0) {
+                a.on_plain(80.0);
+            } else {
+                a.on_block(n, 1, 240.0);
+            }
+        }
+        require(a.best(0, 1) == 0,
+                "sustained 240 ms slowdown on n=1 must cleanly drop to spec=0");
+
+        // (c) Fast recovery from b=0 when n=1 acceptance is healthy and latency is competitive.
+        common_speculative_adapt b_rec;
+        for (int i = 0; i < 6; ++i) {
+            const int n = b_rec.choose(0, 1);
+            if (n == 0) {
+                b_rec.on_plain(80.0);
+            } else {
+                // Warmup slightly slower than 2*80=160 (rate 1.9/155 > 1/80? No, give 165 ms during warmup)
+                b_rec.on_block(1, 1, 165.0);
+            }
+        }
+        // Make n=1 slightly slower than n=0 initially (2/165 = 0.01212 < 1/80 = 0.0125)
+        // Wait: 2/165 < 0.0125 so ceiling_below_best is true for 165; use 158 ms with 1.85 tok?
+        // Actually set n_len[1]=1.8, t_len[1]=150 => 1.8/150=0.012 < 0.0125, ceiling 2/150=0.0133 >= 0.0125!
+        b_rec.n_len[1] = 1.8;
+        b_rec.t_len[1] = 150.0;
+        b_rec.probe_backoff[1] = 0;
+        b_rec.n_best = 0;
+        int reprobe_at = -1;
+        for (int i = 0; i < 32; ++i) {
+            const int n = b_rec.choose(0, 1);
+            if (n == 1 && reprobe_at < 0) {
+                reprobe_at = i;
+            }
+            if (n == 0) {
+                b_rec.on_plain(80.0);
+            } else {
+                b_rec.on_block(1, 1, 105.0);
+            }
+        }
+        require(reprobe_at >= 0 && reprobe_at <= 20 && b_rec.best(0, 1) == 1,
+                "healthy n=1 with competitive ceiling must re-probe within ~16 steps and recover");
+
+        // (d) Unclamped n >= 2 descends cleanly to n=1 when extra verify rows hit SSD misses.
+        common_speculative_adapt c_desc;
+        for (int i = 0; i < 40; ++i) {
+            const int n = c_desc.choose(0, 2);
+            if (n == 0) {
+                c_desc.on_plain(80.0);
+            } else if (n == 1) {
+                c_desc.on_block(1, 1, 105.0);
+            } else {
+                // n=2 starts warm in warmup (140 ms) then hits SSD misses (360 ms) on every second step.
+                const double ms2 = (i < 6) ? 140.0 : ((i % 2 == 0) ? 360.0 : 150.0);
+                c_desc.on_block(2, 2, ms2);
+            }
+        }
+        require(c_desc.best(0, 2) == 1,
+                "n=2 with frequent SSD miss latency must descend cleanly to n=1");
+
+        // (e) Double warmup spike on n=1 (e.g. cold cache / host_room shrink during both warmup samples)
+        // with 100% acceptance must fast-reprobe within ~16 steps and immediately recover to n=1 once warm.
+        common_speculative_adapt d_rec;
+        for (int i = 0; i < 6; ++i) {
+            const int n = d_rec.choose(0, 1);
+            if (n == 0) {
+                d_rec.on_plain(80.0);
+            } else {
+                d_rec.on_block(1, 1, 250.0);
+            }
+        }
+        require(d_rec.best(0, 1) == 0, "poisoned 250 ms n=1 warmup initially selects plain decode");
+        int d_reprobe_at = -1;
+        for (int i = 0; i < 24; ++i) {
+            const int n = d_rec.choose(0, 1);
+            if (n == 1 && d_reprobe_at < 0) {
+                d_reprobe_at = i;
+            }
+            if (n == 0) {
+                d_rec.on_plain(80.0);
+            } else {
+                d_rec.on_block(1, 1, 105.0);
+            }
+        }
+        require(d_reprobe_at >= 0 && d_reprobe_at <= 20 && d_rec.best(0, 1) == 1,
+                "poisoned n=1 warmup with 100% acc must fast-reprobe and recover to n=1 on first re-probe");
+
+        // (f) Genuinely SSD-bound slow n=1 (250 ms in warmup AND re-probe) confirms slowness once and backs off.
+        common_speculative_adapt e_slow;
+        for (int i = 0; i < 30; ++i) {
+            const int n = e_slow.choose(0, 1);
+            if (n == 0) {
+                e_slow.on_plain(80.0);
+            } else {
+                e_slow.on_block(1, 1, 250.0);
+            }
+        }
+        require(e_slow.best(0, 1) == 0 && e_slow.probe_backoff[1] == 1,
+                "truly slow n=1 stays on plain decode and backs off after one fast re-probe");
+
+        // (g) mtp2 (n_max == 2) with non-SSD-bound n=2 (~175 ms vs 80 ms) and slightly slower n=1 warmup (172 ms)
+        // must descend to n=0, then fast-reprobe n=1 within ~16 steps and recover to n=1 once warm (105 ms).
+        common_speculative_adapt f_mtp2;
+        for (int i = 0; i < 9; ++i) {
+            const int n = f_mtp2.choose(0, 2);
+            if (n == 0) {
+                f_mtp2.on_plain(80.0);
+            } else if (n == 1) {
+                f_mtp2.on_block(1, 1, 172.0);
+            } else {
+                f_mtp2.on_block(2, 1, 175.0);
+            }
+        }
+        require(f_mtp2.best(0, 2) == 0, "poisoned mtp2 warmup initially picks plain decode");
+        int f_reprobe_at = -1;
+        for (int i = 0; i < 24; ++i) {
+            const int n = f_mtp2.choose(0, 2);
+            if (n == 1 && f_reprobe_at < 0) {
+                f_reprobe_at = i;
+            }
+            if (n == 0) {
+                f_mtp2.on_plain(80.0);
+            } else if (n == 1) {
+                f_mtp2.on_block(1, 1, 105.0);
+            } else {
+                f_mtp2.on_block(2, 1, 175.0);
+            }
+        }
+        require(f_reprobe_at >= 0 && f_reprobe_at <= 20 && f_mtp2.best(0, 2) == 1,
+                "mtp2 with poisoned n=1 warmup must fast-reprobe and recover to n=1");
     }
 
     test_draft_mtp_p_min_and_fast_step();

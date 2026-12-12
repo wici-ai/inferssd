@@ -18,6 +18,12 @@
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 static bool common_speculative_graph_reuse_enabled() {
     static const bool enabled = []() {
@@ -170,6 +176,12 @@ struct common_speculative_state {
 
     bool last_draft_graph_rebuilt   = false;
     bool last_process_graph_rebuilt = false;
+
+    // Per-impl live acceptance EMA for hybrid suffix health gating (avoids paying n=4 verify
+    // on adversarial repeating prose whose n-grams repeatedly fail verification).
+    int    last_draft_len   = 0;
+    double accept_rate_ema  = 1.0;
+    int    n_accept_samples = 0;
 
     common_speculative_state(enum common_speculative_type type) : type(type) {}
 
@@ -1317,7 +1329,7 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
 
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
         llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
-        bool need_prob, bool need_h_next) {
+        bool need_prob, bool need_h_next, double p_min_cutoff) {
     common_batch_clear(batch);
     common_batch_add(batch, token, pos, { seq_id }, true);
     if (!need_prob) {
@@ -1342,7 +1354,68 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
         }
         int32_t best_id = 0;
         float   best_v  = logits[0];
-        for (int32_t t = 1; t < n_vocab; ++t) {
+        int32_t t = 1;
+#if defined(__SSE2__) || defined(_M_X64)
+        if (best_v == best_v && n_vocab >= 16) {
+            __m128 vmax0 = _mm_set1_ps(best_v);
+            __m128 vmax1 = vmax0;
+            __m128 vmax2 = vmax0;
+            __m128 vmax3 = vmax0;
+            __m128i vidx0 = _mm_setzero_si128();
+            __m128i vidx1 = vidx0;
+            __m128i vidx2 = vidx0;
+            __m128i vidx3 = vidx0;
+            const __m128i vstep = _mm_set1_epi32(16);
+            __m128i cur0 = _mm_setr_epi32( 0,  1,  2,  3);
+            __m128i cur1 = _mm_setr_epi32( 4,  5,  6,  7);
+            __m128i cur2 = _mm_setr_epi32( 8,  9, 10, 11);
+            __m128i cur3 = _mm_setr_epi32(12, 13, 14, 15);
+            t = 0;
+            for (; t + 15 < n_vocab; t += 16) {
+                const __m128 v0 = _mm_loadu_ps(logits + t);
+                const __m128 v1 = _mm_loadu_ps(logits + t + 4);
+                const __m128 v2 = _mm_loadu_ps(logits + t + 8);
+                const __m128 v3 = _mm_loadu_ps(logits + t + 12);
+                const __m128 m0 = _mm_cmpgt_ps(v0, vmax0);
+                const __m128 m1 = _mm_cmpgt_ps(v1, vmax1);
+                const __m128 m2 = _mm_cmpgt_ps(v2, vmax2);
+                const __m128 m3 = _mm_cmpgt_ps(v3, vmax3);
+                vmax0 = _mm_or_ps(_mm_and_ps(m0, v0), _mm_andnot_ps(m0, vmax0));
+                vmax1 = _mm_or_ps(_mm_and_ps(m1, v1), _mm_andnot_ps(m1, vmax1));
+                vmax2 = _mm_or_ps(_mm_and_ps(m2, v2), _mm_andnot_ps(m2, vmax2));
+                vmax3 = _mm_or_ps(_mm_and_ps(m3, v3), _mm_andnot_ps(m3, vmax3));
+                const __m128i mi0 = _mm_castps_si128(m0);
+                const __m128i mi1 = _mm_castps_si128(m1);
+                const __m128i mi2 = _mm_castps_si128(m2);
+                const __m128i mi3 = _mm_castps_si128(m3);
+                vidx0 = _mm_or_si128(_mm_and_si128(mi0, cur0), _mm_andnot_si128(mi0, vidx0));
+                vidx1 = _mm_or_si128(_mm_and_si128(mi1, cur1), _mm_andnot_si128(mi1, vidx1));
+                vidx2 = _mm_or_si128(_mm_and_si128(mi2, cur2), _mm_andnot_si128(mi2, vidx2));
+                vidx3 = _mm_or_si128(_mm_and_si128(mi3, cur3), _mm_andnot_si128(mi3, vidx3));
+                cur0 = _mm_add_epi32(cur0, vstep);
+                cur1 = _mm_add_epi32(cur1, vstep);
+                cur2 = _mm_add_epi32(cur2, vstep);
+                cur3 = _mm_add_epi32(cur3, vstep);
+            }
+            float   vals[16];
+            int32_t idxs[16];
+            _mm_storeu_ps(vals,      vmax0);
+            _mm_storeu_ps(vals + 4,  vmax1);
+            _mm_storeu_ps(vals + 8,  vmax2);
+            _mm_storeu_ps(vals + 12, vmax3);
+            _mm_storeu_si128((__m128i *)(idxs),      vidx0);
+            _mm_storeu_si128((__m128i *)(idxs + 4),  vidx1);
+            _mm_storeu_si128((__m128i *)(idxs + 8),  vidx2);
+            _mm_storeu_si128((__m128i *)(idxs + 12), vidx3);
+            for (int k = 0; k < 16; ++k) {
+                if (vals[k] > best_v || (vals[k] == best_v && idxs[k] < best_id)) {
+                    best_v  = vals[k];
+                    best_id = idxs[k];
+                }
+            }
+        }
+#endif
+        for (; t < n_vocab; ++t) {
             if (logits[t] > best_v) {
                 best_v  = logits[t];
                 best_id = t;
@@ -1350,12 +1423,51 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
         }
         best = (llama_token) best_id;
         // Single-precision expf accumulated in double; skip the negligible tail (< exp(-25) ≈ 1.4e-11)
-        // to avoid redundant transcendental evaluations across large vocabularies.
+        // using a 16-wide SSE2 threshold filter and stop early once sum > 1/p_min_cutoff (exact cutoff).
+        const float  thresh    = best_v - 25.0f;
+        const double sum_limit = p_min_cutoff > 0.0 ? (1.0 / p_min_cutoff) : 0.0;
         double sum = 0.0;
-        for (int32_t t = 0; t < n_vocab; ++t) {
-            const float d = logits[t] - best_v;
+        int32_t j = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128 vthresh = _mm_set1_ps(thresh);
+        for (; j + 15 < n_vocab; j += 16) {
+            const __m128 v0 = _mm_loadu_ps(logits + j);
+            const __m128 v1 = _mm_loadu_ps(logits + j + 4);
+            const __m128 v2 = _mm_loadu_ps(logits + j + 8);
+            const __m128 v3 = _mm_loadu_ps(logits + j + 12);
+            unsigned mask =
+                ((unsigned) _mm_movemask_ps(_mm_cmpgt_ps(v0, vthresh))) |
+                ((unsigned) _mm_movemask_ps(_mm_cmpgt_ps(v1, vthresh)) << 4) |
+                ((unsigned) _mm_movemask_ps(_mm_cmpgt_ps(v2, vthresh)) << 8) |
+                ((unsigned) _mm_movemask_ps(_mm_cmpgt_ps(v3, vthresh)) << 12);
+            if (!mask) {
+                continue;
+            }
+            while (mask) {
+#if defined(_MSC_VER) && !defined(__clang__)
+                unsigned long bit = 0;
+                _BitScanForward(&bit, mask);
+#else
+                unsigned bit = (unsigned) __builtin_ctz(mask);
+#endif
+                sum += (double) std::exp(logits[j + (int32_t) bit] - best_v);
+                mask &= mask - 1;
+            }
+            if (sum_limit > 0.0 && sum > sum_limit) {
+                j = n_vocab;
+                break;
+            }
+        }
+#else
+        (void) thresh;
+#endif
+        for (; j < n_vocab; ++j) {
+            const float d = logits[j] - best_v;
             if (d > -25.0f) {
                 sum += (double) std::exp(d);
+                if (sum_limit > 0.0 && sum > sum_limit) {
+                    break;
+                }
             }
         }
         p = sum > 0.0 ? 1.0 / sum : 0.0;
@@ -1505,7 +1617,7 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
             const llama_pos step_pos = is_mem_shared ? (pos_last + 1) : (pos_last + 1 + k);
             llama_token best;
             double p = 1.0;
-            if (!common_speculative_mtp_step(ctx_run, batch, h_step, tok, step_pos, seq_id, best, p, need_prob, need_h_next)) {
+            if (!common_speculative_mtp_step(ctx_run, batch, h_step, tok, step_pos, seq_id, best, p, need_prob, need_h_next, need_prob ? (double) p_min : 0.0)) {
                 break;
             }
             if (track_reuse && (llama_perf_context(ctx_run).n_reused == n_reused_before ||
@@ -2407,6 +2519,9 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
     }
 
     for (auto & impl : spec->impls) {
+        impl->last_draft_len   = 0;
+        impl->accept_rate_ema  = 1.0;
+        impl->n_accept_samples = 0;
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(prompt);
         impl->n_call_begin++;
@@ -2501,6 +2616,20 @@ llama_tokens common_speculative_draft(
                 continue;
             }
             impl_params.draft.n_max = chosen_len;
+            // In adaptive draft-mtp (e.g. --spec-type draft-mtp --spec-draft-n-max 3), gate extra
+            // MTP steps (k >= 1) with a cost-aware lossless confidence early-stop when the user did
+            // not set an explicit --spec-draft-p-min. Fast GPUs (draft_step_ms < 2 ms) get p_min=0
+            // (zero early-stop, fast argmax-MTP kernel); slower CPU/SSD-MoE hosts scale smoothly up
+            // to 0.65 based on measured draft_step_ms and decode throughput.
+            if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
+                    !params.draft.p_min_explicit &&
+                    chosen_len >= 2) {
+                const double adaptive_p_min = adapt->mtp_p_min(chosen_len);
+                if (adaptive_p_min > 0.0) {
+                    impl_params.draft.p_min          = (float) adaptive_p_min;
+                    impl_params.draft.p_min_explicit = true;
+                }
+            }
         } else if (impl->is_hybrid_replace()) {
             int32_t impl_max = impl->n_max(params);
             if (n_draft_cap >= 0) {
@@ -2513,7 +2642,15 @@ llama_tokens common_speculative_draft(
                 if (adapt->is_probing(impl_min, impl_max)) {
                     continue;
                 }
-                target_len = adapt->best(impl_min, impl_max);
+                // Suffix lookup costs ~0.002 ms (vs ~12 ms/step for MTP), so decouple its draft
+                // width up to min(impl_max, 3) while suffix acceptance is healthy (>= 0.50 EMA, or
+                // first 2 calls); if repeated n-grams turn out to be false matches on adversarial
+                // repeating prose, fall back to best_len so we never pay n=4 verify for 0 accepted.
+                const int best_len = adapt->best(impl_min, impl_max);
+                const bool suffix_healthy = impl->n_accept_samples < 2 || impl->accept_rate_ema >= 0.50;
+                target_len = suffix_healthy
+                    ? std::min<int>(impl_max, std::max(best_len, 3))
+                    : std::min<int>(impl_max, best_len);
             }
             if (target_len <= 0) {
                 continue;
@@ -2562,6 +2699,10 @@ llama_tokens common_speculative_draft(
             spec->curr_impl = impl.get(); // set current implementation for stats
             impl->n_gen_drafts++;
             impl->n_gen_tokens += result.size();
+            impl->last_draft_len = (int) result.size();
+            if (is_adaptive && impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && impl_draft_ms > 0.0) {
+                adapt->on_draft_step(impl_draft_ms / (double) result.size(), impl->last_draft_graph_rebuilt);
+            }
             if (adapt && !is_adaptive) {
                 adapt->interrupt();
             }
@@ -2583,6 +2724,12 @@ void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
     }
 
     common_speculative_state * impl = spec->curr_impl;
+    if (impl && impl->last_draft_len > 0) {
+        const double step_acc = std::min(1.0, (double) n_accepted / (double) impl->last_draft_len);
+        const double w = std::max(0.25, 1.0 / ++impl->n_accept_samples);
+        impl->accept_rate_ema += w * (step_acc - impl->accept_rate_ema);
+        impl->last_draft_len = 0;
+    }
     if (n_accepted == 0) {
         if (impl && impl->wants_zero_accept()) {
             common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
@@ -2672,12 +2819,62 @@ static void common_speculative_adapt_add(
     if (ms <= 0.0) {
         return;
     }
-    // the mean of the first measurements, then the recent ones weigh more
-    const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
-    a.t_len[n] += wt * (ms - a.t_len[n]);
+    // Clamp transient upward timing outliers ONLY for n <= 1 so a single SSD cache-miss
+    // spike cannot prematurely drop n=1 down to plain decode (n=0), while allowing n >= 2
+    // to observe true latency and descend cleanly to n - 1 when extra verify rows cause
+    // SSD misses. Downward moves remain unclamped so cache warm-up reflects immediately.
+    if (n <= 1 && a.c_len[n] == 1 && a.in_burst && !a.burst_is_reprobe && a.t_len[n] > 0.0) {
+        ++a.c_len[n];
+        if (ms < 0.72 * a.t_len[n]) {
+            // Sample 1 of warmup was a cold miss / cache-shrink outlier; adopt the warm sample 2 directly.
+            a.t_len[n] = ms;
+        } else {
+            const double eff_ms = (ms > 1.75 * a.t_len[n]) ? (1.5 * a.t_len[n]) : ms;
+            a.t_len[n] += 0.5 * (eff_ms - a.t_len[n]);
+        }
+    } else if (n == 1 && a.in_burst && a.burst_is_reprobe && a.burst_samples == 0 &&
+               a.c_len[n] <= common_speculative_adapt::reprobe_prior_cap &&
+               a.t_len[n] > 0.0 && ms < 0.70 * a.t_len[n]) {
+        // Re-probing n=1 after a cold-cache / host_room warmup spike: if the first clean re-probe
+        // sample is >= 30% faster than the stale timing prior, adopt it directly so a 2-sample
+        // re-probe burst is not dragged below n=0 by a poisoned warmup outlier.
+        a.t_len[n] = ms;
+        a.c_len[n] = 1;
+    } else {
+        double eff_ms = ms;
+        if (n <= 1 && a.c_len[n] >= 2 && a.t_len[n] > 0.0) {
+            eff_ms = std::min(ms, 1.75 * a.t_len[n]);
+        }
+        // the mean of the first measurements, then the recent ones weigh more
+        const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
+        a.t_len[n] += wt * (eff_ms - a.t_len[n]);
+    }
     if (a.in_burst && a.held == n) {
         ++a.burst_samples;
     }
+}
+
+void common_speculative_adapt::on_draft_step(double step_ms, bool graph_rebuilt) {
+    if (graph_rebuilt || step_ms <= 0.0) {
+        return;
+    }
+    const double w = std::max(common_speculative_adapt::rate, 1.0 / ++draft_step_samples);
+    draft_step_ms += w * (step_ms - draft_step_ms);
+}
+
+double common_speculative_adapt::mtp_p_min(int chosen_len) const {
+    if (chosen_len < 2 || draft_step_ms < 2.0) {
+        return 0.0;
+    }
+    double best_rate = 0.0;
+    for (int n = 0; n < (int) t_len.size(); ++n) {
+        best_rate = std::max(best_rate, rate_of(n));
+    }
+    if (best_rate <= 0.0) {
+        return draft_step_ms >= 5.0 ? 0.65 : 0.0;
+    }
+    const double p = std::sqrt(2.0 * draft_step_ms * best_rate);
+    return std::clamp(p, 0.15, 0.65);
 }
 
 void common_speculative_adapt::on_plain(double ms, bool graph_rebuilt) {
@@ -2719,6 +2916,27 @@ int common_speculative_adapt::best(int n_min, int n_max) const {
     return b;
 }
 
+static int common_speculative_adapt_probe_every(
+        const common_speculative_adapt & a, int n_min, int n_max, int b, double r_b) {
+    // When stuck at plain decode (b == 0) despite healthy n=1 acceptance and no
+    // backoff yet (e.g. after a transient warmup spike), re-probe n=1 sooner instead
+    // of waiting the full 64-step window. Also allow one fast steady-state re-probe
+    // when n=1 only has its 2-sample warmup measurements (c_len[1] <= 2) unless n=2
+    // already confirmed linear SSD-bound row cost (>= 2.6x plain decode).
+    const bool n2_not_ssd_bound = (n_max <= 1) ||
+        (size_t(2) >= a.t_len.size() || a.t_len[2] <= 0.0 ||
+         size_t(0) >= a.t_len.size() || a.t_len[0] <= 0.0 ||
+         a.t_len[2] < 2.6 * a.t_len[0]);
+    if (b == 0 && n_min == 0 && n_max >= 1 &&
+            size_t(1) < a.n_len.size() && a.n_len[1] >= 1.5 &&
+            (size_t(1) >= a.probe_backoff.size() || a.probe_backoff[1] == 0) &&
+            (size_t(1) >= a.t_len.size() || a.t_len[1] <= 0.0 || 2.0 / a.t_len[1] >= r_b ||
+             (n2_not_ssd_bound && size_t(1) < a.c_len.size() && a.c_len[1] <= 2))) {
+        return std::max(common_speculative_adapt::burst, common_speculative_adapt::probe_every / 4);
+    }
+    return common_speculative_adapt::probe_every;
+}
+
 bool common_speculative_adapt::is_probing(int n_min, int n_max) const {
     if (n_max <= 0) {
         return false;
@@ -2728,7 +2946,9 @@ bool common_speculative_adapt::is_probing(int n_min, int n_max) const {
         return false;
     }
     const int n_lens = n_max - n_min + 1;
-    return in_burst || hold > 0 || n_warm < n_lens || n_best >= probe_every;
+    const int b = best(n_min, n_max);
+    const int eff_probe_every = common_speculative_adapt_probe_every(*this, n_min, n_max, b, rate_of(b));
+    return in_burst || hold > 0 || n_warm < n_lens || n_best >= eff_probe_every;
 }
 
 int common_speculative_adapt::choose(int n_min, int n_max) {
@@ -2857,7 +3077,8 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
         n_best = std::max(n_best, probe_every - burst);
     }
 
-    if (++n_best > probe_every) {
+    const int eff_probe_every = common_speculative_adapt_probe_every(*this, n_min, n_max, b, r_b);
+    if (++n_best > eff_probe_every) {
         n_best = 0;
         // Among eligible non-best lengths (probe_wait == 0), pick smallest probe_gen,
         // tie-breaking by smallest |n - b| (adjacent first), then highest rate_of(n).

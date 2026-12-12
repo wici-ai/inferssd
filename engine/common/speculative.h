@@ -97,7 +97,7 @@ void common_speculative_print_stats(const common_speculative * spec);
 // is true (1.0 otherwise); false when the step failed.
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
         llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
-        bool need_prob = false, bool need_h_next = true);
+        bool need_prob = false, bool need_h_next = true, double p_min_cutoff = 0.0);
 
 // The draft length that pays on this machine, for a draft head whose steps cost time (MTP). Each length 0 .. n_max
 // keeps the tokens a step at that length gave and the time it took, draft steps included, as measured, and the
@@ -148,14 +148,22 @@ struct common_speculative_adapt {
     int    burst_samples    = 0;       // clean timing samples collected inside the active burst
     int    probe_clock      = 0;       // logical counter stamped into probe_gen
     int    best_prev        = -1;      // previous best length seen in steady state
-    double best_ref_rate    = 0.0;     // reference rate of best_prev for regime-change detection
-    bool   warm_high_first  = true;    // when true and n_lens >= 3, warm {n_max, n_max - 1} first with early exit
+    double best_ref_rate      = 0.0;   // reference rate of best_prev for regime-change detection
+    bool   warm_high_first    = true;  // when true and n_lens >= 3, warm {n_max, n_max - 1} first with early exit
+    double draft_step_ms      = 0.0;   // EWMA wall time (ms) of one MTP draft step (0 while unmeasured)
+    int    draft_step_samples = 0;     // clean draft-step timing samples collected
 
     // the draft length for a step that drafts from n_min to n_max tokens
     int choose(int n_min, int n_max);
 
     // true while warming up, inside a burst, or due to launch a scheduled re-probe on the next choose()
     bool is_probing(int n_min, int n_max) const;
+
+    // record the per-step wall time (ms) of an MTP draft call (skipped on one-time graph rebuilds)
+    void on_draft_step(double step_ms, bool graph_rebuilt = false);
+    // cost-aware stop-next confidence threshold for adaptive draft-mtp when no explicit --spec-draft-p-min is set:
+    // returns 0.0 on fast GPUs (draft_step_ms < 2 ms) and scales with sqrt(2 * draft_step_ms * best_rate) up to 0.65.
+    double mtp_p_min(int chosen_len) const;
 
     // a step decoded without drafts in ms: length 0's, or the length whose head proposed nothing (on_empty)
     void on_plain(double ms, bool graph_rebuilt = false);

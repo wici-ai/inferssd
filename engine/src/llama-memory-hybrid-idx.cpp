@@ -281,9 +281,15 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     }
 
     if (mem_idx) {
-        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
-        mem_idx->seq_rm(seq_id, p0, p1);
-        mem_idx_stale_set(seq_id, stale);
+        const llama_pos eff_p0 = std::max<llama_pos>(p0, 0);
+        const bool idx_has_match = seq_id < 0 ||
+            (mem_idx->seq_pos_max(seq_id) >= eff_p0 &&
+             (p1 < 0 || (mem_idx->seq_pos_min(seq_id) >= 0 && mem_idx->seq_pos_min(seq_id) < p1)));
+        if (idx_has_match) {
+            const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
+            mem_idx->seq_rm(seq_id, p0, p1);
+            mem_idx_stale_set(seq_id, stale);
+        }
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
