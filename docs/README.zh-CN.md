@@ -87,6 +87,7 @@ inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-0
 - [测试方法](benchmark.md)
 - [快速开始](quickstart.md)
 - [版本和引擎资源](engine-resources.md)
+- [在 Linux 上使用 SSD 专家流式加载生成 MAGI-2 Preview 视频](../engine/examples/magi2/README.md)
 
 ## 参与贡献
 
