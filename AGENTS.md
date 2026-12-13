@@ -19,8 +19,8 @@ modalities, runtime policies, or broad interface changes.
      queries.
    - When an empirical constant is genuinely needed, document the physical, architectural, or measured invariant behind it
      and how it behaves across OSes, backends, and models.
-   - **Non-blocking distinction:** hardware/protocol specs and test-fixture constants (page alignment, warp/SIMD width,
-     GGUF/API limits, fixed test sizes) are not magic numbers.
+   - **Distinction:** hardware/protocol specs and test-fixture constants (page alignment, warp/SIMD width, GGUF/API limits,
+     fixed test sizes) are not magic numbers.
    - **Avoid:** machine-name, host-specific, or model-name shortcuts in shared scheduling or placement code.
 
 3. **Extend existing mechanisms; add new ones only for genuinely missing capabilities.**
@@ -59,80 +59,128 @@ modalities, runtime policies, or broad interface changes.
 
 ### Blocking categories (the only reasons a PR is blocked)
 
-1. **`contributing`:** Green Hosted CI on head, valid PR title, third-party license/NOTICE and chat-template attribution,
-   public-content hygiene, no forbidden AI instruction files, and InferSSD impact shown for `llama.cpp` fixes.
-2. **`correctness`:** Reproducible defect (CI, device, test/fixture, or clear unconditional bug on a supported path: wrong
-   output, crash, deadlock, UB, OOB, broken contract) or **unapproved numerical approximation** (models must run as
-   published GGUF defines them unless the model architecture or official recipe defines the approximation).
-3. **`existing_path`:** Regression on existing models, single-GPU, or default configuration (reproducible outputs diverge,
-   work counters worsen, or measured latency regresses).
-4. **`approach`:** Violates Engineering Principles 1–5 (surface workaround/bypass, unjustified magic tuning, unnecessary
-   parallel mechanism beside an existing owner, generic low-perf fallback instead of native path, or bundled unrelated
-   mega-PR).
+1. **`contributing`:** Failing Hosted CI on head, invalid PR title, missing third-party license/`NOTICE` or
+   chat-template attribution, public-content hygiene violation, forbidden AI instruction files, or an upstream
+   `llama.cpp` fix that does not demonstrate InferSSD impact.
+2. **`correctness`:** Reproducible defect on a supported path (wrong output, crash, deadlock, UB, OOB, broken
+   contract) or unapproved numerical approximation (models must run as published GGUF defines them unless the model
+   architecture or official recipe defines the approximation).
+3. **`existing_path`:** Regression on existing models, single-GPU, or default configuration (unattributed divergence
+   in reproducible outputs, worse work counters, or unattributed latency regression).
+4. **`approach`:** Violation of Engineering Principles 1–5 (symptom workaround/bypass, unjustified magic tuning,
+   unnecessary parallel mechanism beside an existing owner, generic low-perf fallback instead of InferSSD's native
+   path, or bundled unrelated changes).
 
-**Non-blocking (note briefly or file a follow-up issue; never block merge):**
-- Synthetic fault-injection scenarios not observed on supported hardware, or unsupported topologies (e.g., partitioned MIG
-  subdevices).
-- Knife-edge theoretical memory margins when real devices and tests pass.
-- Pre-existing limitations on `main` (always check `main` first).
-- Minor local repetition inside the PR's own mechanism, naming/style preferences, or optional refactors outside scope.
+### What does not block merge
 
-## Numerical correctness and performance attribution
+Leave a brief note or file a follow-up issue — never bounce a PR back to the author for these:
+- **Pre-existing `main` limitations:** Gaps that already exist on `main` (always verify `main` first). Do not make
+  an unrelated PR pay for pre-existing debt.
+- **Unrealistic or unsupported scenarios:** Failures that only occur under artificial fault injection or unsupported
+  topologies (e.g., MIG subdevices), or theoretical worst-case margin concerns when real hardware and tests pass.
+- **Style preferences and minor local polish:** Naming preferences, optional refactors outside scope, minor local
+  repetition inside the PR's own mechanism, or small typos/formatting/doc blemishes. Where a small blemish has a
+  single unambiguous fix, the automated reviewer may clean it up directly rather than bouncing the PR.
 
-- **Numerical differences:** Outputs in the reproducible config must match `main` bitwise unless intentionally changed.
-  Attribute every difference to its exact cause; error magnitude alone decides nothing.
-  - *Placement / GPU elastic tier difference that disappears in reproducible config:* not a defect; judge on work counters
-    and time.
-  - *Intentional same-precision kernel change (tiling, fusion, accumulation order):* prove the first diverging graph node is
-    that op, reverting it restores bitwise equality, `test-backend-ops` passes, and it measures faster.
-  - *Intentional lower precision:* allowed only if upstream `llama.cpp` computes it the same way on that backend or the
-    model's official recipe defines it.
-  - *Unintended op changed:* bug — fix before merge. *Unknown cause or lost reproducibility:* stop and escalate to a
-    maintainer.
-- **Cross-metric performance attribution:** Never judge a timing or work-counter delta by a fixed percentage threshold
-  alone. Cross-check correlated counters and per-layer telemetry (`demand_bytes`, `routes`, `read_bytes`, `read_requests`,
-  `cache_hits`/`misses`, `vram_hits`, `launch_equal`, `cold_page_cache`, and `ssd.place.layer`
-  `wall_us`/`wait_io_us`/`compute_us`). Confirm claimed speedups and unexplained slowdowns with both run orders on the
-  same device.
+## Numerical and performance attribution
+
+### Numerical differences
+
+Outputs in the reproducible configuration must match baseline bitwise unless intentionally changed. Attribute every
+difference to its exact cause; error magnitude alone never decides:
+
+- **Placement / GPU elastic tier difference that disappears in reproducible config:** Not a defect (live timing and
+  free memory vary run to run on GPU expert tiers and the GPU lane); judge on work counters and time.
+- **Intentional same-precision kernel change (tiling, fusion, accumulation order):** Prove the first diverging graph
+  node is that op, reverting it restores bitwise equality, `test-backend-ops` passes, and it measures faster.
+- **Intentional lower precision:** Allowed only if upstream `llama.cpp` computes it the same way on that backend or
+  the model's official recipe defines it.
+- **Unintended op changed:** Bug — fix before merge.
+- **Unknown cause or lost reproducibility:** Stop and escalate to a maintainer.
+
+### Performance and work-counter differences
+
+Never judge a timing or work-counter delta by a fixed percentage threshold alone. Devices experience transient I/O,
+thermal, and cache variance, while small genuine regressions can sit inside typical noise bands. Attribute every
+notable speedup or slowdown to its cause using correlated counters and per-layer telemetry (`demand_bytes`, `routes`,
+`read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, `launch_equal`/`launch_diff`, `cold_page_cache`,
+and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and `decode`):
+
+- **Transient storage or host contention:** `wait_io_us` spikes while `read_bytes`, `read_requests`, `routes`,
+  `vram_hits`, and non-I/O compute time (`compute_us`, `ttft - prefill wall_us`) stay unchanged. Attribute to host
+  or drive contention and confirm with reversed run order — not a PR regression.
+- **Warm-cache or thermal ordering bias:** When `cold_page_cache` is false (macOS/Windows) or drive SLC / GPU thermal
+  state drifts across consecutive runs, run both orders (`base -> candidate` and `candidate -> base`). A real speedup
+  or regression must hold in both orders rather than inverting when swapped.
+- **Launch or placement change (`launch_equal: false`):** Any change in derived strategy or `settings.ssd` (threads,
+  VRAM budget, ubatch, prefetch) counts as a performance change; inspect `launch_diff` and attribute the net effect
+  across prefill and decode on every affected device.
+- **Genuine compute or work shift matching the changed path:** Even a small delta is real when `compute_us`,
+  `demand_bytes`, `read_bytes`, `vram_hits`, or `routes` shift consistently with the modified code across devices and
+  orders. Conversely, a claimed speedup must match its mechanism (e.g., kernel optimization lowers `compute_us`; I/O
+  optimization lowers `read_bytes` or `wait_io_us`) rather than lucky noise.
+- **Unexplained slowdown:** A latency regression that persists across run orders and cannot be attributed to noise is
+  blocking (`existing_path`) and must be root-caused before merge.
 
 ## Pre-PR self-check
 
-Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so automated
-device review runs immediately on a clean head.
+Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so
+automated device review runs immediately on a clean head. Fixed 512-token and 4K-token verification prompts live in
+[bench/prompts/](bench/prompts/README.md) ([prompt-512.txt](bench/prompts/prompt-512.txt) ·
+[prompt-4096.txt](bench/prompts/prompt-4096.txt)).
 
 | Change scope | Required pre-PR verification | Reference |
 | --- | --- | --- |
 | Every PR | Run the one-command preflight (PR title, layout, layering, public scan, diff whitespace, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
 | Python framework / bench | Run `pytest`, `ruff`, and `mypy`; compare frozen cross-platform launches offline first | [framework/README.md](framework/README.md#development-checks) · [docs/machine-profile.md](docs/machine-profile.md) |
 | Native C++/CUDA/HIP/Vulkan/Metal | Build affected presets (note: `ggml-cuda` also builds HIP/ROCm), run `ctest -L ci` with no unexpected skips, register model-free regression tests via `inferssd_ci_test` | [docs/testing.md](docs/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs) using fresh servers and record exact SHA, hardware class, backend, model/quant, and counters | [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmark.md](docs/benchmark.md) · [bench/README.md](bench/README.md) · [docs/engine-resources.md](docs/engine-resources.md) |
+| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs) using fresh servers and record exact SHA, hardware class, backend, model/quant, and counters | [docs/development/pr-verification.md](docs/development/pr-verification.md) · [bench/prompts/](bench/prompts/README.md) · [docs/benchmark.md](docs/benchmark.md) · [docs/engine-resources.md](docs/engine-resources.md) |
+
+## Review workflow and responsibility boundaries
+
+- **Automated review (`main` and stacked PRs):**
+  - PRs from collaborators with write access are reviewed and verified on hardware automatically once marked ready.
+  - **Stacked PRs (`base != main`)** are reviewed and verified against their base branch (`base...HEAD`) and approved
+    without merging; once the parent PR merges and GitHub retargets the PR to `main`, the reviewer completes final
+    verification and merges automatically.
+  - **External PRs** (authors without write access) wait for a maintainer to inspect the head commit and trigger the
+    automated review workflow.
+- **Clear division of responsibilities:**
+  - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
+    numerical precision choices, structural `approach` fixes, and design trade-offs.
+  - **Automated reviewer owns:** verifying code, CI, and hardware behavior, and — when the approach is approved and
+    the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests, or
+    mechanical hygiene/doc blemishes directly in one verified commit instead of bouncing the PR back (never altering
+    design/API choices and never introducing workarounds).
+  - **Maintainer owns:** merging clean maintainer-only paths (`.github/workflows/**`, `.github/CODEOWNERS`, root
+    `AGENTS.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md`, CI gate scripts), resolving explicit author
+    disputes or policy exceptions, handling infrastructure/`main` breakages, and triggering external PR reviews.
 
 ## Pull requests, titles, and licensing
 
-- **Workflow & branches:** Use a short branch name without tool names or internal identifiers (slashes such as `fix/...` or
-  `feat/...` are fine). PRs are squash-merged, so the PR title becomes the commit subject on `main`. Use the
-  [PR template](.github/pull_request_template.md). Document affected memory ownership, thread lifetimes, and resource limits.
-- **Automated review:** PRs from collaborators with write access are reviewed, verified on devices, and merged automatically
-  once ready (stacked PRs with `base != main` wait until retargeted to `main`). External PRs wait for a maintainer to read
-  the head commit and trigger review.
+- **Workflow & branches:** Use a short branch name without tool names or internal identifiers (slashes such as
+  `fix/...` or `feat/...` are fine). PRs are squash-merged, so the PR title becomes the commit subject on `main`. Use
+  the [PR template](.github/pull_request_template.md). Document affected memory ownership, thread lifetimes, and
+  resource limits.
 - **Upstream `llama.cpp` fixes:** Accepted when they affect InferSSD — demonstrate the InferSSD impact, keep the diff
   minimal, and state whether current upstream has the same bug.
 - **Public-content hygiene:** Keep internal code names, task numbers, machine hostnames, personal paths, private IPs,
   credentials, private repo links, and AI tool attribution/trailers out of code, branches, commits, PRs, and issues.
 - **Repository cleanliness:** Do not add tool-specific or nested AI instruction files or directories (`CLAUDE.md`,
-  `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely in
-  this root `AGENTS.md` and `docs/`.
+  `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely
+  in this root `AGENTS.md` and `docs/`. Enforced by [scripts/inferssd/check-layout.py](scripts/inferssd/check-layout.py).
 - **Licensing & attribution:**
-  - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) cover InferSSD source. Omit per-file `SPDX-License-Identifier`
-    headers on new InferSSD files added after this guide lands on `main`. Earlier files may carry these headers.
+  - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) declare licensing for InferSSD source at the repository root.
+    Do **not** add per-file `SPDX-License-Identifier` headers to InferSSD files.
   - Code ported or adapted from `llama.cpp` or any third-party project keeps its original license and any existing
-    upstream license/copyright notices, adds a single entry to [NOTICE](NOTICE) if not already listed (`llama.cpp` is
-    already listed), and names the source commit in the PR description so the squash commit keeps it.
+    upstream license/copyright headers untouched, adds a single entry to [NOTICE](NOTICE) if not already listed
+    (`llama.cpp` is already listed), and names the source commit in the PR description so the squash commit keeps it.
   - Chat templates copied from a model repository must be listed with source, revision, and license in
-    [engine/models/templates/README.md](engine/models/templates/README.md). Bundled `llama.cpp`/`ggml` files keep their
-    MIT notices.
-- **PR titles:** Printable ASCII, `<= 72` characters, format `area: summary` (multiple areas separated by `, `; imperative
-  lowercase verb unless starting with an accepted proper noun; no trailing period; no `test` area — use the module under
-  test; reverts use `area: revert "summary"`). Checked by [scripts/check-pr-title.py](scripts/check-pr-title.py).
+    [engine/models/templates/README.md](engine/models/templates/README.md). Bundled `llama.cpp`/`ggml` files keep
+    their MIT notices.
+- **PR titles:** Printable ASCII, `<= 72` characters, format `area: summary` (multiple areas separated by `, `;
+  imperative lowercase verb unless starting with an accepted proper noun; no trailing period; no `test` area — use
+  the module under test; reverts use `area: revert "summary"`). Checked by
+  [scripts/check-pr-title.py](scripts/check-pr-title.py).
   - Allowed areas: `engine`, `ggml`, `cuda`, `metal`, `vulkan`, `cpu`, `server`, `model`, `framework`, `bench`, `ci`,
     `docs`, `build`, `scripts`, `repo`.

@@ -98,9 +98,9 @@ class FormTests(unittest.TestCase):
 
 class IssueTests(unittest.TestCase):
     def test_answers_become_labels(self):
-        text = body(**{"Operating system": "Windows", "Backend": "CUDA, CPU only", "Model": "Other",
+        text = body(**{"Operating system": "Windows", "Backend": "CUDA, ROCm, CPU only", "Model": "Other",
                        "Model storage": "Several drives or a RAID volume", "Hardware": "_No response_"})
-        self.assertEqual(triage.issue_labels(text), {"windows", "cuda", "cpu", "multi-drive"})
+        self.assertEqual(triage.issue_labels(text), {"windows", "cuda", "rocm", "cpu", "multi-drive"})
         self.assertEqual(triage.issue_labels(body(Backend="Not sure", **{"Model storage": "One drive"})), set())
         self.assertEqual(triage.issue_labels(body(Kind="Request")), {"enhancement"})
         self.assertEqual(triage.issue_labels("free text without a form"), set())

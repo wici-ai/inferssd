@@ -14,9 +14,14 @@ PATH = re.compile(r"(?<![\w$}])/(?:home|Users|var/tmp)/(?!infer(?:/|(?![\w-]|\.\
                   r"|(?<![\w$}])/root/")
 LOGIN = re.compile(r"(?<![\w./-])[A-Za-z_][A-Za-z0-9_.%+-]*@([A-Za-z_][A-Za-z0-9.-]*)")
 IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
-# The company is written "WiCi AI", its GitHub owner "wici-ai/" and its domain "wici.ai".
-INTERNAL = re.compile(r"HANDOFF-20\d\d|MEMORY\.md|another session|\bwici\b(?! AI|-ai/|\.ai(?![\w-]|\.\w))",
-                      re.IGNORECASE)
+# The company is written "WiCi AI", its GitHub owner "wici-ai/", its domain "wici.ai",
+# and its public repository bot mention "@wici-infer" (bare spellings remain flagged).
+INTERNAL = re.compile(
+    r"HANDOFF-20\d\d|MEMORY\.md|another session"
+    r"|(?<!@)\bwici\b(?! AI|-ai/|\.ai(?![\w-]|\.\w))"
+    r"|(?<=@)wici\b(?!-infer(?![\w-]|\.\w))",
+    re.IGNORECASE,
+)
 TASK = re.compile(r"\btask[ -]?#?[0-9]+\b", re.IGNORECASE)
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 COMMENT = re.compile(r"^\s*(?://|/\*|\*|#)")

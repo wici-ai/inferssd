@@ -20,6 +20,7 @@ body:
       multiple: true
       options:
         - CUDA
+        - ROCm
         - Metal
         - Vulkan
         - CPU only

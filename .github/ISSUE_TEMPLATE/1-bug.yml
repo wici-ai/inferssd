@@ -23,6 +23,7 @@ body:
       multiple: true
       options:
         - CUDA
+        - ROCm
         - Metal
         - Vulkan
         - CPU only
@@ -37,6 +38,7 @@ body:
         - WiCi AI desktop app
         - inferssd command, prebuilt package (macOS or Windows install script)
         - inferssd command, built from source (including the Linux install script)
+        - Docker image (ghcr.io/wici-ai/inferssd:cuda)
     validations:
       required: true
   - type: dropdown

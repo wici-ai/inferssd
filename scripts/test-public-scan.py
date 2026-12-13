@@ -85,13 +85,14 @@ class CompanyNameTests(unittest.TestCase):
 
     def test_company_domain_and_names_are_allowed(self):
         for text in ("https://wici.ai", '<a href="https://wici.ai/">', "(https://wici.ai).",
-                     "WiCi AI", "wici-ai/inferssd"):
+                     "WiCi AI", "wici-ai/inferssd", "* @Chikati @wici-infer"):
             for strict in (False, True):
                 with self.subTest(text=text, strict=strict):
                     self.assertEqual(self.findings(text, strict), (0, ""))
 
     def test_other_company_spellings_are_blocked(self):
-        for text in ("WI" + "CI-InferSSD", "WI" + "CI InferSSD", "wi" + "ci.air", "wi" + "ci.ai.example"):
+        for text in ("WI" + "CI-InferSSD", "WI" + "CI InferSSD", "wi" + "ci-infer",
+                     "@wi" + "ci-inferssd", "wi" + "ci.air", "wi" + "ci.ai.example"):
             with self.subTest(text=text):
                 self.assertEqual(self.findings(text, True)[0], 1)
                 result, output = self.findings(text, False)

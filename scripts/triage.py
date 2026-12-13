@@ -23,7 +23,7 @@ import urllib.request
 # An option mapped to None adds none.
 FIELDS = {
     "Operating system": {"Linux": "linux", "macOS": "macos", "Windows": "windows"},
-    "Backend": {"CUDA": "cuda", "Metal": "metal", "Vulkan": "vulkan", "CPU only": "cpu", "Not sure": None},
+    "Backend": {"CUDA": "cuda", "ROCm": "rocm", "Metal": "metal", "Vulkan": "vulkan", "CPU only": "cpu", "Not sure": None},
     "Model storage": {"One drive": None, "Several drives or a RAID volume": "multi-drive"},
     "Kind": {"Problem": "bug", "Request": "enhancement"},
 }
