@@ -578,7 +578,7 @@ result<void> reject_retired_environment(const std::vector<std::string> & names) 
             }
             if (retired) {
                 return { status::invalid,
-                         "retired environment variable " + name + "; use typed settings, see docs/configuration.md" };
+                         "retired environment variable " + name + "; use typed settings, see docs/reference/configuration.md" };
             }
         }
         return {};

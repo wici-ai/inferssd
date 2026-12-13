@@ -8,14 +8,14 @@ Xcode or Command Line Tools, Git, Python, CMake or compiler.
 curl -fsSL https://raw.githubusercontent.com/wici-ai/inferssd/main/scripts/install.sh | sh
 ```
 
-`INFERSSD_FROM_SOURCE=1` or a branch or tag in `INFERSSD_REF` builds from source instead, and
-an installer from a release builds that release from source, as before. So does the installer on
-`main` while no package is published, when the package list answers 404.
+`INFERSSD_FROM_SOURCE=1` or an explicit branch or tag in `INFERSSD_REF` builds from source instead;
+each release's installer downloads that release's pinned prebuilt package. The installer on `main`
+also falls back to building from source if the package list answers 404.
 
 ## What it is
 
 One archive, `inferssd-<version>-macos-arm64.tar.gz`, about 30 MB, 80 MB unpacked, named by the
-build's [version](engine-resources.md), `<yymmdd>.<build>` (`inferssd-261119.301-macos-arm64`). A
+build's [version](../reference/engine-resources.md), `<yymmdd>.<build>` (`inferssd-261119.301-macos-arm64`). A
 package built outside a release, by hand, is never published:
 
 ```text
@@ -70,7 +70,7 @@ the GitHub release named by the version, which tags the commit when it is publis
 that is already a tag stops the run before anything is built. `APP_VERSIONING_TOKEN` is required.
 
 The release's notes list the pull requests merged since the last release, by their titles; a
-release with highlights of its own has a section in [CHANGELOG.md](../CHANGELOG.md), which comes
+release with highlights of its own has a section in [CHANGELOG.md](../../CHANGELOG.md), which comes
 first.
 
 With `github_release` off, a run builds, checks and signs the same packages and points the package
@@ -88,10 +88,8 @@ Each release's installers pin their package lists to that same GitHub release. T
 from `main` follows the latest package list; explicit `INFERSSD_REF` or `INFERSSD_FROM_SOURCE`
 requests a source build.
 
-**Package macOS** also runs by hand on any branch, building and checking without publishing; run
-it for a change to how the package is built. Pull requests and merges to `main` build no package. The publisher uploads to
-`https://cdn.wici.ai/apps/inferssd/`, checks the served bytes before updating the list, and
-refuses a list older than the one already published.
+The publisher uploads to `https://cdn.wici.ai/apps/inferssd/`, checks the served bytes before
+updating the list, and refuses a list older than the one already published.
 
 The CDN keeps a file for a year, so a name never gets other bytes: a version already uploaded is
 not uploaded again with other bytes. If publishing fails, re-run the release's failed job: it

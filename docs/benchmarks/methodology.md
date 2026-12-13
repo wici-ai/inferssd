@@ -1,10 +1,8 @@
 # Benchmark methodology
 
-[Back to 4K results](../README.md#performance-benchmarks)
+[Back to README performance snapshot](../../README.md#performance-benchmarks) · [Benchmark tools](../../bench/README.md) · [Fixed prompts](../../bench/prompts/README.md)
 
-The current README summary is available as [machine-readable data](benchmarks/current-comparison.json). The dated snapshots and detailed run timings below describe earlier measurements, before the latest Mac and RTX 5090 updates. They are retained as historical evidence and do not replace the current README values.
-
-The README comparisons use the **4K prompt tier**. This is the input package's label, not the context capacity or an exact token count: chat templates add tokens. All displayed decode rates use **tokens 129–256 of a 256-token output**. The tester confirmed this convention for RTX 5060 Ti, RTX 5090, and DGX Spark on **2026-10-25**. Mac runs use an **8192-token context**, one request, greedy sampling, no prompt-cache reuse, and EOS suppression. Device specifications are listed in [Test hardware](../README.md#test-hardware).
+This page separates **timeless measurement definitions and reproduction protocols** from the **historical October 2026 benchmark snapshots** retained below as archived baselines.
 
 ## Measurement definitions
 
@@ -17,13 +15,38 @@ The README comparisons use the **4K prompt tier**. This is the input package's l
 | Speedup (×) | `engine rate / llama.cpp rate`; llama.cpp = 1.00× |
 | Request time saved | `(1 - InferSSD time / llama.cpp time) × 100%` |
 
-`T128` and `T256` are cumulative generation times after prefill. The first output token comes from prefill, so the first window contains 127 subsequent decode intervals; these records consistently use the historical `128 / T128` convention. The README comparison tables use the **last 128-token window on every platform**.
+`T128` and `T256` are cumulative generation times after prefill. The first output token comes from prefill, so the first window contains 127 subsequent decode intervals; archived 256-token records consistently use the `128 / T128` convention. The README comparison tables report the **last 128-token window on every platform**.
 
-README rates are formatted to three decimal places without changing their numeric values; padded zeros do not imply additional measurement precision. Speedup ratios for Colibri and InferSSD use `engine rate / llama.cpp rate`, rounded half up to two decimal places from the supplied summary rates and displayed with the multiplication sign (for example, `3.16×`). The baseline is `1.00×`; ratios below `1.00×` indicate lower throughput. `N/S` means unsupported in the tested version and has no numeric rate or speedup. The ratios may differ slightly from calculations using full-precision records. Different batches, backends, and generated continuations make these comparisons of complete configurations. They do not isolate the benefit of a single optimization or support a pooled speedup across machines.
+Summary rates are formatted to three decimal places without changing their numeric values; padded zeros do not imply additional measurement precision. Speedup ratios use `engine rate / llama.cpp rate`, rounded half up to two decimal places and displayed with the multiplication sign (for example, `3.16×`). The baseline is `1.00×`; ratios below `1.00×` indicate lower throughput. `N/S` means unsupported in the tested version and has no numeric rate or speedup. Cross-engine comparisons of complete configurations do not isolate the benefit of a single optimization or support a pooled speedup across machines.
 
-## Hardware details
+## Reproducing a result
 
-The [README hardware table](../README.md#test-hardware) separates system memory, dedicated VRAM, SSD capacity, and SSD interface. Capacities use the nominal device specifications; operating-system readings may be lower and may use GiB instead of GB.
+Keep the checkpoint revision, quantization, prompt, and template fixed. Use the repository's fixed prompts in [bench/prompts](../../bench/prompts/README.md) (`prompt-512.txt` by default for quick pre-PR checks; `prompt-4096.txt` optionally for long-prefill or formal 4K benchmarks).
+
+- For same-device base vs. candidate PR verification, run [scripts/inferssd/compare-local.py](../../scripts/inferssd/compare-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
+- For formal 256-token measurements, use [bench/README.md](../../bench/README.md) and [bench/FINAL.md](../../bench/FINAL.md). Keep deployment checks separate from formal timing and numerical evidence.
+
+Record:
+
+1. Source commit, build options, binary hash, command, and relevant environment variables.
+2. CPU/GPU, RAM/VRAM, SSD model and link, temperature, power settings, and background I/O.
+3. Actual input token IDs, context capacity, batch/ubatch, threads, cache budgets, OS cache-purge policy, and prompt reuse settings.
+4. Prefill duration, timestamps for all output tokens, decode windows, total request time, and model loading time separately.
+5. Individual run artifacts, run count, aggregation method, and a correctness check. List failures and timeouts separately from completed measurements.
+
+For an unfinished prefill, `input_tokens / elapsed_prefill` is an **upper bound** on eventual average throughput when the timing interval is correct. It does not reveal processed-token progress or provide a reliable completion estimate.
+
+---
+
+## Historical benchmark snapshots (Oct 2026)
+
+> **Dated archive:** Everything below documents the **October 2026** 4K benchmark snapshots shown in the [README performance tables](../../README.md#performance-benchmarks) and stored in [current-comparison.json](current-comparison.json). Current `main` is faster following subsequent kernel, I/O, and placement optimizations. These records are retained as historical evidence and do not describe current deployment defaults.
+
+The historical README comparisons use the **4K prompt tier** (the input package's label, not context capacity or an exact token count, since chat templates add tokens). All displayed decode rates use **tokens 129–256 of a 256-token output**, confirmed for RTX 5060 Ti, RTX 5090, and DGX Spark on **2026-10-25**. Mac runs used an **8192-token context**, one request, greedy sampling, no prompt-cache reuse, and EOS suppression. Device specifications are listed in [Test hardware](../../README.md#test-hardware).
+
+### Hardware details
+
+The [README hardware table](../../README.md#test-hardware) separates system memory, dedicated VRAM, SSD capacity, and SSD interface. Capacities use the nominal device specifications; operating-system readings may be lower and may use GiB instead of GB.
 
 | System | CPU core layout | Model SSD |
 | --- | --- | --- |
@@ -40,9 +63,9 @@ The RTX 5090 host has **32 GB of system memory**. Archived experiments also incl
 
 Storage probe rates are omitted from the README because they are workload-dependent measurements, not device specifications or expert-loading throughput.
 
-## Engine configurations
+### Engine configurations
 
-The configurations in this section describe the archived benchmark runs. Current deployment uses the typed interface in [Quick start](quickstart.md); the newer README rates are summary values and are not assigned the older runs' timing artifacts.
+The configurations in this section describe the archived October 2026 runs. Current deployment uses the typed interface in [Quick start](../getting-started/quickstart.md); the README summary rates include subsequent Mac and RTX 5090 updates and are not assigned the older runs' timing artifacts.
 
 **MacBook Pro · DeepSeek.** The baseline is the `vcruz305/llama.cpp` DeepSeek-support fork at `5210c7c5ed61dddaee6ed476623abf4b63093d16`. Its batch flags were omitted, giving defaults **2048/512**. InferSSD was tested at predecessor-codebase revision `8010461f77190413416387ce50b86532fad2fdb4` (merged as `aee25da468cbdbb7c72d2293f86262d6933da657`), using **4096/4096**, adaptation off, and an **8 GiB LFU** expert cache. Both use the same GGUF, prompt, template, 8/12 decode/prefill threads, Metal dense computation, and CPU routed experts. Each 4K result is one run. The baseline uses default batching; its context, threads, placement, and sampling are explicitly configured.
 
@@ -54,7 +77,7 @@ The configurations in this section describe the archived benchmark runs. Current
 
 Mac GGUF runs used fresh processes without warmup or OS page-cache purging. Model loading and previous I/O can affect cache state; these are not controlled cold-cache measurements.
 
-## Checkpoint formats
+### Checkpoint formats
 
 The verified Mac DeepSeek GGUF runs use `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` revision `1df54e7d1b1e442051ad393ce871870a929f243e`. Its [model card](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) identifies the official 1017 release as the source and pins conversion code to `2076412598e99127ea2554467b2b7530856895d3`.
 
@@ -69,9 +92,9 @@ The conversion paths are visible in the pinned [DeepSeek converter](https://gith
 
 The Mac llama.cpp and InferSSD runs use the same GGUF. Mac Colibri uses the official mixed-precision Safetensors described above. This is a throughput comparison of those configurations, not a test of equal model quality. Expert pack creation copies the GGUF expert payload without further quantization.
 
-## Decode windows and request time
+### Decode windows and request time
 
-All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These older timings do not correspond to the newer InferSSD rates in the current README.
+All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These earlier October 2026 timings do not correspond to the newer InferSSD rates in the README snapshot.
 
 | Model / system | Engine | Input tokens | First 128 (token/s) | Last 128 (token/s) | Request time (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -83,27 +106,13 @@ All rows below use the **4K prompt tier**. Rates are token/s; times exclude mode
 
 For MacBook Pro DeepSeek, prefill took **692.14 s** with llama.cpp, **218.96 s** with InferSSD, and **5792.54 s** with Colibri CPU. Colibri's complete request took **1 h 46 min 10.66 s**.
 
-## Reproducing a result
+### Data provenance
 
-Keep the checkpoint revision, quantization, prompt, and template fixed. Record:
-
-1. Source commit, build options, binary hash, command, and relevant environment variables.
-2. CPU/GPU, RAM/VRAM, SSD model and link, temperature, power settings, and background I/O.
-3. Actual input token IDs, context capacity, batch/ubatch, threads, cache budgets, OS cache-purge policy, and prompt reuse settings.
-4. Prefill duration, timestamps for all 256 output tokens, both decode windows, total request time, and model loading time separately.
-5. Individual run artifacts, run count, aggregation method, and a correctness check. List failures and timeouts separately from completed measurements.
-
-Use the current [benchmark tools](../bench/README.md) for measurements. Keep deployment checks separate from formal timing and numerical evidence.
-
-For an unfinished prefill, `input_tokens / elapsed_prefill` is an **upper bound** on eventual average throughput when the timing interval is correct. It does not reveal processed-token progress or provide a reliable completion estimate.
-
-## Data provenance
-
-The Mac results were checked against saved configurations and summaries; the completed Colibri run was retrieved from the test machine. The dated comparison snapshots use the tester-supplied **4K** matrix recorded on **2026-10-22**; the current README includes subsequent Mac and RTX 5090 updates. The RTX 5090 CPU is corrected to **Core Ultra 5 230F**, and its SSD interface to **PCIe Gen5 ×4**; the previously supplied 32 GB VRAM and 2 TB capacity are retained. Linux rates remain tester-reported summaries; confirming the decode definition does not constitute a new timing measurement. The hardware review on **2026-10-26** fills the RTX 5060 Ti VRAM and SSD fields and the DGX Spark SSD fields from archived setup records; see [hardware details](#hardware-details). The tester confirmed on the same date that the current Muse baseline values supersede earlier incomplete runs and use the stated final 128-token window.
+The Mac results were checked against saved configurations and summaries; the completed Colibri run was retrieved from the test machine. The dated comparison snapshots use the tester-supplied **4K** matrix recorded on **2026-10-22**; the README snapshot includes subsequent Mac and RTX 5090 updates. The RTX 5090 CPU is corrected to **Core Ultra 5 230F**, and its SSD interface to **PCIe Gen5 ×4**; the previously supplied 32 GB VRAM and 2 TB capacity are retained. Linux rates remain tester-reported summaries; confirming the decode definition does not constitute a new timing measurement. The hardware review on **2026-10-26** fills the RTX 5060 Ti VRAM and SSD fields and the DGX Spark SSD fields from archived setup records; see [hardware details](#hardware-details). The tester confirmed on the same date that the current Muse baseline values supersede earlier incomplete runs and use the stated final 128-token window.
 
 The MacBook Pro DeepSeek inputs are identified by:
 
 - **Prompt ZIP SHA256:** `22dd769cf8bbcf599efcd8b72195c89f21dc33d320323856d1eed2a90f59a1fe`
 - **Chat template SHA256:** `f6b5ab27e4bd357866487dd71a5026affe1d272c2d6411bcf82fb5937b00abff`
 
-Historical machine-readable **4K-only** data: [verified Mac runs](benchmarks/performance-20261020-4k.json), [comparison data](benchmarks/reported-comparison-20261022-4k.json), and [baseline calculations](benchmarks/baseline-comparison-20261022-4k.json). These snapshots cover the four platforms shown in the README. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [bench/prompts](../bench/prompts/README.md). The [setup commands](quickstart.md) are deployment examples.
+Historical machine-readable **4K-only** data: [README snapshot data](current-comparison.json), [verified Mac runs](performance-20261020-4k.json), [comparison data](reported-comparison-20261022-4k.json), and [baseline calculations](baseline-comparison-20261022-4k.json). These snapshots cover the four platforms shown in the README. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [bench/prompts](../../bench/prompts/README.md). The [setup commands](../getting-started/quickstart.md) are deployment examples.

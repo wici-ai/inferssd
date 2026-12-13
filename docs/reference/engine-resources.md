@@ -52,9 +52,9 @@ reports the framework's own version.
 
 Use `darwin` for an Apple Silicon deployment and `windows` for a Windows one.
 `gpu_backends` lists the GPU backends the engine was built with, of `CUDA`,
-`Metal` and `Vulkan`; an empty list is a CPU-only build, and `inferssd --version --json`
-reports the list under `capabilities`. The launch takes the CUDA
-expert tier's settings only from an engine that has `CUDA`. Without the field,
+`ROCm`, `Metal` and `Vulkan`; an empty list is a CPU-only build, and `inferssd --version --json`
+reports the list under `capabilities`. The launch applies GPU expert VRAM tier
+settings only when the engine includes a matching tier-capable backend (`CUDA`, `ROCm`, or discrete `Vulkan`). Without the field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
 machine's GPUs. The `qwen4exp` and `qwen35moe` profiles need no template: they
@@ -72,10 +72,10 @@ python3 scripts/engine-resources.py --build build-linux-cuda --output engine-res
 This inspects the schema without running a model, and reads the GPU backends from
 the build's `CMakeCache.txt`. It describes existing paths;
 for a standalone deployment, copy the executable and its runtime libraries plus
-templates, then use paths relative to the deployed descriptor. The framework
-wheel needs only its standard-library Python runtime. Existing source indexing
-uses packaged code and reads GGUF metadata directly, without importing engine
-source files or requiring a separate GGUF Python installation.
+templates, then use paths relative to the deployed descriptor. The framework wheel needs only its standard-library Python runtime. Model
+metadata and routed-expert layouts come from the native server via
+`inferssd-server --ssd-model-facts`, without importing engine source files or
+requiring a separate GGUF Python installation.
 
 `--resources /deployment/engine.json` works from any current directory; see the
 [settings](configuration.md) for what a launch can be given. The optional `probes`

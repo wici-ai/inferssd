@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 Engram layouts and GSQ-RCO GGUFs
 
-[Back to documentation](README.md)
+[Back to documentation](../README.md)
 
 DeepSeek-V4.1 adds an Engram before some of its layers: each token hashes its
 last few tokens into rows of a large embedding table. Published GGUFs store the
@@ -48,7 +48,7 @@ inferssd serve -m /models/ISTA-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-
   --ple /tables/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf
 ```
 
-`inferssd serve`, `inferssd cli` and `inferssd launch` pass the values to the
+`inferssd serve` and `inferssd cli` pass the values to the
 engine as given, for the model's facts and for the server. The engine takes them
 the way upstream llama.cpp does:
 

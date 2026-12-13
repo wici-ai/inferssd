@@ -2,7 +2,7 @@ name: Package Windows
 
 # Build the prebuilt Windows packages, one per GPU backend, and check them. Only Release builds them,
 # for each release, which signs them here and publishes them (release.yml), and a run by hand, on any
-# branch, which builds and checks. See docs/windows-package.md.
+# branch, which builds and checks. See docs/getting-started/windows-package.md.
 on:
   workflow_call:
     inputs:
@@ -210,7 +210,7 @@ jobs:
           retention-days: 30
 
   # A release signs what it publishes: every code file in the packages carries WiCi AI's signature
-  # or its vendor's (docs/windows-package.md). A run by hand signs nothing. The signed packages replace the built ones, so the check runs on the published bytes.
+  # or its vendor's (docs/getting-started/windows-package.md). A run by hand signs nothing. The signed packages replace the built ones, so the check runs on the published bytes.
   # Each package is signed on its own; a file the other package shares, signed first, is taken from
   # the signed-file store (scripts/sign-windows.ps1).
   sign:

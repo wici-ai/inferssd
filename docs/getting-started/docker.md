@@ -47,7 +47,7 @@ The server is then at `http://localhost:8080/v1`. Each option is needed:
 - `--security-opt seccomp=unconfined`. The engine reads the model through io_uring, and Docker 25
   and later block io_uring in their default seccomp profile. The launch checks this first.
 - `-v DIR:/var/lib/inferssd` keeps what a launch keeps between containers: the models `-hf`
-  downloads, the [machine profile](machine-profile.md), each run's logs and the prompt caches. The
+  downloads, the [machine profile](../reference/machine-profile.md), each run's logs and the prompt caches. The
   first launch measures the machine, which takes a few minutes; later launches reuse the profile.
   Put the directory on the fast drive: the drive the model is on is the one the engine reads
   experts from.

@@ -6,7 +6,7 @@ name: Release
 # list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
 # GitHub release holds them all and tags the commit with the version. Every published package is a
 # release's. The Linux CUDA image of the same commit goes to ghcr.io on its own. See
-# docs/macos-package.md, docs/windows-package.md and docs/docker.md.
+# docs/getting-started/macos-package.md, docs/getting-started/windows-package.md and docs/getting-started/docker.md.
 on:
   workflow_dispatch:
     inputs:

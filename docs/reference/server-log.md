@@ -1,6 +1,6 @@
 # Server log lines the desktop app reads
 
-[Back to documentation](README.md)
+[Back to documentation](../README.md)
 
 The WiCi AI desktop app has an Engine Log page that shows what the server is doing: each request it took,
 how far a prompt has been read, what was answered and why a request failed. It gets the times, the route, the

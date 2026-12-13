@@ -8,7 +8,7 @@ For download-and-run usage, `inferssd cli -hf REPO` opens terminal chat and
 `inferssd serve -hf REPO` starts the API. These commands prepare model files and
 a default resource policy, then use the owned runtime. Install the optional
 Hub client with `python3 -m pip install './framework[hf]'`, or use the
-[one-command installer](../docs/quickstart.md#one-command-installation), which also
+[one-command installer](../docs/getting-started/quickstart.md#one-command-installation), which also
 builds the native engine. `-m FILE` uses local weights without the Hub dependency.
 
 ## Commands
@@ -17,7 +17,7 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 | --- | --- | --- |
 | `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
 | `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
-| `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/machine-profile.md) |
+| `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/reference/machine-profile.md) |
 
 ## Settings and launch choices
 
@@ -37,10 +37,10 @@ prefill `-tb` counts and, on Linux, the CPUs they run on.
 
 An executed launch measures the machine before its first launch and reuses the
 result afterwards (`--reprofile` measures again; `--machine PATH` uses a given
-characteristics file and measures nothing); see [machine profile](../docs/machine-profile.md).
+characteristics file and measures nothing); see [machine profile](../docs/reference/machine-profile.md).
 From that file, the engine's facts of the model and the CPUs, GPUs and memory it finds
 at that moment, the launch chooses thread counts, CPU placement, `place.costs`
-and, for an engine with CUDA but no usable CUDA GPU, `vram.budget = 0` (on macOS also
+and, for an engine with CUDA or ROCm but no usable matching GPU, `vram.budget = 0` (on macOS also
 `host.budget_mib` from the runtime policy). It prefills each prompt in one pass
 (`-b` and `-ub` as large as the context) on every platform, so that a pass reads
 each expert it routes to once; the engine reserves each prompt's own graph. On a
@@ -78,12 +78,12 @@ vram.budget = auto # use admitted capacity
 A model must be a local GGUF or the first shard of a split set. `--ple FILE`
 (or `--shard`, repeatable, comma separated) adds its extra shards, such as a
 per-layer embedding table kept apart from it ([DeepSeek-V4.1
-Engram](../docs/deepseek-v41-engram.md)). An omitted `expert.source` names the
+Engram](../docs/models/deepseek-v41-engram.md)). An omitted `expert.source` names the
 files the engine loads the model from, and the engine indexes the routed experts from the
 GGUF headers; explicit sources must be nonempty existing paths (GGUF files, expert
 packs or alias indexes). Native source validation remains a separate boundary. `serve` and `cli` download a tested model with `-hf`, or take
 a local one with `-m`. Other compute processes on the GPU do not stop a launch:
-it leaves them VRAM (`vram.reserve_mib` in the [settings](../docs/configuration.md)).
+it leaves them VRAM (`vram.reserve_mib` in the [settings](../docs/reference/configuration.md)).
 
 The framework reads no GGUF file itself. Before it starts a server, a launch
 asks that server for the model's facts (`inferssd-server --ssd-model-facts
@@ -139,7 +139,7 @@ physical memory, and claims a new run directory under
 
 On Linux the server runs in a systemd scope with cgroup v2 whose memory limit is
 `memory_budget_bytes`, with zero swap and readable ancestor OOM counters and
-memory peak; see the [Linux requirements](../docs/quickstart.md#linux-requirements).
+memory peak; see the [Linux requirements](../docs/getting-started/quickstart.md#linux-requirements).
 The worker checks the actual envelope and the server's inherited scope and
 memlock limit. It never raises system limits.
 
@@ -219,12 +219,12 @@ excluded from formatting/lint rewrites.
 them at the descriptor of a source build instead. The descriptor identifies the
 executable, per-profile templates, optional native probes, and supported
 configuration/telemetry contract. Paths resolve relative to the descriptor, never
-the current directory. See the [deployment guide](../docs/engine-resources.md).
+the current directory. See the [deployment guide](../docs/reference/engine-resources.md).
 
 ### Decode estimates before inference
 
 `inferssd profile --model <GGUF-or-directory> --estimate-compute --json` adds
-synthetic CUDA matrix measurements to the hardware profile. It does not load or
+synthetic CUDA or ROCm matrix measurements to the hardware profile. It does not load or
 run a language model. Rebuild `inferssd-cpuprobe` first; the probe rotates 256 MiB
 of synthetic weights and measures one-token products, including both DeepSeek
 expert matrix orientations. Run profiling on an idle GPU. Saved measurements are

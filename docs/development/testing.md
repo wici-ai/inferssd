@@ -4,7 +4,7 @@ Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it bu
 `inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
 tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
 limit they need. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
-`add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt). The full suite selects tests by label.
+`add_test` in [engine/tests/CMakeLists.txt](../../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
 
 On Linux and Windows, the reusable build workflow (`ci-native-build.yml` on `main`) compiles `inferssd-ci-tests`
@@ -40,8 +40,9 @@ count on macOS.
 
 The `unit` CTest label contains only model-free tests that require neither a GPU
 nor cgroup setup. Build the targets before running `ctest -L unit`; a missing
-executable, skipped test or zero selected tests is not a passing gate. The CUDA workflow compiles the
-server for `sm_120a` and `sm_121a` on `main` and on pull requests that change the
+executable, skipped test or zero selected tests is not a passing gate. The CUDA workflow (`cuda.yml` → `accelerator-build.yml`) compiles the
+server across CUDA 13.0/13.4 (`sm_120a` and `sm_121a`), Linux ROCm (`gfx1201`),
+and `windows-cuda` on `main` and on pull requests that change the
 engine or build configuration; it does not establish GPU runtime correctness.
 Device runs must record both the selected and actually executed tests.
 
@@ -109,8 +110,8 @@ comparison.
 static library that only llama links; each context owns its source index. The
 supported configuration uses bundled ggml, shared or static libraries, the CPU
 backend, and linked backends (`GGML_BACKEND_DL=OFF`, `GGML_CPU_ALL_VARIANTS=OFF`).
-The GPU SSD build (`GGML_CUDA_SSD_VRAM_TIER=ON`, set by the `linux-cuda` and
-`linux-rocm` presets) needs no liburing either: on Linux the read ring submits io_uring
+The GPU SSD build (`GGML_CUDA_SSD_VRAM_TIER=ON`, set by the `linux-cuda`,
+`linux-rocm`, and `windows-cuda` presets) needs no liburing either: on Linux the read ring submits io_uring
 requests through system calls. System-ggml and runtime backend-plugin variants remain
 outside this store's supported build boundary. Every OS runs configured experts
 through the store and the CPU sink. The OFF configuration is retained for explicit legacy
@@ -224,7 +225,8 @@ It is not declared passing or silently allowlisted.
 
 ## Windows
 
-The Windows CI job runs the framework tests, then builds the engine as
+On Windows, CI runs `windows-framework` for the Python framework tests and a
+separate `windows-build` + sharded `windows` matrix that builds the engine as
 `install.ps1` does (LLVM clang with the Visual Studio C++ tools' environment,
 without a GPU backend) and runs the synthetic and platform tests of the Linux
 job that Windows builds, the sink and grouped prefill tests of the Mac job, and

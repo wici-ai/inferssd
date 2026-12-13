@@ -1,4 +1,4 @@
-<!-- Translated from README.md at 8b1b6500. The English README is authoritative. -->
+<!-- Synced with README.md. The English README is authoritative. -->
 <h1 align="center">用你的固态硬盘运行 MoE 大模型</h1>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="../LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="../README.md">English</a>
 </p>
-<p align="center">macOS（Metal） &nbsp;·&nbsp; Windows 10/11（CUDA · Vulkan · ROCm 开发中） &nbsp;·&nbsp; Linux（CUDA · ROCm · Vulkan 开发中）</p>
+<p align="center">macOS（Metal） &nbsp;·&nbsp; Windows 10/11（CUDA · Vulkan · ROCm 开发中） &nbsp;·&nbsp; Linux（CUDA · ROCm · Vulkan）</p>
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
@@ -37,7 +37,9 @@
 
 ## 性能
 
-InferSSD 与 llama.cpp、Colibri 在各台测试机器上的速度对比见英文 README 的 [Performance benchmarks](../README.md#performance-benchmarks)，测量方法见 [benchmark.md](benchmark.md)。
+> **2026-10 历史快照（当前版本更快）：** 英文 README 中保留的 4K 性能对比表录制于 **2026 年 10 月**，作为历史基线参考；当前 `main` 在后续算子、I/O 与调度优化后性能更高。
+
+InferSSD 与 llama.cpp、Colibri 在各台测试机器上的历史对比数据见英文 README 的 [Performance benchmarks](../README.md#performance-benchmarks)，长期适用的测量方法与历史归档详情见 [methodology.md](benchmarks/methodology.md)。
 
 ## 开始使用
 
@@ -55,7 +57,7 @@ curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.
 irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 ```
 
-在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](macos-package.md) 或 [Windows](windows-package.md) 包，不需要开发工具。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。在带 NVIDIA GPU 的 Linux 上，也可以用该版本的 [Docker 镜像](docker.md)，不需要编译。
+在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](getting-started/macos-package.md) 或 [Windows](getting-started/windows-package.md) 包，不需要开发工具。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。在带 NVIDIA GPU 的 Linux 上，也可以用该版本的 [Docker 镜像](getting-started/docker.md)，不需要编译。
 
 然后启动模型：
 
@@ -78,14 +80,16 @@ inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-0
 
 第一次用 `-hf` 运行时，会把模型文件下载到 `~/.local/share/inferssd/models`（Windows 上是 `%LOCALAPPDATA%\inferssd\models`），并测量你的机器。用 `--model-dir /path/on/ssd` 选择硬盘。内存不需要设置，InferSSD 会使用当前可用的内存。按 **Ctrl+C** 停止，聊天时也可以输入 `/exit`。
 
-升级和卸载方法见[快速开始](quickstart.md#one-command-installation)。
+升级和卸载方法见[快速开始](getting-started/quickstart.md#one-command-installation)。
 
 ## 延伸阅读
 
-- [工作原理](architecture.md)
-- [测试方法](benchmark.md)
-- [快速开始](quickstart.md)
-- [版本和引擎资源](engine-resources.md)
+- [文档总览](README.md)
+- [工作原理](architecture/overview.md)
+- [评测方法与历史归档](benchmarks/methodology.md)
+- [快速开始](getting-started/quickstart.md)
+- [支持的模型](models/compatibility.md)
+- [版本和引擎资源](reference/engine-resources.md)
 
 ## 参与贡献
 

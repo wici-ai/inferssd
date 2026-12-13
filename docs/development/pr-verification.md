@@ -15,7 +15,7 @@ time, inspect `git diff origin/main...HEAD` (or `<base>...HEAD` for a stacked PR
 | --- | --- |
 | Behavior fix | Run the original CLI or API reproducer on the baseline and candidate. Show the failure and corrected result. Add a regression test of the observable behavior, revert only the fix to verify the test fails for the original reason, and register eligible model-free native tests with `inferssd_ci_test`. |
 | New model, backend, or multi-GPU capability | Exercise the new path with a focused fixture and on matching hardware where available. Complete a request with the target GGUF/quantization and use telemetry to verify the intended native path ran. Check an existing model, default config, and single-GPU path where affected. |
-| Performance, placement, or changed default launch | Measure baseline and candidate on each affected device class available. Show a gain on claimed paths and no regression on other affected paths. For framework changes, compare derived launches offline first using frozen [machine profiles](../machine-profile.md); identical launches need no device run for launch derivation alone. |
+| Performance, placement, or changed default launch | Measure baseline and candidate on each affected device class available. Show a gain on claimed paths and no regression on other affected paths. For framework changes, compare derived launches offline first using frozen [machine profiles](../reference/machine-profile.md); identical launches need no device run for launch derivation alone. |
 | Documentation, tests, or tooling | Check relative links, examples, and commands against the target revision. Run changed tests or scripts with representative inputs. Documentation-only changes need no device run. |
 
 ### Local checks by changed area
@@ -71,7 +71,7 @@ python3 scripts/inferssd/check-native.py --preset linux-cpu --cmake-arg=-DGGML_N
 Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `linux-cpu`, `linux-cuda`, `linux-rocm`,
 `linux-vulkan`, `macos-metal`, `windows-llvm`, `windows-cuda`, `windows-vulkan`. Use `--ctest-regex <pattern>` while
 iterating, and run the full `-L ci` suite before marking the PR ready. Confirm your new case appears in `-N -L ci`
-and executes without unexpected skips. See [Test gates](../testing.md) for backend fixtures and resource prerequisites.
+and executes without unexpected skips. See [Test gates](testing.md) for backend fixtures and resource prerequisites.
 
 ## 3. Compare inference on the same device
 

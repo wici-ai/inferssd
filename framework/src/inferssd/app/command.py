@@ -77,7 +77,9 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "trained context, that memory holds when full)",
         )
         parser.add_argument(
-            "--settings", type=Path, help="typed settings file (see docs/configuration.md)"
+            "--settings",
+            type=Path,
+            help="typed settings file (see docs/reference/configuration.md)",
         )
         parser.add_argument(
             "--set",
@@ -127,8 +129,8 @@ def memory_budget() -> int:
     """The machine's memory, or in a container the container's memory limit.
 
     Without systemd as the init system, as in a container, a launch runs in the cgroup it starts
-    in (docs/docker.md), so a finite memory.max there is the budget. The launch refuses a cgroup
-    without one, or one that allows swap.
+    in (docs/getting-started/docker.md), so a finite memory.max there is the budget. The launch
+    refuses a cgroup without one, or one that allows swap.
     """
     if sys.platform == "linux" and not Path(SYSTEMD).exists():
         limit, _ = scope_memory(lambda path: Path(path).read_text())
@@ -167,7 +169,7 @@ def run(args: argparse.Namespace) -> int:
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
-            "engine not installed; run the installer (see docs/quickstart.md) "
+            "engine not installed; run the installer (see docs/getting-started/quickstart.md) "
             "or pass --resources FILE"
         )
     deployment = read_resources(resources)

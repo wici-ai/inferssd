@@ -1,6 +1,6 @@
 # Usage events
 
-[Back to documentation](README.md)
+[Back to documentation](../README.md)
 
 The server can record each inference request it served for the host that runs it: the route it came to, who
 sent it, how many tokens it used, how long it took and how it ended. It writes nothing unless `INFERSSD_USAGE_DIR` names a directory. `inferssd serve` and `cli` pass the

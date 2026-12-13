@@ -12,7 +12,7 @@ installers read. The list never moves to an older build.
 
 The CDN keeps a file for a year, so a name never gets other bytes: a package built again for a
 version already uploaded is refused. Re-run the failed release job of the Release run that built
-it instead; it uploads the same bytes, which the service skips. See docs/macos-package.md.
+it instead; it uploads the same bytes, which the service skips. See docs/getting-started/macos-package.md.
 """
 
 from __future__ import annotations

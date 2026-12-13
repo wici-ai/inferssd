@@ -175,7 +175,7 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
-          # The tests labelled ci (docs/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
+          # The tests labelled ci (docs/development/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
             python3 scripts/inferssd/run-ci-manifest.py run \

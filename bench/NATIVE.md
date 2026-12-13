@@ -39,7 +39,7 @@ engine's placement algorithm or prove every engine setting from telemetry.
   "schema_version": 1,
   "platform": "linux",
   "revision": "FULL_40_CHARACTER_FINAL_SOURCE_REVISION",
-  "binary": {"path": "/path/to/build/bin/llama-server", "sha256": "VERIFIED_SHA256"},
+  "binary": {"path": "/path/to/build/bin/inferssd-server", "sha256": "VERIFIED_SHA256"},
   "images": [
     {"path": "/path/to/build/bin/libggml-base.so", "sha256": "VERIFIED_SHA256"}
   ],

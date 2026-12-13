@@ -3,7 +3,7 @@ name: Docker
 # The CUDA image for Linux (scripts/docker/cuda.Dockerfile), for x86-64 and arm64, each built on a runner
 # of its own architecture. A release pushes both to ghcr.io/<owner>/inferssd as
 # <version>-cuda-<arch>, then one tag of both, <version>-cuda, and moves cuda to it. A pull request
-# that changes the image builds the same two without pushing them. See docs/docker.md.
+# that changes the image builds the same two without pushing them. See docs/getting-started/docker.md.
 on:
   workflow_call:
     inputs:

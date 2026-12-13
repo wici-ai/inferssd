@@ -3,7 +3,7 @@
 # own with the framework, in a directory that runs wherever it is unpacked, on any Apple silicon
 # Mac with macOS 15 or later. Making it needs what a source build needs (Xcode or the Command Line
 # Tools, CMake, Ninja, and the branch's Git history for the build number); the Mac that unpacks it
-# needs none of them. See docs/macos-package.md.
+# needs none of them. See docs/getting-started/macos-package.md.
 #
 # Usage: scripts/package-macos.sh [OUTPUT_DIR]      (default: dist)
 #

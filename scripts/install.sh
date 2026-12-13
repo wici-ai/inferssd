@@ -5,11 +5,11 @@ set -eu
 # The release workflow replaces this with the tag it publishes.
 DEFAULT_REF=main
 # The latest release's prebuilt package for Apple silicon, as .github/workflows/release.yml
-# publishes it (docs/macos-package.md).
+# publishes it (docs/getting-started/macos-package.md).
 PACKAGES=https://appapi.wici.ai/versioning/inferssd/config/latest-macos.json
 
 die() { printf 'inferssd: %s\n' "$*" >&2; exit 1; }
-need() { command -v "$1" >/dev/null 2>&1 || die "Install $1 first. See docs/quickstart.md."; }
+need() { command -v "$1" >/dev/null 2>&1 || die "Install $1 first. See docs/getting-started/quickstart.md."; }
 
 # The package list into $listing, or false when none is published yet (HTTP 404), as before the
 # first package: the installer then builds from source.

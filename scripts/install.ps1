@@ -388,7 +388,7 @@ No administrator rights are used. Models, settings and previous releases are pre
 
     function Require([string] $Name) {
         if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
-            throw "inferssd: install $Name first. See docs/quickstart.md."
+            throw "inferssd: install $Name first. See docs/getting-started/quickstart.md."
         }
     }
     Require git
@@ -410,7 +410,7 @@ No administrator rights are used. Models, settings and previous releases are pre
     } elseif (Test-Path "$env:ProgramFiles\LLVM\bin\clang.exe") {
         $llvm = "$env:ProgramFiles\LLVM\bin"
     } else {
-        throw 'inferssd: install LLVM clang first. See docs/quickstart.md.'
+        throw 'inferssd: install LLVM clang first. See docs/getting-started/quickstart.md.'
     }
 
     $vcvars = $env:INFERSSD_VCVARS

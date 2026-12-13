@@ -107,9 +107,9 @@ memory, the available memory) to choose:
   and the drive reads slower;
 - the starting estimates the engine uses to place experts between the CPU and
   the GPU (it refines them as it runs);
-- `vram.budget = 0` when the engine has CUDA and no CUDA GPU is usable, and on
+- `vram.budget = 0` when the engine has CUDA or ROCm and no matching GPU is usable, and on
   macOS and Windows the host memory budget from the runtime policy;
-- with an engine that has CUDA and one usable CUDA GPU, one prefill pass per prompt; on
+- one prefill pass per prompt on every platform for models with routed experts; on
   a GPU sharing host memory, a host margin of 4096 MiB (`host.headroom_mib`);
 - for a model published with an MTP draft head (an `mtp-*.gguf` file beside the model's
   files), whether to load it. The server measures the launch's decode steps with the head
@@ -140,7 +140,7 @@ directory and to the settings file the launch generates.
 | `cpu` | sysfs on Linux, `sysctl` on macOS, CPU Sets on Windows; ISA from `inferssd-cpuprobe` | Logical CPUs with core, package, SMT siblings, `cpu_capacity` and maximum frequency; performance and efficiency clusters; whether threads can be pinned; the instruction-set features ggml reports (build options such as OpenMP or repacking are left out) |
 | `memory` | `/proc/meminfo`, `hw.memsize` or `GlobalMemoryStatusEx`; `inferssd-cpuprobe` | Total memory, page size, whether the GPU shares system memory, DRAM read bandwidth per thread count |
 | `compute` | `inferssd-cpuprobe` | ggml CPU matrix-multiply speed per weight format at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one (on hybrid CPUs with a wide unprobed gap of at least 5 threads and 1.5x before every CPU but one, replacing the 2-thread point with an even geometric midpoint inside that gap): weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
-| `gpus` | `inferssd-memprobe` (Linux with NVIDIA GPUs, or AMD GPUs on ROCm) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth, for every GPU the engine's CUDA or ROCm runtime finds |
+| `gpus` | `inferssd-memprobe` (Linux and Windows with CUDA or ROCm GPUs) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth, for every GPU the engine's CUDA or ROCm runtime finds |
 | `storage:<drive>` | `inferssd-ssdprobe`, one per drive | Random-read bandwidth and latency by request size and queue depth, read with the engine's own reader; the knee queue depth per size |
 
 The identity lists the GPUs, each with the backend the engine runs it on: the
@@ -155,7 +155,7 @@ adapters in the registry on Windows. Other display controllers, such as a server
 management display or a virtual machine's, are left out. CUDA and ROCm carry the
 expert VRAM tier. The installers build the engine for the first of CUDA, ROCm,
 Metal and Vulkan among these GPUs, and for the CPU alone when there is none. The
-GPU probe measures every GPU on Linux, regardless of `CUDA_VISIBLE_DEVICES`,
+GPU probe measures every CUDA or ROCm GPU on Linux and Windows, regardless of `CUDA_VISIBLE_DEVICES`,
 `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; on macOS the GPU shares the
 machine's memory and is not measured. A GPU the probe cannot measure (too
 little free VRAM, or a runtime error) makes the `gpus` section partial, with the
@@ -164,8 +164,8 @@ installed but fails, for example after a driver upgrade without a reboot, the
 `gpus` section fails and the saved GPU identity is kept, so the machine is not
 mistaken for new hardware.
 
-The CPU probe runs with one thread, the size of the performance cluster and
-all logical CPUs. Clusters follow the engine's own rule: on Linux each CPU's
+The CPU probe sweeps log-scale thread counts (`1, 2, 4, ...` up to all logical CPUs,
+the performance cluster's size, `N - 1`, and a hybrid midpoint when needed). Clusters follow the engine's own rule: on Linux each CPU's
 `cpu_capacity` (or, without it, `cpuinfo_max_freq`) is sorted in descending
 order and split once at the largest relative drop above 10%; a CPU with
 neither value makes the whole machine one cluster. On macOS each level reported
@@ -324,7 +324,7 @@ whole-layer rounding can change the observed rate. Missing required measurements
 produce a reason alongside a null speed.
 
 **Measured accuracy.** The target was a predicted/actual ratio between 0.5 and
-2. Under the [benchmark decode window](benchmark.md#measurement-definitions), five
+2. Under the [benchmark decode window](../benchmarks/methodology.md#measurement-definitions), five
 4K single-GPU MoE comparisons gave the following rates in tok/s. The previous
 estimate assumed uniform routing.
 
@@ -350,7 +350,7 @@ On a mechanical model drive, four identical 19-token prompts in one server
 increased from 0.78 to 6.86 tok/s as the cache warmed, while the estimate gave
 0.25 tok/s each time: it does not model a cache warmed by earlier requests.
 Raw rates, provenance and failed prefill attempts are in the
-[validation receipt](benchmarks/decode-estimate-rtx5090.json).
+[validation receipt](../benchmarks/decode-estimate-rtx5090.json).
 
 ## Where the file lives
 
@@ -384,8 +384,8 @@ The saved file is reused section by section. A run measures:
 - the sections of a probe whose output schema changed;
 - a drive given with `--model` that the file does not describe yet;
 - any section whose last attempt failed or was partial (for example a GPU
-  that was busy), except the partial `gpus` section on Windows, which no probe
-  measures.
+  that was busy), except a partial `gpus` section when the engine build ships no
+  memory probe.
 
 `cpu`, `memory` and `compute` come from one CPU-probe run and are measured
 together. When nothing needs measuring, the file is left untouched.
@@ -396,8 +396,8 @@ Reading identity, topology and memory size takes well under a second. The
 probes dominate, with these bounds from their default settings:
 
 - The CPU probe times each format, thread count and token count for at least
-  0.5 s; with seven formats, three thread counts and three token counts that is
-  at least about 30 s, plus the DRAM reads.
+  0.5 s; across seven formats, the log-scale thread sweep, and three token counts
+  that typically takes 30–60 s, plus the DRAM reads.
 - The SSD probe stops each point after 2 GiB or 5 s. With three request sizes,
   six queue depths and two repeats that is at most 36 points, about three
   minutes per drive on a slow drive and much less on a fast one.

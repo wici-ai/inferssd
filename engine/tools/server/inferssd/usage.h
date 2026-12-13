@@ -2,7 +2,7 @@
 
 // Usage events for the host that runs the server: a request_received line when an inference request reaches its
 // route and at most one usage_finalized line when it ends. INFERSSD_USAGE_DIR selects the directory; without it
-// nothing is written. The format is described in docs/usage-events.md.
+// nothing is written. The format is described in docs/reference/usage-events.md.
 //
 // The server log names each request's ID where the request starts and where a slot takes one of its tasks, so
 // a record here and the log lines of the same request can be read together.

@@ -1,42 +1,48 @@
 # Documentation
 
-[Back to project README](../README.md)
+[Back to project README](../README.md) · [简体中文 README](README.zh-CN.md)
 
-## Using InferSSD
+## Getting started & packaging
 
-- [Quick start](quickstart.md): build and launch on macOS or Linux.
-- [Supported models](model-compatibility.md): downloads, SSD expert adapters, native GGUF families and multimodal input.
-- [macOS package](macos-package.md): the prebuilt Apple Silicon package, how it is made and published.
-- [Docker](docker.md): the Linux image for NVIDIA GPUs, and the options a container needs.
-- [Apple Silicon deployment](mac-launcher.md): Metal build, cache and thread settings.
-- [Configuration](configuration.md): the typed `inferssd-settings 1` contract.
-- [Deployment resources](engine-resources.md): engine descriptors for installations outside a checkout.
-- [Machine profile](machine-profile.md): what `inferssd profile` measures, where it keeps the result, and its speed estimates.
-- [Usage events](usage-events.md): each request the server records for its host: its route, its caller, its tokens and how it ended.
-- [Server log lines the desktop app reads](server-log.md): the log lines the desktop app matches by their text, to change together with it.
-- [DeepSeek-V4.1 Engram](deepseek-v41-engram.md): the Engram layouts of published GGUFs, and a table kept apart from the model (`--ple`).
-- [Amazon Ergo conversion and validation](ergo.md)
-- [Framework commands](../framework/README.md): `serve`, `cli` and `profile`, typed settings and the owned launch.
-- [简体中文](README.zh-CN.md): the project README in Simplified Chinese.
+- [Quick start](getting-started/quickstart.md): one-command installation and source builds on macOS, Windows, and Linux.
+- [Docker](getting-started/docker.md): the Linux CUDA container image and runtime requirements.
+- [macOS package](getting-started/macos-package.md): prebuilt Apple Silicon package layout, signing, and releases.
+- [Windows package](getting-started/windows-package.md): prebuilt Windows x64 CUDA and Vulkan packages, signing, and releases.
+- [Apple Silicon deployment](getting-started/apple-silicon.md): Metal builds, GPU lane, cache, and thread settings.
 
-## Design
+## Models
 
-- [How it works](architecture.md): expert sources, caches, batching, layering and the module map.
-- [Native observations](architecture/native-observations.md): the routes, layer costs and prefill summaries a run's native events carry.
-- [Runtime telemetry](telemetry.md): the versioned JSONL writer and reader.
-- [Typed reader configuration](ssd-reader-configuration.md): reader settings, ownership and fixtures.
-- Architecture decisions: [owned runtime](adr/0001-owned-runtime.md), [I/O boundaries](adr/0002-io-boundaries.md) (superseded by [one read ring per OS](adr/0005-one-read-ring.md)), [resource admission](adr/0003-resource-admission.md) and [configuration and evidence](adr/0004-configuration-and-evidence.md).
+- [Supported models](models/compatibility.md): download catalog, SSD expert adapters, native GGUF families, and multimodal input.
+- [DeepSeek-V4.1 Engram](models/deepseek-v41-engram.md): Engram table layouts and standalone `--ple` tables.
+- [Amazon Ergo](models/ergo.md): Ergo GGUF conversion and validation.
 
-## Benchmarks and testing
+## Runtime reference
 
-- [Benchmark methodology](benchmark.md): hardware, definitions and archived run records.
-- [Current 4K comparison data](benchmarks/current-comparison.json): rates and speedups matching the README.
-- [Benchmark tools](../bench/README.md): measurement drivers and result contracts.
-- [Test gates](testing.md): unit, device and Apple Silicon test coverage.
+- [Framework commands](../framework/README.md): `serve`, `cli`, and `profile`, typed settings, and owned launches.
+- [Configuration](reference/configuration.md): the typed `inferssd-settings 1` contract.
+- [Machine profile](reference/machine-profile.md): what `inferssd profile` measures, caching rules, and speed estimates.
+- [Engine resources](reference/engine-resources.md): engine descriptors for installations outside a checkout.
+- [Prefix cache](reference/prefix-cache.md): prompt-cache fingerprints, reuse boundaries, and published prefix caches.
+- [Runtime telemetry](reference/telemetry.md): the versioned `native-events.jsonl` writer and reader.
+- [Usage events](reference/usage-events.md): per-request usage logs recorded for the host.
+- [Server log contract](reference/server-log.md): log lines parsed by the desktop app.
 
-## Development
+## Architecture & internals
 
-- [Engineering and contribution guide](../AGENTS.md): design principles, review bar, titles, licensing, and pre-PR checks.
-- [Pre-PR verification guide](development/pr-verification.md): local preflight, native test commands, and same-device comparison steps.
-- [GPU prefill overhead](development/prefill-overhead.md): the placement cost model for batched GPU work.
+- [How it works](architecture/overview.md): expert sources, caches, GPU VRAM tier / GPU lane, batching, and module boundaries.
+- [Native observations](architecture/native-observations.md): per-layer routes, costs, and prefill summaries in native events.
+- [Typed reader configuration](architecture/ssd-reader-configuration.md): reader settings, ownership, and test fixtures.
+- Architecture decisions: [owned runtime](architecture/adr/0001-owned-runtime.md), [I/O boundaries](architecture/adr/0002-io-boundaries.md) (superseded by [one read ring per OS](architecture/adr/0005-one-read-ring.md)), [resource admission](architecture/adr/0003-resource-admission.md), and [configuration and evidence](architecture/adr/0004-configuration-and-evidence.md).
 
+## Benchmarks
+
+- [Benchmark methodology & historical archives](benchmarks/methodology.md): measurement definitions, reproduction protocol, and archived Oct 2026 4K snapshots.
+- [Historical 4K comparison data (Oct 2026)](benchmarks/current-comparison.json): machine-readable table matching the README snapshot.
+- [Benchmark tools](../bench/README.md) & [fixed prompts](../bench/prompts/README.md): measurement drivers, `512` and `4K` prompts, and result contracts.
+
+## Development & contributing
+
+- [Engineering and contribution guide](../AGENTS.md): engineering principles, merge bar, numerical/performance attribution, pre-PR scripts, titles, and licensing.
+- [Pre-PR verification guide](development/pr-verification.md): one-command preflight, native CI test runner, and same-device inference comparison.
+- [Test gates](development/testing.md): unit, CI, device, and platform test coverage.
+- [GPU prefill overhead](development/prefill-overhead.md): placement cost model for batched GPU work.

@@ -42,7 +42,7 @@ channel that traces or profiles still writes its events.
 The server option `--ssd-telemetry FILE` creates the context-owned writer; all
 publishers are joined before it is destroyed. The writer publishes the effective
 settings first, then `ssd.controller.begin` (see
-[native observations](architecture/native-observations.md)).
+[native observations](../architecture/native-observations.md)).
 `inferssd serve` and `cli` write this stream to `native-events.jsonl` in the
 launch's run directory. Numerical equality with channels enabled and disabled is an engine
 integration check, not a conclusion of the JSON protocol unit tests.

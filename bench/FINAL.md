@@ -123,7 +123,7 @@ Do not substitute adjacent-library hashes for actual loaded-library identity.
   "server": {
     "pid": 12345,
     "start_identity": "OS process start identity",
-    "argv": ["path/to/llama-server", "actual", "arguments"],
+    "argv": ["path/to/inferssd-server", "actual", "arguments"],
     "fresh_process": true,
     "completion_requests": 1,
     "returncode": 0,

@@ -67,7 +67,7 @@ def run_native(
                 "the engine reads the model through io_uring, which this system refuses "
                 f"(io_uring_setup: {os.strerror(refused)}). In a Docker container, add "
                 "--security-opt seccomp=unconfined: Docker 25 and later block io_uring by "
-                "default (see docs/docker.md). Elsewhere, check the sysctl "
+                "default (see docs/getting-started/docker.md). Elsewhere, check the sysctl "
                 "kernel.io_uring_disabled"
             )
 

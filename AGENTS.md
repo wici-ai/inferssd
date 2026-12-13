@@ -15,7 +15,7 @@ modalities, runtime policies, or broad interface changes.
 
 2. **Keep logic general and justify every tuning value.**
    - Policy, placement, scheduling, and sizing values (buffers, caches, thread counts, prefetch depths, tile/batch cutoffs)
-     must derive from [machine profiles](docs/machine-profile.md), runtime telemetry, model metadata, or hardware capability
+     must derive from [machine profiles](docs/reference/machine-profile.md), runtime telemetry, model metadata, or hardware capability
      queries.
    - When an empirical constant is genuinely needed, document the physical, architectural, or measured invariant behind it
      and how it behaves across OSes, backends, and models.
@@ -134,9 +134,9 @@ approximate lengths; actual token counts depend on the tokenizer and chat templa
 | Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
 | Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
-| Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/machine-profile.md](docs/machine-profile.md) |
-| Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/inferssd/check-native.py](scripts/inferssd/check-native.py) · [docs/testing.md](docs/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs, optional `--both-orders`) on fresh servers using the default 512-token prompt (4K prompt optional) and record exact SHA, hardware class, backend, model/quant, and counters | [scripts/inferssd/compare-local.py](scripts/inferssd/compare-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmark.md](docs/benchmark.md) |
+| Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/reference/machine-profile.md](docs/reference/machine-profile.md) |
+| Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/inferssd/check-native.py](scripts/inferssd/check-native.py) · [docs/development/testing.md](docs/development/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
+| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs, optional `--both-orders`) on fresh servers using the default 512-token prompt (4K prompt optional) and record exact SHA, hardware class, backend, model/quant, and counters | [scripts/inferssd/compare-local.py](scripts/inferssd/compare-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
 
 ## Review workflow and responsibility boundaries
 

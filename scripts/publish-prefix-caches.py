@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish prefix caches and optional app profiles in the prefix cache list (docs/prefix-cache.md).
+"""Publish prefix caches and optional app profiles in the prefix cache list (docs/reference/prefix-cache.md).
 
 Usage:
   APP_VERSIONING_TOKEN=... scripts/publish-prefix-caches.py ENTRIES.json [--profile PROFILE.json ...] [--dry-run]

@@ -1,6 +1,6 @@
 # InferSSD for Linux with NVIDIA GPUs, on x86-64 or arm64: the engine and its probes, built for the
 # GPU architectures CUDA 12.9 compiles and for a CPU baseline rather than the build machine's CPU,
-# and the framework on the image's Python. How to run it: docs/docker.md.
+# and the framework on the image's Python. How to run it: docs/getting-started/docker.md.
 #
 #   docker build -f scripts/docker/cuda.Dockerfile -t inferssd:cuda .
 #

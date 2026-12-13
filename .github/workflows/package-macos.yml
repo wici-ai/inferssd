@@ -2,7 +2,7 @@ name: Package macOS
 
 # Build the prebuilt Apple silicon package and check it on the oldest and the newest macOS it runs
 # on. Only Release builds it, for each release, which publishes it (release.yml), and a run by hand,
-# on any branch, which builds and checks. See docs/macos-package.md.
+# on any branch, which builds and checks. See docs/getting-started/macos-package.md.
 on:
   workflow_call:
     inputs:

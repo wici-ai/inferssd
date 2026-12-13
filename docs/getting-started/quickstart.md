@@ -1,6 +1,6 @@
 # Quick start
 
-[Back to README](../README.md)
+[Back to README](../../README.md)
 
 Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<build>`, and one tagged commit across platforms. Use the
 [one-command installation](#one-command-installation), or build manually for
@@ -10,7 +10,7 @@ Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<bu
 ## Before you start
 
 - For a manual source build, install Git, CMake, Ninja, a C/C++ compiler, and Python 3.9 or later. macOS also needs the Xcode Command Line Tools; Linux needs a compatible CUDA toolkit on a machine with an NVIDIA GPU, or the ROCm HIP SDK on a machine whose AMD GPU runs on ROCm. Prebuilt macOS and Windows packages need none of these tools.
-- Choose a [tested GGUF checkpoint](../README.md#models). `cli -hf` and `serve -hf` download all shards of its tested quantization. For manual `launch`, obtain a complete local copy and keep all shards together.
+- Choose a [tested GGUF checkpoint](../../README.md#models). `cli -hf` and `serve -hf` download all shards of a model's quantization. For offline launches with `-m`, obtain a complete local copy and keep all shards together.
 - Plan storage for the checkpoint. The benchmarked DeepSeek GGUF files take about **473 GiB**; an optional DeepSeek expert pack adds about **269 GiB**, and a Muse pack about **450 GiB**. The framework can index GGUF experts directly, so a pack is optional and must match its source checkpoint.
 - Choose CPU, cache and process-memory budgets for your machine. The README benchmark settings describe their recorded runs, not universal deployment defaults.
 
@@ -50,7 +50,7 @@ than silently starting a source build.
 A source build checks for a C/C++
 compiler, Git, Python 3.9+ with `venv`, and the platform toolchain. On macOS,
 the Xcode Command Line Tools must be installed. The engine is built for the machine's GPUs, as the
-[machine profile](machine-profile.md) lists them: for an NVIDIA GPU with CUDA, which
+[machine profile](../reference/machine-profile.md) lists them: for an NVIDIA GPU with CUDA, which
 needs `nvcc` on PATH, under `/usr/local/cuda`, or through `CUDACXX`; for an AMD GPU on
 ROCm (ROCm installed, so its `rocminfo` is on PATH) with ROCm, which needs the HIP SDK's
 `hipconfig` on PATH or its `clang++` through `HIPCXX`; for another AMD or an Intel GPU
@@ -80,8 +80,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 2
 inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
 ```
 
-`-hf` accepts these repositories and their tested quantizations only;
-explicit `:Q8_0` and `:UD-Q4_K_XL` suffixes are accepted. It fetches repository
+`-hf` defaults to the tested quantization for catalogued repositories (see [Supported models](../models/compatibility.md)) and also accepts any Hugging Face GGUF repository via `-hf owner/name[:quantization]` (such as `:Q8_0` or `:UD-Q4_K_XL`), or an exact file via `-hff` / `--hf-file`. It fetches repository
 metadata, pins the resolved commit, checks the complete shard set and disk space,
 then downloads just those GGUF files. It never downloads every quantization.
 The first shard's local directory is printed; use `-m` with that path to avoid
@@ -122,7 +121,7 @@ To uninstall, stop active sessions, remove the `inferssd` command from the chose
 bin directory, and remove the installation's `releases`, `current` and `state`
 entries. Keep `models` to preserve downloaded weights. Prompt caches and machine
 measurements use the framework's existing cache locations; see
-[machine profiles](machine-profile.md) and [configuration](configuration.md).
+[machine profiles](../reference/machine-profile.md) and [configuration](../reference/configuration.md).
 
 ## Manual source installation
 
@@ -152,7 +151,7 @@ python3 scripts/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
 
-A launch applies static typed settings on both platforms. Routed experts run on the CPU from SSD, while dense layers use Metal; unified memory does not need to hold the full expert set. See [Apple Silicon deployment](mac-launcher.md) for cache and thread settings.
+A launch applies static typed settings across Linux, macOS, and Windows. Dense layers run on Metal; routed experts stream from SSD through the CPU sink, with heavy prompt experts accelerated on Metal via the [GPU lane](../architecture/overview.md#the-gpu-lane) so unified memory does not need to hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
 
 ## Muse on Mac
 
@@ -239,9 +238,8 @@ python3 scripts/engine-resources.py \
   --build build-linux-rocm --output engine-resources.json
 ```
 
-Without ROCm, an AMD GPU runs the dense layers through Vulkan and the CPU computes every
-routed expert.
-The [Linux resource prerequisites](testing.md#linux-resource-prerequisites) describe I/O, cgroup and pinned-memory requirements.
+Without ROCm, an AMD GPU can run via Vulkan: discrete Vulkan GPUs use the resident Vulkan expert VRAM tier, while GPUs sharing host memory use the [GPU lane](../architecture/overview.md#the-gpu-lane) for prompt passes and the CPU sink for decode.
+The [resource prerequisites](../development/testing.md#resource-prerequisites) describe I/O, cgroup and pinned-memory requirements.
 
 ### Linux requirements
 
@@ -257,9 +255,9 @@ The launcher checks these before it starts the server and reports the first one 
 
 A source build runs with `inferssd serve` or `inferssd cli`, like an installed one. Point `--resources` at the descriptor written above and `-m` at the model's first GGUF shard.
 
-The first launch on a machine starts by measuring it: CPUs, memory, GPUs and the drive that holds the model. This takes one to three minutes and prints its progress; the result is saved, and later launches reuse it. Each launch then chooses thread counts, CPU placement and similar machine-dependent settings from that measurement and the model. These choices do not change the model's output. The launch finds the measuring tools next to `inferssd-server`, which is why the build commands above build them too. See [machine profile](machine-profile.md) for what is measured, `--reprofile` and `--machine`.
+The first launch on a machine starts by measuring it: CPUs, memory, GPUs and the drive that holds the model. This takes one to three minutes and prints its progress; the result is saved, and later launches reuse it. Each launch then chooses thread counts, CPU placement and similar machine-dependent settings from that measurement and the model. These choices do not change the model's output. The launch finds the measuring tools next to `inferssd-server`, which is why the build commands above build them too. See [machine profile](../reference/machine-profile.md) for what is measured, `--reprofile` and `--machine`.
 
-Settings are optional. A settings file fixes every value it lists, so list only the values you want to fix; the rest are chosen for your machine at each launch. The [configuration guide](configuration.md) lists every setting and its default. Pass your file with `--settings settings.ssd`, or one value with `--set key=value`.
+Settings are optional. A settings file fixes every value it lists, so list only the values you want to fix; the rest are chosen for your machine at each launch. The [configuration guide](../reference/configuration.md) lists every setting and its default. Pass your file with `--settings settings.ssd`, or one value with `--set key=value`.
 
 For DeepSeek:
 
@@ -269,7 +267,7 @@ inferssd serve \
   -m /path/to/model-00001-of-00010.gguf
 ```
 
-For Muse, Qwen4-35B-A3B, Qwen3.8-Flash-Next or Qwen3.6-35B-A3B, select that model's first GGUF shard instead. The launch picks the model profile from the GGUF's `general.architecture`: `dsv` for DeepSeek-V4.1 (with its own sampling defaults, temperature 1.0, top-p 0.95), `muse` for Muse Spark, `qwen4exp` for Qwen3.8-Flash-Next and Qwen4-35B-A3B, `qwen35moe` for Qwen3.6-35B-A3B and `gemma4` for Gemma 4; the Qwen and Gemma profiles keep the chat template embedded in their GGUF. A model with routed experts needs a profile; a model without them, such as Gemma 4 E4B, launches the same way with or without one, and takes the chat template in its GGUF. The context defaults to the largest multiple of 8192, up to the model's trained context, whose KV cache fits memory when full: the KV cache takes memory 8192 tokens at a time as a conversation grows and gives it back when a shorter one starts, so a long context costs nothing until a conversation fills it, and the expert caches give it room as it grows. Where the GPU's buffers cannot grow in place (CUDA without VMM, Vulkan without sparse residency buffers), the KV cache holds every token from the start and the context defaults to at most 32768. `--context` sets it. The batch sizes default to what the launch chooses for this machine. The server listens on `127.0.0.1:8080`; `--port` chooses another port, and `--host` another IPv4 address to listen on, `0.0.0.0` for every network interface. Each launch keeps its logs and receipts under `~/.local/share/inferssd/state/runs`, and uses the whole machine: the engine keeps its own margin for the host.
+For Muse, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B or Kimi K3, select that model's first GGUF shard instead. The launch picks the model profile from the GGUF's `general.architecture`: `dsv` for DeepSeek-V4.1 (with its own sampling defaults, temperature 1.0, top-p 0.95), `muse` for Muse Spark, `qwen4exp` for Qwen3.8-Flash-Next and Qwen4-35B-A3B, `qwen35moe` for Qwen3.6-35B-A3B, `kimi-k3` for Kimi K3 and `gemma4` for Gemma 4; the Qwen and Gemma profiles keep the chat template embedded in their GGUF. A model with routed experts needs a profile; a model without them, such as Gemma 4 E4B, launches the same way with or without one, and takes the chat template in its GGUF. The context defaults to the largest multiple of 8192, up to the model's trained context, whose KV cache fits memory when full: the KV cache takes memory 8192 tokens at a time as a conversation grows and gives it back when a shorter one starts, so a long context costs nothing until a conversation fills it, and the expert caches give it room as it grows. Where the GPU's buffers cannot grow in place (CUDA without VMM, Vulkan without sparse residency buffers), the KV cache holds every token from the start and the context defaults to at most 32768. `--context` sets it. The batch sizes default to what the launch chooses for this machine. The server listens on `127.0.0.1:8080`; `--port` chooses another port, and `--host` another IPv4 address to listen on, `0.0.0.0` for every network interface. Each launch keeps its logs and receipts under `~/.local/share/inferssd/state/runs`, and uses the whole machine: the engine keeps its own margin for the host.
 
 On a profiled multi-GPU CUDA machine, the launcher matches free-memory readings to
 CUDA devices by UUID. It subtracts the effective `vram.reserve_mib` from each
@@ -298,7 +296,7 @@ assigned weights exceed a card's free VRAM, stop the process using that card or
 reduce its share (for example, `--tensor-split 1,3` gives GPU 0 about a quarter
 of the layers).
 
-If `expert.source` is omitted, the launch sets it to the model's GGUF shards, and the engine indexes their routed experts from the headers without copying weights. Use the [deployment resources guide](engine-resources.md) when moving binaries and templates outside the checkout.
+If `expert.source` is omitted, the launch sets it to the model's GGUF shards, and the engine indexes their routed experts from the headers without copying weights. Use the [deployment resources guide](../reference/engine-resources.md) when moving binaries and templates outside the checkout.
 
 To create a v1 pack, run the bundled builder on the shards you load. It needs NumPy and PyYAML for the bundled GGUF reader (`python3 -m pip install numpy pyyaml`):
 

@@ -15,7 +15,7 @@
   <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan in progress)</p>
+<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan)</p>
 
 **Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
 
@@ -39,7 +39,7 @@ These are the tested GGUF files, used as their publishers released them. Expand 
 | [Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) | [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) | 508.0 |
 | [UD-Q8_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-Q8_K_XL) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 508.4 |
 
-mrfakename's Q8_0 keeps the official bit widths: routed experts stay native 4-bit MXFP4, and FP8 tensors become 8-bit Q8_0. See [weight-format details](docs/benchmark.md#checkpoint-formats).
+mrfakename's Q8_0 keeps the official bit widths: routed experts stay native 4-bit MXFP4, and FP8 tensors become 8-bit Q8_0. See [weight-format details](docs/benchmarks/methodology.md#checkpoint-formats).
 
 </details>
 
@@ -107,7 +107,9 @@ Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding 
 
 ## Performance benchmarks
 
-**4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details](docs/benchmark.md).
+> **Historical snapshot (Oct 2026) — current `main` is faster:** The tables below are an archived **October 2026** snapshot retained as a reference baseline; subsequent kernel, I/O, and placement optimizations have improved throughput on current `main`. Timeless measurement definitions and reproduction tools live in [Benchmark methodology](docs/benchmarks/methodology.md#measurement-definitions) and [bench/README.md](bench/README.md); historical snapshot details and raw archives live in [Historical benchmark snapshots (Oct 2026)](docs/benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026).
+
+**4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details and historical archives](docs/benchmarks/methodology.md).
 
 ### Test hardware
 
@@ -118,7 +120,7 @@ Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding 
 | RTX&nbsp;5090 | Intel&nbsp;Core&nbsp;Ultra&nbsp;5&nbsp;230F&nbsp;(10) | RTX&nbsp;5090 | 32&nbsp;GB&nbsp;+&nbsp;32&nbsp;GB&nbsp;VRAM | 2&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
 | DGX&nbsp;Spark | NVIDIA&nbsp;GB10&nbsp;(20) | Blackwell | 128&nbsp;GB&nbsp;unified | 4&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
 
-Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [hardware details](docs/benchmark.md#hardware-details) for SSD models, CPU core layouts, and configuration notes.
+Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [hardware details](docs/benchmarks/methodology.md#hardware-details) for SSD models, CPU core layouts, and configuration notes.
 
 ### DeepSeek-V4.1-Flash-1017 · mrfakename Q8_0
 
@@ -168,7 +170,7 @@ On Windows, in PowerShell:
 irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 ```
 
-On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/macos-package.md) or [Windows](docs/windows-package.md) package, with no developer tools. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/docker.md) runs it with no build.
+On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/getting-started/macos-package.md) or [Windows](docs/getting-started/windows-package.md) package, with no developer tools. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/getting-started/docker.md) runs it with no build.
 
 Then start a model:
 
@@ -191,15 +193,16 @@ With `serve`, open `http://127.0.0.1:8080` in your browser, or point any OpenAI-
 
 The first `-hf` run downloads the model files to `~/.local/share/inferssd/models` (`%LOCALAPPDATA%\inferssd\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: InferSSD uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.
 
-See the [quick start](docs/quickstart.md#one-command-installation) for upgrades and uninstalling.
+See the [quick start](docs/getting-started/quickstart.md#one-command-installation) for upgrades and uninstalling.
 
 ## Further reading
 
-- [How it works](docs/architecture.md)
-- [Benchmark methodology](docs/benchmark.md)
-- [Quick start](docs/quickstart.md)
-- [Supported models](docs/model-compatibility.md)
-- [Versions and engine resources](docs/engine-resources.md)
+- [Documentation index](docs/README.md)
+- [How it works](docs/architecture/overview.md)
+- [Benchmark methodology & archives](docs/benchmarks/methodology.md)
+- [Quick start](docs/getting-started/quickstart.md)
+- [Supported models](docs/models/compatibility.md)
+- [Versions and engine resources](docs/reference/engine-resources.md)
 
 ## Contributing
 

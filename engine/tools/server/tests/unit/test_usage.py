@@ -1,4 +1,4 @@
-# Usage events written to INFERSSD_USAGE_DIR; see docs/usage-events.md.
+# Usage events written to INFERSSD_USAGE_DIR; see docs/reference/usage-events.md.
 import json
 import threading
 import time

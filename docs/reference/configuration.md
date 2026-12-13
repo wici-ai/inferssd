@@ -14,8 +14,8 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `place.costs` | costs / named us and GB/s terms | `empty` | plan | all |  |
 | `prefill.lookahead` | integer / boolean | `1` | plan | all |  |
 | `vram.budget` | budget / bytes | `auto` | plan | all |  |
-| `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm |
-| `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm |
+| `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm, Vulkan |
+| `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm, Vulkan |
 | `host.headroom_mib` | integer / MiB | `512` | plan | all |  |
 | `host.budget_mib` | integer / MiB | `0` | plan | darwin, windows |  |
 | `kv.spill_directory` | paths / path | `[]` | launch | all |  |
@@ -29,22 +29,22 @@ cache and placement configuration. The platforms are `linux`, `darwin` and
 backends whose expert tier a key configures: the key parses on every platform, and
 an engine built or running without that tier refuses it when it is set. Expert compute runs on
 ggml's threads (`-t`, `-tb`, `-C`, `-Cb`, `--cpu-strict`; see
-[how it works](architecture.md#threads)); `cpu.io_cpus` places the executor's
+[how it works](../architecture/overview.md#threads)); `cpu.io_cpus` places the executor's
 own I/O, prefetch and watch threads, and macOS, which cannot pin threads, only
 validates it. Zero decode participants computes each decode phase on every decode thread; a
 positive value counts the leading ggml threads of each decode phase, and a
 decode call with fewer threads fails. Non-applicable platform keys cannot be
-explicitly set. The `vram.*` keys size the expert VRAM tier, which CUDA builds have and ROCm
-builds for AMD GPUs too (ggml's HIP backend builds the same sources). Its slots each hold
+explicitly set. The `vram.*` keys size the expert VRAM tier, which CUDA, ROCm (HIP builds the same sources), and
+discrete Vulkan GPUs provide. Its slots each hold
 one expert and are sized for the model's largest, so a model that quantizes its
 layers differently keeps experts of every layer there. `vram.budget = auto`
 gives the tier all the room
 the GPU admits; on a GPU that shares the host's memory, such as GB10, that is
 the host memory envelope below less the slots the next-layer prefetch lands in,
 which are all the RAM cache keeps beside a tier there (with `vram.budget = 0`
-the RAM cache takes the envelope). Auto gives no tier where no CUDA or ROCm
-backend runs. On Vulkan and Metal, a GPU that shares the host's memory takes the heavy
-experts of a prompt pass through the [GPU lane](architecture.md#the-gpu-lane),
+the RAM cache takes the envelope). Auto enables no resident VRAM tier where no
+CUDA, ROCm, or discrete Vulkan backend runs. On unified-memory Vulkan and Metal GPUs,
+heavy experts of a prompt pass run through the [GPU lane](../architecture/overview.md#the-gpu-lane),
 which keeps nothing across layers, and `vram.budget = 0` leaves them on the CPU.
 On a CPU-only build, or with another GPU backend, the GPU runs the dense layers
 while the CPU sink computes every routed expert, and an explicit nonzero budget
@@ -209,7 +209,7 @@ vram.budget = auto
 Integers are unsigned decimal literals, not quoted strings. Source lists are
 JSON arrays of nonempty UTF-8 strings; `#` inside a quoted path is preserved.
 CPU lists accept ordered comma-separated IDs and inclusive ranges. Cost tables
-accept the eleven schema-listed `name=value` terms separated by commas or
+accept the twelve schema-listed `name=value` terms separated by commas or
 whitespace; values must be finite, nonnegative and at most 1e6, with positive
 `link_gbps`. Omitted cost terms retain the executor priors until measured.
 
@@ -249,4 +249,4 @@ Settings are never translated to environment variables. The launch
 passes the settings file to the server with `--ssd-settings`, and each setting
 with a command-line origin as the matching `--ssd-*` option. CPU thread counts and
 placement are server threadpool arguments, not settings; the launch chooses them
-for the machine (see the [framework guide](../framework/README.md)).
+for the machine (see the [framework guide](../../framework/README.md)).

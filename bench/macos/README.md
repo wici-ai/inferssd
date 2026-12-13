@@ -6,7 +6,7 @@ LFU cache behind a CPU `MUL_MAT_ID` hook. It configures that source through
 builds refuse at startup as retired controls. It applies only to builds that
 predate typed settings and still contain that source. macOS now runs configured
 experts on the same CPU sink as Linux and Windows; current launches use the
-settings described in [configuration](../../docs/configuration.md) and report
+settings described in [configuration](../../docs/reference/configuration.md) and report
 through native telemetry rather than the `[mac_expert_pack]` counters below.
 
 `measure.py` runs one fresh server for a specified model and configuration.

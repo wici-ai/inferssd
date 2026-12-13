@@ -723,7 +723,7 @@ def _resolve(
             "on" if fit_layers else "off",
             "--no-warmup",
             # Each line starts with the local time and its level, so a log read later lines up
-            # with the logs of the programs beside it (docs/server-log.md).
+            # with the logs of the programs beside it (docs/reference/server-log.md).
             "--log-prefix",
             "--log-timestamps",
             "-ngl",
@@ -852,7 +852,7 @@ def _resolve(
     # Without systemd, as in a container, the launch runs in the cgroup it starts in.
     contained = False
     if platform == "linux":
-        guide = "; see docs/quickstart.md#linux-requirements"
+        guide = "; see docs/getting-started/quickstart.md#linux-requirements"
         if not s.value("cgroup_v2"):
             raise ValueError(
                 "cgroup v2 is required for owned Linux execution: "
@@ -869,8 +869,8 @@ def _resolve(
                     f"starts in, which must limit memory to the budget ({memory} bytes) and allow "
                     f"no swap; its memory.max is {limit or 'unreadable'} and its memory.swap.max "
                     f"{swap or 'unreadable'}. In a Docker container, set --memory and "
-                    "--memory-swap to the same size (see docs/docker.md); elsewhere, boot with "
-                    "systemd" + guide
+                    "--memory-swap to the same size (see docs/getting-started/docker.md); "
+                    "elsewhere, boot with systemd" + guide
                 )
         else:
             uid = s.value("euid")

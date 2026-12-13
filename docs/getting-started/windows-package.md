@@ -109,11 +109,11 @@ ship unsigned, such as python-build-standalone's CPython, the Hub client's exten
 NVIDIA's CUDA runtime and cuBLAS redistributables. The pinned `install.ps1` of a release is
 signed the same way.
 
-Only releases sign. A release's **sign** job unpacks both packages, signs them in one pass through SSL.com eSigner
-(`scripts/package-windows-sign.ps1`, `scripts/sign-windows.ps1`), packs them again and updates
-their listings' size and SHA-256; the check then runs on those signed bytes, which are the ones
+Only releases sign. Each backend's **sign** job unpacks its package, signs it through SSL.com eSigner
+(`scripts/package-windows-sign.ps1`, `scripts/sign-windows.ps1`), packs it again and updates
+its listing's size and SHA-256; the check then runs on those signed bytes, which are the ones
 published. Each newly signed file is also stored under the SHA-256 of its unsigned bytes, so a
-later release reuses it instead of signing it again: a release signs the files that changed,
+later package or release reuses it instead of signing it again: a release signs the files that changed,
 mostly the engine's own, and a third-party file again only when its pinned version changes.
 
 The job runs in the `windows-signing` environment, limited to `main`, which

@@ -64,7 +64,8 @@ are absent.
 
 `inferssd serve` passes `<cache directory>/prefix-cache/<model>`, beside the prompt caches
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and
-`.gguf`. The cache directory is `~/Library/Caches/inferssd` on macOS and `%LOCALAPPDATA%\inferssd` on Windows.
+`.gguf`. The cache directory is `$XDG_CACHE_HOME/inferssd` (default `~/.cache/inferssd`) on Linux,
+`~/Library/Caches/inferssd` on macOS, and `%LOCALAPPDATA%\inferssd` on Windows.
 
 ## The list
 
@@ -126,7 +127,7 @@ for an engine published within the last hour, it leaves the directory as it is. 
 A prefix cache is made by running the app's request through a server of the published engine with an empty prompt
 cache and `--checkpoint-branch-points`: the server saves the state after the shared prefix. The request is the one the
 app sends on that system with the configuration the desktop app gives it, with the user's identifiers already replaced
-by the server's stand-ins (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
+by the server's stand-ins (`engine/tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
 renders.
 
 The state carries checkpoints where the prompts of other users or setups are likely to part: where the tools start,
@@ -151,14 +152,14 @@ The stand-ins are those of the system the server runs on, so a server renders an
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
 `windows` or `linux`, the server uses that system's stand-ins and spellings for the home directory in `HOME`
 (`USERPROFILE` for `windows`) and, for `macos`, the temporary directory in `TMPDIR`, and that system's text where an
-app version describes a tool differently on each system (`tools/server/inferssd/app-versions.h`): set them to the
+app version describes a tool differently on each system (`engine/tools/server/inferssd/app-versions.h`): set them to the
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
 
 The descriptions of an app's own tools and skills come from the version the published prefix caches were made from,
 matched per tool by name and JSON schema contract digest (`schema_sha256`, computed after stripping description
 strings). `scripts/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
-rendered tool order into an `inferssd-app-profile 1` table (`tools/server/inferssd/app-texts.json` as the built-in
+rendered tool order into an `inferssd-app-profile 1` table (`engine/tools/server/inferssd/app-texts.json` as the built-in
 default, or external `profile-*.json` / `prefix-profile-*.json` files synced into `--prefix-cache DIR` and reloaded
 automatically on directory changes). Each app entry sets a `min_version` and an optional `max_version` (unset for
 forward-open compatibility with newer minor updates) plus optional per-tool `max_version` caps. When a request's tool
