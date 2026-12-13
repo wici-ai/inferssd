@@ -1,12 +1,13 @@
 # Pre-PR Verification Guide
 
-This guide provides the concrete commands and device-comparison procedures linked from
-[AGENTS.md](../../AGENTS.md). Run these checks on the candidate revision before marking a PR ready for review.
+This guide documents the one-command local verification scripts and device-comparison procedures linked from
+[AGENTS.md](../../AGENTS.md). Run the applicable scripts on the candidate revision before marking a PR ready for review.
 
 ## Choose what to verify
 
-Record the target `main` SHA, candidate SHA, and any uncommitted changes used in testing. Before spending device
-time, inspect `git diff origin/main...HEAD` and trace the existing owners on `origin/main` (`git grep -n`).
+Record the target base SHA, candidate SHA, and any uncommitted changes used in testing. Before spending device
+time, inspect `git diff origin/main...HEAD` (or `<base>...HEAD` for a stacked PR) and trace the existing owners on
+`origin/main` (`git grep -n`).
 
 ### Evidence by kind of change
 
@@ -27,7 +28,7 @@ time, inspect `git diff origin/main...HEAD` and trace the existing owners on `or
 
 State explicitly which OSes, backends, and device classes you built and ran, and which still need coverage.
 
-## One-command preflight and repository checks
+## 1. Repository preflight and Python CI suite
 
 Run the preflight script from the repository root before pushing or marking a PR ready:
 
@@ -35,20 +36,20 @@ Run the preflight script from the repository root before pushing or marking a PR
 python3 scripts/inferssd/preflight.py --title "area: summary"
 ```
 
-Add `--tests` to also run the Python test suite, or `--gitleaks` to run `gitleaks` on `origin/main..HEAD` when
-installed. The preflight checks diff whitespace, PR title, repository layout, module layering, public-content
-hygiene (`scripts/public-scan.py`), and prints a scope summary.
+This checks diff whitespace (working tree, staged, `<base>...HEAD`), PR title, repository layout (including nested
+forbidden AI instruction files), module layering, public-content hygiene on both committed history and uncommitted
+edits, and all fast repository script unit tests.
 
-For Python/framework checks directly (use Python 3.9 or 3.12 so recorded transcript checks run without skipping):
+- Add **`--python`** to run the full Python CI suite (`ruff check`, `ruff format --check framework`, `mypy`, and
+  `pytest` across `bench/tests`, `framework/tests`, and POSIX Mac-measurement tests):
 
 ```sh
-python3 -m pip install ./framework pytest
-python3 -m pytest -q bench/tests framework/tests
+python3 scripts/inferssd/preflight.py --title "area: summary" --python
 ```
 
-On Windows, run `python -m pytest -q framework/tests` (`bench/tests` imports POSIX-only modules and runs in Linux
-CI). For framework changes, also run the [Ruff and mypy checks](../../framework/README.md#development-checks).
-See [.github/workflows](../../.github/workflows) for exact CI tool versions.
+- Add `--shellcheck` or `--gitleaks` to also run those scanners when installed. Use `--base <ref>` for stacked PRs.
+- Use Python 3.9 or 3.12 when testing framework transcripts so recorded transcript checks run without skipping
+  (see [framework/README.md](../../framework/README.md#development-checks)).
 
 To inspect how InferSSD modified an upstream `llama.cpp` file, create the local `upstream` snapshot alias once:
 
@@ -57,54 +58,65 @@ git branch upstream 8884f8314ce8ea96d62cd602b6bbf7fc25758a09
 git diff upstream:src/llama-vocab.cpp HEAD:engine/src/llama-vocab.cpp
 ```
 
-## Native build and CI test suite
+## 2. Native build and CI test suite
 
-Configure the preset for the affected build and run its `ci`-labelled tests. On Linux, use a systemd user scope
-to match CI's finite 8 GiB cgroup v2 memory limit (run `ctest` directly if your environment already enforces it):
-
-```sh
-cmake --preset linux-cpu -DGGML_NATIVE=OFF
-cmake --build build-linux-cpu --target inferssd-ci-tests
-ctest --test-dir build-linux-cpu -N -L ci
-systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 \
-  ctest --test-dir build-linux-cpu --output-on-failure --no-tests=error -L ci
-```
-
-Confirm your new case appears in `-N -L ci` and executes without unexpected skips. See
-[Test gates](../testing.md) for presets, resource prerequisites, and backend-specific fixtures.
-
-## Compare inference on the same device
-
-Build baseline (`main`) and candidate from source, each with its own Python environment. For a model smoke test,
-set `BUILD_DIR` to the engine build and `MODEL` to the first local GGUF shard:
+Use the one-command native build and `ctest -L ci` wrapper (defaults to `linux-cpu`, `macos-metal`, or
+`windows-llvm`, and automatically wraps Linux `ctest` in an 8 GiB `systemd-run --user --scope` cgroup v2 limit
+when available):
 
 ```sh
-python3 scripts/engine-resources.py --build "$BUILD_DIR" --output engine-resources.json
-inferssd cli --resources engine-resources.json -m "$MODEL" -p "What is 2 + 2?" -n 32
+python3 scripts/inferssd/check-native.py --preset linux-cpu --cmake-arg=-DGGML_NATIVE=OFF
 ```
 
-For base-vs-candidate comparisons, use fresh servers on the same device with the same frozen machine profile,
-weights, prompt, generation length, and sampling settings. For SSD changes, choose a workload that reads routed
-experts from SSD under defaults and confirm SSD activity in telemetry. See
-[Deployment resources](../engine-resources.md) and [Benchmark methodology](../benchmark.md).
+Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `linux-cpu`, `linux-cuda`, `linux-rocm`,
+`linux-vulkan`, `macos-metal`, `windows-llvm`, `windows-cuda`, `windows-vulkan`. Use `--ctest-regex <pattern>` while
+iterating, and run the full `-L ci` suite before marking the PR ready. Confirm your new case appears in `-N -L ci`
+and executes without unexpected skips. See [Test gates](../testing.md) for backend fixtures and resource prerequisites.
 
-| Configuration | What to run and compare |
+## 3. Compare inference on the same device
+
+Use the cross-platform comparator to run baseline vs. candidate on fresh servers with the same frozen
+`machine.json`, model weights, and the default verified 512-token prompt
+([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)); the 4K prompt
+([bench/prompts/prompt-4096.txt](../../bench/prompts/prompt-4096.txt)) is **optional** (only needed for
+long-prefill, KV-spill, or formal benchmark changes, since 4K runs take much longer on weaker hardware):
+
+```sh
+python3 scripts/inferssd/compare-local.py \
+  --base-build /path/to/build-main \
+  --candidate-build /path/to/build-pr \
+  --model /path/to/model-00001-of-N.gguf \
+  --prompt-tier 512 \
+  --configs numeric,default \
+  --both-orders
+```
+
+Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
+`--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
+descriptors; otherwise each side infers its own source tree from its `CMakeCache.txt` or framework tree),
+`--machine /path/to/machine.json` to reuse a frozen profile, or optional `--prompt-tier 4096 --output-tokens 256`
+when specifically testing long prefills or formal decode windows (pass `--numeric-context <N>` to override the
+shared numeric context). The script outputs both a Markdown table ready for the PR description and `comparison.json`
+with:
+
+| Configuration | What is run and compared |
 | --- | --- |
-| Reproducible | Route experts to CPU (`--set vram.budget=0`), set `prefetch.depth=0`, `prefill.lookahead=0`, and `model.engram_prefetch=0`, disable prompt reuse, and pin context/batch/microbatch/draft length (automated review uses 4096 context, 512 batch/microbatch). Compare token IDs and logprobs bit for bit, plus expert routes and demanded bytes. |
-| Default | Run user defaults on the same device. Record TTFT, decode rate, demand/read bytes, read requests, cache hits, GPU/VRAM expert activity, per-layer `wall_us`/`wait_io_us`/`compute_us`, and page-cache state. Repeat in both run orders to confirm speedups or investigate unexplained slowdowns. |
+| `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and a shared `--context` (`4096` for the 512-token prompt; automatically scaled to `8192`+ for 4K/long prompts or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
+| `default` | Runs user defaults on the same device. Records TTFT, prompt/decode times, `demand_bytes`, `read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, per-layer `wall_us`/`wait_io_us`/`compute_us` split by `prefill`/`decode`, `launch_equal`/`launch_diff`, and `cold_page_cache`. `--both-orders` repeats in `candidate -> base` order. |
 
-Use the [benchmark client](../../bench/README.md#record-one-short-chat) to capture and compare outputs:
+For formal 256-token single-tier recordings (`512` and `4096`), you can also drive a running server directly with
+[bench/final_chat.py](../../bench/final_chat.py) and compare outputs with [bench/compare_outputs.py](../../bench/compare_outputs.py):
 
 ```sh
-python3 bench/stream_chat.py --prompt bench/prompts/prompt-512.txt \
-  --input-tokens "$INPUT_TOKENS" --output-tokens 256 --output "$RESULT"
+python3 bench/final_chat.py --url http://127.0.0.1:8080 --tier 512 --output base/result.json
+python3 bench/final_chat.py --url http://127.0.0.1:8080 --tier 512 --output candidate/result.json
 python3 bench/compare_outputs.py base/result.json candidate/result.json --output comparison.json
 ```
 
-Attribute any numerical difference or timing delta according to
+Attribute every numerical difference and timing/counter delta according to
 [Numerical and performance attribution](../../AGENTS.md#numerical-and-performance-attribution).
 
-## Prepare and update the PR description
+## 4. Prepare and update the PR description
 
 Fill out the [PR template](../../.github/pull_request_template.md) in English with:
 - expected vs. observed behavior, root cause, and which existing `main` mechanism was extended;

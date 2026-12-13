@@ -125,17 +125,18 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 ## Pre-PR self-check
 
 Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so
-automated device review runs immediately on a clean head. The fixed verification prompts live in
-[bench/prompts/](bench/prompts/README.md) ([prompt-512.txt](bench/prompts/prompt-512.txt) ·
-[prompt-4096.txt](bench/prompts/prompt-4096.txt)). The filenames give approximate lengths. Actual token counts
-depend on the tokenizer and chat template.
+automated device review runs immediately on a clean head. Fixed verification prompts live in
+[bench/prompts/](bench/prompts/README.md): use [prompt-512.txt](bench/prompts/prompt-512.txt) by default for pre-PR
+checks; [prompt-4096.txt](bench/prompts/prompt-4096.txt) is **optional** (use it when verifying long-prefill,
+KV-spill, or formal benchmark changes, as 4K runs take much longer on weaker hardware). The filenames give
+approximate lengths; actual token counts depend on the tokenizer and chat template.
 
-| Change scope | Required pre-PR verification | Reference |
+| Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
-| Every PR | Run the one-command preflight (PR title, layout, layering, public scan, diff whitespace, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
-| Python framework / bench | Run `pytest`, `ruff`, and `mypy`; compare frozen cross-platform launches offline first | [framework/README.md](framework/README.md#development-checks) · [docs/machine-profile.md](docs/machine-profile.md) |
-| Native C++/CUDA/HIP/Vulkan/Metal | Build affected presets (note: `ggml-cuda` also builds HIP/ROCm), run `ctest -L ci` with no unexpected skips, register model-free regression tests via `inferssd_ci_test` | [docs/testing.md](docs/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs) using fresh servers and record exact SHA, hardware class, backend, model/quant, and counters | [docs/development/pr-verification.md](docs/development/pr-verification.md) · [bench/prompts/](bench/prompts/README.md) · [docs/benchmark.md](docs/benchmark.md) · [docs/engine-resources.md](docs/engine-resources.md) |
+| Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
+| Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/machine-profile.md](docs/machine-profile.md) |
+| Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/inferssd/check-native.py](scripts/inferssd/check-native.py) · [docs/testing.md](docs/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
+| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs, optional `--both-orders`) on fresh servers using the default 512-token prompt (4K prompt optional) and record exact SHA, hardware class, backend, model/quant, and counters | [scripts/inferssd/compare-local.py](scripts/inferssd/compare-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmark.md](docs/benchmark.md) |
 
 ## Review workflow and responsibility boundaries
 

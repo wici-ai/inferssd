@@ -226,6 +226,17 @@ def test_compare_rejects_different_protocol_and_reports_first_divergence():
         compare_outputs.compare(a, b)
 
 
+def test_compare_supports_4k_prompt_records():
+    long_prompt = list(range(1, 4105))
+    a = summary(fixture(8), 8)
+    a.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64,
+             input_tokens=len(long_prompt), prompt_ids=long_prompt)
+    b = copy.deepcopy(a)
+    assert compare_outputs.compare(a, b)["exact"]
+    with pytest.raises(ValueError, match="invalid protocol token counts"):
+        compare_outputs.compare(a, b, max_input_tokens=1024)
+
+
 @pytest.mark.parametrize("field", ["prompt_sha256", "rendered_prompt_sha256"])
 def test_compare_requires_actual_sha256_fingerprints(field):
     result = summary(fixture(8), 8)

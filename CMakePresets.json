@@ -164,6 +164,16 @@
         }
     },
     {
+        "name": "linux-vulkan",
+        "displayName": "InferSSD Linux (Vulkan)",
+        "inherits": [
+            "linux-cpu"
+        ],
+        "cacheVariables": {
+            "GGML_VULKAN": "ON"
+        }
+    },
+    {
         "name": "windows-llvm",
         "displayName": "InferSSD Windows x64 (LLVM clang)",
         "inherits": [
@@ -190,6 +200,16 @@
         "cacheVariables": {
             "GGML_CUDA": "ON",
             "GGML_CUDA_SSD_VRAM_TIER": "ON"
+        }
+    },
+    {
+        "name": "windows-vulkan",
+        "displayName": "InferSSD Windows x64 (LLVM clang, Vulkan)",
+        "inherits": [
+            "windows-llvm"
+        ],
+        "cacheVariables": {
+            "GGML_VULKAN": "ON"
         }
     }
   ]

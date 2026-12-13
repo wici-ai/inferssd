@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
-"""Run local pre-PR checks aligned with AGENTS.md before opening or marking a PR ready."""
+"""Run local pre-PR checks matching InferSSD's repository, lint, and Python CI gates."""
+
 import argparse
 import collections
 import os
-import pathlib
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_SNAPSHOT = "8884f8314ce8ea96d62cd602b6bbf7fc25758a09"
+
+# Fast repository script unit tests (excluding test-preflight.py to avoid recursion).
+SCRIPT_TESTS = (
+    "scripts/inferssd/test-layering.py",
+    "scripts/inferssd/test-check-layout.py",
+    "scripts/inferssd/test-check-native.py",
+    "scripts/inferssd/test-compare-local.py",
+    "scripts/test-public-scan.py",
+    "scripts/test-check-pr-title.py",
+    "scripts/test-triage.py",
+)
 
 
 def git(*args, check=True, repo_root=None):
@@ -22,14 +35,14 @@ def git(*args, check=True, repo_root=None):
     )
 
 
-def resolve_base(requested, repo_root=None):
-    if requested:
-        return requested
+def resolve_base(explicit, repo_root=None):
+    if explicit:
+        return explicit
     for ref in ("origin/main", "main"):
-        if git("rev-parse", "--verify", "--quiet", ref, check=False, repo_root=repo_root).returncode == 0:
+        if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False, repo_root=repo_root).returncode == 0:
             return ref
     raise SystemExit(
-        "Preflight error: could not resolve default base ref ('origin/main' or 'main'). "
+        "Could not resolve base branch (tried 'origin/main' and 'main'). "
         "Fetch main or pass --base <ref> so earlier commits are not skipped."
     )
 
@@ -83,15 +96,108 @@ def summarize_scope(base):
     return {"files": files, "added": added, "deleted": deleted, "areas": dict(areas.most_common())}
 
 
-def run_step(name, cmd):
-    p = subprocess.run(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def run_step(name, cmd, *, show_pass_output=False, env=None):
+    p = subprocess.run(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     ok = p.returncode == 0
     status = "PASS" if ok else "FAIL"
     print(f"[{status}] {name}")
     output = p.stdout.strip()
-    if output and (not ok or name in ("PR title", "Repository layout", "Module layering", "Public content scan")):
+    if output and (not ok or show_pass_output):
         for line in output.splitlines()[-20:]:
             print(f"       {line}")
+    return ok
+
+
+def pytest_env():
+    env = dict(os.environ)
+    fw_src = str(ROOT / "framework" / "src")
+    prev = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{fw_src}{os.pathsep}{prev}" if prev else fw_src
+    return env
+
+
+def scan_uncommitted_diff():
+    """Scan uncommitted working-tree and staged added lines with public-scan.py --text."""
+    diffs = []
+    for args in (("diff", "--no-color", "-U0"), ("diff", "--cached", "--no-color", "-U0")):
+        res = git(*args, check=False)
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    diffs.append(line[1:])
+    if not diffs:
+        return True
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False) as tmp:
+        tmp.write("\n".join(diffs) + "\n")
+        tmp_path = tmp.name
+    try:
+        return run_step(
+            "Public content scan (uncommitted edits)",
+            [sys.executable, "scripts/public-scan.py", "--text", tmp_path],
+            show_pass_output=True,
+        )
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def check_inferssd_installed():
+    probe = subprocess.run(
+        [sys.executable, "-c", "import importlib.metadata; importlib.metadata.distribution('inferssd')"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if probe.returncode != 0:
+        print(
+            "[WARN] Package 'inferssd' is not installed in this Python environment; "
+            "run 'python3 -m pip install -e ./framework' (or './framework') so metadata and isolated-worker tests pass."
+        )
+
+
+def run_python_suite():
+    """Run the full Hosted CI python-check suite (ruff, mypy, pytest)."""
+    ok = True
+    check_inferssd_installed()
+    ruff = shutil.which("ruff")
+    mypy = shutil.which("mypy")
+    if ruff:
+        ok &= run_step(
+            "Ruff (adaptive fixtures)",
+            [ruff, "check", "--config", "framework/tests/fixtures/adaptive/ruff.toml",
+             "framework/tests/compat", "framework/tests/fixtures/adaptive"],
+        )
+        ok &= run_step("Ruff (bench)", [ruff, "check", "--isolated", "--select", "F", "bench"])
+        ok &= run_step("Ruff (framework)", [ruff, "check", "framework"])
+        ok &= run_step("Ruff format (framework)", [ruff, "format", "--check", "framework"])
+        ok &= run_step(
+            "Ruff (Mac measurement)",
+            [ruff, "check", "--isolated", "--select", "F",
+             "bench/macos/measure.py", "bench/macos/measurement_images.py",
+             "tests/integration/test-macos-measurement.py",
+             "tests/integration/test-macos-measurement-images.py"],
+        )
+    else:
+        print("[FAIL] Ruff: 'ruff' not found in PATH (install via pip install ruff)")
+        ok = False
+
+    if mypy:
+        ok &= run_step(
+            "Mypy (framework/src)",
+            [mypy, "--config-file", "framework/pyproject.toml", "framework/src"],
+        )
+    else:
+        print("[FAIL] Mypy: 'mypy' not found in PATH (install via pip install mypy)")
+        ok = False
+
+    test_paths = ["framework/tests"] if os.name == "nt" else [
+        "bench/tests",
+        "framework/tests",
+        "tests/integration/test-macos-measurement.py",
+        "tests/integration/test-macos-measurement-images.py",
+    ]
+    ok &= run_step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *test_paths], env=pytest_env())
     return ok
 
 
@@ -99,8 +205,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", help="Base ref to diff against (default: origin/main or main)")
     parser.add_argument("--title", help="Proposed PR title to validate with scripts/check-pr-title.py")
-    parser.add_argument("--tests", action="store_true", help="Also run Python framework (and POSIX bench) pytest suites")
-    parser.add_argument("--gitleaks", action="store_true", help="Also run gitleaks on <base>..HEAD if installed")
+    parser.add_argument("--python", action="store_true",
+                        help="Run the full Python CI suite (ruff, ruff format, mypy, pytest)")
+    parser.add_argument("--tests", action="store_true",
+                        help="Also run Python framework (and POSIX bench) pytest suites")
+    parser.add_argument("--shellcheck", action="store_true",
+                        help="Also run shellcheck on tracked shell gate scripts if installed")
+    parser.add_argument("--gitleaks", action="store_true",
+                        help="Also run gitleaks on <base>..HEAD if installed")
+    parser.add_argument("--no-script-tests", action="store_true",
+                        help="Skip the fast repository script unit tests")
     args = parser.parse_args(argv)
 
     base = resolve_base(args.base)
@@ -113,10 +227,13 @@ def main(argv=None):
     all_ok &= run_step(f"Diff whitespace ({base}...HEAD)", ["git", "diff", "--check", f"{base}...HEAD"])
 
     if args.title is not None:
-        all_ok &= run_step("PR title", [sys.executable, "scripts/check-pr-title.py", "--", args.title])
+        all_ok &= run_step("PR title", [sys.executable, "scripts/check-pr-title.py", "--", args.title],
+                           show_pass_output=True)
 
-    all_ok &= run_step("Repository layout", [sys.executable, "scripts/inferssd/check-layout.py"])
-    all_ok &= run_step("Module layering", [sys.executable, "scripts/inferssd/check-layering.py"])
+    all_ok &= run_step("Repository layout", [sys.executable, "scripts/inferssd/check-layout.py"],
+                       show_pass_output=True)
+    all_ok &= run_step("Module layering", [sys.executable, "scripts/inferssd/check-layering.py"],
+                       show_pass_output=True)
 
     scan_cmd = [sys.executable, "scripts/public-scan.py"]
     if has_upstream:
@@ -124,7 +241,19 @@ def main(argv=None):
     if branch:
         scan_cmd += ["--ref", branch]
     scan_cmd.append(f"{base}..HEAD")
-    all_ok &= run_step("Public content scan", scan_cmd)
+    all_ok &= run_step("Public content scan", scan_cmd, show_pass_output=True)
+    all_ok &= scan_uncommitted_diff()
+
+    if not args.no_script_tests:
+        for script_test in SCRIPT_TESTS:
+            if (ROOT / script_test).is_file():
+                all_ok &= run_step(f"Script test ({script_test})", [sys.executable, script_test])
+
+    if args.shellcheck:
+        if shutil.which("shellcheck"):
+            all_ok &= run_step("Shellcheck", ["shellcheck", "scripts/upstream-snapshot.sh", "bench/device/gate.sh"])
+        else:
+            print("[WARN] Shellcheck: shellcheck not found in PATH (skipped)")
 
     if args.gitleaks:
         if shutil.which("gitleaks"):
@@ -132,9 +261,11 @@ def main(argv=None):
         else:
             print("[WARN] Secret scan (gitleaks): gitleaks not found in PATH (skipped)")
 
-    if args.tests:
+    if args.python:
+        all_ok &= run_python_suite()
+    elif args.tests:
         test_paths = ["framework/tests"] if os.name == "nt" else ["bench/tests", "framework/tests"]
-        all_ok &= run_step("Python tests", [sys.executable, "-m", "pytest", "-q", *test_paths])
+        all_ok &= run_step("Python tests", [sys.executable, "-m", "pytest", "-q", *test_paths], env=pytest_env())
 
     scope = summarize_scope(base)
     if scope:
