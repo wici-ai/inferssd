@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/inferssd/preflight.py."""
 import importlib.util
+import os
 import pathlib
+import subprocess
+import sys
+import tempfile
 import unittest
 
 SCRIPT = pathlib.Path(__file__).with_name("preflight.py")
@@ -34,6 +38,39 @@ class PreflightTests(unittest.TestCase):
 
     def test_resolve_base_prefers_requested(self):
         self.assertEqual(MOD.resolve_base("custom-base"), "custom-base")
+
+    def test_resolve_base_fails_when_main_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="test",
+                GIT_AUTHOR_EMAIL="test@example.com",
+                GIT_COMMITTER_NAME="test",
+                GIT_COMMITTER_EMAIL="test@example.com",
+            )
+            subprocess.run(["git", "-C", td, "init", "-q", "-b", "feature"], check=True)
+            p = pathlib.Path(td) / "a.txt"
+            p.write_text("one\n", encoding="utf-8")
+            subprocess.run(["git", "-C", td, "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", td, "commit", "-q", "-m", "first"], env=env, check=True)
+            p.write_text("one\ntwo\n", encoding="utf-8")
+            subprocess.run(["git", "-C", td, "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", td, "commit", "-q", "-m", "second"], env=env, check=True)
+            with self.assertRaises(SystemExit) as ctx:
+                MOD.resolve_base(None, repo_root=td)
+            self.assertIn("--base", str(ctx.exception))
+
+    def test_empty_and_option_like_titles_fail(self):
+        for bad_title in ("", "--help"):
+            with self.subTest(title=bad_title):
+                p = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--base", "HEAD", f"--title={bad_title}"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("[FAIL] PR title", p.stdout)
 
 
 if __name__ == "__main__":

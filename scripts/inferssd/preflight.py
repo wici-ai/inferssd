@@ -12,9 +12,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 UPSTREAM_SNAPSHOT = "8884f8314ce8ea96d62cd602b6bbf7fc25758a09"
 
 
-def git(*args, check=True):
+def git(*args, check=True, repo_root=None):
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args],
+        ["git", "-C", str(repo_root or ROOT), *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -22,13 +22,16 @@ def git(*args, check=True):
     )
 
 
-def resolve_base(requested):
+def resolve_base(requested, repo_root=None):
     if requested:
         return requested
     for ref in ("origin/main", "main"):
-        if git("rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+        if git("rev-parse", "--verify", "--quiet", ref, check=False, repo_root=repo_root).returncode == 0:
             return ref
-    return "HEAD~1"
+    raise SystemExit(
+        "Preflight error: could not resolve default base ref ('origin/main' or 'main'). "
+        "Fetch main or pass --base <ref> so earlier commits are not skipped."
+    )
 
 
 def classify_area(path):
@@ -106,10 +109,11 @@ def main(argv=None):
 
     all_ok = True
     all_ok &= run_step("Diff whitespace (working tree)", ["git", "diff", "--check"])
+    all_ok &= run_step("Diff whitespace (staged)", ["git", "diff", "--cached", "--check"])
     all_ok &= run_step(f"Diff whitespace ({base}...HEAD)", ["git", "diff", "--check", f"{base}...HEAD"])
 
-    if args.title:
-        all_ok &= run_step("PR title", [sys.executable, "scripts/check-pr-title.py", args.title])
+    if args.title is not None:
+        all_ok &= run_step("PR title", [sys.executable, "scripts/check-pr-title.py", "--", args.title])
 
     all_ok &= run_step("Repository layout", [sys.executable, "scripts/inferssd/check-layout.py"])
     all_ok &= run_step("Module layering", [sys.executable, "scripts/inferssd/check-layering.py"])
