@@ -125,9 +125,10 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 ## Pre-PR self-check
 
 Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so
-automated device review runs immediately on a clean head. Fixed 512-token and 4K-token verification prompts live in
+automated device review runs immediately on a clean head. The fixed verification prompts live in
 [bench/prompts/](bench/prompts/README.md) ([prompt-512.txt](bench/prompts/prompt-512.txt) ·
-[prompt-4096.txt](bench/prompts/prompt-4096.txt)).
+[prompt-4096.txt](bench/prompts/prompt-4096.txt)). The filenames give approximate lengths. Actual token counts
+depend on the tokenizer and chat template.
 
 | Change scope | Required pre-PR verification | Reference |
 | --- | --- | --- |

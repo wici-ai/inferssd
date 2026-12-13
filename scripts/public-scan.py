@@ -18,8 +18,8 @@ IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 # and its public repository bot mention "@wici-infer" (bare spellings remain flagged).
 INTERNAL = re.compile(
     r"HANDOFF-20\d\d|MEMORY\.md|another session"
-    r"|(?<!@)\bwici\b(?! AI|-ai/|\.ai(?![\w-]|\.\w))"
-    r"|(?<=@)wici\b(?!-infer(?![\w-]|\.\w))",
+    r"|\bwici\b(?! AI|-ai/|\.ai(?![\w-]|\.\w))"
+    r"(?!(?<=@wici)-infer(?![\w-]|\.\w))",
     re.IGNORECASE,
 )
 TASK = re.compile(r"\btask[ -]?#?[0-9]+\b", re.IGNORECASE)

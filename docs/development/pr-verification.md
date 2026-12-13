@@ -102,7 +102,7 @@ python3 bench/compare_outputs.py base/result.json candidate/result.json --output
 ```
 
 Attribute any numerical difference or timing delta according to
-[Numerical correctness and performance attribution](../../AGENTS.md#numerical-correctness-and-performance-attribution).
+[Numerical and performance attribution](../../AGENTS.md#numerical-and-performance-attribution).
 
 ## Prepare and update the PR description
 
