@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Pre-PR Verification Guide
 
 This guide provides the concrete commands and device-comparison procedures linked from

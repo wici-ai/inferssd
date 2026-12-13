@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # InferSSD Engineering and Contribution Guide
 
 This file is the single source of truth for contributors, coding agents, and automated PR review in `wici-ai/inferssd`.
@@ -123,8 +124,8 @@ device review runs immediately on a clean head.
   `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely in
   this root `AGENTS.md` and `docs/`.
 - **Licensing & attribution:**
-  - InferSSD source is covered under [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE); per-file `SPDX-License-Identifier`
-    headers are **not** used on InferSSD files.
+  - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) cover InferSSD source. Omit per-file `SPDX-License-Identifier`
+    headers on new InferSSD files added after this guide lands on `main`. Earlier files may carry these headers.
   - Code ported or adapted from `llama.cpp` or any third-party project keeps its original license and any existing
     upstream license/copyright notices, adds a single entry to [NOTICE](NOTICE) if not already listed (`llama.cpp` is
     already listed), and names the source commit in the PR description so the squash commit keeps it.
