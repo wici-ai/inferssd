@@ -278,7 +278,8 @@ class CompareLocalTests(unittest.TestCase):
             b_build, b_fw = _make_fake_repo(root / "base-repo", "base commit", "base-template")
             c_build, c_fw = _make_fake_repo(root / "cand-repo", "cand commit", "cand-template")
 
-            b_res, b_err = compare_local.prepare_side_resources(b_build, b_fw, root / "out-base")
+            # The default CLI uses the same framework for both builds.
+            b_res, b_err = compare_local.prepare_side_resources(b_build, c_fw, root / "out-base")
             c_res, c_err = compare_local.prepare_side_resources(c_build, c_fw, root / "out-cand")
             self.assertIsNone(b_err)
             self.assertIsNone(c_err)
@@ -288,6 +289,17 @@ class CompareLocalTests(unittest.TestCase):
             self.assertNotEqual(b_doc["revision"], c_doc["revision"])
             self.assertIn("base-repo", b_doc["templates"]["dsv"])
             self.assertIn("cand-repo", c_doc["templates"]["dsv"])
+
+            # With cmake -S engine, CMAKE_HOME_DIRECTORY is the engine itself.
+            (b_build / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={b_build.parent / 'engine'}\nGGML_CUDA:BOOL=OFF\n",
+                encoding="utf-8",
+            )
+            direct_res, direct_err = compare_local.prepare_side_resources(b_build, c_fw, root / "out-direct")
+            self.assertIsNone(direct_err)
+            direct_doc = json.loads(direct_res.read_text(encoding="utf-8"))
+            self.assertEqual(direct_doc["revision"], b_doc["revision"])
+            self.assertEqual(direct_doc["templates"], b_doc["templates"])
 
             # Explicit --base-resources overrides generation directly.
             exp_res, exp_err = compare_local.prepare_side_resources(

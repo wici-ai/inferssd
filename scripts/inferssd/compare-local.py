@@ -184,9 +184,13 @@ def resolve_side_engine_dir(build_dir, framework_src, explicit_engine=None):
         for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
             m = CMAKE_HOME_LINE.match(line.strip())
             if m:
-                candidate = Path(m.group(1).strip()) / "engine"
+                home = Path(m.group(1).strip())
+                candidate = home / "engine"
                 if candidate.is_dir():
                     return candidate.resolve()
+                # A standalone engine build uses engine/ itself as the CMake source tree.
+                if (home / "models" / "templates").is_dir():
+                    return home.resolve()
                 break
     fw = Path(framework_src).resolve()
     if fw.name == "src" and fw.parent.name == "framework":
