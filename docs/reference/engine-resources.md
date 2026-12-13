@@ -53,11 +53,13 @@ reports the framework's own version.
 Use `darwin` for an Apple Silicon deployment and `windows` for a Windows one.
 `gpu_backends` lists the GPU backends the engine was built with, of `CUDA`,
 `ROCm`, `Metal` and `Vulkan`; an empty list is a CPU-only build, and `inferssd --version --json`
-reports the list under `capabilities`. The launch applies GPU expert VRAM tier
-settings only when the engine includes a matching tier-capable backend (`CUDA`, `ROCm`, or discrete `Vulkan`). Without the field,
+reports the list under `capabilities`. The launcher checks explicit `vram.max_slots`
+and `vram.reserve_mib` settings against the build's backends (`CUDA`, `ROCm` or
+`Vulkan`). The engine selects the resident tier on discrete Vulkan GPUs and the
+GPU lane on integrated Vulkan GPUs. Without the `gpu_backends` field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
-machine's GPUs. The `qwen4exp` and `qwen35moe` profiles need no template: they
+machine's GPUs. The `qwen4exp`, `qwen35moe`, `gemma4` and `kimi-k3` profiles
 launch with the chat template in their GGUF. Missing selected resources or incompatible
 contract versions fail before engine startup. The descriptor is an operator's
 explicit deployment contract, not a claim that untrusted binaries were verified.

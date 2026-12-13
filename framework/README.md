@@ -40,11 +40,13 @@ result afterwards (`--reprofile` measures again; `--machine PATH` uses a given
 characteristics file and measures nothing); see [machine profile](../docs/reference/machine-profile.md).
 From that file, the engine's facts of the model and the CPUs, GPUs and memory it finds
 at that moment, the launch chooses thread counts, CPU placement, `place.costs`
-and, for an engine with CUDA or ROCm but no usable matching GPU, `vram.budget = 0` (on macOS also
-`host.budget_mib` from the runtime policy). It prefills each prompt in one pass
-(`-b` and `-ub` as large as the context) on every platform, so that a pass reads
-each expert it routes to once; the engine reserves each prompt's own graph. On a
-CUDA GPU that shares host memory it keeps `host.headroom_mib = 4096`. It fills only settings left at their registry
+and, for an engine with CUDA or ROCm but no usable matching GPU, `vram.budget = 0`.
+On macOS and Windows it takes `host.budget_mib` from the runtime policy.
+For models with routed experts it sizes `-b` and `-ub` for one prefill pass per prompt
+on every platform so each pass reads each selected expert once. The engine can
+reduce the pass size to fit the graph. On Linux, when the sole usable CUDA or ROCm
+GPU is profiled and shares host memory, the launch sets `host.headroom_mib = 4096`.
+It fills only settings left at their registry
 defaults and thread options and sizes not given, so explicit values always win.
 The choices are written to the generated `settings.ssd` with `source=strategy`
 receipts and to `strategy.json`, with the values your settings kept and the

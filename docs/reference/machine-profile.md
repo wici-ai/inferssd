@@ -9,10 +9,10 @@ You do not need to run anything for this: the first `inferssd serve` or `cli` on
 a machine measures it, and later launches reuse the file (see
 [launches](#launches)). `inferssd profile` measures or shows it on its own.
 
-Linux, macOS and Windows are supported. On Linux and Windows the GPU transfer
-probe measures CUDA and ROCm GPUs; Vulkan-only display adapters are recorded
-from the OS without transfer measurements, and on macOS the GPU shares system
-memory and is not measured separately.
+Linux, macOS and Windows are supported. The profile requests GPU transfer
+measurements for CUDA on Linux and Windows and for ROCm on Linux. It records
+Vulkan adapters from the OS without transfer measurements. On macOS the GPU
+shares system memory and is not measured separately.
 
 ## Usage
 
@@ -109,8 +109,10 @@ memory, the available memory) to choose:
   the GPU (it refines them as it runs);
 - `vram.budget = 0` when the engine has CUDA or ROCm and no matching GPU is usable, and on
   macOS and Windows the host memory budget from the runtime policy;
-- one prefill pass per prompt on every platform for models with routed experts; on
-  a GPU sharing host memory, a host margin of 4096 MiB (`host.headroom_mib`);
+- batch sizes for one prefill pass per prompt on every platform for models with routed experts.
+  The engine can use smaller passes when the graph does not fit.
+- a host margin of 4096 MiB (`host.headroom_mib`) on Linux when the sole usable
+  CUDA or ROCm GPU is profiled and shares host memory.
 - for a model published with an MTP draft head (an `mtp-*.gguf` file beside the model's
   files), whether to load it. The server measures the launch's decode steps with the head
   once (`--ssd-decode-probe`, about as long as loading the model): the dense time of a step
@@ -140,7 +142,7 @@ directory and to the settings file the launch generates.
 | `cpu` | sysfs on Linux, `sysctl` on macOS, CPU Sets on Windows; ISA from `inferssd-cpuprobe` | Logical CPUs with core, package, SMT siblings, `cpu_capacity` and maximum frequency; performance and efficiency clusters; whether threads can be pinned; the instruction-set features ggml reports (build options such as OpenMP or repacking are left out) |
 | `memory` | `/proc/meminfo`, `hw.memsize` or `GlobalMemoryStatusEx`; `inferssd-cpuprobe` | Total memory, page size, whether the GPU shares system memory, DRAM read bandwidth per thread count |
 | `compute` | `inferssd-cpuprobe` | ggml CPU matrix-multiply speed per weight format at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one (on hybrid CPUs with a wide unprobed gap of at least 5 threads and 1.5x before every CPU but one, replacing the 2-thread point with an even geometric midpoint inside that gap): weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
-| `gpus` | `inferssd-memprobe` (Linux and Windows with CUDA or ROCm GPUs) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth, for every GPU the engine's CUDA or ROCm runtime finds |
+| `gpus` | `inferssd-memprobe` (CUDA on Linux and Windows, ROCm on Linux) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth for the GPUs the probe's runtime finds |
 | `storage:<drive>` | `inferssd-ssdprobe`, one per drive | Random-read bandwidth and latency by request size and queue depth, read with the engine's own reader; the knee queue depth per size |
 
 The identity lists the GPUs, each with the backend the engine runs it on: the
@@ -152,10 +154,10 @@ with its core count as `ioreg` reports it, on Metal (when `ioreg` cannot say, th
 list is empty and profiling continues); and the other AMD and the Intel display
 controllers, on Vulkan, found on the PCI bus on Linux and among the display
 adapters in the registry on Windows. Other display controllers, such as a server's
-management display or a virtual machine's, are left out. CUDA and ROCm carry the
-expert VRAM tier. The installers build the engine for the first of CUDA, ROCm,
+management display or a virtual machine's, are left out. Windows identifies
+AMD display adapters as Vulkan devices. The installers build the engine for the first of CUDA, ROCm,
 Metal and Vulkan among these GPUs, and for the CPU alone when there is none. The
-GPU probe measures every CUDA or ROCm GPU on Linux and Windows, regardless of `CUDA_VISIBLE_DEVICES`,
+GPU probe measures the devices its runtime finds, regardless of `CUDA_VISIBLE_DEVICES`,
 `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; on macOS the GPU shares the
 machine's memory and is not measured. A GPU the probe cannot measure (too
 little free VRAM, or a runtime error) makes the `gpus` section partial, with the
@@ -384,8 +386,8 @@ The saved file is reused section by section. A run measures:
 - the sections of a probe whose output schema changed;
 - a drive given with `--model` that the file does not describe yet;
 - any section whose last attempt failed or was partial (for example a GPU
-  that was busy), except a partial `gpus` section when the engine build ships no
-  memory probe.
+  that was busy), except a partial `gpus` section when the machine identity
+  lists no memory probe.
 
 `cpu`, `memory` and `compute` come from one CPU-probe run and are measured
 together. When nothing needs measuring, the file is left untouched.
@@ -395,9 +397,9 @@ together. When nothing needs measuring, the file is left untouched.
 Reading identity, topology and memory size takes well under a second. The
 probes dominate, with these bounds from their default settings:
 
-- The CPU probe times each format, thread count and token count for at least
-  0.5 s; across seven formats, the log-scale thread sweep, and three token counts
-  that typically takes 30–60 s, plus the DRAM reads.
+- The CPU probe times each supported format, thread count and token count for at least
+  0.5 s. With all eight default formats and three token counts, that is at least
+  12 s per thread count, plus warmup, DRAM reads and any pinned measurements.
 - The SSD probe stops each point after 2 GiB or 5 s. With three request sizes,
   six queue depths and two repeats that is at most 36 points, about three
   minutes per drive on a slow drive and much less on a fast one.

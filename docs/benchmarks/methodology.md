@@ -40,7 +40,7 @@ For an unfinished prefill, `input_tokens / elapsed_prefill` is an **upper bound*
 
 ## Historical benchmark snapshots (Oct 2026)
 
-> **Dated archive:** Everything below documents the **October 2026** 4K benchmark snapshots shown in the [README performance tables](../../README.md#performance-benchmarks) and stored in [current-comparison.json](current-comparison.json). Current `main` is faster following subsequent kernel, I/O, and placement optimizations. These records are retained as historical evidence and do not describe current deployment defaults.
+> **October 2026 archive.** The [README performance tables](../../README.md#performance-benchmarks) match [current-comparison.json](current-comparison.json). Later measurements on [Metal](https://github.com/wici-ai/inferssd/pull/613) and [integrated Vulkan GPUs](https://github.com/wici-ai/inferssd/pull/621) show gains on other workloads. The archived tables do not measure current `main` or its deployment defaults.
 
 The historical README comparisons use the **4K prompt tier** (the input package's label, not context capacity or an exact token count, since chat templates add tokens). All displayed decode rates use **tokens 129–256 of a 256-token output**, confirmed for RTX 5060 Ti, RTX 5090, and DGX Spark on **2026-10-25**. Mac runs used an **8192-token context**, one request, greedy sampling, no prompt-cache reuse, and EOS suppression. Device specifications are listed in [Test hardware](../../README.md#test-hardware).
 

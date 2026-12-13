@@ -37,7 +37,7 @@
 
 ## 性能
 
-> **2026-10 历史快照（当前版本更快）：** 英文 README 中保留的 4K 性能对比表录制于 **2026 年 10 月**，作为历史基线参考；当前 `main` 在后续算子、I/O 与调度优化后性能更高。
+> **历史快照（2026 年 10 月）**。英文 README 中的 4K 性能对比表保留了当时的测量结果。此后，`main` 的算子、I/O 和调度优化已在[部分工作负载](benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026)上提高了吞吐量。
 
 InferSSD 与 llama.cpp、Colibri 在各台测试机器上的历史对比数据见英文 README 的 [Performance benchmarks](../README.md#performance-benchmarks)，长期适用的测量方法与历史归档详情见 [methodology.md](benchmarks/methodology.md)。
 

@@ -80,7 +80,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 2
 inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
 ```
 
-`-hf` defaults to the tested quantization for catalogued repositories (see [Supported models](../models/compatibility.md)) and also accepts any Hugging Face GGUF repository via `-hf owner/name[:quantization]` (such as `:Q8_0` or `:UD-Q4_K_XL`), or an exact file via `-hff` / `--hf-file`. It fetches repository
+`-hf` defaults to the tested quantization for catalogued repositories (see [Supported models](../models/compatibility.md)) and also accepts other Hugging Face GGUF repositories via `-hf owner/name[:quantization]` (such as `:Q8_0` or `:UD-Q4_K_XL`). To select an exact file, use `-hf owner/name -hff path/to/model.gguf` (`--hf-file` is an alias for `-hff`). The launcher fetches repository
 metadata, pins the resolved commit, checks the complete shard set and disk space,
 then downloads just those GGUF files. It never downloads every quantization.
 The first shard's local directory is printed; use `-m` with that path to avoid
@@ -151,7 +151,7 @@ python3 scripts/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
 
-A launch applies static typed settings across Linux, macOS, and Windows. Dense layers run on Metal; routed experts stream from SSD through the CPU sink, with heavy prompt experts accelerated on Metal via the [GPU lane](../architecture/overview.md#the-gpu-lane) so unified memory does not need to hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
+A launch applies static typed settings across Linux, macOS, and Windows. On Apple Silicon, Metal runs dense layers and can accelerate heavy prompt experts and selected decode batches via the [GPU lane](../architecture/overview.md#the-gpu-lane). The CPU sink streams routed experts from SSD so unified memory need not hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
 
 ## Muse on Mac
 
@@ -238,7 +238,7 @@ python3 scripts/engine-resources.py \
   --build build-linux-rocm --output engine-resources.json
 ```
 
-Without ROCm, an AMD GPU can run via Vulkan: discrete Vulkan GPUs use the resident Vulkan expert VRAM tier, while GPUs sharing host memory use the [GPU lane](../architecture/overview.md#the-gpu-lane) for prompt passes and the CPU sink for decode.
+Without ROCm, an AMD GPU can run via Vulkan. Discrete Vulkan GPUs use the resident expert VRAM tier. Integrated GPUs can share prompt processing and, where supported, decode work with the CPU through the [GPU lane](../architecture/overview.md#the-gpu-lane).
 The [resource prerequisites](../development/testing.md#resource-prerequisites) describe I/O, cgroup and pinned-memory requirements.
 
 ### Linux requirements

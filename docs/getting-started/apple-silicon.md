@@ -18,14 +18,14 @@ without routed experts also launch without a profile), and each launch writes to
 run directory. Settings are optional. See the
 [quick start](quickstart.md#prepare-a-launch).
 
-The engine reads the routed experts from the GGUF shards themselves, indexed from
-their headers, without copying model weights. It selects the matching chat template from the deployment
-resources; `qwen4exp`, `qwen35moe`, and `gemma4` keep the template embedded in their GGUF. The server runs
-the same SSD executor as on Linux: Metal computes the dense layers, the CPU
-sink streams and caches routed experts within the process envelope (`host.budget_mib`, or the machine's
-physical memory; see [configuration](../reference/configuration.md)), and heavy prompt-pass experts run on
-Metal via the [GPU lane](../architecture/overview.md#the-gpu-lane) (which holds no experts across layers;
-decode stays on the CPU). There is no cross-layer resident GPU VRAM tier on macOS.
+The engine indexes routed experts from the GGUF headers without copying model weights.
+The `dsv` and `muse` profiles use chat templates from the deployment resources.
+The `qwen4exp`, `qwen35moe`, `gemma4` and `kimi-k3` profiles keep the template embedded in their GGUF.
+
+Metal computes the dense layers. The CPU sink streams and caches routed experts within
+the [host memory budget](../reference/configuration.md). The
+[GPU lane](../architecture/overview.md#the-gpu-lane) can run heavy prompt experts and selected
+decode batches on Metal. There is no cross-layer resident GPU VRAM tier on macOS.
 The launch chooses the decode `-t` and prefill `-tb` thread counts; macOS cannot
 pin threads to CPUs, and `cpu.io_cpus` is only validated. Model-specific memory envelopes need
 measured memory evidence and are not inferred from machine RAM alone.

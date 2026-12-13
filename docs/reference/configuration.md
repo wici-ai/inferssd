@@ -44,12 +44,11 @@ the host memory envelope below less the slots the next-layer prefetch lands in,
 which are all the RAM cache keeps beside a tier there (with `vram.budget = 0`
 the RAM cache takes the envelope). Auto enables no resident VRAM tier where no
 CUDA, ROCm, or discrete Vulkan backend runs. On unified-memory Vulkan and Metal GPUs,
-heavy experts of a prompt pass run through the [GPU lane](../architecture/overview.md#the-gpu-lane),
-which keeps nothing across layers, and `vram.budget = 0` leaves them on the CPU.
-On a CPU-only build, or with another GPU backend, the GPU runs the dense layers
-while the CPU sink computes every routed expert, and an explicit nonzero budget
-is an error. The lane holds no expert across layers, so for it a nonzero budget,
-like auto, only turns it on.
+the [GPU lane](../architecture/overview.md#the-gpu-lane) can run heavy prompt experts
+and supported decode batches from host memory. The lane holds no resident expert
+cache across layers. A nonzero budget or `auto` enables it, and `vram.budget = 0`
+keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
+every routed expert and an explicit nonzero budget is an error.
 
 A byte value for `vram.budget` is the size the tier starts at, not a limit. The
 first decode token grows the tier from there into the VRAM that is free. Two
