@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The routed experts of a model, described once at load: each routed layer's up, gate and down (type, shape and the
 // bytes of one expert) and where each expert's roles lie in the model's files. Whatever reads, holds or computes

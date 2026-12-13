@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ssd/api.h"

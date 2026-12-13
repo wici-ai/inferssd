@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "app-versions.h"
 
 // app-texts.json as an array of bytes, app_texts_json (scripts/xxd.cmake)

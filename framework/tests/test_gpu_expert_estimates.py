@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """GPU estimates follow the native CUDA/ROCm expert executor's per-layer formats."""
 
 import copy

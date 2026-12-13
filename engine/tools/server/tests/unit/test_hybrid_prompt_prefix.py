@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 # Prompt reuse for a model whose memory cannot be rolled back (hybrid or recurrent, such as Qwen3.6), checked against
 # a running server of one with a prompt cache, as `inferssd serve` starts it:
 #   DEBUG_EXTERNAL=1 PORT=<port> pytest unit/test_hybrid_prompt_prefix.py

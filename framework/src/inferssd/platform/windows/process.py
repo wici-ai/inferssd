@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Windows process ownership: job objects for groups and scopes, console Ctrl+C for stops.
 
 Windows has no process groups to signal. Each owned server runs in a

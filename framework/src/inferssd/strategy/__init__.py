@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Launch strategy: the native settings and server arguments for one launch.
 
 A strategy is derived on every launch from the machine characteristics file,

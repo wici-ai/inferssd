@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Where the characteristics file lives, how it is replaced, and what to re-measure."""
 
 from __future__ import annotations

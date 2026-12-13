@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The server renders the assistant turns it generated as it generated them, with the reasoning a client left out.
 // Two generated turns can be alike in content and tool calls and differ in reasoning, as when a model reads the same
 // file twice in a conversation, or the same file in two conversations: each message must get the reasoning of its own

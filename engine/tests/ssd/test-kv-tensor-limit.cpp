@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests single-tensor shader binding limits across backends, memory modules, and llama_context paths:
 // 1. ggml_backend_dev_shader_tensor_limit API (nullptr, CPU, unbounded GPU, limited GPU, meta device).
 // 2. llama_kv_cache::max_context_cells() (Qwen4-35B-A3B / Intel Arc 140T 1 GiB - 4 regression,

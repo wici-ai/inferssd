@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-ssd/store/index.h"
 #include "ggml-ssd/store/expert-layout.h"
 #include "ggml.h"

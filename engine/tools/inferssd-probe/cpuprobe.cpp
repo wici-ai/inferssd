@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // inferssd-cpuprobe: CPU matrix throughput per weight format, measured with ggml's CPU backend (the kernels the engine
 // runs), and DRAM read bandwidth. Prints one JSON object on stdout; diagnostics go to stderr.
 #if defined(_WIN32)

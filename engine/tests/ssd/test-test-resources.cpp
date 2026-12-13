@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The test prerequisites classify a missing resource as a skip and everything else as a failure.
 #include "test-resources.h"
 #include <functional>

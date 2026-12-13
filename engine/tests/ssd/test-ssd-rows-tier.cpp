@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A decode step of several rows against the GPU tier (ssd_vram_format_api prepare_rows, launch_rows), with a stand-in
 // provider the test injects: its tier holds fixed experts of each layer, admits none, and gives each route to one a row
 // computed from the expert, the route's input row and its weight alone, as an engine call a row does. The step as one

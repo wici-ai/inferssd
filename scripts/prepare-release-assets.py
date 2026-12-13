@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Prepare one release from the checked macOS and Windows packages of one commit."""
 
 from __future__ import annotations

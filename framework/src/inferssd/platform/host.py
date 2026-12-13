@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """This host's owned-execution mechanisms, POSIX or Windows, chosen once at import.
 
 The shared controller, guardian and worker algorithms use only these names;

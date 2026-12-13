@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Friendly commands that prepare inputs for the existing owned launcher."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The Win32 calls of the Windows ownership mechanisms, through ctypes.
 
 This is the only module that reaches the Win32 API. Each function makes one

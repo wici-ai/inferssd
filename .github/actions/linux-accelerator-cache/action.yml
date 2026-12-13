@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 name: Linux accelerator compiler cache
 description: Retain compiler results without per-object requests to Actions cache.
 inputs:

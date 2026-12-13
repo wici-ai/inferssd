@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Explicit historical math reference; never linked into a production backend.
 #include "../../../ggml/src/ggml-cpu/ggml-cpu.c"
 #include "routed-math.inc"

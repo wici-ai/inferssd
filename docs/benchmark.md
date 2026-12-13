@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Benchmark methodology
 
 [Back to 4K results](../README.md#performance-benchmarks)

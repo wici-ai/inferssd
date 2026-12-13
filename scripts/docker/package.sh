@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
 # Put an engine build and the framework in PACKAGE as the Docker image holds them
 # (scripts/docker/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
 # and libraries in bin, the chat templates, the licenses, and a virtual environment with the

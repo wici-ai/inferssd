@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The read ring for this OS: io_uring on Linux, IoRing (or overlapped reads)
 // on Windows, and a worker pool elsewhere. All share linux_ring's interface.

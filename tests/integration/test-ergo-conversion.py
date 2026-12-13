@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-
 from collections import Counter
 from pathlib import Path
 import subprocess

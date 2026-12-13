@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """File location, atomic replacement under the lock, and the refresh plan."""
 
 from __future__ import annotations

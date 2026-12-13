@@ -1,5 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: Apache-2.0
 # Check a package from scripts/package-macos.sh as a Mac without developer tools meets it: every
 # binary depends only on macOS and the package and is signed, nothing calls a developer tool, and
 # scripts/install.sh installs it from its package list, after which the engine answers and

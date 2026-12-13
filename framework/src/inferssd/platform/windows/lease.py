@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Windows device lock, descriptor passing and leases, over inherited handles.
 
 The device lock is its lock file opened with no sharing. No other open of the

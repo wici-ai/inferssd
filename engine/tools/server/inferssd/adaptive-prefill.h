@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "prompt-cache.h"
 #include "../server-common.h"

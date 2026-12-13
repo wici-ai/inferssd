@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A relocatable console entry point; pip's generated launcher embeds its build-time Python path.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

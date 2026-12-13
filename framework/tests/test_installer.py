@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Exercise the piped installer with a synthetic toolchain, never compiling a model."""
 
 import os

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #undef NDEBUG
 #include "ggml-ssd/gpu/provider.h"
 #include <cassert>

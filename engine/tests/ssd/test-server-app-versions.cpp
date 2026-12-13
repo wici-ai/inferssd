@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The texts in which versions or variants of an agent app differ, rendered as one text
 // (tools/server/inferssd/app-versions.h). The fixtures are trimmed from requests the apps sent; the texts of the apps'
 // versions are those of tools/server/inferssd/app-texts.json.

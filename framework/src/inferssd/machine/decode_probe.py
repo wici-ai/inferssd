@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Optional synthetic matvec measurements on the GPUs with the VRAM tier (CUDA, ROCm). No model is
 loaded or executed."""
 

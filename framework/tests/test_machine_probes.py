@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Probe discovery, invocation and JSON parsing with recorded outputs; nothing is executed."""
 
 from __future__ import annotations

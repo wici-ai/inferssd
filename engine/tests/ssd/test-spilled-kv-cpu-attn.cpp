@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests Host-RAM Spilled KV 1-Token Decode CPU-Native FlashAttention:
 // 1. GQA-tiled CPU GGML_OP_FLASH_ATTN_EXT numerical parity across KV types (F32, F16, BF16,
 //    Q8_0, Q4_0, mixed), GQA ratios (1, 4, 8, 12), head dims (64, 128, 256, MLA DV!=DK),

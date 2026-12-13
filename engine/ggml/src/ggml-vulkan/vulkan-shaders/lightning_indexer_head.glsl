@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "types.glsl"
 
 layout (binding = 0) readonly buffer Q { float data_q[]; };

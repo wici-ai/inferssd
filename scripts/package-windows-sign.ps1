@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 param(
   # Each a directory as package-windows.ps1 leaves it: one package ZIP and its listing.
   [Parameter(Mandatory = $true)][string[]]$Directory,

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests for immediate Responses API title synthesis (inferssd/fast-title.h), covering ChatGPT desktop app and Codex
 // CLI schemas, streaming and non-streaming wire formats, UTF-8 / CJK / emoji truncation, multiline prompts, negative
 // non-title requests, and the INFERSSD_DISABLE_FAST_TITLE escape hatch.

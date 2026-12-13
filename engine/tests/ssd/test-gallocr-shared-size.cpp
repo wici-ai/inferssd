@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Backends of one buffer type share one compute buffer (the CPU and BLAS backends). The size probe reports that
 // buffer once, at the first of its ids, as the buffer's held size is reported: a caller that adds the sizes up to ask
 // for memory asked for it twice, and a prompt graph on a Mac was refused memory it did not need.

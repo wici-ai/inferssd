@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests runtime dynamic VRAM F16 -> VRAM Q8_0 (+Hadamard) KV cache compression and 4-tier hierarchy:
 // 1. Exact mathematical equivalence between dynamic F16 -> Hadamard -> Q8_0 conversion and
 //    ggml_gen_hadamard + ggml_mul_mat + ggml_cpy(Q8_0) across head_dim = 64, 128, 256.

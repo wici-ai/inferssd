@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "llama-model-loader.h"
 #include "llama-hparams.h"
 #include <algorithm>

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Internal to the portable read rings (pool_ring, win_ring): linux_ring's
 // semantics written once over a small backend interface.

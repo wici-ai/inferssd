@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The expert layout a GPU tier is declared (ssd_vram_tier_api declare): its formats and which layer has which. A
 // tier reads no extent, so none is given.

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Select GGUFs from a Hugging Face repository and download one pinned snapshot."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Published base-model prefixes from before the adapter provenance marker.
 // The publisher reads this inventory at the engine revision being advertised.
     {82347166, "efbe8fa80eeb8ad7885c05ceffa5cccf4384064c2df7d903a34b08288c0b5a07"},

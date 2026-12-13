@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // key, kind, min, max, default literal, unit, producer, scope (platform bits), backend, description
 // The scope names the platforms whose mechanisms a setting configures. The backend, when not empty, lists the GPU
 // backends whose expert tier the setting configures (CUDA, and HIP for AMD GPUs, both built from ggml's CUDA sources):

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 # Usage: irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 # Install the precompiled Windows package without developer tools. A source build is an
 # explicit developer option; either path keeps the working installation until checks pass.

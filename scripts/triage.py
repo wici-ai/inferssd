@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Label new issues and assign them to their owner.
 
 An issue form already sets its type label (bug, app, model-request, enhancement, perf

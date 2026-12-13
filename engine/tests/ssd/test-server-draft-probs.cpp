@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A completion that drafts reports what one that does not reports: as many tokens, whether it stops at its limit or at
 // the end of the context, and for each token a verified draft keeps the probabilities of its own row, whether the draft
 // token was accepted, rejected or followed the draft.

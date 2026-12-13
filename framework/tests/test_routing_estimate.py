@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """General routing estimates, physical capacity bounds and sample-independent predictions."""
 
 from dataclasses import replace

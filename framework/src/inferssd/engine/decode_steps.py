@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The engine's measurement of a model's decode steps, and the measurements this machine keeps.
 
 ``inferssd-server <a launch's arguments> --ssd-decode-probe`` loads the model and its context as

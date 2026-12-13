@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Platform memory layer: aligned blocks and the elastic arena round trip,
 // checking that discard returns a slot's charge where each OS accounts it
 // (Linux residency, macOS phys_footprint, Windows commit charge).

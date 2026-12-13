@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
 #include "llama-attn-spill.h"

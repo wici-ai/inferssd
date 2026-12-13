@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // End-to-end contract and numerical tests for the discrete Vulkan VRAM tier:
 //   1. Provider discovery via ggml_backend_ssd_dev_provider_v1
 //   2. Decode admission, residency->held(), SWIGLU / SWIGLU_CLAMP / SITU accuracy

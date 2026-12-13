@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Machine identity and drive keys from fake sysfs/procfs trees and command replies."""
 
 from __future__ import annotations

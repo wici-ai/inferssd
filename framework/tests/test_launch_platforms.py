@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Typed launch commands for every platform and profile, frozen as goldens.
 
 Canned host facts stand in for each target host, so every platform's command

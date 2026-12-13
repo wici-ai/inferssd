@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "llama-kv-cache-msa.h"
 
 #include "ggml-backend.h"

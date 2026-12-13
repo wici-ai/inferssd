@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 // Keep the real imported declarations intact, including on Windows DLL builds.

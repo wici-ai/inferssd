@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An op that reads a cache a GPU holds (a KV or recurrent state the context keeps in that GPU's buffer) runs on that
 // GPU, wherever it falls in the graph. Placed by its neighbours instead, a row read of the cache between two CPU nodes
 // (the CPU-run experts of a MoE layer, then a row lookup in a host table) went to the CPU, where no decode graph runs

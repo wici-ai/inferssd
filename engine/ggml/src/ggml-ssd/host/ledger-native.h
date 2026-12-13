@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Host-memory ledger on macOS and Windows: the two terms and the limits of room.h from native budget sources, as
 // ledger.h measures them on Linux, so the arbiter and everything it admits run the same logic on every OS.

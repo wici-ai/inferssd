@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The facts of a model as the engine would load it (llama_ssd_model_facts), from its files' headers alone: a planner
 // takes them before any weight is read or any backend starts. They come from the steps the load takes (the loader,
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over

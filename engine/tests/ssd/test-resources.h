@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Test prerequisites only: never add a runtime fallback or hide numerical/I/O defects.
 // A missing resource throws `unavailable` (exit 77, a skip); anything else is a failure.

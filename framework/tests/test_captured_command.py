@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Commands whose output is parsed run in the C locale, whatever the user's locale."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Strategy derivation on recorded machine characteristics and synthetic GGUF headers."""
 
 from __future__ import annotations

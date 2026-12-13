@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "../../ggml/src/ggml-ssd/host/arbiter.h"
 #include "../../ggml/src/ggml-ssd/host/expert-cache.h"
 #include "../../ggml/src/ggml-ssd/host/ledger.h"

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-ssd/gpu/transport.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/io/read-ring.h"

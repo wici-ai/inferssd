@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "server-context.h"
 #include "server-prompt-cache-fixture.h"
 #include "inferssd/prompt-cache.h"

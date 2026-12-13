@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Machine profile
 
 InferSSD measures each machine once and keeps the result in a characteristics

@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
 # Build InferSSD into one archive for Apple silicon: the engine, its probes and a Python of its
 # own with the framework, in a directory that runs wherever it is unpacked, on any Apple silicon
 # Mac with macOS 15 or later. Making it needs what a source build needs (Xcode or the Command Line

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Server log lines the desktop app reads
 
 [Back to documentation](README.md)

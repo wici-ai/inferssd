@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "kv-backing.h"
 #include "llama-impl.h"
 

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The GPU lane against the chain computed by hand: weights where the device cannot read them (copied), weights in
 // registered host memory (in place), and a failed read, which must end the pass with an error and every other credit back.
 // Then layers of different formats in one pass, each declared: a larger one after a smaller one, a supported one after

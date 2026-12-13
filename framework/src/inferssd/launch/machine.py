@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The machine characteristics an executed launch derives its strategy from.
 
 Before it resolves, an executed launch makes sure the per-user characteristics

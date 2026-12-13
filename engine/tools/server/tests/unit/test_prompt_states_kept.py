@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 # A conversation of a model whose memory cannot be rolled back (sliding window or hybrid, such as Gemma 4 or Qwen3.6)
 # goes on from its own state after another conversation behind the same system prompt and tools took the slot,
 # checked against a running server of such a model with a prompt cache, as `inferssd serve` starts it:

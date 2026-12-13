@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Which of a run's memory samples are written: all of the load, then few unless memory moves."""
 
 from inferssd.platform.worker import (

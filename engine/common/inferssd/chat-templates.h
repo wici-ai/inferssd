@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #pragma once
 #include "../chat.h"
 #include "../chat-auto-parser.h"

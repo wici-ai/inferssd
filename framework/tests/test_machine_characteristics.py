@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The inferssd-machine/1 file: validation names the field, serialization is stable."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A usage event says which route a request came to and who sent it, and why it failed, so a host can show each
 // request without reading the server log. The caller is known by its API key: a name the host gave it, written
 // inferssd-<name>, or the first 10 characters of any other key, which may be a secret. Writes the events of a few

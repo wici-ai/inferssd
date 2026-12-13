@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "llama-engram.h"
 
 #include "ggml.h"

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "parser.h"
 #include "ggml.h"
 #include "gguf.h"

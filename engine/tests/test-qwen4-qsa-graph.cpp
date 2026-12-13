@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Regression tests for Qwen4 QSA compact pool_visible masks and tiled graph_max_nodes() sizing.
 
 #include "ggml.h"

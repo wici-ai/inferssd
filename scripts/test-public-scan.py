@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Exercise JSON decoding and company-name rules without weakening public-content checks."""
 import contextlib
 import importlib.util

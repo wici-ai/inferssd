@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Ported from ggml-org/llama.cpp src/models/glm5-next.cpp (commit d50776f4637784862e6dc3cffbd3b89f8cf9232c).
 #include "models.h"
 

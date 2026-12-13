@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Measure the machine and build its characteristics.
 
 CPU topology and memory size are read directly. The CPU probe measures ggml

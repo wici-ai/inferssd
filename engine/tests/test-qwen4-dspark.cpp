@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // End-to-end tests for DSpark and DFlash2 speculative decoding on Qwen4 (qwen4exp).
 
 #include "common.h"

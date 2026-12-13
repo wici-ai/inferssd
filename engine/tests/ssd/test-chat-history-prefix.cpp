@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An assistant message that has been sent renders to the same text whatever follows it, so the prompt cache, which
 // matches a token prefix, keeps a finished turn when the next user message arrives. Renders a conversation up to a
 // tool result, then the same conversation with an answer and a new user message after it, and requires the first to

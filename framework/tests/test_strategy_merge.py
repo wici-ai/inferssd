@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Merging a strategy into typed settings: user values win, dependent values stay consistent."""
 
 from __future__ import annotations

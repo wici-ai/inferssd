@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // RAM expert-cache owner. Payload arena, budget admission, first touch,
 // retention, reclaim and leases live here; executors borrow ranges for compute.

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests layer-wise three-tier KV cache spill (RESIDENT -> HOST -> SSD -> HOST -> RESIDENT):
 // 1. Partial CPU -> SSD layer-wise spill and incremental restoration.
 // 2. Discrete GPU three-tier progression (VRAM -> growable Host RAM -> SSD) and promotion back.

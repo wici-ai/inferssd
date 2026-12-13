@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Locate and run the native probes, and turn their JSON into characteristics sections.
 
 Each probe prints one JSON object on stdout and a one-line reason on stderr when

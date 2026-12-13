@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 # Usage events written to INFERSSD_USAGE_DIR; see docs/usage-events.md.
 import json
 import threading

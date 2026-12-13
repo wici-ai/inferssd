@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "lightning-indexer-select.cuh"
 #include "lightning-indexer.cuh"
 #include "row-mask.cuh"

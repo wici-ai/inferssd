@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Cross-platform unit test for ggml_backend_cpu_device_buffer_type_growable:
 // 1. Discovery of growable buffer type and set_committed/get_committed procs on Linux, macOS, and Windows.
 // 2. Non-growable CPU buffer no-op semantics, zero-size buffer, and overflow rejection.

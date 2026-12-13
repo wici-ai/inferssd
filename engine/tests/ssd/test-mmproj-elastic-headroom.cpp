@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Regression tests for multimodal projector (mmproj) allocation safety and elastic headroom:
 // 1. clip_init() returns null cleanly instead of triggering GGML_ASSERT(buffer) when the GPU
 //    backend fails weight allocation (OOM).

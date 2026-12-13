@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Translated from README.md at 8b1b6500. The English README is authoritative. -->
 <h1 align="center">用你的固态硬盘运行 MoE 大模型</h1>
 

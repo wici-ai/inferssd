@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "fast-title.h"
 #include "../server-common.h"
 

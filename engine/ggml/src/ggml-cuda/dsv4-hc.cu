@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "dsv4-hc.cuh"
 
 #include <cstdint>

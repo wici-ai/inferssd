@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Historical CPU mathematical variant of routed MUL_MAT_ID (the predecessor's Kimi K3 path), explicit test
 // reference only.
 // All retired observers and optional pruning are folded to the supported defaults.

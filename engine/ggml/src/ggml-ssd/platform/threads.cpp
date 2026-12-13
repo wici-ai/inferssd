@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00 // CPU Sets need Windows 10; set before any header pulls in the SDK
 #endif

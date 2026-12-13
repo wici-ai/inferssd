@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ssd/ple-reader.h"
 #include "ggml.h"
 #include "ggml-ssd/platform/file.h"

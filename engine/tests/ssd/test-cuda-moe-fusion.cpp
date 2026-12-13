@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Standalone host unit tests for ggml-cuda Round 6 MoE reduce subgraph matcher
 // (moe-fusion.h) and bounded Q8_1 activation-quantization reuse cache (activation-quant-reuse.h).
 

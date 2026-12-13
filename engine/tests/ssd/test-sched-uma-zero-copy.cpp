@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Unified-memory (UMA) cross-split zero-copy tests:
 // 1. GPU -> CPU reads directly from host-accessible UMA GPU compute buffers without input_cpy.
 // 2. CPU -> GPU allocates cross-split host outputs directly in the UMA GPU compute buffer.

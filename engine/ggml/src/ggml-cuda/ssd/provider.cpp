@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-cuda.h"
 

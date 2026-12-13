@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """End-to-end profiling with a fake host and recorded probe outputs."""
 
 from __future__ import annotations

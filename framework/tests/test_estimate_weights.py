@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Derive active weights from the engine's tensor roles for arbitrary local checkpoints."""
 
 from inferssd.strategy.inputs import facts_from_engine, model_facts_from, model_facts_json

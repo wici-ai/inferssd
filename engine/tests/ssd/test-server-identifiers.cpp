@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The stand-ins for the identifiers of the user and the session, and Claude Code's billing line
 // (tools/server/inferssd/identifiers.h).
 

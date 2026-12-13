@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "llama.h"
 #include "ggml-backend.h"
 #include <cstring>

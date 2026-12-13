@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Small deterministic integration fixture. No model-quality/performance claims."""
 import sys,json
 from pathlib import Path

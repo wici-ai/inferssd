@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A split with no inputs waits for the previous split's backend before it runs: the allocator may have given it memory
 // that the previous split still reads. A GPU backend copies a split's inputs from host memory asynchronously, so the
 // copy runs on the GPU after the scheduler has moved on to the next split. A CPU split with no inputs after it then must

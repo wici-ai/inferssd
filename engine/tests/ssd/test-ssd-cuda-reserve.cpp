@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-cuda/ssd/reserve-budget.h"
 #include "ggml-cuda/ssd/reserve-registry.h"
 #include "ggml-ssd/runtime-services.h"

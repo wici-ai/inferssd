@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The machine characteristics file, schema inferssd-machine/1.
 
 The file describes the machine only: no model facts, placement or cache sizes,

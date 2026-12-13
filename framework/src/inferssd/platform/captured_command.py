@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The one way the framework runs a command and reads its output."""
 
 from __future__ import annotations

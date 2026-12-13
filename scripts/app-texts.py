@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Write the profile table the server uses to unify app tool and skill texts (engine/tools/server/inferssd/app-texts.json).
 
 Usage: scripts/app-texts.py --macos REQUEST.json... --windows REQUEST.json... [--out FILE] [--profile-id ID]

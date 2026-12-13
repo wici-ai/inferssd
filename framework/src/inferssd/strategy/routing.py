@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Capacity and rank-based routing assumptions shared by all MoE models."""
 
 from __future__ import annotations

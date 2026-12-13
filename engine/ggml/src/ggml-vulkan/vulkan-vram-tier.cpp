@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Resident VRAM expert tier for discrete Vulkan GPUs.
 //
 // Shares vram_slot_table with the CUDA/ROCm tier for deterministic heat/eviction,

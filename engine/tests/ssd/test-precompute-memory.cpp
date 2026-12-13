@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"

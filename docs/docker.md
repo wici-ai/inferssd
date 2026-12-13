@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Docker
 
 [Back to the quick start](quickstart.md)

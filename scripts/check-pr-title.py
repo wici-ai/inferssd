@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Check a pull request title against the commit-title rules in AGENTS.md.
 
 Pull requests are squash-merged, so the title becomes the commit subject on main.

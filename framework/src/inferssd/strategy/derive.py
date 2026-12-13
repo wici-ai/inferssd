@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Derive one launch's native settings, thread pools and server arguments.
 
 ``derive`` is a pure function of the machine characteristics, the model's

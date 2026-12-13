@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The native budget sources of ledger-native.h, one implementation per OS.
 #include "ledger-native.h"
 

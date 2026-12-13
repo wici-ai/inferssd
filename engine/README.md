@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # InferSSD engine
 
 The InferSSD inference engine: model loading, the SSD expert store, the CPU,

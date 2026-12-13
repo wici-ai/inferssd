@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Strategy inputs: model facts from the engine's facts of a model, runtime facts from hosts."""
 
 from __future__ import annotations

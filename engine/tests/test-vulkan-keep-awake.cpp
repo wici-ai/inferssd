@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The Vulkan backend keeps a discrete GPU under Linux runtime power management awake while it uses it
 // (vk_keep_awake in ggml-vulkan.cpp): with a buffer in its VRAM and no work for twice the autosuspend delay, the GPU
 // must stay active, so the kernel never moves the buffer to host memory. Without the keeper an idle GPU suspends after

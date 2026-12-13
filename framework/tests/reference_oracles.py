@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Loading the frozen reference scripts in fixtures/oracle, and exact value encoding."""
 
 from __future__ import annotations

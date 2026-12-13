@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // reasoning_effort is fitted to what the chat template offers, as /props reports it, so each client's own words run
 // on any model: a value the template takes is used as it is; "none" turns thinking off, or takes the least effort
 // where the template cannot; an effort on the ladder minimal < low < medium < high < xhigh < max (ultra and

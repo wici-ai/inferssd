@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX

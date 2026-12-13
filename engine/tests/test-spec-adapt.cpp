@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The draft length common_speculative_adapt picks from the costs it measures,
 // plus MTP draft p_min / fast-argmax / graph-rebuild tracking regressions.
 #include "ggml.h"

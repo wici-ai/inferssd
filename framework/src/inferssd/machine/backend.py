@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The GPU backend to build the engine with on this machine, for the installers.
 
 ``python -m inferssd.machine.backend`` prints CUDA, ROCm, Metal, Vulkan or CPU.

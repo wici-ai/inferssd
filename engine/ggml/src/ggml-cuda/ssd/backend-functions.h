@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ggml-cuda.h"
 #include "gpu-runtime.h"

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Small streaming terminal client for the server owned by this invocation."""
 
 from __future__ import annotations

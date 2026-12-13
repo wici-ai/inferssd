@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Deterministic scheduler split-audit unit tests (runs on CPU-only CI):
 // Verifies that execution-backend + split-count auditing catches:
 // 1. Single-split clean GPU graphs (passes with n_splits == 1).

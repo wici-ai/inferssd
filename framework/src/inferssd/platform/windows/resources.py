@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Windows bounded-resource checks, used only by an explicitly started worker.
 
 The worker runs in its guardian's job, whose commit limit is the policy's

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The machine profile and the launch strategy in inferssd launch.
 
 Recorded dry-runs use a real characteristics fixture and a synthetic GGUF

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """A launch drafts with the MTP head published with its model, where the engine drafts with one
 and drafting can be faster on the machine."""
 

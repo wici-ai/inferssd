@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The engine is C++17: it concatenates std::filesystem::path::u8string() with std::string, which
 // C++20 turns into std::u8string. A compiler that defaults to C++20 (GCC 16) must still build C++17.
 #include <filesystem>

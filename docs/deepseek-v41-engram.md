@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # DeepSeek-V4.1 Engram layouts and GSQ-RCO GGUFs
 
 [Back to documentation](README.md)

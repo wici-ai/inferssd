@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "activation-quant-reuse.cuh"
 #include "activation-quant-reuse.h"
 #include "mmvq.cuh"

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Grouped prefill over a ggml backend, for a GPU that shares host memory: see graph-lane.h.
 #include "graph-lane.h"
 #include "shared-memory.h"

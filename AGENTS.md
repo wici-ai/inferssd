@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # InferSSD Engineering and Contribution Guide
 
 This file is the single source of truth for contributors, coding agents, and automated PR review in `wici-ai/inferssd`.

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Exercise the issue triage, and keep it in step with the issue forms."""
 import importlib.util
 import json

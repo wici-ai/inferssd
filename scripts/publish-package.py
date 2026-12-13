@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Publish a released platform package and point its package list at it.
 
 Usage: APP_VERSIONING_TOKEN=... scripts/publish-package.py DIST_DIR

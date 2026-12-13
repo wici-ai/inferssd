@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
 #include "../gpu/provider.h"
 #include "../platform/file.h"

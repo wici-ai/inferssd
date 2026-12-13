@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Boundary verification for Vulkan compute dispatches whose row/token dimensions exceed
 // Vulkan's minimum guaranteed maxComputeWorkGroupCount (65535), such as 66k-token prefill ubatches.
 

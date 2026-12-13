@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "expert-homes.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"

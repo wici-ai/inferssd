@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An op that writes through a view runs on the backend that holds the storage it writes. Left to the op's own
 // backend, it writes to a copy (the mask stays unwritten) or into memory that backend does not own (a crash).
 

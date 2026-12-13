@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """POSIX mechanisms behind the shared ownership algorithms: descriptors and sessions.
 
 The device lock is flock on one open file description, which every owner

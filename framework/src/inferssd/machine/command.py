@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The ``inferssd profile`` command: measure this machine once and keep the result."""
 
 from __future__ import annotations

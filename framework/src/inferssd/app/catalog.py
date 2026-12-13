@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The models InferSSD supports, with the facts of their tested quantization.
 
 Each model's facts are ``model_facts_json`` of the engine's facts of its shards

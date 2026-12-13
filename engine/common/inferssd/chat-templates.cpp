@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "chat-templates.h"
 #include "../chat-peg-parser.h"
 #include "../common.h"

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // inferssd-ssdprobe: random-read bandwidth and latency of the drives that hold
 // the given files, read the way the engine reads experts: uncached opens
 // (platform::open_direct) and the engine's own read ring (io_uring on Linux,

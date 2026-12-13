@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Regression tests for ggml_backend_sched_plan detach/swap sharing reserved galloc buffers,
 // buffer-epoch invalidation on reallocation (including ggml_gallocr_alloc_reserved and unified
 // SSD scheduler hooks with n_stream == 0), and mixed-quant MUL_MAT_ID cache/alignment parity.

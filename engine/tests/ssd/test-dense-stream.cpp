@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Streamed weights through the context's real SSD owner, its GPU transport and the scheduler: matrices in host memory
 // (a plain CPU buffer and the GPU's pinned host buffer, one through a reshape) whose products the GPU runs, their
 // copies in a device ring smaller than a graph's weights. Each product equals the one of the same weights in device

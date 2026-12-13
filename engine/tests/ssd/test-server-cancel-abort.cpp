@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Tests for client-cancel abort tracking in server_queue and split-level abort in ggml_backend_sched.
 #include "ggml-backend.h"
 #include "ggml.h"

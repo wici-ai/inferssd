@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 name: CI native build
 
 # The runner group allows this workflow at an immutable commit. Keep the runner

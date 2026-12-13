@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // What a decode step costs on this machine apart from its routed experts (--ssd-decode-probe), for the framework to
 // decide before a launch whether drafting can pay. A draft, even one accepted whole, saves only a step's shared work:
 // each token it gives still runs its own routed experts, which the framework counts itself. So the probe loads the

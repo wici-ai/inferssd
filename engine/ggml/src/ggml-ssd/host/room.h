@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Room in this machine's DRAM for `extra` more bytes, the same arithmetic on every OS. Two terms size the expert
 // caches:

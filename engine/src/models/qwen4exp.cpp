@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Graph ported from llama.cpp 2e0d86bebc, with packed projections from 9581154a22.
 #include "models.h"
 #include "llama-impl.h"

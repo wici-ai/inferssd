@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An op that writes into a GPU's own buffer cannot move to another backend. When that GPU refuses the op (its source
 // outgrows what the GPU's kernels address, as a long prompt's view of a whole ubatch does), the scheduler cannot place
 // the graph: it refuses it, and the same graph over fewer tokens runs. It used to abort the process.

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Generate a portable synthetic Hugging Face Ergo MXFP4 checkpoint."""
 
 import argparse

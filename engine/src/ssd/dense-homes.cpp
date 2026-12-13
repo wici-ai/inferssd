@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "ggml-ssd/gpu/provider.h"

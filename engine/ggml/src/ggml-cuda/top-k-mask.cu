@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Ported from llama.cpp 2e0d86bebc.
 #include "top-k-mask.cuh"
 #include "convert.cuh"

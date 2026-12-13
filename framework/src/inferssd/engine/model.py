@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The facts of a model as the engine would load it: ``inferssd-server --ssd-model-facts``.
 
 The engine reads the model's GGUF headers the way its load does (the NextN blocks

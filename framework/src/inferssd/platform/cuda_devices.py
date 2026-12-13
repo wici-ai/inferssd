@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Read visible device UUIDs from the CUDA driver in the server's environment."""
 
 from __future__ import annotations

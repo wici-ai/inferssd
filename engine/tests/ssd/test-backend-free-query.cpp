@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The queries the parser answers before it loads backends: the real
 // parser, compiled with its backend loader redirected to a tripwire.
 #include "arg.h"

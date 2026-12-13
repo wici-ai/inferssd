@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An independent GPU compute prefix immediately following a CPU split (e.g., MoE shared experts running
 // alongside a CPU MoE sink) is launched asynchronously on the GPU right after the CPU split's inputs
 // are copied to host memory and before the CPU split runs, so GPU compute overlaps CPU/SSD work.

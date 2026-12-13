@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Pre-inference decode cost model, with explicit placement and routing assumptions.
 
 Synthetic matrix measurements price arithmetic. The MoE reference uses one rank-based

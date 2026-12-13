@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 <#
 Signs Windows code with WiCi AI's certificate through SSL.com eSigner, the one way a release signs.
 eSigner's malware blocker, on for WiCi AI's credential, signs only a file it has scanned: each file

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Amazon Ergo
 
 InferSSD's bundled engine reads `ergo` GGUF text weights and supports ungated `relu_sqr` routed experts (with per-expert post-MLP RMS normalization) in the grouped SSD expert executor. The architecture and converter definitions are backported from [llama.cpp PR #33485](https://github.com/ggml-org/llama.cpp/pull/33485) (revision `c2f3eee984da93dd421d02f392d3fe8f987e48c7`).

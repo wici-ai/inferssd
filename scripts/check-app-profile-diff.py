@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Classify how a newly captured app request compares with a published app profile (L0/L1/L2).
 
 Usage:

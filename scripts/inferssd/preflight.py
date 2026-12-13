@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Run local pre-PR checks aligned with AGENTS.md before opening or marking a PR ready."""
 import argparse
 import collections

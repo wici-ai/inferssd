@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The routed-expert formats the engine's CPU expert executor computes.
 
 The executor multiplies each expert weight row against an input row quantized to the weight type's

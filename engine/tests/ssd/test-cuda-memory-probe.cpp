@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ggml-cuda.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>

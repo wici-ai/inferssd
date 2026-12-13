@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "models.h"
 
 llm_build_hy_v3::llm_build_hy_v3(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {

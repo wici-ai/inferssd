@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Whether a launch drafts with the MTP head published with its model.
 
 A step that verifies n drafted tokens runs the model on n + 1 rows. The rows share the step's

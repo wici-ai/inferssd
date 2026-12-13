@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Invariants of pre-inference estimation: budgets, devices, and unknown locality."""
 
 import copy

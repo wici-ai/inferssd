@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The profile command: measure, save, summarize and show, with a fake host and probes."""
 
 from __future__ import annotations

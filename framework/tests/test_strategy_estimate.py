@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Decode speed estimates of the supported models from a machine profile."""
 
 from __future__ import annotations

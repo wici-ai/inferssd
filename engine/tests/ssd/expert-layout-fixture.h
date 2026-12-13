@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // A test's expert layout: built as the engine builds it (ssd::store::expert_layout::build) from the fixture's routed
 // layers and a role resolver that gives each expert role as its read (an aligned start and whole pages, the page

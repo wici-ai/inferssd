@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The platform file layer on this OS: direct and buffered opens, positional
 // reads against known bytes, identity, and error reporting.
 #include "platform/file.h"

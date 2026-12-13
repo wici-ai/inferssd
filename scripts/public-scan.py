@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Check public changes without exposing matched values in diagnostics."""
 import argparse
 import ipaddress

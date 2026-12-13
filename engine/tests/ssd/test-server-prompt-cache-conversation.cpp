@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The prompt cache keeps one state per conversation: a state saved for a conversation replaces the earlier states
 // of the same conversation, also the ones it does not extend (the history was rendered or sent differently, a reply
 // was generated again). Two prompts are states of one conversation when they share its opening: the system messages,

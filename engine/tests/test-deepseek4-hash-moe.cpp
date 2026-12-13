@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Synthetic regression test exercising DeepSeek-V4 hash-routed MoE layers (dsv4_hash_layer_count > 0).
 
 #include "ggml-backend.h"

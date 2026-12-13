@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A prompt graph is held to run on the GPU the ops the decode graph runs there, matched by name. ggml names a node the
 // model left unnamed by its position, so two graphs of one model give one such name to two different ops: a prompt's
 // last, short ubatch of DeepSeek-V4.1 had its engram row gather, which runs on the CPU, at the position of a node the

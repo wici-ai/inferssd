@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The structured output a Responses request asks for in text.format constrains the reply, as response_format does on
 // Chat Completions. The ChatGPT desktop app titles a conversation with such a request: a JSON object of a title and a
 // description, with the app's tools offered and tool_choice "auto" (its exec declares the app's tools, which the server

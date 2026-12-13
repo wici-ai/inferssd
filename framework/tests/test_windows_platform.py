@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The Windows platform layer on any OS: Win32 replies are parsed from bytes or replaced."""
 
 from __future__ import annotations

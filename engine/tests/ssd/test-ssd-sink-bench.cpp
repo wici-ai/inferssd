@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Decode microbenchmark of the SSD executor; built, not a CTest. Each decode call is one ggml graph of one sink node:
 // 8 routed Q8_0 experts of hidden 2048 and expert ff 768, as inferssd-server computes it. hit: every expert a RAM-cache
 // hit (compute-bound); cold: every expert read from the drive (I/O plus compute). Reports the median and spread of

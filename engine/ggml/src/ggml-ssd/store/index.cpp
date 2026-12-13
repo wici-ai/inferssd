@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "index.h"
 #include "legacy-index.h"
 #include "../platform/file.h"

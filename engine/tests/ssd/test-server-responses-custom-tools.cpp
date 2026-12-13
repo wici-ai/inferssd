@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // A custom tool of the Responses API takes free-form text instead of JSON arguments: the ChatGPT desktop app's exec
 // (Codex's code mode) takes the JavaScript the model writes, and it is the app's only way to run a command. It is
 // offered to the model as a function of one string argument, "input"; a call of it in the request

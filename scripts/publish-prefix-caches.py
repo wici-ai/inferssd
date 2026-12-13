@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Publish prefix caches and optional app profiles in the prefix cache list (docs/prefix-cache.md).
 
 Usage:

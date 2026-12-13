@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // llama_ssd_model_facts: a model's facts as the engine would load it, from its headers alone.
 // usage: test-ssd-model-facts FIXTURE   (FIXTURE: the split toy model's facts, which the framework's tests read too;
 //        INFERSSD_UPDATE_FIXTURES=1 rewrites it)

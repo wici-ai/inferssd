@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #ifndef LLAMA_ATTN_SPILL_COSTS_H
 #define LLAMA_ATTN_SPILL_COSTS_H
 

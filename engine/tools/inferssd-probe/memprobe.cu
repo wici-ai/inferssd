@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // inferssd-memprobe: for every device of the GPU backend's runtime (CUDA, or HIP for AMD GPUs), VRAM size,
 // host-to-device and device-to-host copy bandwidth per copy size (pinned and pageable host memory), device-to-device
 // copy bandwidth and streaming-read bandwidth. Every rate is event time over back-to-back repeated operations on one

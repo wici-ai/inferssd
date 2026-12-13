@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "model-adapter.h"
 
 #include "llama-hparams.h"

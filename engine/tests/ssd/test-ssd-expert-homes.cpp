@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Unit tests for llama_expert_homes: eligibility filtering, contiguous prefix holding across
 // both host-accessible unified GPUs and discrete GPUs, direct I/O and host-copy payload parity,
 // tail-first elastic eviction with device/unified filters, allocation-failure rollback, and

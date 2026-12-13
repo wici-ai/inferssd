@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Export and execute a portable CTest CI manifest on test-only shards."""
 
 from __future__ import annotations

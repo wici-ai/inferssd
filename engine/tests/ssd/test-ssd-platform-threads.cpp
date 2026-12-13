@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Platform thread layer: process CPUs, pinning with read-back, scoped restore,
 // thread roles, per-thread CPU time and the CPUs' busy time.
 #if defined(_WIN32) && !defined(_WIN32_WINNT)

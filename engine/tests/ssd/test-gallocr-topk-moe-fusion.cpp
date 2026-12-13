@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Regression tests for ggml_gallocr TOPK_MOE fusion input-lifetime preservation:
 // 1. Multi-row TOPK_MOE router subgraphs (SOFTMAX, SIGMOID, SQRT_SOFTPLUS, DELAYED_SOFTMAX,
 //    with/without bias, CLAMP/SCALE_BIAS norm, and trailing SCALE) must not reuse the `logits`

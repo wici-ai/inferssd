@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The Win32 calls themselves, on a real Windows host; other platforms skip this file."""
 
 from __future__ import annotations

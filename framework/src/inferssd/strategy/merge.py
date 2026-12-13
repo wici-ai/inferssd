@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Fill a typed settings snapshot from a strategy without overriding the user.
 
 Precedence is CLI, then the user's settings file, then the strategy, then the

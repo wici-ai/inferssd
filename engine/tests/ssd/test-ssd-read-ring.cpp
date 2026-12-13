@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Every read ring this OS builds, against one fixture: many concurrent reads
 // checked byte for byte, the end of file, a bad descriptor, drain, the
 // counters, and fixed buffers. Windows runs both of its backends.

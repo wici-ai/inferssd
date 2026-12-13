@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """What machine profiling reads from Windows, through Win32 and the registry.
 
 ``System`` is what the profile asks; ``Win32`` answers it with ctypes calls

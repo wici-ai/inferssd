@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Download, CLI-to-owned-runtime and terminal lifecycle contracts without weights."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #if defined(GGML_USE_HIP)
 #include "ggml-cuda/vendors/hip.h" // hipBLAS under cuBLAS's names, as the backend calls it
 #else

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Host unit tests for ggml-cuda phase-managed CUDA graph cache policy (graph-cache.h):
 //   1. view_offs topology hash discrimination
 //   2. Alternating multi-shape rebuilds with brand-new cgraph->uids (bounded size, direct replay)

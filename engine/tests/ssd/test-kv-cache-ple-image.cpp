@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // An image arrives as an embd ubatch, without token ids. A model with PLE n-gram embeddings (qwen4exp) hashes an
 // image's positions as its image token, as the model's reference hashes its input ids (llama.cpp 6c84c7d5d8, #27742
 // upstream): the cache gives an image's cells that token (ple_image_token_id, else ple_eos_token_id), so the tokens

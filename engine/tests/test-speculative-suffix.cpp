@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Pure-C++17 host unit tests for common_suffix_drafter (speculative-suffix.h):
 //   - 4-gram consensus filter (accepts unique 4-gram, rejects ambiguous 4-gram, accepts 5-gram over ambiguous 4-gram)
 //   - longest-match preference and most-recent tie-breaking

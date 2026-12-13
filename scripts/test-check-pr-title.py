@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
 """Exercise the pull request title rules."""
 import importlib.util
 from pathlib import Path

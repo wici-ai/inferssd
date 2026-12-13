@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The native host budget sources (macOS, Windows) on the running machine: the ledger reads a finite envelope and
 // a system term of sane magnitude; the arbiter admits a small take, holds the RAM cache to the envelope, and lets an
 // allocation the run needs go up to the limit itself.

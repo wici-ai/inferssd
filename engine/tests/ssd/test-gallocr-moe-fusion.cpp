@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Regression tests for MoE routed-expert Fusion A (MUL_MAT_ID+GLU) and Fusion B
 // (MUL_MAT_ID+reduce / MUL_MAT_ID+MUL) gallocr lifetime preservation and parity:
 // 1. Verifies gallocr never aliases {x, ids, w_gate, w_up} with glu, or

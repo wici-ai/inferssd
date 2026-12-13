@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Cross-backend async layer-ahead spilled KV cache streaming tests.
 // Exercises both discrete async-DMA and UMA host-direct kv_stream_v1 backends
 // deterministically on CPU-only CI, plus real CUDA/Metal GPU hardware when present.

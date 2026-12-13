@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "common.h"
 #include "inferssd/options.h"
 #include "ggml-backend-impl.h"

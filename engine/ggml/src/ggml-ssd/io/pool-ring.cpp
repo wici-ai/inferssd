@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "pool-ring.h"
 #include "ring-common.h"
 #include "../platform/file.h"

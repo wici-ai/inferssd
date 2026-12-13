@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Paired parallel drafting (DSpark / DFlash2 / DFlash) on Qwen4: discovery, engine facts,
 cost model, unified launch planning, CLI flags, and HF-to-GGUF conversion."""
 

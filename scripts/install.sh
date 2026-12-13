@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
 # Usage: curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.sh | sh
 set -eu
 

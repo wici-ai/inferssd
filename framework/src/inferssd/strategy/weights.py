@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Whole-tensor traffic for one decode token from the engine's GGUF tensor roles."""
 
 from __future__ import annotations

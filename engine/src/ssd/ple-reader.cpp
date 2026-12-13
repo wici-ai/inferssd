@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include "ple-reader.h"
 
 #include "ggml-ssd/io/read-ring.h"

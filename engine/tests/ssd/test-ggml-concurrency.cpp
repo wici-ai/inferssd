@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Unit tests for cross-model ggml concurrency, barrier, and allocator invariants:
 // 1. ggml-cpu n_threads == 1 executes accurately on the calling thread without waking
 //    idle worker threads in a shared threadpool, handles aborts cleanly, and preserves

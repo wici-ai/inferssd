@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """What a strategy is derived from besides the machine characteristics.
 
 ``ModelFacts`` come from the engine's facts of the model being launched

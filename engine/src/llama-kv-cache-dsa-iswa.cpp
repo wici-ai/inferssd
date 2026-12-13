@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include "llama-impl.h"

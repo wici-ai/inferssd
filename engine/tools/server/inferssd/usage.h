@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 // Usage events for the host that runs the server: a request_received line when an inference request reaches its

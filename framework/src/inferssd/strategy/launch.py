@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """The strategy step of a typed launch's resolution.
 
 The resolver asks four facts: the machine characteristics, the engine's facts

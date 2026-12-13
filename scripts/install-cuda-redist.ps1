@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 # Install the parts of NVIDIA's CUDA toolkit that a Windows build needs (compiler, runtime, CCCL and
 # cuBLAS) from NVIDIA's redistributable archives, each checked against NVIDIA's manifest, into one
 # directory. In GitHub Actions the directory becomes CUDA_PATH for the steps after this one.

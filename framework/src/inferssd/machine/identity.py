@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Live machine identity and drive keys, read through an injectable host.
 
 Hard identity names the hardware: a mismatch makes a saved profile describe a

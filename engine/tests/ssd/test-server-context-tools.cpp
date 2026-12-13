@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // The tools of the user's own MCP servers, which not every user of an app has (tools/server/inferssd/app-versions.h):
 // the conversion of a Responses request offers them as text at the end of the user's context, the prompt leaves them
 // out of the template's tools, and the grammar and the parser of the reply take them (SERVER_CONTEXT_TOOLS); the MCP
