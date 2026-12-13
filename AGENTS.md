@@ -1,92 +1,138 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
-# Preparing an InferSSD pull request
+# InferSSD Engineering and Contribution Guide
 
-Run the checks below on the candidate you intend to submit. Use the hardware available to you to exercise the changed path. After the PR opens, hosted CI checks the submitted revision and the device reviewer independently selects platforms from the diff. Record any remaining hardware coverage in the PR.
+This file is the single source of truth for contributors, coding agents, and automated PR review in `wici-ai/inferssd`.
+Contributions are accepted under [Apache-2.0](LICENSE) (no CLA or DCO required) and governed by the
+[Code of Conduct](.github/CODE_OF_CONDUCT.md). AI-assisted contributions are welcome when you understand, verify,
+and take responsibility for the change. Open an issue (using the repository forms) before implementing new
+modalities, runtime policies, or broad interface changes.
 
-## Choose what to verify
+## Engineering principles
 
-Use a short branch name without a slash and keep the PR to one concern. Record the target `main` SHA, candidate SHA and any uncommitted changes used in testing. Inspect the diff against the merge base and trace the existing implementation on `main`. Fix the cause in the layer that owns it, reuse the existing runtime and placement policy, and check the callers and backends that share the code. Follow the published model architecture and quantization recipe. Discuss new models, runtime policies and broad interface changes in an issue first. [Contribution guide](CONTRIBUTING.md)
+1. **Fix bugs at their cause — never patch over symptoms.**
+   - Fix invariants in the layer that owns them (scheduler, budget/reclaim, reader, kernel, launcher).
+   - **Avoid:** retries, sleeps, downstream clamps, env vars, flags, or silent fallbacks that mask a defect.
+   - If a `main` regression cannot be root-caused quickly, revert the offending commit rather than merging a workaround.
 
-| Change | Evidence to collect before submission |
+2. **Keep logic general and justify every tuning value.**
+   - Policy, placement, scheduling, and sizing values (buffers, caches, thread counts, prefetch depths, tile/batch cutoffs)
+     must derive from [machine profiles](docs/machine-profile.md), runtime telemetry, model metadata, or hardware capability
+     queries.
+   - When an empirical constant is genuinely needed, document the physical, architectural, or measured invariant behind it
+     and how it behaves across OSes, backends, and models.
+   - **Non-blocking distinction:** hardware/protocol specs and test-fixture constants (page alignment, warp/SIMD width,
+     GGUF/API limits, fixed test sizes) are not magic numbers.
+   - **Avoid:** machine-name, host-specific, or model-name shortcuts in shared scheduling or placement code.
+
+3. **Extend existing mechanisms; add new ones only for genuinely missing capabilities.**
+   - Before coding, trace `main` (`git grep`, `git log`) to find which layer already owns the job (SSD expert execution,
+     placement/budget, OS read ring, KV management, draft controller, launcher).
+   - **Extend** that owner when the framework already covers the problem (e.g., adding a new MoE architecture or activation
+     must extend the shared SSD expert path, not build a model-specific executor or parallel scheduler).
+   - **Add a new mechanism** when `main` genuinely lacks the capability and it is necessary (e.g., a new modality such as
+     image or video generation). Discuss the boundary in an issue first, and reuse shared lower-level infrastructure
+     (memory budget, read ring, engine resources, telemetry, launcher contract).
+
+4. **Prioritize InferSSD's native high-performance path.**
+   - InferSSD exists for high-performance native inference: SSD-backed expert streaming, elastic VRAM tiering, measured
+     placement, and fused CPU/GPU kernels.
+   - New model, quantization, or hardware support must integrate into InferSSD's native path rather than landing via a
+     generic low-performance `llama.cpp` catch-all fallback that bypasses SSD/placement optimization.
+   - Upstream/resident `llama.cpp` execution serves as a correctness and performance reference (or for workloads that do not
+     use SSD experts), not as a default bypass for unsupported SSD MoE paths.
+
+5. **Keep each PR to one independently verifiable concern.**
+   - Do not bundle unrelated capabilities, speculative cleanups, or source-layout moves with numerical, algorithmic, or
+     performance changes.
+   - Split multi-layer or multi-step work (e.g., new kernel -> model integration -> launcher policy) into stacked PRs
+     (`base != main`), each independently attributable and passing its own merge bar.
+
+## What merges and blocking bar
+
+### Merge criteria by change kind
+
+| Kind | Merges when |
 | --- | --- |
-| Behavior fix | Run the original CLI or API reproducer on the baseline and the candidate. Show the first failure and the corrected result. Add a test of the observable behavior, keep that test in place while reverting just the fix, and check it fails for the original reason. Register eligible model-free native tests with `inferssd_ci_test`. |
-| New model, backend or multi-GPU capability | Exercise the new path with a focused fixture and on matching hardware where available. For model support, complete a request with the target GGUF and quantization. Use telemetry to verify the intended path ran. Check an existing model, the default configuration and the single-GPU path where affected. |
-| Performance, placement or a changed default launch | Measure the baseline and candidate on each affected device class available. Show a gain on the paths claimed to improve and check other affected paths for slowdowns. For framework changes, first compare the derived launches offline using the same frozen machine profiles. Identical launches need no device run for launch derivation alone. Benchmark changed launches. [Machine profiles](docs/machine-profile.md) |
-| Documentation, tests or tooling | Check links, examples and commands against the target revision. Run changed tests or tools with representative inputs. A documentation-only change needs no device run. |
+| New capability (model, backend, multi-GPU, modality) | Existing paths are unchanged, and the new path works on focused fixtures and available target hardware (telemetry confirms the intended path ran) |
+| Performance (new mechanism, changed default strategy or launch) | Measured faster on claimed devices/paths and slower on none; no measured gain, no merge |
+| Bug fix | Reproduces on `main`, disappears with the fix, and a new regression test fails when only the fix is reverted |
+| Documentation, tests, tooling | Text and links are accurate, and changed tests or tools run cleanly |
 
-Combine rows when more than one applies. Before spending device time, inspect the proposed diff (`git diff origin/main...HEAD`). Look up the existing function with `git grep -n` on `origin/main` and trace its callers. Extend the existing scheduler, launcher or placement policy where it owns the decision. A new flag or fallback that bypasses that owner can mask the original defect. Check whether existing callers, including callers that omit a new option, still get their previous behavior.
+### Blocking categories (the only reasons a PR is blocked)
 
-| Changed code | Local checks to prioritize |
-| --- | --- |
-| Shared model, CPU, SSD store or placement code | Exercise a representative existing model and the new case. Check both sides of a changed shape or placement threshold. For cache or I/O changes, verify accounting and resource release along the affected path. |
-| GPU kernels or multi-GPU code | Build the affected backend. Shared CUDA source also builds for HIP. Check architecture guards and neighboring shapes or quantizations on available hardware. Run a single-GPU control for a multi-GPU change and record target multi-GPU evidence where available. |
-| Server or Python launcher | Check existing request and response shapes at the public endpoint. For launch changes, run `python -m pytest -q framework/tests/test_launch_platforms.py` to exercise frozen cross-platform cases. Inspect any changed launch arguments before updating expected results. |
+1. **`contributing`:** Green Hosted CI on head, valid PR title, third-party license/NOTICE and chat-template attribution,
+   public-content hygiene, no forbidden AI instruction files, and InferSSD impact shown for `llama.cpp` fixes.
+2. **`correctness`:** Reproducible defect (CI, device, test/fixture, or clear unconditional bug on a supported path: wrong
+   output, crash, deadlock, UB, OOB, broken contract) or **unapproved numerical approximation** (models must run as
+   published GGUF defines them unless the model architecture or official recipe defines the approximation).
+3. **`existing_path`:** Regression on existing models, single-GPU, or default configuration (reproducible outputs diverge,
+   work counters worsen, or measured latency regresses).
+4. **`approach`:** Violates Engineering Principles 1–5 (surface workaround/bypass, unjustified magic tuning, unnecessary
+   parallel mechanism beside an existing owner, generic low-perf fallback instead of native path, or bundled unrelated
+   mega-PR).
 
-Name the operating systems, backends and device classes you built for, those you ran and those still awaiting a matching device. A missing device still permits checks such as a cross-platform launch fixture, a backend compile or a CPU reference comparison.
+**Non-blocking (note briefly or file a follow-up issue; never block merge):**
+- Synthetic fault-injection scenarios not observed on supported hardware, or unsupported topologies (e.g., partitioned MIG
+  subdevices).
+- Knife-edge theoretical memory margins when real devices and tests pass.
+- Pre-existing limitations on `main` (always check `main` first).
+- Minor local repetition inside the PR's own mechanism, naming/style preferences, or optional refactors outside scope.
 
-## Run repository checks
+## Numerical correctness and performance attribution
 
-Run from the repository root with the candidate framework installed in a clean Python environment. Python 3.9 or 3.12 exercises the recorded transcript tests. Use the target branch's [contribution checks](CONTRIBUTING.md#checks) and [CI workflows](.github/workflows) for tool versions and platform-specific commands.
+- **Numerical differences:** Outputs in the reproducible config must match `main` bitwise unless intentionally changed.
+  Attribute every difference to its exact cause; error magnitude alone decides nothing.
+  - *Placement / GPU elastic tier difference that disappears in reproducible config:* not a defect; judge on work counters
+    and time.
+  - *Intentional same-precision kernel change (tiling, fusion, accumulation order):* prove the first diverging graph node is
+    that op, reverting it restores bitwise equality, `test-backend-ops` passes, and it measures faster.
+  - *Intentional lower precision:* allowed only if upstream `llama.cpp` computes it the same way on that backend or the
+    model's official recipe defines it.
+  - *Unintended op changed:* bug — fix before merge. *Unknown cause or lost reproducibility:* stop and escalate to a
+    maintainer.
+- **Cross-metric performance attribution:** Never judge a timing or work-counter delta by a fixed percentage threshold
+  alone. Cross-check correlated counters and per-layer telemetry (`demand_bytes`, `routes`, `read_bytes`, `read_requests`,
+  `cache_hits`/`misses`, `vram_hits`, `launch_equal`, `cold_page_cache`, and `ssd.place.layer`
+  `wall_us`/`wait_io_us`/`compute_us`). Confirm claimed speedups and unexplained slowdowns with both run orders on the
+  same device.
 
-```sh
-python3 -m pip install ./framework pytest
-python3 -m pytest -q bench/tests framework/tests
-python3 scripts/inferssd/check-layering.py
-python3 scripts/inferssd/check-layout.py
-```
+## Pre-PR self-check
 
-On Windows, install with `python -m pip install ./framework pytest` and run `python -m pytest -q framework/tests`. The bench tests need POSIX. For framework changes, also run the [Ruff and mypy checks](framework/README.md#development-checks).
+Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so automated
+device review runs immediately on a clean head.
 
-For native changes, configure the preset for the affected build and run its registered tests. This Linux example uses a systemd user scope to give the RAM cache tests the same finite cgroup v2 limits as CI. Run the CTest command directly if your test environment already enforces these limits.
+| Change scope | Required pre-PR verification | Reference |
+| --- | --- | --- |
+| Every PR | Run the one-command preflight (PR title, layout, layering, public scan, diff whitespace, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
+| Python framework / bench | Run `pytest`, `ruff`, and `mypy`; compare frozen cross-platform launches offline first | [framework/README.md](framework/README.md#development-checks) · [docs/machine-profile.md](docs/machine-profile.md) |
+| Native C++/CUDA/HIP/Vulkan/Metal | Build affected presets (note: `ggml-cuda` also builds HIP/ROCm), run `ctest -L ci` with no unexpected skips, register model-free regression tests via `inferssd_ci_test` | [docs/testing.md](docs/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
+| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs) using fresh servers and record exact SHA, hardware class, backend, model/quant, and counters | [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmark.md](docs/benchmark.md) · [bench/README.md](bench/README.md) · [docs/engine-resources.md](docs/engine-resources.md) |
 
-```sh
-cmake --preset linux-cpu -DGGML_NATIVE=OFF
-cmake --build build-linux-cpu --target inferssd-ci-tests
-ctest --test-dir build-linux-cpu -N -L ci
-systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 \
-  ctest --test-dir build-linux-cpu --output-on-failure --no-tests=error -L ci
-```
+## Pull requests, titles, and licensing
 
-Confirm the listing includes the intended new case, then check its result in the run. Missing binaries, an empty selection and unexpected skips leave the gate incomplete even if the command exits successfully. Build the affected backend and run its applicable device tests on matching hardware. The [test guide](docs/testing.md) describes presets, resource prerequisites and backend-specific fixtures.
-
-## Compare inference on the same device
-
-Build the baseline and candidate from source. Install each revision's framework in its own environment. For a model smoke test, set `BUILD_DIR` to that revision's engine build and `MODEL` to the first local GGUF shard. From each checkout run:
-
-```sh
-python3 scripts/engine-resources.py --build "$BUILD_DIR" --output engine-resources.json
-inferssd cli --resources engine-resources.json -m "$MODEL" -p "What is 2 + 2?" -n 32
-```
-
-For a server or model-specific bug, replay the original request with its model, quantization and settings. For comparisons use a fresh server per run, the same frozen machine profile, weights, prompt, generation length and sampling parameters. For SSD changes, choose a workload that reads routed experts from SSD under defaults and confirm the activity in telemetry. [Engine resources](docs/engine-resources.md) · [Benchmark methodology](docs/benchmark.md)
-
-| Run | What to compare |
-| --- | --- |
-| Reproducible configuration | Route experts to the CPU with `--set vram.budget=0`. Set `prefetch.depth`, `prefill.lookahead` and `model.engram_prefetch` to zero. Disable prompt reuse. Fix the context, batch, microbatch and active draft length on both sides and verify them in the launch receipts. Device review uses a 4096-token context and 512-token batch and microbatch. Compare token IDs and logprobs bit for bit, plus routes and demanded bytes, for existing behavior. |
-| Default configuration | Run the user configuration on the same device. Record TTFT, decode rate, demand and read bytes, read requests, cache hits and GPU expert activity. Record page-cache state. Repeat in both run orders to confirm gains or investigate unexplained slowdowns. Use baseline variation and the counters to explain timing changes. |
-
-For a short request, the [benchmark client](bench/README.md#record-one-short-chat) records input IDs, output IDs and pre-sampling probabilities. Run it against each revision's local server. Set `INPUT_TOKENS` to the actual token count from the model's chat template and `RESULT` to a fresh result path (`base/result.json` or `candidate/result.json`). Then compare the two records.
-
-```sh
-python3 bench/stream_chat.py --prompt bench/prompts/prompt-512.txt \
-  --input-tokens "$INPUT_TOKENS" --output-tokens 256 --output "$RESULT"
-python3 bench/compare_outputs.py base/result.json candidate/result.json --output comparison.json
-```
-
-For an unchanged reproducible path, expect `"exact": true` and matching deterministic work counters. Under defaults, check existing paths for increased work and timing regressions. If default outputs differ, check whether the difference disappears under the reproducible configuration and whether telemetry shows a placement change. If it persists, locate the first divergent operation. For an intentional same-precision kernel change, verify that reverting it restores equality, run `test-backend-ops` and measure the gain. Reduced precision needs an upstream implementation on that backend or an official model recipe. For a numerical fix, compare with a known-good reference on the same backend and show that the regression test catches the original error.
-
-Investigate a slowdown using per-layer compute and I/O wait time alongside requests, bytes and cache hits. Rerun the baseline against itself if the timings vary. A fixed percentage alone cannot explain a change. Resolve new failures, unexplained numerical differences and regressions before claiming a pass. For a failure also present on `main`, report the baseline evidence and its impact on the claim.
-
-## Prepare the PR description
-
-Use the [PR template](.github/pull_request_template.md). Give the expected and observed behavior, cause, base and tested revisions, exact commands and results. For hardware runs include OS, device class, backend, model/quantization and settings. Include the workload and cache state for timing claims. For each missing check, say what blocked it and which command and device would close the gap. Use English and shareable logs. Check new file headers, third-party notices and documentation against the [contribution guide](CONTRIBUTING.md). For a llama.cpp fix, show the InferSSD impact and whether current upstream exhibits it.
-
-Set `PR_TITLE` to the actual proposed title and check it locally. Once the candidate is committed, scan its commit range. These examples assume `origin/main` tracks the target project and the local `upstream` snapshot alias has been created as described in the contribution guide.
-
-```sh
-python3 scripts/check-pr-title.py "$PR_TITLE"
-python3 scripts/public-scan.py --skip upstream --ref "$(git branch --show-current)" origin/main..HEAD
-gitleaks git --log-opts="origin/main..HEAD"
-```
-
-When updating a PR after review, compare the final diff with the PR description. For each finding, rerun the affected checks and label results with the revision actually tested.
+- **Workflow & branches:** Use a short branch name without tool names or internal identifiers (slashes such as `fix/...` or
+  `feat/...` are fine). PRs are squash-merged, so the PR title becomes the commit subject on `main`. Use the
+  [PR template](.github/pull_request_template.md). Document affected memory ownership, thread lifetimes, and resource limits.
+- **Automated review:** PRs from collaborators with write access are reviewed, verified on devices, and merged automatically
+  once ready (stacked PRs with `base != main` wait until retargeted to `main`). External PRs wait for a maintainer to read
+  the head commit and trigger review.
+- **Upstream `llama.cpp` fixes:** Accepted when they affect InferSSD — demonstrate the InferSSD impact, keep the diff
+  minimal, and state whether current upstream has the same bug.
+- **Public-content hygiene:** Keep internal code names, task numbers, machine hostnames, personal paths, private IPs,
+  credentials, private repo links, and AI tool attribution/trailers out of code, branches, commits, PRs, and issues.
+- **Repository cleanliness:** Do not add tool-specific or nested AI instruction files or directories (`CLAUDE.md`,
+  `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely in
+  this root `AGENTS.md` and `docs/`.
+- **Licensing & attribution:**
+  - InferSSD source is covered under [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE); per-file `SPDX-License-Identifier`
+    headers are **not** used on InferSSD files.
+  - Code ported or adapted from `llama.cpp` or any third-party project keeps its original license and any existing
+    upstream license/copyright notices, adds a single entry to [NOTICE](NOTICE) if not already listed (`llama.cpp` is
+    already listed), and names the source commit in the PR description so the squash commit keeps it.
+  - Chat templates copied from a model repository must be listed with source, revision, and license in
+    [engine/models/templates/README.md](engine/models/templates/README.md). Bundled `llama.cpp`/`ggml` files keep their
+    MIT notices.
+- **PR titles:** Printable ASCII, `<= 72` characters, format `area: summary` (multiple areas separated by `, `; imperative
+  lowercase verb unless starting with an accepted proper noun; no trailing period; no `test` area — use the module under
+  test; reverts use `area: revert "summary"`). Checked by [scripts/check-pr-title.py](scripts/check-pr-title.py).
+  - Allowed areas: `engine`, `ggml`, `cuda`, `metal`, `vulkan`, `cpu`, `server`, `model`, `framework`, `bench`, `ci`,
+    `docs`, `build`, `scripts`, `repo`.

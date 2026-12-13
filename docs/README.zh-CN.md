@@ -90,7 +90,7 @@ inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-0
 
 ## 参与贡献
 
-欢迎贡献，包括硬件测试结果，以及专家 I/O、缓存和批处理方面的改进。详见[贡献指南](../CONTRIBUTING.md)。
+欢迎贡献，包括硬件测试结果，以及专家 I/O、缓存和批处理方面的改进。详见[工程与贡献指南](../AGENTS.md)。
 
 ## 致谢和许可证
 

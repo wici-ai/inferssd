@@ -220,16 +220,14 @@ These paths under engine/ hold InferSSD source:
   include/llama-ssd.h         tools/inferssd-probe/
                               tools/server/inferssd/
 
-Files in these paths are licensed under Apache-2.0 unless they carry a
-different SPDX-License-Identifier. Files there marked MIT contain code adapted
-from llama.cpp, ggml or a project listed above; that code keeps the MIT
-license. InferSSD changes and additions in those files are licensed under
-Apache-2.0.
+Files in these paths are licensed under Apache-2.0, except for code adapted from
+llama.cpp, ggml or a project listed above, which keeps its original license
+(MIT for llama.cpp and ggml; see engine/LICENSE). InferSSD changes and additions
+in those files are licensed under Apache-2.0.
 
 Elsewhere under engine/, engine/LICENSE covers the llama.cpp and ggml code and
-the code adapted from the projects listed above, unless a file carries a
-different SPDX-License-Identifier. InferSSD changes and additions there are
-licensed under Apache-2.0.
+the code adapted from the projects listed above. InferSSD changes and additions
+there are licensed under Apache-2.0.
 
 Historical note: reference float math
 -------------------------------------

@@ -203,7 +203,7 @@ See the [quick start](docs/quickstart.md#one-command-installation) for upgrades 
 
 ## Contributing
 
-Contributions are welcome, including hardware results and improvements to expert I/O, caching, and batching. See the [contributing guide](CONTRIBUTING.md).
+Contributions are welcome, including hardware results and improvements to expert I/O, caching, and batching. See the [engineering and contribution guide](AGENTS.md).
 
 ## Acknowledgments and license
 

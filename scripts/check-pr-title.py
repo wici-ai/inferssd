@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check a pull request title against the commit-title rules in CONTRIBUTING.md.
+"""Check a pull request title against the commit-title rules in AGENTS.md.
 
 Pull requests are squash-merged, so the title becomes the commit subject on main.
 The title is read from the argument or, when omitted, from the TITLE environment
@@ -117,7 +117,7 @@ def main():
     for problem in found:
         print("PR title: " + problem, file=sys.stderr)
     if found:
-        print("See 'Pull request titles' in CONTRIBUTING.md.", file=sys.stderr)
+        print("See 'Pull requests, titles, and licensing' in AGENTS.md.", file=sys.stderr)
         return 1
     print("PR title passed")
     return 0
