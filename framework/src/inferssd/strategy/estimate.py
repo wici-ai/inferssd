@@ -56,7 +56,7 @@ def drive_iqr(
     storage stall. Do not use measurements from different queues as repetitions.
     """
     entry = next(row for row in c["storage"] if row["drive_key"] == key)
-    request = experts.mean_read_bytes / 3
+    request = experts.mean_role_read_bytes
     knee = min(entry["knee"], key=lambda r: (abs(math.log(r["bytes"] / request)), r["bytes"]))
     cap = min(IN_FLIGHT, entry["qd_cap"] or IN_FLIGHT)
     first = knee["qd"] if knee["qd"] <= cap else 1

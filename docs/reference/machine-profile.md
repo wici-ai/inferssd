@@ -305,10 +305,11 @@ can supply a fixed time and a per-byte time. The measured shape remains the
 fallback. Nearest-format proxies and the dense Q8_0 matvec proxy for MoE are
 identified in the report.
 
-**Other expert layouts.** The native SSD store describes separate gate, up and
-down tensors. Fused gate/up and nongated experts can execute in the ordinary
-graph. For a recognized packed expert tensor, the full tensor consumes
-placement capacity, while one token uses only `top_k / expert_count` of its
+**Other expert layouts.** The native SSD store describes up and down projections
+and, for gated experts, a gate projection. A supported merged gate/up tensor
+provides two projections. Each projection counts as one read when selecting
+drive measurements. For a packed expert tensor on the ordinary graph, the full
+tensor consumes placement capacity, while one token uses only `top_k / expert_count` of its
 bytes. The GGUF count, tensor shape and role must agree. Otherwise the estimator
 charges a full scan and reports how many expert bytes lacked validated routing
 metadata. A model can contain both kinds of experts. A shared tensor is counted

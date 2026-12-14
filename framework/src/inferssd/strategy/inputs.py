@@ -108,6 +108,11 @@ class Experts:
         return mean + self.expert_read_bytes - self.expert_bytes
 
     @property
+    def mean_role_read_bytes(self) -> float:
+        """The engine issues one read per active projection of each expert."""
+        return self.mean_read_bytes / len(self.roles)
+
+    @property
     def dominant_format(self) -> str:
         """The ggml type that holds the most routed-expert bytes."""
         return self.format_bytes[0][0]

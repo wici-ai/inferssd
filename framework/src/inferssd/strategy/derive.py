@@ -551,9 +551,9 @@ def drive_rate(
 ) -> tuple[Optional[float], str]:
     """The model drive's read rate in GB/s for the requests the engine issues.
 
-    The engine reads each role of an expert as its own request, so the size
-    looked up is a third of the mean expert read; the nearest measured size is
-    taken on a log scale. The engine keeps up to IN_FLIGHT of those reads
+    The engine reads each active role of an expert as its own request. Take
+    the measured size nearest the mean role read on a log scale.
+    The engine keeps up to IN_FLIGHT of those reads
     queued, so the rate is the best median between the size's knee and that
     depth (or the reader's own cap). When the knee is deeper than the cap,
     use the best measured rate at a depth the reader can reach.
@@ -564,7 +564,7 @@ def drive_rate(
     if entry is None:
         return None, f"no measurement of the drive {key}; run inferssd profile --model <model>"
     name = key if entry["model"] == "unknown" else entry["model"]
-    request = experts.mean_read_bytes / 3
+    request = experts.mean_role_read_bytes
     knee = min(entry["knee"], key=lambda row: (abs(math.log(row["bytes"] / request)), row["bytes"]))
     deepest = min(IN_FLIGHT, entry["qd_cap"] or IN_FLIGHT)
     shallowest = knee["qd"] if knee["qd"] <= deepest else 1

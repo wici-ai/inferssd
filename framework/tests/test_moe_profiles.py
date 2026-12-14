@@ -4,15 +4,19 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from statistics import quantiles
 
 import pytest
-from test_strategy_inputs import dense, engine_facts
+from test_strategy_derive import X86, drive, machine
+from test_strategy_inputs import Q8_0, dense, engine_facts, moe
 from test_typed_launch import model_file, qwen_like, resolve, setup
 
 from inferssd.contracts import ContractError
 from inferssd.engine.model import validate
 from inferssd.launch.typed import PROFILES, SSD_ARCHITECTURES
 from inferssd.machine.command import launch_refusal
+from inferssd.strategy.derive import drive_rate
+from inferssd.strategy.estimate import drive_iqr
 from inferssd.strategy.inputs import facts_from_engine, model_facts_from, model_facts_json
 from inferssd.strategy.kernels import gpu_expert_refusal
 
@@ -48,7 +52,10 @@ def test_profiles_cover_native_ssd_decoders():
 
 def ungated_facts(arch, path):
     # Match the absent gate in engine/tests/ssd/test-model-facts.cpp.
-    raw = engine_facts(*qwen_like("toy"), path=path)
+    tensors, kv = moe(
+        "toy", layers=2, experts=8, used=2, latent=3072, hidden=768, gate=Q8_0, up=Q8_0, down=Q8_0
+    )
+    raw = engine_facts(tensors, kv, path=path)
     raw["architecture"] = arch
     raw["metadata"] = {"general.architecture": arch, f"{arch}.expert_used_count": 2}
     raw["tensors"] = [t for t in raw["tensors"] if ".ffn_gate_exps." not in t["name"]]
@@ -59,6 +66,24 @@ def ungated_facts(arch, path):
     fmt["gate"] = {"type": "none", "bytes": 0}
     layout["read_bytes"]["gate"] = 0
     return raw
+
+
+def test_ungated_drive_measurements_use_two_reads_per_expert():
+    # Each Q8_0 projection is 2.39 MiB, nearer 4 MiB than 1 MiB on the log scale.
+    # Counting a third request would put the mean below the 2 MiB boundary.
+    raw = validate(ungated_facts("nemotron_h_moe", "model.gguf"))
+    experts = facts_from_engine(raw).experts
+    c = machine(X86)
+    rate, why = drive_rate(c, experts, drive(c))
+    assert "4 MiB reads at QD 16" in why
+    # The estimate must sample the same point as the launch.
+    point = next(
+        row for row in c["storage"][0]["random_read"] if row["bytes"] == 4 << 20 and row["qd"] == 16
+    )
+    assert rate == pytest.approx(point["Bps"] / 1e9)
+    samples = point["Bps_runs"]
+    low, _, high = quantiles(samples, method="inclusive")
+    assert drive_iqr(c, experts, drive(c), point["Bps"]) == pytest.approx((low, high, len(samples)))
 
 
 @pytest.mark.parametrize("arch", sorted(native_decoders() - {"deepseek41", "muse-spark"}))
