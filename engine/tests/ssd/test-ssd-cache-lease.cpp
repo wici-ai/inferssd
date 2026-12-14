@@ -432,8 +432,20 @@ int main() {
         c.entries[0].protected_now = true;
         require(!c.replace_idle_slot(0, 0, victim2, true, src));
         c.entries[0].protected_now = false;
+        // Enable O(1) slot_index and verify replace_idle_slot() updates index_unbind/index_bind cleanly.
+        c.layer_experts = 16;
+        c.layer_id_map.fill(-1);
+        c.layer_id_map[3] = 0;
+        c.layer_id_map_ready = true;
+        c.reset_index();
+        c.index_bind(0);
+        c.index_bind(1);
+        c.active = true;
+        require(c.index_ready() && c.holds(3, 0) && !c.holds(3, 14) && c.index_get(0, 0) == 0 && c.index_get(0, 14) == -1);
         require(c.replace_idle_slot(0, 0, victim2, true, src));
         require(c.entries[0].valid && c.entries[0].id == 14 && c.stats.valid_bytes == 2 * c.stride &&
+                c.holds(3, 14) && c.holds_retained(3, 14) && !c.holds(3, 0) && !c.holds_retained(3, 0) &&
+                c.index_get(0, 14) == 0 && c.index_get(0, 0) == -1 &&
                 static_cast<unsigned char>(c.data(0, 0)[0]) == 0x44 &&
                 static_cast<unsigned char>(c.data(0, 1)[0]) == 0x55 &&
                 static_cast<unsigned char>(c.data(0, 2)[0]) == 0x66);
@@ -446,16 +458,75 @@ int main() {
         ssd::host::expert_cache_options dec = configuration;
         dec.cache_policy = "count_decay2";
         sink_cache c(dec);
-        sink_cache::layer l; l.id = 1; l.count = 1;
-        l.count_frequency[7] = 1.0; l.count_step = 1;
+        sink_cache::layer l; l.id = 1; l.count = 1; l.count_step = 1;
         c.layers.push_back(l);
+        c.layer_experts = 8;
+        c.count_frequency.assign(8, 0.0);
+        c.count_frequency[7] = 1.0;
         c.age_steps = 17; // +16 tokens -> exact 0.5
         const double at16 = c.score(0, 7).second;
         require(std::fabs(at16 - 0.5) < 1e-9);
-        c.layers[0].count_frequency[7] = 1.0 + std::exp2(-1.0 / sink_cache::count_decay_half_life);
+        c.count_frequency[7] = 1.0 + std::exp2(-1.0 / sink_cache::count_decay_half_life);
         c.layers[0].count_step = 2;
         c.age_steps = 32; // +30 tokens -> < 1.0
         require(c.score(0, 7).second < 1.0);
+    }
+    {
+        // Repeated prefill leases (4,096 hits/releases) and window-policy reuse must keep
+        // protected_slots and reserved_slots strictly bounded by the physical slot count.
+        ssd::host::expert_cache_options pf = configuration;
+        pf.cache_policy = "lru";
+        pf.cache_keep = true;
+        pf.cache_prefill_read = true;
+        sink_cache c(pf);
+        const int32_t layer_id = 3;
+        const uint64_t read_bytes[3] = { 4096, 4096, 4096 };
+        c.configure(12288, &layer_id, 1, 1, read_bytes, 4);
+        require(c.geometry(1) && c.entries.size() == 1);
+        std::vector<char> backing(c.stride, 0x11);
+        c.arena = backing.data();
+        ssd::host::expert_request req; req.id = 2;
+        for (int role = 0; role < 3; ++role) { req.role[role] = { fd, uint64_t(role) * 4096, 4096, 0 }; }
+        auto & e = c.entries[0];
+        e.enabled = e.valid = e.resident = true; e.layer_index = 0; e.id = 2;
+        for (int role = 0; role < 3; ++role) { e.source[role] = sink_cache::key(req.role[role]); }
+        c.index_bind(0);
+        c.stats.valid_bytes = c.stride;
+        ssd_cpu_sink_stats cur = {};
+        const size_t cap_p_before = c.protected_slots.capacity();
+        const size_t cap_r_before = c.reserved_slots.capacity();
+        for (int iter = 0; iter < 4096; ++iter) {
+            std::vector<ssd::host::expert_request> batch = { req };
+            c.prepare_prefill_read(batch, layer_id, cur);
+            require(batch[0].cache_hit == 0 && batch[0].cache_lease && c.protected_slots.size() == 1);
+            c.release_prefill_leases(batch);
+            require(!batch[0].cache_lease && !c.entries[0].protected_now && c.protected_slots.empty());
+        }
+        require(c.protected_slots.capacity() == cap_p_before && c.protected_slots.capacity() <= c.entries.size());
+        require(c.reserved_slots.capacity() == cap_r_before && c.reserved_slots.capacity() <= c.entries.size());
+        c.arena = nullptr;
+
+        // Window-policy prepare scan must also compact protected_slots and reserved_slots.
+        ssd::host::expert_cache_options win = configuration;
+        win.cache_policy = "window";
+        win.cache_keep = false;
+        win.cache_prefill_read = false;
+        sink_cache w(win);
+        w.configure(12288, &layer_id, 1, 1, read_bytes, 4);
+        require(w.geometry(1) && w.entries.size() == 1);
+        w.arena = backing.data();
+        w.begin(1, 1, true);
+        w.entries[0].enabled = true; w.entries[0].valid = false; w.entries[0].layer_index = 0; w.entries[0].id = 1;
+        w.mark_protected(0);
+        w.mark_reserved(0);
+        require(w.protected_slots.size() == 1 && w.reserved_slots.size() == 1);
+        std::vector<ssd::host::expert_request> wbatch = { req };
+        ssd_cpu_sink_stats wcur = {};
+        w.prepare(wbatch, layer_id, wcur);
+        require(w.protected_slots.size() <= 1 && w.reserved_slots.size() <= 1);
+        w.drop_run(wbatch, wcur);
+        require(w.protected_slots.empty() && w.reserved_slots.empty());
+        w.arena = nullptr;
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

@@ -195,6 +195,7 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
         f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
         k.bf16[r] = traits[r] && f.role[r].type == GGML_TYPE_BF16 && traits[r]->vec_dot_type == GGML_TYPE_BF16;
+        k.rows_dot[r] = traits[r] ? traits[r]->vec_dot_rows : nullptr;
     }
     return k;
 }
@@ -890,6 +891,33 @@ struct ssd_cpu_sink {
     const bool dynamic_rows;
     const int dynamic_chunk_rows;
     sink_dynamic_row_counter dynamic_row_counter;
+    sink_dynamic_row_counter fused_down_counter;
+    struct alignas(64) sink_stage_barrier {
+        std::atomic<int> arrived{0};
+        std::atomic<int> generation{0};
+        void reset() noexcept {
+            arrived.store(0, std::memory_order_relaxed);
+            generation.store(0, std::memory_order_relaxed);
+        }
+        void wait(int nth) noexcept {
+            const int gen = generation.load(std::memory_order_relaxed);
+            if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
+                arrived.store(0, std::memory_order_relaxed);
+                generation.store(gen + 1, std::memory_order_release);
+                return;
+            }
+            uint32_t spins = 0;
+            while (generation.load(std::memory_order_acquire) == gen) {
+                if (++spins < 2048u) {
+                    ssd::platform::cpu_relax();
+                } else if ((spins & 255u) == 0u) {
+                    ssd::platform::cpu_yield();
+                } else {
+                    ssd::platform::cpu_relax();
+                }
+            }
+        }
+    } fused_barrier;
     const std::vector<double> row_weights;
     const std::vector<int> io_cpus;
     std::vector<int> up_bounds, down_bounds;
@@ -1006,26 +1034,49 @@ struct ssd_cpu_sink {
     } share;
     std::unique_ptr<std::atomic<uint64_t>[]> thread_cpu{ new std::atomic<uint64_t>[sink_max_participants]() };
     std::atomic<uint64_t> cpu_generation{0};
+    std::atomic<uint64_t> token_cpu_gen{0};
     ssd_cpu_sink_parallel_fn parallel_fn = nullptr;
     void * parallel_userdata = nullptr;
+    bool parallel_keep_hot = false;
     int latent = 0, hidden = 0;
     size_t row_bytes_up = 0, row_bytes_gate = 0, row_bytes_down = 0;
-    // One expert's share of a compute phase for one route: its weights, the route's input row and routing weight, its
-    // hidden row (and SWIGLU's u row) in the phase's scratch, its output row and its quantized hidden. A phase computes
-    // the rows of every item.
+    // One expert's share of a compute phase for 1..max_cols routes sharing its weights: its weights, each route's
+    // input row and routing weight, its hidden row (and vec-GLU's u row) in the phase's scratch, its output row and
+    // its quantized hidden. A phase computes the rows of every item.
     struct sink_work_item {
+        static constexpr int max_cols = 4;
         size_t expert = 0;
         const char * up = nullptr, * gate = nullptr, * down = nullptr;
-        const uint8_t * input = nullptr; // its row's quantized input
+        int n_cols = 1;
+        const uint8_t * input = nullptr; // col 0 quantized input (mirrors inputs[0])
         float weight = 0;
         float * hidden = nullptr, * hidden_up = nullptr;
         float * output = nullptr;
         const float * up_bias = nullptr, * gate_bias = nullptr, * down_bias = nullptr;
         uint8_t * down_quant = nullptr;
+        const uint8_t * inputs[max_cols] = {};
+        float weights[max_cols] = {};
+        float * hiddens[max_cols] = {};
+        float * hiddens_up[max_cols] = {};
+        float * outputs[max_cols] = {};
+        uint8_t * down_quants[max_cols] = {};
     };
     std::vector<sink_work_item> phase_items;
+    std::vector<sink_work_item> down_phase_items;
+    std::vector<size_t> sched_batch;
+    std::vector<uint8_t> sched_source_whole;
+    struct quant_route_item {
+        float * hidden = nullptr;
+        float * hidden_up = nullptr;
+        uint8_t * down_quant = nullptr;
+    };
+    std::vector<quant_route_item> quant_tasks;
+    std::vector<std::pair<double, double>> prefetch_windows;
+    std::vector<uint8_t> prefetch_keep;
     // A dynamic phase's chunks: item k's are work_chunks[k] .. work_chunks[k + 1] - 1.
     std::vector<int> work_chunks;
+    std::vector<int> down_work_chunks;
+    bool fused_layer_reduced = false;
     float beta = 0, linear_beta = 0;
     const float * post_exp_norm = nullptr;
     const float * up_bias = nullptr, * gate_bias = nullptr, * down_bias = nullptr;
@@ -1041,6 +1092,7 @@ struct ssd_cpu_sink {
     size_t quant_input_stride = 0, quant_hidden_stride = 0;
     // Selected from the expert tensor types by prepare(); up and gate share one quantized input.
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
+    ggml_vec_dot_rows_t rows_dot_up = nullptr, rows_dot_gate = nullptr, rows_dot_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     bool bf16_up_gate = false, bf16_down = false;
 
@@ -1613,20 +1665,28 @@ struct ssd_cpu_sink {
         }
         if (!candidates) { return; }
         std::stable_sort(order.begin(), order.begin() + candidates, [&](int a, int b) { return use[size_t(a)] > use[size_t(b)]; });
-        std::vector<std::pair<double, double>> windows;
+        static const std::array<double, 1024> bin_us_lut = [] {
+            std::array<double, 1024> lut{};
+            for (size_t b = 0; b < lut.size(); ++b) { lut[b] = std::exp2((double(b) + 0.5) / 32.0) - 1.0; }
+            return lut;
+        }();
+        prefetch_windows.clear();
         double read_us = 0;
         {
             std::lock_guard<std::mutex> lock(prefetch.mutex);
             read_us = prefetch.read_time.count ? prefetch.read_time.median_us() : 0;
             for (size_t b = 0; b < prefetch.window.bins.size(); ++b) {
-                if (prefetch.window.bins[b]) { windows.emplace_back(std::exp2((double(b) + 0.5) / 32.0) - 1.0, double(prefetch.window.bins[b])); }
+                if (prefetch.window.bins[b]) {
+                    const double bu = b < bin_us_lut.size() ? bin_us_lut[b] : (std::exp2((double(b) + 0.5) / 32.0) - 1.0);
+                    prefetch_windows.emplace_back(bu, double(prefetch.window.bins[b]));
+                }
             }
         }
         // the hint's experts this layer holds keep their slots: a read takes a less likely entry's
         int32_t widest = -1;
         for (int i = 0; i < nhint; ++i) { widest = std::max(widest, prefetch.hint[i]); }
-        std::vector<uint8_t> keep(size_t(widest + 1), 0);
-        for (int i = 0; i < nhint; ++i) { if (prefetch.hint[i] >= 0) { keep[size_t(prefetch.hint[i])] = 1; } }
+        prefetch_keep.assign(size_t(widest + 1), 0);
+        for (int i = 0; i < nhint; ++i) { if (prefetch.hint[i] >= 0) { prefetch_keep[size_t(prefetch.hint[i])] = 1; } }
         std::vector<std::unique_ptr<prefetch_job>> jobs;
         jobs.reserve(size_t(candidates));
         // How often a matched target starts no demand reads. Until one is seen, assume demand competes.
@@ -1638,7 +1698,7 @@ struct ssd_cpu_sink {
             // no read time measured yet: read, which measures it; a reader takes one read at a time
             const double start_us = double(jobs.size()) * read_us;
             if (read_us > 0 &&
-                    !(ssd::place::prefetch_read_value(use[size_t(i)], start_us, start_us, read_us, windows, no_demand_probability) > 0)) {
+                    !(ssd::place::prefetch_read_value(use[size_t(i)], start_us, start_us, read_us, prefetch_windows, no_demand_probability) > 0)) {
                 for (int d = c; d < candidates; ++d) { ++prefetch.declined; ++prefetch.declined_r[order[size_t(d)]]; }
                 break;
             }
@@ -1647,7 +1707,7 @@ struct ssd_cpu_sink {
             bool resolved = expert < layout.experts;
             for (int role = 0; role < 3 && resolved; ++role) { resolved = source_of(next, expert, role, &job->role[role]); }
             if (!resolved) { ++prefetch.unresolved; continue; }
-            job->entry = cache.prefetch_reserve(policy.layer, expert, job->role, &keep);
+            job->entry = cache.prefetch_reserve(policy.layer, expert, job->role, &prefetch_keep);
             if (job->entry == -2) { ++prefetch.skip_cached; continue; }
             if (job->entry < 0) { ++prefetch.no_slot; continue; }
             job->generation = cache.generation;
@@ -1765,6 +1825,7 @@ struct ssd_cpu_sink {
         w.up = static_cast<const char *>(data[0]);
         w.gate = static_cast<const char *>(data[1]);
         w.down = static_cast<const char *>(data[2]);
+        w.n_cols = 1;
         w.input = input;
         w.weight = weight;
         w.hidden = activation.data() + k * size_t(hidden);
@@ -1775,7 +1836,24 @@ struct ssd_cpu_sink {
         w.gate_bias = gate_bias ? gate_bias + expert_id * size_t(hidden) : nullptr;
         w.down_bias = down_bias ? down_bias + expert_id * size_t(latent) : nullptr;
         w.down_quant = down_quant;
+        w.inputs[0] = w.input;
+        w.weights[0] = w.weight;
+        w.hiddens[0] = w.hidden;
+        w.hiddens_up[0] = w.hidden_up;
+        w.outputs[0] = w.output;
+        w.down_quants[0] = w.down_quant;
         return w;
+    }
+
+    void work_item_add_col(sink_work_item & w, float weight, size_t k, float * output_row,
+            uint8_t * down_quant, const uint8_t * input) {
+        const int c = w.n_cols++;
+        w.inputs[c] = input;
+        w.weights[c] = weight;
+        w.hiddens[c] = activation.data() + k * size_t(hidden);
+        w.hiddens_up[c] = activation_up.empty() ? nullptr : activation_up.data() + k * size_t(hidden);
+        w.outputs[c] = output_row;
+        w.down_quants[c] = down_quant;
     }
 
     // The rows before an item's first output cache line, which the coordinator computes.
@@ -1787,16 +1865,340 @@ struct ssd_cpu_sink {
         return std::min(rows, prefix);
     }
 
+    int dynamic_chunk_for(bool is_down) const {
+        // Use finer 32-row chunks (128B, 2 cache lines) on up_gate so hybrid P/E cores
+        // balance 512-row projections without tail stragglers.
+        return is_down ? dynamic_chunk_rows : std::min(dynamic_chunk_rows, 32);
+    }
+
     void begin_dynamic_phase(bool is_down) {
         if (!dynamic_rows || parallel_fn) { return; }
         const int rows = is_down ? latent : hidden;
+        const int chunk_rows = dynamic_chunk_for(is_down);
         work_chunks.resize(phase_items.size() + 1);
         work_chunks[0] = 0;
         for (size_t k = 0; k < phase_items.size(); ++k) {
             const int first = dynamic_first_row(phase_items[k], is_down);
-            work_chunks[k + 1] = work_chunks[k] + (rows - first + dynamic_chunk_rows - 1) / dynamic_chunk_rows;
+            work_chunks[k + 1] = work_chunks[k] + (rows - first + chunk_rows - 1) / chunk_rows;
         }
         dynamic_row_counter.next.store(0, std::memory_order_relaxed);
+    }
+
+    void compute_item_range(const sink_work_item & w, int begin, int end, bool is_down) const {
+        const float * ub = w.up_bias;
+        const float * gb = w.gate_bias;
+        const bool pre_weight = weight_before_ffn;
+        const float pw = w.weight;
+        if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
+            if (rows_dot_up) {
+                constexpr int TILE = 64;
+                float buf[sink_work_item::max_cols][TILE];
+                float * outs[sink_work_item::max_cols];
+                const void * inps[sink_work_item::max_cols];
+                for (int c = 0; c < w.n_cols; ++c) { outs[c] = buf[c]; inps[c] = w.inputs[c]; }
+                for (int r0 = begin; r0 < end; r0 += TILE) {
+                    const int n = std::min(TILE, end - r0);
+                    rows_dot_up(latent, n, w.up + size_t(r0) * row_bytes_up, row_bytes_up, inps, outs, w.n_cols);
+                    for (int c = 0; c < w.n_cols; ++c) {
+                        float * dst = w.hiddens[c] + r0;
+                        const float pwc = w.weights[c];
+                        for (int i = 0; i < n; ++i) {
+                            float val = buf[c][i];
+                            if (pre_weight) { val *= pwc; }
+                            else if (ub) { val += ub[r0 + i]; }
+                            dst[i] = ssd_cpu_sink_relu_sqr(val);
+                        }
+                    }
+                }
+            } else {
+                for (int row = begin; row < end; ++row) {
+                    float value;
+                    dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                    if (pre_weight) { value *= pw; }
+                    else if (ub) { value += ub[row]; }
+                    w.hidden[row] = ssd_cpu_sink_relu_sqr(value);
+                }
+            }
+        } else if (!is_down && bf16_up_gate) {
+            const int act_kind = activation_kind;
+            const float limit = swiglu_limit;
+            auto apply_up_gate = [&](int row, float u, float g) {
+                if (pre_weight) {
+                    u *= pw;
+                    g *= pw;
+                } else {
+                    if (ub) { u += ub[row]; }
+                    if (gb) { g += gb[row]; }
+                }
+                if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+                    const float gate_value = std::min(g, limit);
+                    const float up_value = std::clamp(u, -limit, limit);
+                    w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
+                } else if (ssd_cpu_sink_is_vec_glu(act_kind)) {
+                    w.hidden_up[row] = u;
+                    w.hidden[row] = g;
+                } else {
+                    const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
+                    if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
+                    w.hidden[row] = a * u;
+                }
+            };
+            const auto * input_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.input);
+            int row = begin;
+            for (; row + 1 < end; row += 2) {
+                float ug4[4];
+                ggml_vec_dot_bf16_4x(latent, ug4, input_bf16,
+                    reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
+                    reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate),
+                    reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row + 1) * row_bytes_up),
+                    reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row + 1) * row_bytes_gate));
+                apply_up_gate(row, ug4[0], ug4[1]);
+                apply_up_gate(row + 1, ug4[2], ug4[3]);
+            }
+            if (row < end) {
+                float ug2[2];
+                ggml_vec_dot_bf16_2x(latent, ug2, input_bf16,
+                    reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
+                    reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate));
+                apply_up_gate(row, ug2[0], ug2[1]);
+            }
+        } else if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+            const float limit = swiglu_limit;
+            if (rows_dot_up && rows_dot_gate) {
+                constexpr int TILE = 64;
+                float u_buf[sink_work_item::max_cols][TILE];
+                float g_buf[sink_work_item::max_cols][TILE];
+                float * out_u[sink_work_item::max_cols];
+                float * out_g[sink_work_item::max_cols];
+                const void * inps[sink_work_item::max_cols];
+                for (int c = 0; c < w.n_cols; ++c) {
+                    out_u[c] = u_buf[c]; out_g[c] = g_buf[c]; inps[c] = w.inputs[c];
+                }
+                for (int r0 = begin; r0 < end; r0 += TILE) {
+                    const int n = std::min(TILE, end - r0);
+                    rows_dot_up(latent, n, w.up + size_t(r0) * row_bytes_up, row_bytes_up, inps, out_u, w.n_cols);
+                    rows_dot_gate(latent, n, w.gate + size_t(r0) * row_bytes_gate, row_bytes_gate, inps, out_g, w.n_cols);
+                    for (int c = 0; c < w.n_cols; ++c) {
+                        float * dst = w.hiddens[c] + r0;
+                        const float pwc = w.weights[c];
+                        for (int i = 0; i < n; ++i) {
+                            float u = u_buf[c][i], g = g_buf[c][i];
+                            if (pre_weight) { u *= pwc; g *= pwc; }
+                            else {
+                                if (ub) { u += ub[r0 + i]; }
+                                if (gb) { g += gb[r0 + i]; }
+                            }
+                            const float gate_value = std::min(g, limit);
+                            const float up_value = std::clamp(u, -limit, limit);
+                            dst[i] = gate_value / (1.f + expf(-gate_value)) * up_value;
+                        }
+                    }
+                }
+            } else {
+                for (int row = begin; row < end; ++row) {
+                    float u, g;
+                    dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                    dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
+                    if (pre_weight) { u *= pw; g *= pw; }
+                    else {
+                        if (ub) { u += ub[row]; }
+                        if (gb) { g += gb[row]; }
+                    }
+                    const float gate_value = std::min(g, limit);
+                    const float up_value = std::clamp(u, -limit, limit);
+                    w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
+                }
+            }
+        } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
+            if (rows_dot_up && rows_dot_gate) {
+                const void * inps[sink_work_item::max_cols];
+                float * out_u[sink_work_item::max_cols];
+                float * out_g[sink_work_item::max_cols];
+                for (int c = 0; c < w.n_cols; ++c) {
+                    inps[c]  = w.inputs[c];
+                    out_u[c] = w.hiddens_up[c] + begin;
+                    out_g[c] = w.hiddens[c] + begin;
+                }
+                const int n = end - begin;
+                rows_dot_up(latent, n, w.up + size_t(begin) * row_bytes_up, row_bytes_up, inps, out_u, w.n_cols);
+                rows_dot_gate(latent, n, w.gate + size_t(begin) * row_bytes_gate, row_bytes_gate, inps, out_g, w.n_cols);
+                if (pre_weight) {
+                    for (int c = 0; c < w.n_cols; ++c) {
+                        const float pwc = w.weights[c];
+                        for (int i = 0; i < n; ++i) {
+                            out_u[c][i] *= pwc;
+                            out_g[c][i] *= pwc;
+                        }
+                    }
+                } else if (ub || gb) {
+                    for (int c = 0; c < w.n_cols; ++c) {
+                        if (ub) { for (int i = 0; i < n; ++i) { out_u[c][i] += ub[begin + i]; } }
+                        if (gb) { for (int i = 0; i < n; ++i) { out_g[c][i] += gb[begin + i]; } }
+                    }
+                }
+            } else if (!ub && !gb && !pre_weight) {
+                for (int row = begin; row < end; ++row) {
+                    dot_up(latent, &w.hidden_up[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                    dot_gate(latent, &w.hidden[row], 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
+                }
+            } else {
+                for (int row = begin; row < end; ++row) {
+                    float u, g;
+                    dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                    dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
+                    if (pre_weight) { u *= pw; g *= pw; }
+                    else {
+                        if (ub) { u += ub[row]; }
+                        if (gb) { g += gb[row]; }
+                    }
+                    w.hidden_up[row] = u;
+                    w.hidden[row] = g;
+                }
+            }
+        } else if (!is_down) {
+            if (rows_dot_up && rows_dot_gate) {
+                constexpr int TILE = 64;
+                float u_buf[sink_work_item::max_cols][TILE];
+                float g_buf[sink_work_item::max_cols][TILE];
+                float * out_u[sink_work_item::max_cols];
+                float * out_g[sink_work_item::max_cols];
+                const void * inps[sink_work_item::max_cols];
+                for (int c = 0; c < w.n_cols; ++c) {
+                    out_u[c] = u_buf[c]; out_g[c] = g_buf[c]; inps[c] = w.inputs[c];
+                }
+                for (int r0 = begin; r0 < end; r0 += TILE) {
+                    const int n = std::min(TILE, end - r0);
+                    rows_dot_up(latent, n, w.up + size_t(r0) * row_bytes_up, row_bytes_up, inps, out_u, w.n_cols);
+                    rows_dot_gate(latent, n, w.gate + size_t(r0) * row_bytes_gate, row_bytes_gate, inps, out_g, w.n_cols);
+                    for (int c = 0; c < w.n_cols; ++c) {
+                        float * dst = w.hiddens[c] + r0;
+                        const float pwc = w.weights[c];
+                        for (int i = 0; i < n; ++i) {
+                            float u = u_buf[c][i], g = g_buf[c][i];
+                            if (pre_weight) { u *= pwc; g *= pwc; }
+                            else {
+                                if (ub) { u += ub[r0 + i]; }
+                                if (gb) { g += gb[r0 + i]; }
+                            }
+                            const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
+                            if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
+                            dst[i] = a * u;
+                        }
+                    }
+                }
+            } else {
+                for (int row = begin; row < end; ++row) {
+                    float u, g;
+                    dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                    dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
+                    if (pre_weight) { u *= pw; g *= pw; }
+                    else {
+                        if (ub) { u += ub[row]; }
+                        if (gb) { g += gb[row]; }
+                    }
+                    const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
+                    if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
+                    w.hidden[row] = a * u;
+                }
+            }
+        } else {
+            const float * db = w.down_bias;
+            const bool unweighted = post_exp_norm || pre_weight;
+            if (rows_dot_down) {
+                const bool overwrite = ready_first || first_down;
+                const void * inps[sink_work_item::max_cols];
+                for (int c = 0; c < w.n_cols; ++c) { inps[c] = w.down_quants[c]; }
+                if (overwrite) {
+                    float * outs[sink_work_item::max_cols];
+                    for (int c = 0; c < w.n_cols; ++c) { outs[c] = w.outputs[c] + begin; }
+                    const int n = end - begin;
+                    rows_dot_down(hidden, n, w.down + size_t(begin) * row_bytes_down, row_bytes_down, inps, outs, w.n_cols);
+                    if (db || !unweighted) {
+                        for (int c = 0; c < w.n_cols; ++c) {
+                            float * dst = outs[c];
+                            const float wt = w.weights[c];
+                            if (db && !unweighted) {
+                                for (int i = 0; i < n; ++i) { dst[i] = (dst[i] + db[begin + i]) * wt; }
+                            } else if (db) {
+                                for (int i = 0; i < n; ++i) { dst[i] += db[begin + i]; }
+                            } else {
+                                for (int i = 0; i < n; ++i) { dst[i] *= wt; }
+                            }
+                        }
+                    }
+                } else {
+                    constexpr int TILE = 64;
+                    float buf[sink_work_item::max_cols][TILE];
+                    float * outs[sink_work_item::max_cols];
+                    for (int c = 0; c < w.n_cols; ++c) { outs[c] = buf[c]; }
+                    for (int r0 = begin; r0 < end; r0 += TILE) {
+                        const int n = std::min(TILE, end - r0);
+                        rows_dot_down(hidden, n, w.down + size_t(r0) * row_bytes_down, row_bytes_down, inps, outs, w.n_cols);
+                        for (int c = 0; c < w.n_cols; ++c) {
+                            float * dst = w.outputs[c] + r0;
+                            if (unweighted) {
+                                for (int i = 0; i < n; ++i) {
+                                    float v = buf[c][i];
+                                    if (db) { v += db[r0 + i]; }
+                                    dst[i] += v;
+                                }
+                            } else {
+                                const float wt = w.weights[c];
+                                for (int i = 0; i < n; ++i) {
+                                    float v = buf[c][i];
+                                    if (db) { v += db[r0 + i]; }
+                                    volatile float scaled = v * wt;
+                                    dst[i] += scaled;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                auto store_down = [&](int row, float value) {
+                    if (db) { value += db[row]; }
+                    volatile float scaled = unweighted ? value : value * w.weight;
+                    if (ready_first || first_down) { w.output[row] = scaled; }
+                    else { w.output[row] += scaled; }
+                };
+                if (bf16_down) {
+                    const auto * down_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.down_quant);
+                    int row = begin;
+                    for (; row + 3 < end; row += 4) {
+                        float vals[4];
+                        ggml_vec_dot_bf16_4x(hidden, vals, down_bf16,
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down),
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 2) * row_bytes_down),
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 3) * row_bytes_down));
+                        store_down(row, vals[0]);
+                        store_down(row + 1, vals[1]);
+                        store_down(row + 2, vals[2]);
+                        store_down(row + 3, vals[3]);
+                    }
+                    if (row + 1 < end) {
+                        float vals[2];
+                        ggml_vec_dot_bf16_2x(hidden, vals, down_bf16,
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
+                            reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down));
+                        store_down(row, vals[0]);
+                        store_down(row + 1, vals[1]);
+                        row += 2;
+                    }
+                    if (row < end) {
+                        float value;
+                        dot_down(hidden, &value, 0, w.down + size_t(row) * row_bytes_down, 0, w.down_quant, 0, 1);
+                        store_down(row, value);
+                    }
+                } else {
+                    for (int row = begin; row < end; ++row) {
+                        float value;
+                        dot_down(hidden, &value, 0, w.down + row * row_bytes_down, 0, w.down_quant, 0, 1);
+                        store_down(row, value);
+                    }
+                }
+            }
+        }
     }
 
     void compute_rows(int ith, bool is_down) {
@@ -1812,169 +2214,7 @@ struct ssd_cpu_sink {
             parallel_fn(parallel_userdata, ith, active_threads);
         } else {
             auto compute_range = [&](const sink_work_item & w, int begin, int end) {
-                const float * ub = w.up_bias;
-                const float * gb = w.gate_bias;
-                const bool pre_weight = weight_before_ffn;
-                const float pw = w.weight;
-                if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
-                    for (int row = begin; row < end; ++row) {
-                        float value;
-                        dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                        if (pre_weight) { value *= pw; }
-                        else if (ub) { value += ub[row]; }
-                        w.hidden[row] = ssd_cpu_sink_relu_sqr(value);
-                    }
-                } else if (!is_down && bf16_up_gate) {
-                    const int act_kind = activation_kind;
-                    const float limit = swiglu_limit;
-                    auto apply_up_gate = [&](int row, float u, float g) {
-                        if (pre_weight) {
-                            u *= pw;
-                            g *= pw;
-                        } else {
-                            if (ub) { u += ub[row]; }
-                            if (gb) { g += gb[row]; }
-                        }
-                        if (act_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
-                            // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
-                            // (gate=src0, up=src1): each row is bit-identical to the graph op.
-                            const float gate_value = std::min(g, limit);
-                            const float up_value = std::clamp(u, -limit, limit);
-                            w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
-                        } else if (ssd_cpu_sink_is_vec_glu(act_kind)) {
-                            // g and u as they are: the coordinator gates the whole row (quantize_activation)
-                            w.hidden_up[row] = u;
-                            w.hidden[row] = g;
-                        } else {
-                            const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
-                            if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
-                            w.hidden[row] = a * u;
-                        }
-                    };
-                    const auto * input_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.input);
-                    int row = begin;
-                    for (; row + 1 < end; row += 2) {
-                        float ug4[4];
-                        ggml_vec_dot_bf16_4x(latent, ug4, input_bf16,
-                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
-                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate),
-                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row + 1) * row_bytes_up),
-                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row + 1) * row_bytes_gate));
-                        apply_up_gate(row, ug4[0], ug4[1]);
-                        apply_up_gate(row + 1, ug4[2], ug4[3]);
-                    }
-                    if (row < end) {
-                        float ug2[2];
-                        ggml_vec_dot_bf16_2x(latent, ug2, input_bf16,
-                            reinterpret_cast<const ggml_bf16_t *>(w.up + size_t(row) * row_bytes_up),
-                            reinterpret_cast<const ggml_bf16_t *>(w.gate + size_t(row) * row_bytes_gate));
-                        apply_up_gate(row, ug2[0], ug2[1]);
-                    }
-                } else if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
-                    // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
-                    // (gate=src0, up=src1): each row is bit-identical to the graph op.
-                    const float limit = swiglu_limit;
-                    for (int row = begin; row < end; ++row) {
-                        float u, g;
-                        dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                        dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                        if (pre_weight) {
-                            u *= pw;
-                            g *= pw;
-                        } else {
-                            if (ub) { u += ub[row]; }
-                            if (gb) { g += gb[row]; }
-                        }
-                        const float gate_value = std::min(g, limit);
-                        const float up_value = std::clamp(u, -limit, limit);
-                        w.hidden[row] = gate_value / (1.f + expf(-gate_value)) * up_value;
-                    }
-                } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
-                    // g and u as they are: the coordinator gates the whole row (quantize_activation)
-                    if (!ub && !gb && !pre_weight) {
-                        for (int row = begin; row < end; ++row) {
-                            dot_up(latent, &w.hidden_up[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                            dot_gate(latent, &w.hidden[row], 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                        }
-                    } else {
-                        for (int row = begin; row < end; ++row) {
-                            float u, g;
-                            dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                            dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                            if (pre_weight) {
-                                u *= pw;
-                                g *= pw;
-                            } else {
-                                if (ub) { u += ub[row]; }
-                                if (gb) { g += gb[row]; }
-                            }
-                            w.hidden_up[row] = u;
-                            w.hidden[row] = g;
-                        }
-                    }
-                } else if (!is_down) {
-                    for (int row = begin; row < end; ++row) {
-                        float u, g;
-                        dot_up(latent, &u, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
-                        dot_gate(latent, &g, 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
-                        if (pre_weight) {
-                            u *= pw;
-                            g *= pw;
-                        } else {
-                            if (ub) { u += ub[row]; }
-                            if (gb) { g += gb[row]; }
-                        }
-                        const float a = (beta * std::tanh(g * (1.0f / beta))) * (1.0f / (1.0f + std::exp(-g)));
-                        if (linear_beta > 0.0f) { u = linear_beta * std::tanh(u * (1.0f / linear_beta)); }
-                        w.hidden[row] = a * u;
-                    }
-                } else {
-                    const float * db = w.down_bias;
-                    auto store_down = [&](int row, float value) {
-                        if (db) { value += db[row]; }
-                        // Preserve the separate multiply followed by the graph's slot-order
-                        // addition even when the compiler enables floating point contraction.
-                        volatile float scaled = (post_exp_norm || pre_weight) ? value : value * w.weight;
-                        if (ready_first || first_down) { w.output[row] = scaled; }
-                        else { w.output[row] += scaled; }
-                    };
-                    if (bf16_down) {
-                        const auto * down_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.down_quant);
-                        int row = begin;
-                        for (; row + 3 < end; row += 4) {
-                            float vals[4];
-                            ggml_vec_dot_bf16_4x(hidden, vals, down_bf16,
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down),
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 2) * row_bytes_down),
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 3) * row_bytes_down));
-                            store_down(row, vals[0]);
-                            store_down(row + 1, vals[1]);
-                            store_down(row + 2, vals[2]);
-                            store_down(row + 3, vals[3]);
-                        }
-                        if (row + 1 < end) {
-                            float vals[2];
-                            ggml_vec_dot_bf16_2x(hidden, vals, down_bf16,
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row) * row_bytes_down),
-                                reinterpret_cast<const ggml_bf16_t *>(w.down + size_t(row + 1) * row_bytes_down));
-                            store_down(row, vals[0]);
-                            store_down(row + 1, vals[1]);
-                            row += 2;
-                        }
-                        if (row < end) {
-                            float value;
-                            dot_down(hidden, &value, 0, w.down + size_t(row) * row_bytes_down, 0, w.down_quant, 0, 1);
-                            store_down(row, value);
-                        }
-                    } else {
-                        for (int row = begin; row < end; ++row) {
-                            float value;
-                            dot_down(hidden, &value, 0, w.down + row * row_bytes_down, 0, w.down_quant, 0, 1);
-                            store_down(row, value);
-                        }
-                    }
-                }
+                compute_item_range(w, begin, end, is_down);
             };
             if (dynamic_rows) {
                 // The caller owns each item's short unaligned prefix. Every claimed
@@ -1986,12 +2226,13 @@ struct ssd_cpu_sink {
                     }
                 }
                 size_t k = 0;
+                const int chunk_rows = dynamic_chunk_for(is_down);
                 for (;;) {
                     const int chunk = dynamic_row_counter.next.fetch_add(1, std::memory_order_relaxed);
                     if (chunk >= work_chunks.back()) { break; }
                     while (chunk >= work_chunks[k + 1]) { ++k; } // a participant's claims only grow
-                    const int begin = dynamic_first_row(phase_items[k], is_down) + (chunk - work_chunks[k]) * dynamic_chunk_rows;
-                    compute_range(phase_items[k], begin, std::min(rows, begin + dynamic_chunk_rows));
+                    const int begin = dynamic_first_row(phase_items[k], is_down) + (chunk - work_chunks[k]) * chunk_rows;
+                    compute_range(phase_items[k], begin, std::min(rows, begin + chunk_rows));
                 }
             } else {
                 const int begin = row_weights.empty() ? rows * ith / active_threads : bounds[ith];
@@ -2026,7 +2267,11 @@ struct ssd_cpu_sink {
             " participants"; return false; }
         if (call_open) { why = "CPU sink call already open"; return false; }
         // Sized before any participant indexes it; the open call keeps the size.
-        worker_profiles.assign(size_t(nth), sink_worker_profile());
+        if (profile_enabled) {
+            worker_profiles.assign(size_t(nth), sink_worker_profile());
+        } else if (worker_profiles.size() < size_t(nth)) {
+            worker_profiles.resize(size_t(nth));
+        }
         call_open = true;
         call_participants = nth;
         call_generation = generation;
@@ -2115,14 +2360,19 @@ struct ssd_cpu_sink {
     }
 
     // This thread's CPU time since its previous call of the generation, added to its index (decode_share).
+    // Sampled at most once per token boundary (token_cpu_gen) so decode layers avoid 40x/token OS syscalls.
     void mark_thread_cpu(int ith) {
+        if (configuration.policy.decode_participants || !share.readable || share.cpus.empty()) { return; }
         thread_local const ssd_cpu_sink * owner = nullptr;
-        thread_local uint64_t generation = 0, last = 0;
-        const uint64_t now = ssd::platform::thread_cpu_time_ns(), current = cpu_generation.load(std::memory_order_relaxed);
+        thread_local uint64_t generation = 0, tok_gen = UINT64_MAX, last = 0;
+        const uint64_t current = cpu_generation.load(std::memory_order_relaxed);
+        const uint64_t cur_tok = token_cpu_gen.load(std::memory_order_relaxed);
+        if (owner == this && generation == current && tok_gen == cur_tok) { return; }
+        const uint64_t now = ssd::platform::thread_cpu_time_ns();
         if (owner == this && generation == current && now >= last) {
             thread_cpu[size_t(ith)].fetch_add(now - last, std::memory_order_relaxed);
         }
-        owner = this; generation = current; last = now;
+        owner = this; generation = current; tok_gen = cur_tok; last = now;
     }
 
     // At a token boundary (cache_begin). Between two decode tokens in a row the CPUs' busy time less the threads' CPU
@@ -2137,6 +2387,7 @@ struct ssd_cpu_sink {
         uint64_t busy = 0, tick = 0;
         std::string why;
         if (!share.readable || share.cpus.empty()) { return; }
+        token_cpu_gen.fetch_add(1, std::memory_order_relaxed);
         if (!ssd::platform::cpus_busy_ns(share.cpus, busy, tick, &why)) {
             share.readable = false;
             GGML_LOG_INFO("[ssd_cpu_sink_threads] other work unmeasured: %s\n", why.c_str());
@@ -2148,6 +2399,7 @@ struct ssd_cpu_sink {
         if (consecutive) {
             share.other_ns += double(busy) - double(share.busy) - (double(pool) - double(share.pool));
             share.wall_ns += double(wall - share.wall);
+            share.gap = std::max(share.gap, wall - share.wall);
         }
         share.run += 1; share.busy = busy; share.pool = pool; share.wall = wall; share.tick = tick;
         const double open = share.run > 1 ?
@@ -3341,51 +3593,58 @@ struct ssd_cpu_sink {
     void compute_phase(bool is_down, bool last = false) {
         begin_dynamic_phase(is_down);
         // Row weights fix one bound per participant, so they keep every thread.
-        active_threads = parallel_fn || !row_weights.empty() ? threads : run_participants;
+        active_threads = (parallel_fn && !parallel_keep_hot) || !row_weights.empty() ? threads : run_participants;
         pending.store(uint32_t(active_threads - 1));
         if (profile_enabled) { phase_dispatch = sink_clock::now(); }
         ++generation;
         // A phase of the coordinator alone stays unpublished unless it is the last: a participant left out skips
         // the generation.
         if (active_threads > 1 || last) {
-            publish_phase(active_threads, (is_down ? sink_phase::down : 0) | (parallel_fn ? sink_phase::parallel : 0) |
+            publish_phase(active_threads, (is_down ? sink_phase::down : 0) |
+                (parallel_fn && !parallel_keep_hot ? sink_phase::parallel : 0) |
                 (last ? sink_phase::last : 0));
         }
         compute_rows(0, is_down);
         wait_workers();
     }
 
-    // An item's hidden row of the last up/gate phase, quantized for down. SWIGLU gates it first with the graph's
+    // An item's hidden row(s) of the last up/gate phase, quantized for down. Vec-GLU gates it first with the graph's
     // kernel over the whole row: split elsewhere than at its vector width, elements would move into its scalar tail.
-    void quantize_activation(const sink_work_item & w) {
+    void quantize_activation_row(float * hidden_row, float * hidden_up_row, uint8_t * down_quant_row) {
         if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU) {
-            ggml_vec_swiglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+            ggml_vec_swiglu_f32(hidden, hidden_row, hidden_row, hidden_up_row);
         } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_GEGLU) {
-            ggml_vec_geglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+            ggml_vec_geglu_f32(hidden, hidden_row, hidden_row, hidden_up_row);
         } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_REGLU) {
-            ggml_vec_reglu_f32(hidden, w.hidden, w.hidden, w.hidden_up);
+            ggml_vec_reglu_f32(hidden, hidden_row, hidden_row, hidden_up_row);
         } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP) {
             const float limit = swiglu_limit;
-            ggml_vec_silu_f32(hidden, w.hidden, w.hidden);
+            ggml_vec_silu_f32(hidden, hidden_row, hidden_row);
             for (int row = 0; row < hidden; ++row) {
-                w.hidden[row] = std::min(w.hidden[row], limit) * std::clamp(w.hidden_up[row], -limit, limit);
+                hidden_row[row] = std::min(hidden_row[row], limit) * std::clamp(hidden_up_row[row], -limit, limit);
             }
         } else if (activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE) {
             constexpr float alpha = 1.702f;
             const float limit = swiglu_limit;
             for (int row = 0; row < hidden; ++row) {
-                const float x = std::min(w.hidden[row], limit);
-                const float y = std::clamp(w.hidden_up[row], -limit, limit);
+                const float x = std::min(hidden_row[row], limit);
+                const float y = std::clamp(hidden_up_row[row], -limit, limit);
                 const float out_glu = x / (1.0f + std::exp(alpha * (-x)));
-                w.hidden[row] = out_glu * (y + 1.0f);
+                hidden_row[row] = out_glu * (y + 1.0f);
             }
         }
-        quantize_hidden(w.hidden, w.down_quant, hidden);
+        quantize_hidden(hidden_row, down_quant_row, hidden);
+    }
+
+    void quantize_activation(const sink_work_item & w) {
+        for (int c = 0; c < w.n_cols; ++c) {
+            quantize_activation_row(w.hiddens[c], w.hiddens_up[c], w.down_quants[c]);
+        }
     }
 
     void wait_workers() {
         const auto done = [&] { return pending.load() == 0; };
-        if (poll_us && !parallel_fn) { sink_poll(poll_us, done); }
+        if (poll_us && (!parallel_fn || parallel_keep_hot)) { sink_poll(poll_us, done); }
         while (!done()) { coordinator.park(done); }
     }
 
@@ -3393,6 +3652,7 @@ struct ssd_cpu_sink {
     void parallel_phase(ssd_cpu_sink_parallel_fn function, void * userdata, bool last) {
         parallel_fn = function;
         parallel_userdata = userdata;
+        parallel_keep_hot = false;
         try { compute_phase(false, last); }
         catch (...) {
             wait_workers();
@@ -3402,6 +3662,165 @@ struct ssd_cpu_sink {
         }
         parallel_fn = nullptr;
         parallel_userdata = nullptr;
+    }
+
+    // Like parallel_phase, but keeps decode participants spinning hot between adjacent decode sub-phases.
+    void decode_parallel_phase(ssd_cpu_sink_parallel_fn function, void * userdata, bool last) {
+        parallel_fn = function;
+        parallel_userdata = userdata;
+        parallel_keep_hot = true;
+        try { compute_phase(false, last); }
+        catch (...) {
+            wait_workers();
+            parallel_fn = nullptr;
+            parallel_userdata = nullptr;
+            parallel_keep_hot = false;
+            throw;
+        }
+        parallel_fn = nullptr;
+        parallel_userdata = nullptr;
+        parallel_keep_hot = false;
+    }
+
+    // Fused single-phase executor: runs up_gate -> parallel activation+quant -> down (-> optional
+    // parallel slot-order output reduction) for phase_items/down_items in one decode_parallel_phase,
+    // reporting measured stage timings back to the caller's single completion path.
+    void compute_fused_phase(
+            const std::vector<sink_work_item> & down_items,
+            bool do_reduce,
+            bool is_last,
+            double & out_up_gate_us,
+            double & out_quant_us,
+            double & out_down_us,
+            double & out_reduce_us) {
+        const int up_chunk = (phase_items.size() <= 2)
+            ? std::min(dynamic_chunk_for(false), 16)
+            : dynamic_chunk_for(false);
+        work_chunks.resize(phase_items.size() + 1);
+        work_chunks[0] = 0;
+        for (size_t k = 0; k < phase_items.size(); ++k) {
+            const int first = dynamic_first_row(phase_items[k], false);
+            work_chunks[k + 1] = work_chunks[k] + (hidden - first + up_chunk - 1) / up_chunk;
+        }
+        const int down_chunk = dynamic_chunk_for(true);
+        down_work_chunks.resize(down_items.size() + 1);
+        down_work_chunks[0] = 0;
+        for (size_t k = 0; k < down_items.size(); ++k) {
+            const int first = dynamic_first_row(down_items[k], true);
+            down_work_chunks[k + 1] = down_work_chunks[k] + (latent - first + down_chunk - 1) / down_chunk;
+        }
+        dynamic_row_counter.next.store(0, std::memory_order_relaxed);
+        fused_down_counter.next.store(0, std::memory_order_relaxed);
+        fused_barrier.reset();
+        struct fused_ctx {
+            ssd_cpu_sink * sink;
+            const std::vector<sink_work_item> * down_items;
+            int up_chunk;
+            int down_chunk;
+            bool do_reduce;
+            double up_gate_us = 0.0;
+            double quant_us = 0.0;
+            double down_us = 0.0;
+            double reduce_us = 0.0;
+            sink_clock::time_point t_final_start{};
+        } fctx{ this, &down_items, up_chunk, down_chunk, do_reduce };
+        decode_parallel_phase([](void * ud, int ith, int nth) {
+            auto * ctx = static_cast<fused_ctx *>(ud);
+            auto * s = ctx->sink;
+            sink_clock::time_point t0, t1, t2, t3;
+            if (ith == 0) { t0 = sink_clock::now(); }
+            // Stage 1: dynamic up_gate
+            if (ith == 0) {
+                for (const auto & w : s->phase_items) {
+                    const int first = s->dynamic_first_row(w, false);
+                    if (first) { s->compute_item_range(w, 0, first, false); }
+                }
+            }
+            {
+                size_t k = 0;
+                const int total = s->work_chunks.back();
+                for (;;) {
+                    const int chunk = s->dynamic_row_counter.next.fetch_add(1, std::memory_order_relaxed);
+                    if (chunk >= total) { break; }
+                    while (chunk >= s->work_chunks[k + 1]) { ++k; }
+                    const int begin = s->dynamic_first_row(s->phase_items[k], false) +
+                        (chunk - s->work_chunks[k]) * ctx->up_chunk;
+                    s->compute_item_range(s->phase_items[k], begin, std::min(s->hidden, begin + ctx->up_chunk), false);
+                }
+            }
+            s->fused_barrier.wait(nth);
+            if (ith == 0) { t1 = sink_clock::now(); ctx->up_gate_us = std::chrono::duration<double, std::micro>(t1 - t0).count(); }
+            // Stage 2: parallel activation + hidden quantization
+            const size_t nq = s->quant_tasks.size();
+            for (size_t r = size_t(ith); r < nq; r += size_t(nth)) {
+                const auto & t = s->quant_tasks[r];
+                s->quantize_activation_row(t.hidden, t.hidden_up, t.down_quant);
+            }
+            s->fused_barrier.wait(nth);
+            if (ith == 0) { t2 = sink_clock::now(); ctx->quant_us = std::chrono::duration<double, std::micro>(t2 - t1).count(); }
+            // Stage 3: dynamic down projection
+            const auto & ditems = *ctx->down_items;
+            if (ith == 0) {
+                for (const auto & w : ditems) {
+                    const int first = s->dynamic_first_row(w, true);
+                    if (first) { s->compute_item_range(w, 0, first, true); }
+                }
+            }
+            {
+                size_t k = 0;
+                const int total = s->down_work_chunks.back();
+                for (;;) {
+                    const int chunk = s->fused_down_counter.next.fetch_add(1, std::memory_order_relaxed);
+                    if (chunk >= total) { break; }
+                    while (chunk >= s->down_work_chunks[k + 1]) { ++k; }
+                    const int begin = s->dynamic_first_row(ditems[k], true) +
+                        (chunk - s->down_work_chunks[k]) * ctx->down_chunk;
+                    s->compute_item_range(ditems[k], begin, std::min(s->latent, begin + ctx->down_chunk), true);
+                }
+            }
+            if (ctx->do_reduce) {
+                s->fused_barrier.wait(nth);
+                if (ith == 0) {
+                    t3 = sink_clock::now();
+                    ctx->down_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
+                    ctx->t_final_start = t3;
+                }
+                // Stage 4: parallel slot-order output reduction (bit-exact to serial ordered_reduce)
+                const int latent = s->latent;
+                const int blocks = (latent + 15) / 16;
+                const int b0 = (blocks * ith) / nth;
+                const int b1 = (blocks * (ith + 1)) / nth;
+                const int c0 = std::min(latent, b0 * 16);
+                const int c1 = std::min(latent, b1 * 16);
+                if (c0 < c1) {
+                    const size_t nroutes = s->routes.size();
+                    const float * exp_out = s->expert_output.data();
+                    for (size_t route = 0; route < nroutes; ++route) {
+                        const auto & r = s->routes[route];
+                        const float * contribution = exp_out + route * size_t(latent);
+                        float * sum = s->output + size_t(r.row) * size_t(latent);
+                        const bool first = route == 0 || s->routes[route - 1].row != r.row;
+                        if (first) {
+                            for (int col = c0; col < c1; ++col) { sum[col] = contribution[col]; }
+                        } else {
+                            for (int col = c0; col < c1; ++col) { sum[col] += contribution[col]; }
+                        }
+                    }
+                }
+            } else if (ith == 0) {
+                ctx->t_final_start = t2;
+            }
+        }, &fctx, is_last);
+        if (do_reduce) {
+            fctx.reduce_us = elapsed_us(fctx.t_final_start);
+        } else {
+            fctx.down_us = elapsed_us(fctx.t_final_start);
+        }
+        out_up_gate_us = fctx.up_gate_us;
+        out_quant_us   = fctx.quant_us;
+        out_down_us    = fctx.down_us;
+        out_reduce_us  = fctx.reduce_us;
+        if (do_reduce) { fused_layer_reduced = true; }
     }
 
     void cancel_and_wait() {
@@ -4458,6 +4877,7 @@ struct ssd_cpu_sink {
         }
         // Serialized runs drain previous consumers before reusing these slots.
         if (ring.pending()) { throw std::runtime_error("CPU sink reserve with pending ring I/O"); }
+        if (!needs_resize && !resident) { return allocated; }
         // Price each full new allocation: reserve() creates it before freeing
         // the old block. Existing capacity is resident and requires no ticket.
         uint64_t growth = 0;
@@ -4489,6 +4909,9 @@ struct ssd_cpu_sink {
         const ssd_cpu_expert_kernels & k = kernels_of(index);
         const int32_t layer = layout.layers[index].id;
         dot_up = k.dot[SSD_EXPERT_UP]; dot_gate = k.dot[SSD_EXPERT_GATE]; dot_down = k.dot[SSD_EXPERT_DOWN];
+        rows_dot_up = k.rows_dot[SSD_EXPERT_UP];
+        rows_dot_gate = k.rows_dot[SSD_EXPERT_GATE];
+        rows_dot_down = k.rows_dot[SSD_EXPERT_DOWN];
         quantize_input = k.quantize_input; quantize_hidden = k.quantize_hidden;
         bf16_up_gate = k.bf16[SSD_EXPERT_UP] && k.bf16[SSD_EXPERT_GATE];
         bf16_down = k.bf16[SSD_EXPERT_DOWN];
@@ -4715,13 +5138,19 @@ struct ssd_cpu_sink {
         bool host_gpu = plan.valid && std::find(plan.gpu.begin(), plan.gpu.end(), uint8_t(1)) != plan.gpu.end();
         auto planned = [&](size_t i) { return host_gpu && i < plan.gpu.size() && plan.gpu[i]; };
         bool moved = false; // host jobs launched in this layer
+        fused_layer_reduced = false;
         std::fill(expert_cpu_us.begin(), expert_cpu_us.end(), 0.0);
         expert_cpu_us.resize(requests.size(), 0.0);
         auto payload = [&](size_t i, int role) {
             return payload_of(requests[i], role);
         };
-        std::vector<size_t> batch;           // the experts of the next phase, in request order
-        std::vector<uint8_t> source_whole;   // up/gate work: the expert's three roles are in memory
+        const bool can_fuse = ready_first && !post_exp_norm && !timeline_active &&
+            !requests.empty() && !routes.empty() && run_participants > 1 &&
+            dynamic_rows && row_weights.empty() && latent >= 256;
+        const bool parallel_reduce_follows = ready_first && !post_exp_norm &&
+            routes.size() >= 32 && run_participants > 1 && latent >= 256;
+        auto & batch = sched_batch;                 // the experts of the next phase, in request order
+        auto & source_whole = sched_source_whole;   // up/gate work: the expert's three roles are in memory
         while (finished < cpu_experts) {
             work_type work = no_work;
             const auto ready_wait_start = sink_clock::now();
@@ -4864,8 +5293,23 @@ struct ssd_cpu_sink {
                 continue;
             }
 
+            const bool fuse_whole = work == up_gate_work && can_fuse && !batch.empty() &&
+                std::all_of(source_whole.begin(), source_whole.end(), [](uint8_t w) { return w != 0; });
+
             const auto compute_start = sink_clock::now();
             phase_items.clear();
+            down_phase_items.clear();
+            quant_tasks.clear();
+            const bool aligned_scratch = ready_first &&
+                (size_t(hidden) * sizeof(float)) % 64 == 0 &&
+                (size_t(latent) * sizeof(float)) % 64 == 0;
+            const bool can_group_up = aligned_scratch &&
+                (activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR
+                    ? rows_dot_up != nullptr
+                    : (rows_dot_up != nullptr && rows_dot_gate != nullptr));
+            const bool can_group_down = aligned_scratch && rows_dot_down != nullptr;
+            const bool can_group = (work == up_gate_work) ? can_group_up : can_group_down;
+            size_t batch_routes = 0, down_routes = 0;
             for (size_t k = 0; k < batch.size(); ++k) {
                 const size_t i = batch[k];
                 const auto & r = requests[i];
@@ -4878,19 +5322,80 @@ struct ssd_cpu_sink {
                     vram.admit(i, data, true);
                     expert_upload_started[i] = 1;
                 }
-                // an item a route of the expert: its row's input, its own contribution and quantized hidden
-                for (size_t j = route_begin[i]; j < route_begin[i + 1]; ++j) {
-                    const size_t route = route_list[j];
-                    phase_items.push_back(work_item(i, data, routes[route].weight, phase_items.size(),
-                        expert_output.data() + route * size_t(latent), staged_quant_hidden.data() + route * quant_hidden_stride,
-                        quant_input.data() + size_t(routes[route].row) * quant_input_stride));
+                // Group up to max_cols routes sharing the same expert weights when multi-col row kernels apply,
+                // so each expert weight row is read and unpacked once across speculative verify tokens.
+                size_t j = route_begin[i];
+                while (j < route_begin[i + 1]) {
+                    const size_t route = route_list[j++];
+                    const size_t slot_k = batch_routes++;
+                    sink_work_item item = work_item(i, data, routes[route].weight, slot_k,
+                        expert_output.data() + route * size_t(latent),
+                        staged_quant_hidden.data() + route * quant_hidden_stride,
+                        quant_input.data() + size_t(routes[route].row) * quant_input_stride);
+                    if (work == up_gate_work) {
+                        quant_tasks.push_back({ item.hiddens[0], item.hiddens_up[0], item.down_quants[0] });
+                    }
+                    if (can_group) {
+                        while (j < route_begin[i + 1] && item.n_cols < sink_work_item::max_cols) {
+                            const size_t route2 = route_list[j++];
+                            const size_t slot_k2 = batch_routes++;
+                            const int col = item.n_cols;
+                            work_item_add_col(item, routes[route2].weight, slot_k2,
+                                expert_output.data() + route2 * size_t(latent),
+                                staged_quant_hidden.data() + route2 * quant_hidden_stride,
+                                quant_input.data() + size_t(routes[route2].row) * quant_input_stride);
+                            if (work == up_gate_work) {
+                                quant_tasks.push_back({ item.hiddens[col], item.hiddens_up[col], item.down_quants[col] });
+                            }
+                        }
+                    }
+                    phase_items.push_back(item);
+                }
+                if (fuse_whole && can_group_down != can_group_up) {
+                    size_t jd = route_begin[i];
+                    while (jd < route_begin[i + 1]) {
+                        const size_t route = route_list[jd++];
+                        const size_t slot_k = down_routes++;
+                        sink_work_item item = work_item(i, data, routes[route].weight, slot_k,
+                            expert_output.data() + route * size_t(latent),
+                            staged_quant_hidden.data() + route * quant_hidden_stride,
+                            quant_input.data() + size_t(routes[route].row) * quant_input_stride);
+                        if (can_group_down) {
+                            while (jd < route_begin[i + 1] && item.n_cols < sink_work_item::max_cols) {
+                                const size_t route2 = route_list[jd++];
+                                const size_t slot_k2 = down_routes++;
+                                work_item_add_col(item, routes[route2].weight, slot_k2,
+                                    expert_output.data() + route2 * size_t(latent),
+                                    staged_quant_hidden.data() + route2 * quant_hidden_stride,
+                                    quant_input.data() + size_t(routes[route2].row) * quant_input_stride);
+                            }
+                        }
+                        down_phase_items.push_back(item);
+                    }
                 }
             }
-            // an expert's share of a phase's time: its routes' share of the phase's items
+            // an expert's share of a phase's time: its routes' share of the phase's routes
             auto share = [&](size_t i, double us) {
-                return us * double(route_begin[i + 1] - route_begin[i]) / double(phase_items.size());
+                return us * double(route_begin[i + 1] - route_begin[i]) / double(batch_routes);
             };
-            if (work == up_gate_work) {
+            double down_us = 0.0;
+            if (fuse_whole) {
+                const bool completes_cpu = (finished + batch.size() == cpu_experts);
+                const bool do_reduce = completes_cpu && vram.hits == 0 && !moved;
+                const bool is_last = do_reduce || (completes_cpu && !parallel_reduce_follows);
+                const auto & down_items = (can_group_down == can_group_up) ? phase_items : down_phase_items;
+                double up_us = 0.0, quant_us = 0.0, reduce_us = 0.0;
+                compute_fused_phase(down_items, do_reduce, is_last, up_us, quant_us, down_us, reduce_us);
+                current.up_gate_us += up_us;
+                current.hidden_quantize_us += quant_us;
+                current.down_reduce_us += down_us;
+                current.ordered_reduce_us += reduce_us;
+                current.compute_us += elapsed_us(compute_start);
+                const double up_stage_us = up_us + quant_us;
+                for (size_t i : batch) {
+                    expert_cpu_us[i] += share(i, up_stage_us);
+                }
+            } else if (work == up_gate_work) {
                 auto phase_start = sink_clock::now();
                 if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[2] = ggml_time_us(); } }
                 compute_phase(false);
@@ -4900,7 +5405,22 @@ struct ssd_cpu_sink {
                 phase_start = sink_clock::now();
                 const double quant_cpu_start = profile_enabled ? sink_thread_cpu_us() : 0.0;
                 if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[4] = ggml_time_us(); } }
-                for (const auto & w : phase_items) { quantize_activation(w); }
+                if (quant_tasks.size() >= 32 && run_participants > 1) {
+                    decode_parallel_phase([](void * ud, int ith, int nth) {
+                        auto * self = static_cast<ssd_cpu_sink *>(ud);
+                        const size_t n = self->quant_tasks.size();
+                        const size_t r0 = (n * size_t(ith)) / size_t(nth);
+                        const size_t r1 = (n * size_t(ith + 1)) / size_t(nth);
+                        for (size_t r = r0; r < r1; ++r) {
+                            const auto & t = self->quant_tasks[r];
+                            self->quantize_activation_row(t.hidden, t.hidden_up, t.down_quant);
+                        }
+                    }, this, false);
+                } else {
+                    for (const auto & t : quant_tasks) {
+                        quantize_activation_row(t.hidden, t.hidden_up, t.down_quant);
+                    }
+                }
                 if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[5] = ggml_time_us(); } }
                 current.hidden_quantize_us += elapsed_us(phase_start);
                 if (profile_enabled) { current.compute_cpu_us += sink_thread_cpu_us() - quant_cpu_start; }
@@ -4911,16 +5431,17 @@ struct ssd_cpu_sink {
                     expert_stage[i] = 1;
                 }
                 continue;
+            } else {
+                const auto phase_start = sink_clock::now();
+                if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[6] = ggml_time_us(); } }
+                // the last unfinished experts' down projections end the layer's CPU work unless parallel reduce follows
+                compute_phase(true, finished + batch.size() == cpu_experts && !parallel_reduce_follows);
+                if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[7] = ggml_time_us(); } }
+                down_us = elapsed_us(phase_start);
+                current.down_reduce_us += down_us;
+                current.compute_us += elapsed_us(compute_start);
             }
-
-            const auto phase_start = sink_clock::now();
-            if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[6] = ggml_time_us(); } }
-            // the last unfinished experts' down projections end the layer's CPU work
-            compute_phase(true, finished + batch.size() == cpu_experts);
-            if (timeline_active) { for (size_t i : batch) { timeline[i].cpu[7] = ggml_time_us(); } }
-            const double down_us = elapsed_us(phase_start);
-            current.down_reduce_us += down_us;
-            current.compute_us += elapsed_us(compute_start);
+            bool freed_ring_slot = false;
             for (size_t i : batch) {
                 const auto & request = requests[i];
                 // This machine's CPU time per decode expert, the cost the GPU placement compares against: an expert's
@@ -4938,6 +5459,7 @@ struct ssd_cpu_sink {
                 if (request.cache_hit < 0) {
                     std::lock_guard<std::mutex> lock(io_mutex);
                     slots[request.io_slot].state = sink_slot::empty;
+                    freed_ring_slot = true;
                 }
                 expert_stage[i] = 2;
                 expert_computed[i] = 1;
@@ -4945,6 +5467,7 @@ struct ssd_cpu_sink {
                 ++down_ordinal;
                 ++finished;
             }
+            if (freed_ring_slot) { io_cv.notify_all(); }
         }
     }
 
@@ -5950,15 +6473,23 @@ static bool sink_run_decode(
             sink->timeline_call[1] = ggml_time_us();
         }
         sink->output = output;
+        sink->fused_layer_reduced = false;
         sink->plan.start = sink_clock::now();
-        sink->io_begin_decode();
+        if (!sink->io_requests.empty() || sink->timeline_active) {
+            sink->io_begin_decode();
+        } else {
+            sink->io_error.clear();
+            sink->io_cancel = false;
+        }
         auto compute_start = sink_clock::now();
         double quant_cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0.0;
         for (int row = 0; row < ntokens; ++row) {
             sink->quantize_input(input + size_t(row) * size_t(sink->latent),
                 sink->quant_input.data() + size_t(row) * sink->quant_input_stride, sink->latent);
         }
-        std::fill(output, output + size_t(ntokens) * size_t(sink->latent), 0.0f);
+        if (!(sink->ready_first && nslots > 0 && sink->routes.size() == size_t(ntokens) * size_t(nslots))) {
+            std::fill(output, output + size_t(ntokens) * size_t(sink->latent), 0.0f);
+        }
         sink->current.input_quantize_us = elapsed_us(compute_start);
         if (sink->profile_enabled) { sink->current.compute_cpu_us += sink_thread_cpu_us() - quant_cpu_start; }
         sink->current.compute_us += sink->current.input_quantize_us;
@@ -6054,7 +6585,9 @@ static bool sink_run_decode(
             phase_start = sink_clock::now();
             if (sink->timeline_active) { sink->timeline[expert].cpu[6] = ggml_time_us(); }
             sink->first_down = ordinal == 0;
-            sink->compute_phase(true, ordinal + 1 == blocking_experts);
+            const bool parallel_reduce_follows = sink->ready_first && !activation->post_exp_norm &&
+                sink->routes.size() >= 32 && sink->run_participants > 1 && sink->latent >= 256;
+            sink->compute_phase(true, ordinal + 1 == blocking_experts && !parallel_reduce_follows);
             if (sink->timeline_active) { sink->timeline[expert].cpu[7] = ggml_time_us(); }
             sink->current.down_reduce_us += elapsed_us(phase_start);
             sink->current.compute_us += elapsed_us(compute_start) - down_wait_us;
@@ -6066,7 +6599,7 @@ static bool sink_run_decode(
             }
             sink->io_cv.notify_one();
         }
-        {
+        if (!sink->io_requests.empty() || !sink->io_done) {
             const auto wait_start = sink_clock::now();
             std::unique_lock<std::mutex> lock(sink->io_mutex);
             sink->io_wait(lock, [&] { return sink->io_done; });
@@ -6078,26 +6611,63 @@ static bool sink_run_decode(
         const double lanes_us = elapsed_us(sink->plan.start);
         sink->report_miss_cost();
         sink->vram.set_host_demand(sink->host_demand());
-        if (sink->ready_first) {
+        if (sink->ready_first && !sink->fused_layer_reduced) {
             const auto reduce_start = sink_clock::now();
             const double cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0;
             // Each stored value is the same rounded multiply as the old path. Each row's slot-order sum starts at its
             // first slot's product, as the graph's does: an addition to +0 would turn a -0 product into +0. A row's
             // routes are consecutive, in its slot order.
-            for (size_t route = 0; route < sink->routes.size(); ++route) {
-                const auto & r = sink->routes[route];
-                float * contribution = sink->expert_output.data() + route * size_t(sink->latent);
-                float * sum = output + size_t(r.row) * size_t(sink->latent);
-                const bool first = route == 0 || sink->routes[route - 1].row != r.row;
-                if (activation->post_exp_norm) {
-                    ssd_cpu_sink_normalize_expert(contribution, sink->latent, *activation, sink->requests[r.request].id);
-                    for (int row = 0; row < sink->latent; ++row) {
-                        volatile float scaled = contribution[row] * r.weight;
-                        sum[row] = first ? scaled : sum[row] + scaled;
+            if (!activation->post_exp_norm && sink->routes.size() >= 32 &&
+                    sink->run_participants > 1 && sink->latent >= 256) {
+                struct reduce_ctx {
+                    ssd_cpu_sink * sink;
+                    float * output;
+                } rctx{ sink, output };
+                sink->decode_parallel_phase([](void * ud, int ith, int nth) {
+                    auto * ctx = static_cast<reduce_ctx *>(ud);
+                    auto * s = ctx->sink;
+                    const int latent = s->latent;
+                    const int blocks = (latent + 15) / 16;
+                    const int b0 = (blocks * ith) / nth;
+                    const int b1 = (blocks * (ith + 1)) / nth;
+                    const int c0 = std::min(latent, b0 * 16);
+                    const int c1 = std::min(latent, b1 * 16);
+                    if (c0 >= c1) { return; }
+                    const size_t nroutes = s->routes.size();
+                    const float * exp_out = s->expert_output.data();
+                    for (size_t route = 0; route < nroutes; ++route) {
+                        const auto & r = s->routes[route];
+                        const float * contribution = exp_out + route * size_t(latent);
+                        float * sum = ctx->output + size_t(r.row) * size_t(latent);
+                        const bool first = route == 0 || s->routes[route - 1].row != r.row;
+                        if (first) {
+                            for (int col = c0; col < c1; ++col) { sum[col] = contribution[col]; }
+                        } else {
+                            for (int col = c0; col < c1; ++col) { sum[col] += contribution[col]; }
+                        }
                     }
-                } else {
-                    for (int row = 0; row < sink->latent; ++row) {
-                        sum[row] = first ? contribution[row] : sum[row] + contribution[row];
+                }, &rctx, true);
+            } else {
+                for (size_t route = 0; route < sink->routes.size(); ++route) {
+                    const auto & r = sink->routes[route];
+                    float * contribution = sink->expert_output.data() + route * size_t(sink->latent);
+                    float * sum = output + size_t(r.row) * size_t(sink->latent);
+                    const bool first = route == 0 || sink->routes[route - 1].row != r.row;
+                    if (activation->post_exp_norm) {
+                        ssd_cpu_sink_normalize_expert(contribution, sink->latent, *activation, sink->requests[r.request].id);
+                        for (int row = 0; row < sink->latent; ++row) {
+                            volatile float scaled = contribution[row] * r.weight;
+                            sum[row] = first ? scaled : sum[row] + scaled;
+                        }
+                    } else {
+                        const float * GGML_RESTRICT src = contribution;
+                        float * GGML_RESTRICT dst = sum;
+                        const int n = sink->latent;
+                        if (first) {
+                            for (int row = 0; row < n; ++row) { dst[row] = src[row]; }
+                        } else {
+                            for (int row = 0; row < n; ++row) { dst[row] += src[row]; }
+                        }
                     }
                 }
             }

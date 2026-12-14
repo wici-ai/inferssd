@@ -122,6 +122,8 @@ struct expert_cache {
         bool lent = false;       // a prefill read-ahead borrowed it for another layer (prefetch_borrow)
         uint32_t leases = 0;
         uint64_t generation = 0; // cache generation at a prefetch reservation
+        int32_t protected_pos = -1; // O(1) sparse-set position in protected_slots (-1 if absent)
+        int32_t reserved_pos = -1;  // O(1) sparse-set position in reserved_slots (-1 if absent)
     };
     struct layer {
         int32_t id;
@@ -136,11 +138,142 @@ struct expert_cache {
         bool seen = false;
         bool homed = false; // natively held in GPU memory (llama_expert_homes): excluded from RAM cache
         std::map<int32_t, uint64_t> frequency;
-        std::map<int32_t, double> count_frequency;
         uint64_t count_step = 0;
     };
     std::vector<layer> layers;
+    std::array<int32_t, 1024> layer_id_map{};
+    bool layer_id_map_ready = false;
+    int32_t find_layer_index(int32_t layer_id) const {
+        if (layer_id_map_ready) {
+            if (layer_id < 0 || layer_id >= int32_t(layer_id_map.size())) { return -1; }
+            return layer_id_map[size_t(layer_id)];
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i].id == layer_id) { return int32_t(i); }
+        }
+        return -1;
+    }
     std::vector<entry> entries;
+    // O(1) flat lookup index: slot_index[layer_index * layer_experts + expert_id] -> slot index or -1.
+    // Flat count_decay2 frequency table: count_frequency[layer_index * layer_experts + expert_id] (when policy == count_decay2).
+    // Tracks active protected/reserved slots and lease count so decode cache.prepare() and holds()
+    // avoid O(cache_slots) scans on global and uniform pools.
+    std::vector<int32_t> slot_index;
+    std::vector<double> count_frequency;
+    std::vector<size_t> protected_slots;
+    std::vector<size_t> reserved_slots;
+    uint64_t active_leases = 0;
+
+    void clear_protected() {
+        for (size_t s : protected_slots) {
+            if (s < entries.size()) {
+                entries[s].protected_now = false;
+                entries[s].protected_pos = -1;
+            }
+        }
+        protected_slots.clear();
+    }
+    void clear_reserved() {
+        for (size_t s : reserved_slots) {
+            if (s < entries.size()) {
+                entries[s].reserved = false;
+                entries[s].reserved_pos = -1;
+            }
+        }
+        reserved_slots.clear();
+    }
+    void clear_index() {
+        std::fill(slot_index.begin(), slot_index.end(), -1);
+        for (size_t s : protected_slots) {
+            if (s < entries.size()) { entries[s].protected_pos = -1; }
+        }
+        protected_slots.clear();
+        for (size_t s : reserved_slots) {
+            if (s < entries.size()) { entries[s].reserved_pos = -1; }
+        }
+        reserved_slots.clear();
+        active_leases = 0;
+    }
+    void reset_index() {
+        const size_t n = layer_experts > 0 ? layers.size() * size_t(layer_experts) : 0;
+        slot_index.assign(n, -1);
+        clear_protected();
+        clear_reserved();
+        if (protected_slots.capacity() < entries.size()) { protected_slots.reserve(entries.size()); }
+        if (reserved_slots.capacity() < entries.size()) { reserved_slots.reserve(entries.size()); }
+        active_leases = 0;
+    }
+    bool index_ready() const {
+        return layer_experts > 0 && slot_index.size() == layers.size() * size_t(layer_experts);
+    }
+    bool count_frequency_ready() const {
+        return layer_experts > 0 && count_frequency.size() == layers.size() * size_t(layer_experts);
+    }
+    int32_t * index_cell(size_t layer_index, int32_t id) {
+        if (!index_ready() || id < 0 || id >= layer_experts || layer_index >= layers.size()) { return nullptr; }
+        return &slot_index[layer_index * size_t(layer_experts) + size_t(id)];
+    }
+    int32_t index_get(size_t layer_index, int32_t id) const {
+        if (!index_ready() || id < 0 || id >= layer_experts || layer_index >= layers.size()) { return -1; }
+        return slot_index[layer_index * size_t(layer_experts) + size_t(id)];
+    }
+    void index_bind(size_t slot) {
+        const auto & e = entries[slot];
+        if (auto * cell = index_cell(e.layer_index, e.id)) { *cell = int32_t(slot); }
+    }
+    void index_unbind(size_t slot) {
+        const auto & e = entries[slot];
+        if (auto * cell = index_cell(e.layer_index, e.id); cell && *cell == int32_t(slot)) { *cell = -1; }
+    }
+    void mark_protected(size_t slot) {
+        auto & e = entries[slot];
+        if (!e.protected_now) {
+            e.protected_now = true;
+            if (e.protected_pos < 0 && protected_slots.size() < entries.size()) {
+                e.protected_pos = int32_t(protected_slots.size());
+                protected_slots.push_back(slot);
+            }
+        }
+    }
+    void unmark_protected(size_t slot) {
+        auto & e = entries[slot];
+        e.protected_now = false;
+        if (e.protected_pos >= 0) {
+            const size_t pos = size_t(e.protected_pos);
+            if (pos < protected_slots.size()) {
+                const size_t back_slot = protected_slots.back();
+                protected_slots[pos] = back_slot;
+                if (back_slot < entries.size()) { entries[back_slot].protected_pos = int32_t(pos); }
+                protected_slots.pop_back();
+            }
+            e.protected_pos = -1;
+        }
+    }
+    void mark_reserved(size_t slot) {
+        auto & e = entries[slot];
+        if (!e.reserved) {
+            e.reserved = true;
+            if (e.reserved_pos < 0 && reserved_slots.size() < entries.size()) {
+                e.reserved_pos = int32_t(reserved_slots.size());
+                reserved_slots.push_back(slot);
+            }
+        }
+        index_bind(slot);
+    }
+    void unmark_reserved(size_t slot) {
+        auto & e = entries[slot];
+        e.reserved = false;
+        if (e.reserved_pos >= 0) {
+            const size_t pos = size_t(e.reserved_pos);
+            if (pos < reserved_slots.size()) {
+                const size_t back_slot = reserved_slots.back();
+                reserved_slots[pos] = back_slot;
+                if (back_slot < entries.size()) { entries[back_slot].reserved_pos = int32_t(pos); }
+                reserved_slots.pop_back();
+            }
+            e.reserved_pos = -1;
+        }
+    }
     ssd_cpu_sink_cache_stats stats = {};
     char * arena = nullptr;
     // A slot holds an expert of its layer, whose experts a quantization's mix may make larger or smaller than another
@@ -390,10 +523,12 @@ struct expert_cache {
         // A room-sized cache comes back at the size it last had (capacity_bytes); every other cache at all its slots.
         const bool sized = room_sized();
         for (auto & e : entries) { e = {}; e.enabled = !sized; }
+        clear_index();
+        std::fill(count_frequency.begin(), count_frequency.end(), 0.0);
         lent.clear();
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             auto & l = layers[layer_index];
-            l.seen = false; l.frequency.clear(); l.count_frequency.clear(); l.count_step = 0;
+            l.seen = false; l.frequency.clear(); l.count_step = 0;
             if (allocation != global) {
                 for (size_t index = l.begin; index < l.begin + l.count && index < entries.size(); ++index) {
                     entries[index].layer_index = layer_index;
@@ -445,7 +580,20 @@ struct expert_cache {
         }
         release();
         layers = std::move(next);
+        layer_id_map.fill(-1);
+        layer_id_map_ready = true;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i].id >= 0 && size_t(layers[i].id) < layer_id_map.size()) {
+                layer_id_map[size_t(layers[i].id)] = int32_t(i);
+            } else {
+                layer_id_map_ready = false;
+            }
+        }
         std::vector<entry>().swap(entries);
+        std::vector<int32_t>().swap(slot_index);
+        std::vector<double>().swap(count_frequency);
+        std::vector<size_t>().swap(protected_slots);
+        std::vector<size_t>().swap(reserved_slots);
         stats = {}; stats.budget_bytes = budget;
         drop_geometry(); layer_experts = experts;
         quota = per_layer; active = has_token = paused = elastic_prefill = demand_suppressed = false;
@@ -567,12 +715,14 @@ struct expert_cache {
     }
     std::pair<uint64_t, double> score(size_t layer_id, int32_t expert) const {
         if (policy == count_decay2) {
-            const auto & item = layers.at(layer_id);
-            const auto found = item.count_frequency.find(expert);
-            const double value = found == item.count_frequency.end() ? 0.0 : found->second;
-            return { 0, value * std::exp2(-double(age_steps - item.count_step) / count_decay_half_life) };
+            const auto & item = layers[layer_id];
+            const double value = (count_frequency_ready() && layer_id < layers.size() && expert >= 0 && expert < layer_experts)
+                ? count_frequency[layer_id * size_t(layer_experts) + size_t(expert)] : 0.0;
+            const uint64_t delta = age_steps - item.count_step;
+            if (delta == 0 || value == 0.0) { return { 0, value }; }
+            return { 0, value * std::exp2(-double(delta) / count_decay_half_life) };
         }
-        const auto & counts = layers.at(layer_id).frequency;
+        const auto & counts = layers[layer_id].frequency;
         const auto found = counts.find(expert);
         return { found == counts.end() ? uint64_t(0) : found->second, 0.0 };
     }
@@ -614,6 +764,7 @@ struct expert_cache {
                 stats.released_bytes = add(stats.released_bytes, bytes);
             }
             if (e.valid) {
+                index_unbind(index);
                 e.valid = false;
                 stats.valid_bytes -= bytes;
                 ++stats.evictions;
@@ -760,20 +911,28 @@ struct expert_cache {
     // as a rejected admission's do.
     void drop_run(std::vector<expert_request> & requests, ssd_cpu_sink_stats & current) {
         for (auto & r : requests) {
-            if (r.cache_admit >= 0 && size_t(r.cache_admit) < entries.size()) { entries[size_t(r.cache_admit)].reserved = false; }
+            if (r.cache_admit >= 0 && size_t(r.cache_admit) < entries.size()) {
+                auto & e = entries[size_t(r.cache_admit)];
+                unmark_reserved(size_t(r.cache_admit));
+                if (!e.valid && !e.inflight) { index_unbind(size_t(r.cache_admit)); }
+            }
             r.cache_hit = r.cache_admit = -1;
         }
-        for (auto & e : entries) { e.protected_now = false; }
+        clear_protected();
         current.cache_hits = current.cache_hit_bytes = current.cache_new_slot_bytes = 0;
     }
     void reject_admission(std::vector<expert_request> & requests, ssd_cpu_sink_stats & current, const char * reason) {
         count_rejection();
         if (!partial_reclaim) { pause(requests, current, reason, binding_term(last_room)); return; }
         for (auto & r : requests) {
-            if (r.cache_admit >= 0) { entries[size_t(r.cache_admit)].reserved = false; }
+            if (r.cache_admit >= 0) {
+                auto & e = entries[size_t(r.cache_admit)];
+                unmark_reserved(size_t(r.cache_admit));
+                if (!e.valid && !e.inflight) { index_unbind(size_t(r.cache_admit)); }
+            }
             r.cache_hit = r.cache_admit = -1;
         }
-        for (auto & e : entries) { e.protected_now = false; }
+        clear_protected();
         current.cache_hits = current.cache_new_slot_bytes = 0;
         ++stats.pressure_stops;
         GGML_LOG_INFO(
@@ -922,6 +1081,7 @@ struct expert_cache {
                 stats.released_bytes = add(stats.released_bytes, bytes);
             }
             if (e.valid) {
+                index_unbind(index);
                 e.valid = false;
                 stats.valid_bytes -= bytes;
                 ++stats.evictions;
@@ -1000,7 +1160,16 @@ struct expert_cache {
     // The metadata of `slots` slots: their entries and their places in the arena (offsets).
     uint64_t metadata_cost(size_t slots) const {
         if (!slots) { return 0; }
-        return add(allocation_cost(multiply(slots, sizeof(entry))), allocation_cost(multiply(add(slots, 1), sizeof(uint64_t))));
+        uint64_t total = add(allocation_cost(multiply(slots, sizeof(entry))), allocation_cost(multiply(add(slots, 1), sizeof(uint64_t))));
+        total = add(total, multiply(2, allocation_cost(multiply(slots, sizeof(size_t)))));
+        if (layer_experts > 0 && !layers.empty()) {
+            const uint64_t ids = multiply(layers.size(), uint64_t(layer_experts));
+            total = add(total, allocation_cost(multiply(ids, sizeof(int32_t))));
+            if (policy == count_decay2) {
+                total = add(total, allocation_cost(multiply(ids, sizeof(double))));
+            }
+        }
+        return total;
     }
     // The pages a slot of `bytes` commits at its first touch: the arena is page aligned, and a slot that is not a
     // whole number of pages can straddle one more.
@@ -1115,7 +1284,7 @@ struct expert_cache {
             // by admission. Payload-only division can spend their headroom,
             // making an automatically chosen arena pause before it fills.
             const auto first_touch = [&](size_t s) { return slot_cost(s); };
-            const bool frequencies = policy == count_decay2 || policy == lfu || policy == decay;
+            const bool frequencies = policy == lfu || policy == decay;
             const uint64_t node = sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *);
             const uint64_t node_storage = frequencies
                     ? allocation_cost(multiply(multiply(layers.size(), uint64_t(layer_experts)), node)) : 0;
@@ -1170,6 +1339,10 @@ struct expert_cache {
             // The room holds not even the metadata now: no cache until a later request finds room (regrow).
             release();
             std::vector<entry>().swap(entries);
+            std::vector<int32_t>().swap(slot_index);
+            std::vector<double>().swap(count_frequency);
+            std::vector<size_t>().swap(protected_slots);
+            std::vector<size_t>().swap(reserved_slots);
             for (auto & l : layers) { l.begin = l.count = 0; }
             sized_layers();
             layout_slots();
@@ -1178,12 +1351,26 @@ struct expert_cache {
         }
         if (!metadata_ticket) { return false; }
         std::vector<entry> next(count);
+        std::vector<size_t> next_protected_slots;
+        std::vector<size_t> next_reserved_slots;
+        next_protected_slots.reserve(count);
+        next_reserved_slots.reserve(count);
+        const size_t total_ids = (count && layer_experts > 0) ? layers.size() * size_t(layer_experts) : 0;
+        std::vector<int32_t> next_slot_index(total_ids, -1);
+        std::vector<double> next_count_frequency;
+        if (policy == count_decay2 && total_ids > 0) {
+            next_count_frequency.assign(total_ids, 0.0);
+        }
         metadata_ticket.value.commit();
         release();
         // Geometry is first learned during the first decode token's prepare.
         age_steps = active ? 1 : 0;
         sized_layers();
         entries = std::move(next);
+        slot_index = std::move(next_slot_index);
+        count_frequency = std::move(next_count_frequency);
+        protected_slots = std::move(next_protected_slots);
+        reserved_slots = std::move(next_reserved_slots);
         // For a room-sized cache, every layer keeps `quota` virtual slots in the arena so a
         // homed layer evicted back to the SSD sink later can seamlessly enable slots without
         // remapping the arena; enable_to() enables slots only on non-homed layers.
@@ -1238,123 +1425,224 @@ struct expert_cache {
     // reserved entry is a hit, as the rows' own runs found it once the earlier row had admitted it.
     void prepare(std::vector<expert_request> & requests, int32_t id, ssd_cpu_sink_stats & current, bool later = false) {
         if (!active || paused || !stats.budget_bytes) { return; }
-        auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == id; });
-        if (found == layers.end()) { return; }
+        const int32_t li = find_layer_index(id);
+        if (li < 0) { return; }
         try {
             if (!requests.empty() && !geometry(requests.size())) { reject_admission(requests, current, "cgroup_metadata_headroom"); return; }
         } catch (const std::bad_alloc &) { pause(requests, current, "metadata_allocation_failed"); return; }
-        layer & l = *found;
-        const size_t layer_index = size_t(found - layers.begin());
+        const size_t layer_index = size_t(li);
+        layer & l = layers[layer_index];
         if (!l.count) { return; }
         // A later row of a decode ubatch (a draft's rows) runs the layer again within the token: it takes its hits and
         // admissions as the first row did, but the token is counted, and the window kept, once.
         const bool repeat = l.seen && l.token == token;
         // Entries from a skipped token are not a previous-token window.
         const bool previous = l.seen && l.token != UINT64_MAX && l.token + 1 == token;
-        for (size_t i = l.begin; i < l.begin + l.count; ++i) {
-            auto & e = entries[i];
-            if (e.leases) { throw std::runtime_error("CPU sink prepare with an outstanding cache lease"); }
-            if (later && (e.protected_now || e.reserved)) { continue; }
-            e.protected_now = false;
-            if (!e.enabled) { e.reserved = false; continue; }
-            if (!e.valid) { e.reserved = false; continue; }
-            if (e.layer_index != layer_index) { continue; }
-            auto r = std::find_if(requests.begin(), requests.end(), [&](const expert_request & request) { return request.id == e.id; });
-            if ((policy == window && !repeat && (!previous || r == requests.end())) ||
-                    (r != requests.end() && !matches(e, *r))) {
-                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+        const bool fast_index = index_ready() && policy != window;
+        if (fast_index) {
+            if (active_leases) {
+                for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                    if (entries[i].leases) { throw std::runtime_error("CPU sink prepare with an outstanding cache lease"); }
+                }
+            }
+            if (!later) {
+                for (size_t k = 0; k < protected_slots.size(); ) {
+                    const size_t s = protected_slots[k];
+                    if (s >= l.begin && s < l.begin + l.count) {
+                        unmark_protected(s);
+                    } else if (s >= entries.size() || !entries[s].protected_now) {
+                        const size_t back_slot = protected_slots.back();
+                        protected_slots[k] = back_slot;
+                        if (back_slot < entries.size()) { entries[back_slot].protected_pos = int32_t(k); }
+                        protected_slots.pop_back();
+                        if (s < entries.size()) { entries[s].protected_pos = -1; }
+                    } else {
+                        ++k;
+                    }
+                }
+
+                for (size_t k = 0; k < reserved_slots.size(); ) {
+                    const size_t s = reserved_slots[k];
+                    if (s >= l.begin && s < l.begin + l.count) {
+                        auto & e = entries[s];
+                        if (!e.enabled || !e.valid) {
+                            unmark_reserved(s);
+                            if (!e.valid && !e.inflight) { index_unbind(s); }
+                        } else {
+                            ++k;
+                        }
+                    } else if (s >= entries.size() || !entries[s].reserved) {
+                        const size_t back_slot = reserved_slots.back();
+                        reserved_slots[k] = back_slot;
+                        if (back_slot < entries.size()) { entries[back_slot].reserved_pos = int32_t(k); }
+                        reserved_slots.pop_back();
+                        if (s < entries.size()) { entries[s].reserved_pos = -1; }
+                    } else {
+                        ++k;
+                    }
+                }
+            }
+            for (const auto & r : requests) {
+                const int32_t s = index_get(layer_index, r.id);
+                if (s >= 0 && size_t(s) >= l.begin && size_t(s) < l.begin + l.count) {
+                    auto & e = entries[size_t(s)];
+                    if (later && (e.protected_now || e.reserved)) { continue; }
+                    if (e.enabled && e.valid && e.layer_index == layer_index && e.id == r.id && !matches(e, r)) {
+                        index_unbind(size_t(s));
+                        e.valid = false; unmark_reserved(size_t(s)); ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(s));
+                    }
+                }
+            }
+        } else {
+            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                auto & e = entries[i];
+                if (e.leases) { throw std::runtime_error("CPU sink prepare with an outstanding cache lease"); }
+                if (later && (e.protected_now || e.reserved)) { continue; }
+                unmark_protected(i);
+                if (!e.enabled) {
+                    if (e.reserved) { unmark_reserved(i); if (!e.valid && !e.inflight) { index_unbind(i); } }
+                    continue;
+                }
+                if (!e.valid) {
+                    if (e.reserved) { unmark_reserved(i); if (!e.inflight) { index_unbind(i); } }
+                    continue;
+                }
+                if (e.layer_index != layer_index) { continue; }
+                auto r = std::find_if(requests.begin(), requests.end(), [&](const expert_request & request) { return request.id == e.id; });
+                if ((policy == window && !repeat && (!previous || r == requests.end())) ||
+                        (r != requests.end() && !matches(e, *r))) {
+                    index_unbind(i);
+                    e.valid = false; unmark_reserved(i); ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+                }
             }
         }
         l.seen = true; l.token = token;
-        if (!repeat && policy == count_decay2) {
-            size_t nodes = 0;
-            for (const auto & r : requests) { nodes += l.count_frequency.find(r.id) == l.count_frequency.end(); }
-            auto frequency_ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, double>) + 4 * sizeof(void *))));
-            if (!frequency_ticket) {
-                reject_admission(requests, current, "cgroup_count_frequency_headroom"); return;
+        if (!repeat && policy == count_decay2 && count_frequency_ready()) {
+            double * row = count_frequency.data() + layer_index * size_t(layer_experts);
+            if (age_steps != l.count_step) {
+                const double factor = std::exp2(-double(age_steps - l.count_step) / count_decay_half_life);
+                for (int32_t e = 0; e < layer_experts; ++e) { row[e] *= factor; }
+                l.count_step = age_steps;
             }
-            const double factor = std::exp2(-double(age_steps - l.count_step) / count_decay_half_life);
-            for (auto & item : l.count_frequency) { item.second *= factor; }
-            l.count_step = age_steps;
-            try {
-                // Selection frequency, independent of routing weight. Count a
-                // duplicated ID once per layer/token, as the offline set did.
-                for (size_t j = 0; j < requests.size(); ++j) {
-                    const auto duplicate = std::find_if(requests.begin(), requests.begin() + j,
-                        [&](const expert_request & r) { return r.id == requests[j].id; });
-                    if (duplicate == requests.begin() + j) { l.count_frequency[requests[j].id] += 1.0; }
+            for (size_t j = 0; j < requests.size(); ++j) {
+                const int32_t rid = requests[j].id;
+                if (rid < 0 || rid >= layer_experts) { continue; }
+                const auto duplicate = std::find_if(requests.begin(), requests.begin() + j,
+                    [&](const expert_request & r) { return r.id == rid; });
+                if (duplicate == requests.begin() + j) {
+                    row[size_t(rid)] += 1.0;
                 }
-            } catch (const std::bad_alloc &) { pause(requests, current, "count_frequency_allocation_failed"); return; }
-            frequency_ticket.value.commit();
+            }
         }
         if (!repeat && (policy == lfu || policy == decay)) {
             size_t nodes = 0;
             for (const auto & r : requests) { nodes += l.frequency.find(r.id) == l.frequency.end(); }
             // Each map node may fault a different allocator page/THP. Duplicate
             // IDs deliberately overcount; no allocation occurs before this guard.
-            auto frequency_ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *))));
-            if (!frequency_ticket) {
-                reject_admission(requests, current, "cgroup_frequency_headroom"); return;
-            }
-            try {
+            if (nodes) {
+                auto frequency_ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *))));
+                if (!frequency_ticket) {
+                    reject_admission(requests, current, "cgroup_frequency_headroom"); return;
+                }
+                try {
+                    for (const auto & r : requests) {
+                        auto & frequency = l.frequency[r.id];
+                        if (frequency != UINT64_MAX) { ++frequency; }
+                    }
+                } catch (const std::bad_alloc &) { pause(requests, current, "frequency_allocation_failed"); return; }
+                frequency_ticket.value.commit();
+            } else {
                 for (const auto & r : requests) {
                     auto & frequency = l.frequency[r.id];
                     if (frequency != UINT64_MAX) { ++frequency; }
                 }
-            } catch (const std::bad_alloc &) { pause(requests, current, "frequency_allocation_failed"); return; }
-            frequency_ticket.value.commit();
+            }
         }
         // Protect every resident hit before reserving any direct-read target.
         // A miss at the front of the batch must never overwrite a later hit.
+        size_t misses = 0;
         for (auto & r : requests) {
-            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
-                if (entries[i].enabled && (entries[i].valid || (later && entries[i].reserved)) &&
-                        entries[i].layer_index == layer_index && entries[i].id == r.id && matches(entries[i], r)) {
-                    r.cache_hit = int(i);
-                    entries[i].protected_now = true;
-                    if (entries[i].prefetched) { entries[i].prefetched = false; ++prefetch_hits; }
-                    entries[i].last_touch = ++clock;
-                    break;
+            if (index_ready() && r.id >= 0 && r.id < layer_experts) {
+                const int32_t s = index_get(layer_index, r.id);
+                if (s >= 0 && size_t(s) >= l.begin && size_t(s) < l.begin + l.count) {
+                    auto & e = entries[size_t(s)];
+                    if (e.enabled && (e.valid || (later && e.reserved)) &&
+                            e.layer_index == layer_index && e.id == r.id && matches(e, r)) {
+                        r.cache_hit = s;
+                        mark_protected(size_t(s));
+                        if (e.prefetched) { e.prefetched = false; ++prefetch_hits; }
+                        e.last_touch = ++clock;
+                    }
+                }
+            } else {
+                for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                    if (entries[i].enabled && (entries[i].valid || (later && entries[i].reserved)) &&
+                            entries[i].layer_index == layer_index && entries[i].id == r.id && matches(entries[i], r)) {
+                        r.cache_hit = int(i);
+                        mark_protected(i);
+                        if (entries[i].prefetched) { entries[i].prefetched = false; ++prefetch_hits; }
+                        entries[i].last_touch = ++clock;
+                        break;
+                    }
                 }
             }
             if (r.cache_hit >= 0) {
                 ++current.cache_hits;
                 current.cache_hit_bytes = add(current.cache_hit_bytes, slot_bytes(size_t(r.cache_hit)));
+            } else {
+                ++misses;
             }
         }
-        find_backups(l, layer_index);
-        for (auto & r : requests) {
-            if (r.cache_hit >= 0) { continue; }
-            const bool already_reserved = std::any_of(entries.begin() + l.begin, entries.begin() + l.begin + l.count,
-                [&](const entry & e) { return e.enabled && e.reserved && e.layer_index == layer_index && e.id == r.id; });
-            if (already_reserved) { ++stats.admission_skips; continue; }
-            auto free = std::find_if(entries.begin() + l.begin, entries.begin() + l.begin + l.count,
-                [](const entry & e) { return e.enabled && !e.valid && !e.reserved && !e.inflight; });
-            if (free == entries.begin() + l.begin + l.count && policy != window) {
-                auto frequency = [&](const entry & e) { return score(e.layer_index, e.id); };
-                bool backup = false; // a backup goes before any other entry, whatever the counts
-                for (auto candidate = entries.begin() + l.begin; candidate != entries.begin() + l.begin + l.count; ++candidate) {
-                    if (!candidate->enabled || candidate->protected_now || candidate->reserved || candidate->inflight) { continue; }
-                    const bool b = backup_slots[size_t(candidate - (entries.begin() + l.begin))] != 0;
-                    if (free == entries.begin() + l.begin + l.count || (b && !backup) || (b == backup &&
-                            ((policy != lru && frequency(*candidate) < frequency(*free)) ||
-                            ((policy == lru || frequency(*candidate) == frequency(*free)) && candidate->last_touch < free->last_touch)))) {
-                        free = candidate; backup = b;
+        if (misses == 0 && arena) {
+            stats.last_guard_extra_bytes = 0;
+            return;
+        }
+        if (misses > 0) {
+            find_backups(l, layer_index);
+            for (auto & r : requests) {
+                if (r.cache_hit >= 0) { continue; }
+                bool already_reserved = false;
+                if (index_ready() && r.id >= 0 && r.id < layer_experts) {
+                    const int32_t s = index_get(layer_index, r.id);
+                    already_reserved = s >= 0 && size_t(s) >= l.begin && size_t(s) < l.begin + l.count &&
+                        entries[size_t(s)].enabled && entries[size_t(s)].reserved &&
+                        entries[size_t(s)].layer_index == layer_index && entries[size_t(s)].id == r.id;
+                } else {
+                    already_reserved = std::any_of(entries.begin() + l.begin, entries.begin() + l.begin + l.count,
+                        [&](const entry & e) { return e.enabled && e.reserved && e.layer_index == layer_index && e.id == r.id; });
+                }
+                if (already_reserved) { ++stats.admission_skips; continue; }
+                auto free = std::find_if(entries.begin() + l.begin, entries.begin() + l.begin + l.count,
+                    [](const entry & e) { return e.enabled && !e.valid && !e.reserved && !e.inflight; });
+                if (free == entries.begin() + l.begin + l.count && policy != window) {
+                    auto frequency = [&](const entry & e) { return score(e.layer_index, e.id); };
+                    bool backup = false; // a backup goes before any other entry, whatever the counts
+                    for (auto candidate = entries.begin() + l.begin; candidate != entries.begin() + l.begin + l.count; ++candidate) {
+                        if (!candidate->enabled || candidate->protected_now || candidate->reserved || candidate->inflight) { continue; }
+                        const bool b = backup_slots[size_t(candidate - (entries.begin() + l.begin))] != 0;
+                        if (free == entries.begin() + l.begin + l.count || (b && !backup) || (b == backup &&
+                                ((policy != lru && frequency(*candidate) < frequency(*free)) ||
+                                ((policy == lru || frequency(*candidate) == frequency(*free)) && candidate->last_touch < free->last_touch)))) {
+                            free = candidate; backup = b;
+                        }
+                    }
+                    if (free != entries.begin() + l.begin + l.count && !backup && policy != lru && score(layer_index, r.id) < frequency(*free)) {
+                        free = entries.begin() + l.begin + l.count;
+                    }
+                    if (free != entries.begin() + l.begin + l.count) {
+                        index_unbind(size_t(free - entries.begin()));
+                        free->valid = false;
+                        ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(free - entries.begin()));
+                        if (free->prefetched) { free->prefetched = false; ++prefetch_unused; }
                     }
                 }
-                if (free != entries.begin() + l.begin + l.count && !backup && policy != lru && score(layer_index, r.id) < frequency(*free)) {
-                    free = entries.begin() + l.begin + l.count;
-                }
-                if (free != entries.begin() + l.begin + l.count) {
-                    free->valid = false;
-                    ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(free - entries.begin()));
-                    if (free->prefetched) { free->prefetched = false; ++prefetch_unused; }
-                }
+                if (free == entries.begin() + l.begin + l.count) { ++stats.admission_skips; continue; }
+                const size_t admit_idx = size_t(free - entries.begin());
+                free->id = r.id; free->layer_index = layer_index; free->last_touch = ++clock;
+                mark_reserved(admit_idx);
+                for (int role = 0; role < 3; ++role) { free->source[role] = key(r.role[role]); }
+                r.cache_admit = int(admit_idx);
             }
-            if (free == entries.begin() + l.begin + l.count) { ++stats.admission_skips; continue; }
-            free->id = r.id; free->layer_index = layer_index; free->reserved = true; free->last_touch = ++clock;
-            for (int role = 0; role < 3; ++role) { free->source[role] = key(r.role[role]); }
-            r.cache_admit = int(free - entries.begin());
         }
         uint64_t new_touch = 0, new_tables = 0;
         for (const auto & r : requests) {
@@ -1751,7 +2039,9 @@ struct expert_cache {
             e.source[r] = key_from_vram(victim.role[r]);
         }
         evicted(e.prefetched);
+        index_unbind(size_t(slot));
         e.id = victim.expert;
+        index_bind(size_t(slot));
         e.prefetched = false;
         e.last_touch = ++clock;
         return true;
@@ -1760,10 +2050,21 @@ struct expert_cache {
     // prefetch's statistics ask it for every rank of a hint, read or not.
     bool holds(int32_t layer_id, int32_t expert) const {
         if (!active || !arena) { return false; }
-        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end()) { return false; }
-        const size_t layer_index = size_t(found - layers.begin());
-        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
+        const int32_t li = find_layer_index(layer_id);
+        if (li < 0) { return false; }
+        const size_t layer_index = size_t(li);
+        const auto & l = layers[layer_index];
+        if (index_ready() && expert >= 0 && expert < layer_experts) {
+            const int32_t s = index_get(layer_index, expert);
+            if (s >= 0 && size_t(s) >= l.begin && size_t(s) < l.begin + l.count) {
+                const auto & e = entries[size_t(s)];
+                if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (size_t i = l.begin; i < l.begin + l.count; ++i) {
             const auto & e = entries[i];
             if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert) { return true; }
         }
@@ -1860,29 +2161,60 @@ struct expert_cache {
     }
     int reserve_slot(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             const std::vector<uint8_t> * keep, bool empty_only, prefetch_prior * prior = nullptr, bool fresh = false) {
-        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end() || !found->count) { return -1; }
-        const size_t layer_index = size_t(found - layers.begin());
+        const int32_t li = find_layer_index(layer_id);
+        if (li < 0) { return -1; }
+        const size_t layer_index = size_t(li);
+        const auto & fl = layers[layer_index];
+        if (!fl.count) { return -1; }
         source_key keys[3];
         for (int role = 0; role < 3; ++role) { keys[role] = key(roles[role]); }
+        // Fast O(1) duplicate check when index is ready and no lent slots exist.
+        if (index_ready() && expert >= 0 && expert < layer_experts) {
+            const int32_t s = index_get(layer_index, expert);
+            if (s >= 0 && size_t(s) < entries.size()) {
+                const auto & e = entries[size_t(s)];
+                if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert &&
+                        e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) {
+                    return -2;
+                }
+            }
+        }
         // an empty slot, else a backup (even of an expert `keep` names: the tier serves that one), else the coldest,
         // else (fresh) one without pages: a resident slot costs no memory and no page-in inside the read-ahead's window
-        if (empty_only) { backup_slots.assign(found->count, 0); } else { find_backups(*found, layer_index); }
+        const bool check_backups = !empty_only && tier_held != nullptr;
+        if (check_backups) { find_backups(fl, layer_index); }
         int victim = -1, victim_rank = 4;
-        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
+        std::pair<uint64_t, double> victim_score{};
+        uint64_t victim_touch = 0;
+        const size_t end_i = fl.begin + fl.count;
+        for (size_t i = fl.begin; i < end_i; ++i) {
             const auto & e = entries[i];
             if (!e.enabled) { continue; }
             if ((e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert &&
                     e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) { return -2; }
             if ((!e.resident && !fresh) || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) { continue; }
-            const bool backup = backup_slots[i - found->begin] != 0;
+            const bool backup = check_backups && backup_slots[i - fl.begin] != 0;
             if (e.valid && !backup && (empty_only || (keep && e.id >= 0 && size_t(e.id) < keep->size() && (*keep)[size_t(e.id)]))) {
                 continue;
             }
             const int rank = !e.resident ? 3 : !e.valid ? 0 : backup ? 1 : 2;
-            if (victim < 0 || rank < victim_rank ||
-                    (rank == victim_rank && (rank == 1 || rank == 2) && colder(i, size_t(victim)))) {
+            if (rank > victim_rank) { continue; }
+            if (victim < 0 || rank < victim_rank) {
                 victim = int(i); victim_rank = rank;
+                if (rank == 1 || rank == 2) {
+                    victim_score = policy != lru ? score(e.layer_index, e.id) : std::pair<uint64_t, double>{};
+                    victim_touch = e.last_touch;
+                }
+            } else if (rank == 1 || rank == 2) {
+                const auto sc = policy != lru ? score(e.layer_index, e.id) : std::pair<uint64_t, double>{};
+                const bool is_colder = (policy != lru && sc != victim_score)
+                    ? (sc < victim_score)
+                    : (e.last_touch != victim_touch ? e.last_touch < victim_touch : false);
+                if (is_colder) {
+                    victim = int(i);
+                    victim_score = sc;
+                    victim_touch = e.last_touch;
+                }
             }
         }
         for (const size_t i : lent) {
@@ -1896,6 +2228,7 @@ struct expert_cache {
         e.id = expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
         e.generation = generation; e.last_touch = ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = keys[role]; }
+        index_bind(size_t(victim));
         return victim;
     }
     // A prefetch's victim: its entry is evicted now, or, with prior, kept there for the read's issue to evict.
@@ -1906,6 +2239,7 @@ struct expert_cache {
             prior->layer_index = e.layer_index; prior->last_touch = e.last_touch;
             for (int role = 0; role < 3; ++role) { prior->source[role] = e.source[role]; }
         }
+        index_unbind(index);
         if (e.valid) {
             e.valid = false; stats.valid_bytes -= slot_bytes(index);
             if (!prior) { evicted(e.prefetched); }
@@ -1925,6 +2259,7 @@ struct expert_cache {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.generation != reserved_generation) { return; }
+        index_unbind(size_t(index));
         e.inflight = false;
         if (e.lent) {
             e.lent = false;
@@ -1932,8 +2267,10 @@ struct expert_cache {
         }
         e.id = prior.id; e.layer_index = prior.layer_index; e.last_touch = prior.last_touch; e.prefetched = prior.prefetched;
         for (int role = 0; role < 3; ++role) { e.source[role] = prior.source[role]; }
-        if (prior.valid && e.enabled && e.resident) { e.valid = true; stats.valid_bytes += slot_bytes(size_t(index)); }
-        else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; }
+        if (prior.valid && e.enabled && e.resident) {
+            e.valid = true; stats.valid_bytes += slot_bytes(size_t(index));
+            index_bind(size_t(index));
+        } else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; }
     }
     static bool lendable_now(const entry & e) {
         return e.enabled && e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
@@ -2018,6 +2355,7 @@ struct expert_cache {
         e.id = expert; e.layer_index = size_t(found - layers.begin()); e.inflight = true; e.prefetched = false;
         e.lent = true; e.generation = generation; e.last_touch = ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = key(roles[role]); }
+        index_bind(index);
         lent.push_back(size_t(victim));
         return victim;
     }
@@ -2028,6 +2366,7 @@ struct expert_cache {
             const size_t index = lent[k];
             auto & e = entries[index];
             if ((keep_layer >= 0 && layers[e.layer_index].id == keep_layer) || e.inflight || e.leases) { ++k; continue; }
+            index_unbind(index);
             if (e.valid) { e.valid = false; stats.valid_bytes -= slot_bytes(index); }
             e.id = -1; e.prefetched = false; e.lent = false;
             for (size_t l = 0; l < layers.size(); ++l) {
@@ -2044,13 +2383,15 @@ struct expert_cache {
         if (!e.inflight || e.generation != reserved_generation) { return; }
         e.inflight = false;
         if (e.valid) { // published early as a hit
-            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            if (!ok) { index_unbind(size_t(index)); e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
             return;
         }
         if (ok && e.enabled && e.resident) {
             e.valid = true; e.prefetched = prefetched; e.last_touch = ++clock;
             stats.valid_bytes += slot_bytes(size_t(index));
+            index_bind(size_t(index));
         } else {
+            index_unbind(size_t(index));
             e.id = -1;
         }
     }
@@ -2060,6 +2401,7 @@ struct expert_cache {
         if (!e.inflight || e.valid || e.generation != reserved_generation || !e.enabled || !e.resident) { return false; }
         e.valid = true; e.prefetched = true; e.last_touch = ++clock;
         stats.valid_bytes += slot_bytes(size_t(index));
+        index_bind(size_t(index));
         return true;
     }
     void prepare_prefill_read(std::vector<expert_request> & requests, int32_t layer_id, ssd_cpu_sink_stats & current) {
@@ -2082,7 +2424,7 @@ struct expert_cache {
                 acquire_lease(int(index), request);
                 request.cache_hit = int(index);
                 request.cache_lease = true;
-                e.protected_now = true;
+                mark_protected(index);
                 ++current.cache_hits;
                 current.cache_hit_bytes = add(current.cache_hit_bytes, slot_bytes(index));
                 ++stats.prefill_hits;
@@ -2106,7 +2448,8 @@ struct expert_cache {
         // All three reads completed and no compute worker retains this slot.
         // Publication changes metadata only; the expert payload never moves.
         const uint64_t bytes = slot_bytes(size_t(request.cache_admit));
-        e.valid = true; e.reserved = false;
+        e.valid = true; unmark_reserved(size_t(request.cache_admit));
+        index_bind(size_t(request.cache_admit));
         stats.valid_bytes += bytes;
         stats.admitted_bytes += bytes;
         ++current.cache_admitted; current.cache_admitted_bytes += bytes;
@@ -2118,11 +2461,13 @@ struct expert_cache {
             throw std::runtime_error("CPU sink cache lease identity mismatch");
         }
         ++e.leases;
+        ++active_leases;
     }
     void release_lease(int index) {
         auto & e = entries.at(size_t(index));
         if (!e.leases || e.reserved) { throw std::runtime_error("CPU sink cache lease released before completion"); }
-        if (!--e.leases) { e.protected_now = false; }
+        --active_leases;
+        if (!--e.leases) { unmark_protected(size_t(index)); }
     }
 };
 

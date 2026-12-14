@@ -52,6 +52,7 @@ inline void ssd_cpu_sink_normalize_expert(float * values, int rows,
 // the input serves both, so their vec_dot_types match) and the hidden's for down.
 struct ssd_cpu_expert_kernels {
     ggml_vec_dot_t dot[SSD_EXPERT_ROLES];
+    ggml_vec_dot_rows_t rows_dot[SSD_EXPERT_ROLES];   // optional multi-column row-range kernel from CPU type traits (1..4 cols)
     ggml_type input_type, hidden_type;                // the vec_dot_types of up (and gate) and of down
     ggml_from_float_t quantize_input, quantize_hidden;
     size_t row_bytes[SSD_EXPERT_ROLES];               // a weight row of each role
