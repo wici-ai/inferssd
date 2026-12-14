@@ -33,7 +33,7 @@ State explicitly which OSes, backends, and device classes you built and ran, and
 Run the preflight script from the repository root before pushing or marking a PR ready:
 
 ```sh
-python3 scripts/inferssd/preflight.py --title "area: summary"
+python3 scripts/dev/preflight.py --title "area: summary"
 ```
 
 This checks diff whitespace (working tree, staged, `<base>...HEAD`), PR title, repository layout (including nested
@@ -44,7 +44,7 @@ edits, and all fast repository script unit tests.
   `pytest` across `bench/tests`, `framework/tests`, and POSIX Mac-measurement tests):
 
 ```sh
-python3 scripts/inferssd/preflight.py --title "area: summary" --python
+python3 scripts/dev/preflight.py --title "area: summary" --python
 ```
 
 - Add `--shellcheck` or `--gitleaks` to also run those scanners when installed. Use `--base <ref>` for stacked PRs.
@@ -65,7 +65,7 @@ Use the one-command native build and `ctest -L ci` wrapper (defaults to `linux-c
 when available):
 
 ```sh
-python3 scripts/inferssd/check-native.py --preset linux-cpu --cmake-arg=-DGGML_NATIVE=OFF
+python3 scripts/dev/check-native.py --preset linux-cpu --cmake-arg=-DGGML_NATIVE=OFF
 ```
 
 Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `linux-cpu`, `linux-cuda`, `linux-rocm`,
@@ -82,7 +82,7 @@ Use the cross-platform comparator to run baseline vs. candidate on fresh servers
 long-prefill, KV-spill, or formal benchmark changes, since 4K runs take much longer on weaker hardware):
 
 ```sh
-python3 scripts/inferssd/compare-local.py \
+python3 scripts/dev/compare-local.py \
   --base-build /path/to/build-main \
   --candidate-build /path/to/build-pr \
   --model /path/to/model-00001-of-N.gguf \

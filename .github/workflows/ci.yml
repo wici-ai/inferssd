@@ -62,23 +62,23 @@ jobs:
       - name: Public content
         env:
           PROPOSED_REF: ${{ github.head_ref || github.ref_name }}
-        run: python3 scripts/public-scan.py --skip upstream --ref "$PROPOSED_REF" $SCAN_RANGE
+        run: python3 scripts/ci/public-scan.py --skip upstream --ref "$PROPOSED_REF" $SCAN_RANGE
       - name: Production module boundaries
         run: |
-          python3 scripts/inferssd/check-layering.py
-          python3 scripts/inferssd/test-layering.py
-          python3 scripts/inferssd/check-layout.py
-          python3 scripts/inferssd/test-check-layout.py
+          python3 scripts/ci/check-layering.py
+          python3 scripts/tests/test-layering.py
+          python3 scripts/ci/check-layout.py
+          python3 scripts/tests/test-check-layout.py
       - name: Shell and Python syntax
         run: |
-          shellcheck scripts/upstream-snapshot.sh bench/device/gate.sh
-          python3 -m py_compile scripts/public-scan.py scripts/check-pr-title.py scripts/triage.py scripts/inferssd/preflight.py scripts/inferssd/check-layout.py scripts/inferssd/check-native.py scripts/inferssd/compare-local.py
-          python3 scripts/test-public-scan.py
-          python3 scripts/test-check-pr-title.py
-          python3 scripts/test-triage.py
-          python3 scripts/inferssd/test-preflight.py
-          python3 scripts/inferssd/test-check-native.py
-          python3 scripts/inferssd/test-compare-local.py
+          shellcheck scripts/dev/upstream-snapshot.sh bench/device/gate.sh
+          python3 -m py_compile scripts/ci/public-scan.py scripts/ci/check-pr-title.py scripts/ci/triage.py scripts/dev/preflight.py scripts/ci/check-layout.py scripts/dev/check-native.py scripts/dev/compare-local.py
+          python3 scripts/tests/test-public-scan.py
+          python3 scripts/tests/test-check-pr-title.py
+          python3 scripts/tests/test-triage.py
+          python3 scripts/tests/test-preflight.py
+          python3 scripts/tests/test-check-native.py
+          python3 scripts/tests/test-compare-local.py
       - name: Install pinned secret scanner
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Secret scan
@@ -293,7 +293,7 @@ jobs:
           # The tests labelled ci (docs/development/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            python3 scripts/inferssd/run-ci-manifest.py run \
+            python3 scripts/ci/run-ci-manifest.py run \
               --manifest "$RUNNER_TEMP/ci-build/ci-tests-manifest.json" \
               --build-dir "$RUNNER_TEMP/ci-build" \
               --source-dir "$PWD" \
@@ -378,7 +378,7 @@ jobs:
           targets=()
           while IFS= read -r target; do
             [ -n "$target" ] && targets+=("$target")
-          done < <(python3 scripts/inferssd/run-ci-manifest.py targets --build-dir "$INFERSSD_BUILD_DIR" --shard "$SHARD" --shards "$SHARDS")
+          done < <(python3 scripts/ci/run-ci-manifest.py targets --build-dir "$INFERSSD_BUILD_DIR" --shard "$SHARD" --shards "$SHARDS")
           if [ "$SHARD" = "$SHARDS" ]; then
             targets+=(llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops)
           fi
@@ -390,12 +390,12 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
+          python3 scripts/ci/run-ci-manifest.py export \
             --build-dir "$INFERSSD_BUILD_DIR" \
             --source-dir "$PWD" \
             --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
           # Parallelize pure-CPU portable/scheduling tests; keep Metal, memory-envelope, and CPU-load fixtures serial.
-          python3 scripts/inferssd/run-ci-manifest.py run \
+          python3 scripts/ci/run-ci-manifest.py run \
             --manifest "$INFERSSD_BUILD_DIR/ci-tests-manifest.json" \
             --build-dir "$INFERSSD_BUILD_DIR" \
             --source-dir "$PWD" \
@@ -474,7 +474,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $buildDir = Join-Path $env:RUNNER_TEMP 'ci-build'
-          python scripts/inferssd/run-ci-manifest.py run `
+          python scripts/ci/run-ci-manifest.py run `
             --manifest (Join-Path $buildDir 'ci-tests-manifest.json') `
             --build-dir $buildDir `
             --source-dir $PWD `

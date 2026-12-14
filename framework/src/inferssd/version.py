@@ -1,6 +1,6 @@
 """What `inferssd --version` says: the version, and the build this engine was made from.
 
-scripts/engine-resources.py reads them from the clone at install time. The version is
+scripts/dev/engine-resources.py reads them from the clone at install time. The version is
 <yymmdd>.<build>, 261119.300: the day the commit's and the build number the branch's commit count.
 A release is the version its tag names, the same 261119.300. With the commit, the version names the
 build, <yymmdd>.<build>.<commit>. Whether an engine is one the app works with is the app's own

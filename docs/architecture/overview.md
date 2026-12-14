@@ -74,7 +74,7 @@ Model-specific SSD requirements are described in `engine/src/ssd/model-adapter.h
 
 `engine/ggml/src/ggml-ssd/place/runtime-policy.h` owns numeric learning state and placement and prefetch decisions. Executors supply workload, resource and measured cost inputs, execute the returned request and rank plans using their own caches, readers and workers, then publish feedback at fixed update points. Policy code holds no sink, device, file or worker handles. All executors share one placement evaluator, so they apply the same cost arithmetic and selection thresholds.
 
-Run `python3 scripts/inferssd/check-layering.py` to check these boundaries.
+Run `python3 scripts/ci/check-layering.py` to check these boundaries.
 
 ## Runtime ownership
 

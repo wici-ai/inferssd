@@ -10,7 +10,7 @@ import unittest
 
 
 spec = importlib.util.spec_from_file_location('performance_preflight',
-       Path(__file__).resolve().parents[2] / 'scripts/check-performance.py')
+       Path(__file__).resolve().parents[2] / 'scripts/dev/check-performance.py')
 preflight = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = preflight
 spec.loader.exec_module(preflight)

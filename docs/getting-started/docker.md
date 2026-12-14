@@ -85,7 +85,7 @@ downloads.
 From a clone with its history (the engine's build number is the commit count):
 
 ```sh
-docker build -f scripts/docker/cuda.Dockerfile -t inferssd:cuda .
+docker build -f scripts/release/docker/cuda.Dockerfile -t inferssd:cuda .
 ```
 
 `--build-arg CUDA_ARCHITECTURES="86-real"` builds code for the listed architectures only, which

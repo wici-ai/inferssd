@@ -919,7 +919,7 @@ server_identifier_env server_identifier_env::of_system(const std::string & os, s
     server_identifier_env e;
     e.windows = os == "windows";
     // the paths are split in two literals: written out, a home directory is a personal path to the repository's
-    // public scan (scripts/public-scan.py)
+    // public scan (scripts/ci/public-scan.py)
     e.home_stand_in = e.windows ? "C:\\Users\\infer" : os == "macos" ? "/Users" "/infer" : "/home" "/infer";
     while (home.size() > 1 && is_separator(home.back())) {
         home.pop_back();

@@ -147,7 +147,7 @@ Build the Metal backend and describe the resulting deployment:
 ```sh
 cmake --preset macos-metal
 cmake --build build-macos-metal --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe --parallel 4
-python3 scripts/engine-resources.py \
+python3 scripts/dev/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
 
@@ -192,7 +192,7 @@ The launcher has [system requirements](#linux-requirements). Ensure the CUDA com
 cmake --preset linux-cuda
 cmake --build build-linux-cuda --parallel 4 \
   --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
-python3 scripts/engine-resources.py \
+python3 scripts/dev/engine-resources.py \
   --build build-linux-cuda --output engine-resources.json
 ```
 
@@ -234,7 +234,7 @@ allocation before the graph runs, as the CUDA backend's pool maps it.
 HIPCXX="$(hipconfig -l)/clang++" cmake --preset linux-rocm
 cmake --build build-linux-rocm --parallel 4 \
   --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
-python3 scripts/engine-resources.py \
+python3 scripts/dev/engine-resources.py \
   --build build-linux-rocm --output engine-resources.json
 ```
 

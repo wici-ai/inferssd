@@ -81,11 +81,11 @@ no GPU, so the CUDA package's check also shows that it starts without an NVIDIA 
 For a local build, enter an x64 Visual Studio tools environment, install the Vulkan SDK, and run:
 
 ```powershell
-scripts/package-windows.ps1 -OutputDirectory dist
-scripts/check-package-windows.ps1 -Archive dist/inferssd-<version>-windows-x64-vulkan.zip
+scripts/release/package-windows.ps1 -OutputDirectory dist
+scripts/release/check-package-windows.ps1 -Archive dist/inferssd-<version>-windows-x64-vulkan.zip
 ```
 
-For the CUDA package, install the CUDA toolkit instead (`scripts/install-cuda-redist.ps1` puts
+For the CUDA package, install the CUDA toolkit instead (`scripts/release/install-cuda-redist.ps1` puts
 NVIDIA's redistributable parts in a directory; set `CUDA_PATH` to it), enter the Visual Studio
 tools environment with the host compiler that toolkit supports (`vcvars64.bat -vcvars_ver=14.44`
 for CUDA 12.9), and pass `-Backend cuda`; its archive ends in `-windows-x64-cuda.zip`.
@@ -110,7 +110,7 @@ NVIDIA's CUDA runtime and cuBLAS redistributables. The pinned `install.ps1` of a
 signed the same way.
 
 Only releases sign. Each backend's **sign** job unpacks its package, signs it through SSL.com eSigner
-(`scripts/package-windows-sign.ps1`, `scripts/sign-windows.ps1`), packs it again and updates
+(`scripts/release/package-windows-sign.ps1`, `scripts/release/sign-windows.ps1`), packs it again and updates
 its listing's size and SHA-256; the check then runs on those signed bytes, which are the ones
 published. Each newly signed file is also stored under the SHA-256 of its unsigned bytes, so a
 later package or release reuses it instead of signing it again: a release signs the files that changed,

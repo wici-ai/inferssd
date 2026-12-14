@@ -56,7 +56,7 @@ try {
     [IO.File]::WriteAllText($listPath, ($listing | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
     $env:INFERSSD_PACKAGES = ([Uri]$listPath).AbsoluteUri
     [Environment]::SetEnvironmentVariable('INFERSSD_RESOURCES', $null, 'Process')
-    & (Join-Path $PSScriptRoot 'install.ps1')
+    & (Join-Path $PSScriptRoot '..\install.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'Installing the package failed.' }
     $installed = Join-Path $env:INFERSSD_HOME 'current\bin\inferssd.exe'
     $version = (& $installed --version --json | ConvertFrom-Json)

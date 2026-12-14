@@ -11,7 +11,9 @@ import pytest
 
 @pytest.fixture
 def publisher():
-    script = Path(__file__).resolve().parents[2] / "scripts" / "publish-prefix-caches.py"
+    script = (
+        Path(__file__).resolve().parents[2] / "scripts" / "release" / "publish-prefix-caches.py"
+    )
     spec = importlib.util.spec_from_file_location("prefix_cache_publisher", script)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -190,7 +192,9 @@ def test_legacy_import_inventory_is_read_at_the_advertised_engine(
     repository = tmp_path / "engine-source"
     registry = repository / publisher.LEGACY_REGISTRY
     registry.parent.mkdir(parents=True)
-    monkeypatch.setattr(publisher, "__file__", str(repository / "scripts/publish-prefix-caches.py"))
+    monkeypatch.setattr(
+        publisher, "__file__", str(repository / "scripts/release/publish-prefix-caches.py")
+    )
 
     def git(*arguments):
         return subprocess.check_output(
@@ -348,7 +352,9 @@ def test_register_engine_auto_resolves_nearest_ancestor_and_checks_legacy(
     repository = tmp_path / "repo"
     registry = repository / publisher.LEGACY_REGISTRY
     registry.parent.mkdir(parents=True)
-    monkeypatch.setattr(publisher, "__file__", str(repository / "scripts/publish-prefix-caches.py"))
+    monkeypatch.setattr(
+        publisher, "__file__", str(repository / "scripts/release/publish-prefix-caches.py")
+    )
 
     def git(*arguments):
         return subprocess.check_output(

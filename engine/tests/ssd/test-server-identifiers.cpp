@@ -12,7 +12,7 @@
 #include <vector>
 
 // Home directories are built from parts: written out, a home directory is a personal path to the repository's public
-// scan (scripts/public-scan.py).
+// scan (scripts/ci/public-scan.py).
 static std::string users(const std::string & name) {
     return std::string("/Users") + "/" + name;
 }

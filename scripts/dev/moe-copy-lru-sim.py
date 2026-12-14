@@ -812,10 +812,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Analyze GGML_SCHED_MOE_LOG output for MoE expert-copy and runtime-cache behavior.",
         epilog=(
             "Examples:\n"
-            "  scripts/moe-copy-lru-sim.py --slots 32,64,128 trace.log\n"
-            "  scripts/moe-copy-lru-sim.py --slots 48 --repeat 4 --policy oracle trace.log\n"
-            "  scripts/moe-copy-lru-sim.py --slots 32 --policy prompt trace.log\n"
-            "  scripts/moe-copy-lru-sim.py --runtime --details cache-enabled.log\n"
+            "  scripts/dev/moe-copy-lru-sim.py --slots 32,64,128 trace.log\n"
+            "  scripts/dev/moe-copy-lru-sim.py --slots 48 --repeat 4 --policy oracle trace.log\n"
+            "  scripts/dev/moe-copy-lru-sim.py --slots 32 --policy prompt trace.log\n"
+            "  scripts/dev/moe-copy-lru-sim.py --runtime --details cache-enabled.log\n"
             "  # --runtime accepts moe_cache, moe_cache_bypass, or mixed logs"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

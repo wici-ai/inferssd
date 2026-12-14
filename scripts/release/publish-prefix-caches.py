@@ -2,8 +2,8 @@
 """Publish prefix caches and optional app profiles in the prefix cache list (docs/reference/prefix-cache.md).
 
 Usage:
-  APP_VERSIONING_TOKEN=... scripts/publish-prefix-caches.py ENTRIES.json [--profile PROFILE.json ...] [--dry-run]
-  APP_VERSIONING_TOKEN=... scripts/publish-prefix-caches.py --register-engine <commit> [--from-engine <commit|auto>] [--exclude-model <glob> ...] [--engine-build <n>] [--dry-run]
+  APP_VERSIONING_TOKEN=... scripts/release/publish-prefix-caches.py ENTRIES.json [--profile PROFILE.json ...] [--dry-run]
+  APP_VERSIONING_TOKEN=... scripts/release/publish-prefix-caches.py --register-engine <commit> [--from-engine <commit|auto>] [--exclude-model <glob> ...] [--engine-build <n>] [--dry-run]
 
 ENTRIES.json is a list of the prefix caches to publish, each
 
@@ -12,7 +12,7 @@ ENTRIES.json is a list of the prefix caches to publish, each
      "kind": "chat", "profile_id": "20261202-e1"}
 
 The fields "kind" (e.g. chat, title, codex-cli, code, cowork) and "profile_id" are optional metadata for clients.
-Optional --profile PROFILE.json files (schema "inferssd-app-profile 1", written by scripts/app-texts.py) are uploaded
+Optional --profile PROFILE.json files (schema "inferssd-app-profile 1", written by scripts/release/app-texts.py) are uploaded
 as prefix-profile-<sha256>.json and listed under the top-level "profiles" array for the same engines, allowing app
 compatibility updates and epoch transitions without a new engine release.
 
@@ -92,7 +92,7 @@ def prompt_metadata(path: Path, data: bytes) -> tuple[int, bool]:
 @cache
 def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     """Read the exact import inventory compiled into the named engine."""
-    repository = Path(__file__).resolve().parents[1]
+    repository = Path(__file__).resolve().parents[2]
     try:
         inventory = subprocess.check_output(
             ["git", "-C", str(repository), "show", f"{engine}:{LEGACY_REGISTRY}"],
@@ -142,7 +142,7 @@ def resolve_ancestor_engine(new_engine: str, candidates: set[str]) -> str:
     """Return the nearest first-parent ancestor of new_engine present in candidates."""
     if not candidates:
         fail("prefix-cache.json has no registered engines to inherit from")
-    repository = Path(__file__).resolve().parents[1]
+    repository = Path(__file__).resolve().parents[2]
     try:
         output = subprocess.check_output(
             ["git", "-C", str(repository), "rev-list", "--first-parent", new_engine],

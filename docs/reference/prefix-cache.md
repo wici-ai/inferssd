@@ -158,7 +158,7 @@ numbers then differ, as between two backends.
 
 The descriptions of an app's own tools and skills come from the version the published prefix caches were made from,
 matched per tool by name and JSON schema contract digest (`schema_sha256`, computed after stripping description
-strings). `scripts/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
+strings). `scripts/release/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
 rendered tool order into an `inferssd-app-profile 1` table (`engine/tools/server/inferssd/app-texts.json` as the built-in
 default, or external `profile-*.json` / `prefix-profile-*.json` files synced into `--prefix-cache DIR` and reloaded
 automatically on directory changes). Each app entry sets a `min_version` and an optional `max_version` (unset for
@@ -167,11 +167,11 @@ matches its `schema_sha256`, its descriptions become the profile's and it stays 
 schema changed or a newly added built-in tool keeps its sent schema and description and moves to the end of the tool
 list after a branch point, preserving the cached prefix for all unchanged tools. Large contiguous tool groups also
 receive intermediate branch points, and per-machine shell lines in Codex and Claude environment blocks move to the end
-alongside the date. Use `scripts/check-app-profile-diff.py` to classify newly captured app versions into L0 (auto
+alongside the date. Use `scripts/release/check-app-profile-diff.py` to classify newly captured app versions into L0 (auto
 compatible), L1 (isolated tool additions or schema changes) or L2 (new epoch needed).
 
 For a new engine, compatible releases automatically carry forward published prefix caches and app profiles during
-the Release workflow via `scripts/publish-prefix-caches.py --register-engine <commit> --from-engine auto` (with
+the Release workflow via `scripts/release/publish-prefix-caches.py --register-engine <commit> --from-engine auto` (with
 optional `--exclude-model <glob>` when a release changes a specific model family's rendered prompt or KV layout).
 When a model's rendered prompt or KV state changes, regenerate its prefix caches and publish them: if a new state
 differs from the published one by no more than two backends differ, the file is kept and the new engine is added to

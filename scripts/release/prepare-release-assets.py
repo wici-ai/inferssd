@@ -285,7 +285,7 @@ def main() -> None:
         help="the signed copy of the pinned install.ps1",
     )
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     if args.release_notes:
         if args.changes is None:
             parser.error("--release-notes needs --changes")

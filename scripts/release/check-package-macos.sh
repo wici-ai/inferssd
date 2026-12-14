@@ -1,10 +1,10 @@
 #!/bin/bash
-# Check a package from scripts/package-macos.sh as a Mac without developer tools meets it: every
+# Check a package from scripts/release/package-macos.sh as a Mac without developer tools meets it: every
 # binary depends only on macOS and the package and is signed, nothing calls a developer tool, and
 # scripts/install.sh installs it from its package list, after which the engine answers and
 # measures this machine.
 #
-# Usage: scripts/check-package-macos.sh [--skip-profile] PACKAGE.tar.gz   (its .json beside it)
+# Usage: scripts/release/check-package-macos.sh [--skip-profile] PACKAGE.tar.gz   (its .json beside it)
 set -euo pipefail
 
 skip_profile=${INFERSSD_CHECK_SKIP_PROFILE:-0}
@@ -15,7 +15,7 @@ fi
 
 archive=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 listing=${archive%.tar.gz}.json
-root=$(cd -P "$(dirname "$0")/.." && pwd)
+root=$(cd -P "$(dirname "$0")/../.." && pwd)
 fail() { printf 'check-package-macos: %s\n' "$*" >&2; exit 1; }
 [ -f "$archive" ] && [ -f "$listing" ] || fail "need $archive and $listing"
 field() { /usr/bin/plutil -extract "$1" raw -o - "$listing"; }

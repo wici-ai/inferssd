@@ -79,7 +79,7 @@ jobs:
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: .cache/package-macos
-          key: macos-package-python-v1-${{ runner.arch }}-${{ hashFiles('scripts/package-macos.sh', 'scripts/package-macos-requirements.txt') }}
+          key: macos-package-python-v1-${{ runner.arch }}-${{ hashFiles('scripts/release/package-macos.sh', 'scripts/release/package-macos-requirements.txt') }}
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -97,12 +97,12 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
           INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
           INFERSSD_ARCHIVE_FAST: ${{ !inputs.release_tag && '1' || '0' }}
-        run: scripts/package-macos.sh dist
+        run: scripts/release/package-macos.sh dist
       - name: Verify the test package inline without developer tools
         if: ${{ !inputs.release_tag && inputs.fast_check != false }}
         env:
           INFERSSD_CHECK_SKIP_PROFILE: "1"
-        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+        run: scripts/release/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-macos
@@ -132,5 +132,5 @@ jobs:
       - name: Install and run the package without developer tools
         env:
           INFERSSD_CHECK_SKIP_PROFILE: ${{ inputs.fast_check && '1' || '0' }}
-        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+        run: scripts/release/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
 

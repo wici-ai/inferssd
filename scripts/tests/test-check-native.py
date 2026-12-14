@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/inferssd/check-native.py."""
+"""Unit tests for scripts/dev/check-native.py."""
 
 import argparse
 import contextlib
@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 
-spec = importlib.util.spec_from_file_location("check_native", Path(__file__).with_name("check-native.py"))
+spec = importlib.util.spec_from_file_location("check_native", Path(__file__).resolve().parents[1] / "dev" / "check-native.py")
 check_native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_native)
 

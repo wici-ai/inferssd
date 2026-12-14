@@ -1,4 +1,4 @@
-"""scripts/engine-resources.py names a build's version, <yymmdd>.<build>, from its history."""
+"""scripts/dev/engine-resources.py names a build's version, <yymmdd>.<build>, from its history."""
 
 import json
 import os
@@ -65,7 +65,7 @@ def resources(clone, **environ):
     result = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "scripts/engine-resources.py"),
+            str(ROOT / "scripts/dev/engine-resources.py"),
             "--build",
             str(build),
             "--output",

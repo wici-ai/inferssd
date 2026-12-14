@@ -1,4 +1,4 @@
-# The Python packages in the macOS package (scripts/package-macos.sh): what framework[hf] needs,
+# The Python packages in the macOS package (scripts/release/package-macos.sh): what framework[hf] needs,
 # and setuptools to build the framework, each pinned to one wheel for CPython 3.12 on Apple
 # silicon by its sha256. To refresh, install framework[hf] into the package's Python, list what
 # it installed, and take each wheel's sha256 from PyPI.

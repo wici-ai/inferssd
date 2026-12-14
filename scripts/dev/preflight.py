@@ -15,13 +15,13 @@ UPSTREAM_SNAPSHOT = "8884f8314ce8ea96d62cd602b6bbf7fc25758a09"
 
 # Fast repository script unit tests (excluding test-preflight.py to avoid recursion).
 SCRIPT_TESTS = (
-    "scripts/inferssd/test-layering.py",
-    "scripts/inferssd/test-check-layout.py",
-    "scripts/inferssd/test-check-native.py",
-    "scripts/inferssd/test-compare-local.py",
-    "scripts/test-public-scan.py",
-    "scripts/test-check-pr-title.py",
-    "scripts/test-triage.py",
+    "scripts/tests/test-layering.py",
+    "scripts/tests/test-check-layout.py",
+    "scripts/tests/test-check-native.py",
+    "scripts/tests/test-compare-local.py",
+    "scripts/tests/test-public-scan.py",
+    "scripts/tests/test-check-pr-title.py",
+    "scripts/tests/test-triage.py",
 )
 
 
@@ -133,7 +133,7 @@ def scan_uncommitted_diff():
     try:
         return run_step(
             "Public content scan (uncommitted edits)",
-            [sys.executable, "scripts/public-scan.py", "--text", tmp_path],
+            [sys.executable, "scripts/ci/public-scan.py", "--text", tmp_path],
             show_pass_output=True,
         )
     finally:
@@ -204,7 +204,7 @@ def run_python_suite():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", help="Base ref to diff against (default: origin/main or main)")
-    parser.add_argument("--title", help="Proposed PR title to validate with scripts/check-pr-title.py")
+    parser.add_argument("--title", help="Proposed PR title to validate with scripts/ci/check-pr-title.py")
     parser.add_argument("--python", action="store_true",
                         help="Run the full Python CI suite (ruff, ruff format, mypy, pytest)")
     parser.add_argument("--tests", action="store_true",
@@ -227,15 +227,15 @@ def main(argv=None):
     all_ok &= run_step(f"Diff whitespace ({base}...HEAD)", ["git", "diff", "--check", f"{base}...HEAD"])
 
     if args.title is not None:
-        all_ok &= run_step("PR title", [sys.executable, "scripts/check-pr-title.py", "--", args.title],
+        all_ok &= run_step("PR title", [sys.executable, "scripts/ci/check-pr-title.py", "--", args.title],
                            show_pass_output=True)
 
-    all_ok &= run_step("Repository layout", [sys.executable, "scripts/inferssd/check-layout.py"],
+    all_ok &= run_step("Repository layout", [sys.executable, "scripts/ci/check-layout.py"],
                        show_pass_output=True)
-    all_ok &= run_step("Module layering", [sys.executable, "scripts/inferssd/check-layering.py"],
+    all_ok &= run_step("Module layering", [sys.executable, "scripts/ci/check-layering.py"],
                        show_pass_output=True)
 
-    scan_cmd = [sys.executable, "scripts/public-scan.py"]
+    scan_cmd = [sys.executable, "scripts/ci/public-scan.py"]
     if has_upstream:
         scan_cmd += ["--skip", UPSTREAM_SNAPSHOT]
     if branch:
@@ -251,7 +251,7 @@ def main(argv=None):
 
     if args.shellcheck:
         if shutil.which("shellcheck"):
-            all_ok &= run_step("Shellcheck", ["shellcheck", "scripts/upstream-snapshot.sh", "bench/device/gate.sh"])
+            all_ok &= run_step("Shellcheck", ["shellcheck", "scripts/dev/upstream-snapshot.sh", "bench/device/gate.sh"])
         else:
             print("[WARN] Shellcheck: shellcheck not found in PATH (skipped)")
 

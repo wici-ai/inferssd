@@ -4,7 +4,7 @@ The title becomes the commit subject on `main`; use `area: summary` as described
 
 Validation:
 
-- [ ] `python3 scripts/inferssd/preflight.py --title "<PR title>"` passed locally.
+- [ ] `python3 scripts/dev/preflight.py --title "<PR title>"` passed locally.
 - [ ] Relevant unit, CI, and regression tests pass with no unexpected skips.
 - [ ] Applicable native builds (CPU/CUDA/ROCm/Vulkan/Metal) checked; runtime/perf claims record base/candidate SHAs, OS, device class, backend, model/quantization, and counters.
 - [ ] Third-party license notices (`NOTICE`, chat templates) and affected documentation are updated where applicable.

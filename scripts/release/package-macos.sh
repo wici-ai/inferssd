@@ -5,10 +5,10 @@
 # Tools, CMake, Ninja, and the branch's Git history for the build number); the Mac that unpacks it
 # needs none of them. See docs/getting-started/macos-package.md.
 #
-# Usage: scripts/package-macos.sh [OUTPUT_DIR]      (default: dist)
+# Usage: scripts/release/package-macos.sh [OUTPUT_DIR]      (default: dist)
 #
 # OUTPUT_DIR receives inferssd-<version>-macos-arm64.tar.gz, named by the build's version
-# (<yymmdd>.<build>), and beside it a .json that describes it for scripts/publish-package.py.
+# (<yymmdd>.<build>), and beside it a .json that describes it for scripts/release/publish-package.py.
 # INFERSSD_JOBS sets the build parallelism (default: every CPU).
 set -eu
 
@@ -23,7 +23,7 @@ MACOS_MINIMUM=15.0
 die() { printf 'package-macos: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || die 'run this on an Apple silicon Mac'
-root=$(cd -P "$(dirname "$0")/.." && pwd)
+root=$(cd -P "$(dirname "$0")/../.." && pwd)
 out=${1:-"$root/dist"}
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 jobs=${INFERSSD_JOBS:-$(sysctl -n hw.ncpu)}
@@ -57,8 +57,8 @@ py_cache_dir=
 py_recipe=
 if [ -n "${INFERSSD_PACKAGE_CACHE:-}" ]; then
     mkdir -p "$INFERSSD_PACKAGE_CACHE"
-    script_hash=$(shasum -a 256 "$root/scripts/package-macos.sh" | awk '{print $1}')
-    req_hash=$(shasum -a 256 "$root/scripts/package-macos-requirements.txt" | awk '{print $1}')
+    script_hash=$(shasum -a 256 "$root/scripts/release/package-macos.sh" | awk '{print $1}')
+    req_hash=$(shasum -a 256 "$root/scripts/release/package-macos-requirements.txt" | awk '{print $1}')
     py_recipe="$script_hash-$req_hash"
     py_cache_dir="$INFERSSD_PACKAGE_CACHE/py-$(printf '%s' "$script_hash" | cut -c1-12)-$(printf '%s' "$req_hash" | cut -c1-12)"
     if [ -x "$py_cache_dir/python/bin/python3" ] && [ -f "$py_cache_dir/ready" ] &&
@@ -94,7 +94,7 @@ pip() { "$python" -m pip --disable-pip-version-check --no-cache-dir "$@"; }
 if [ "$py_cached" -eq 0 ]; then
     # Only the pinned wheels, then cache the base Python + wheels before installing the framework.
     pip install --no-warn-script-location --only-binary=:all: --require-hashes \
-        -r "$root/scripts/package-macos-requirements.txt"
+        -r "$root/scripts/release/package-macos-requirements.txt"
     if [ -n "$py_cache_dir" ] && [ ! -f "$py_cache_dir/ready" ]; then
         py_pending="$py_cache_dir.$$.tmp"
         rm -rf "$py_pending"
@@ -130,7 +130,7 @@ rm -rf "$package/python/include" "$package/python/share" "$lib/pkgconfig" "$lib"
     "$package"/python/bin/*-config "$package"/python/bin/idle* "$package"/python/bin/2to3* \
     "$package"/python/bin/pydoc* "$package"/python/bin/pip*
 
-"$python" "$root/scripts/engine-resources.py" --build "$build" --output "$stage/engine-resources.json"
+"$python" "$root/scripts/dev/engine-resources.py" --build "$build" --output "$stage/engine-resources.json"
 # The descriptor with every path relative to it and the files it names copied beside it, and the
 # package's name.
 "$python" -I - "$stage/engine-resources.json" "$package" "$stage/name" <<'PY'
@@ -243,7 +243,7 @@ elif [ "${INFERSSD_ARCHIVE_FAST:-0}" = 1 ]; then
 else
     COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
 fi
-# What scripts/publish-package.py publishes as the package list, less the URL it is given.
+# What scripts/release/publish-package.py publishes as the package list, less the URL it is given.
 "$python" -I - "$stage/version.json" "$out/$name.tar.gz" "$MACOS_MINIMUM" >"$out/$name.json" <<'PY'
 import hashlib
 import json

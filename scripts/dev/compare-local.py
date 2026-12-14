@@ -208,9 +208,14 @@ def prepare_side_resources(build_dir, framework_src, out_path, *, explicit_resou
             return None, f"resources descriptor not found: {res_path}"
         return res_path, None
     engine_dir = resolve_side_engine_dir(build_dir, framework_src, explicit_engine=explicit_engine)
-    script = engine_dir.parent / "scripts" / "engine-resources.py"
-    if not script.is_file():
-        script = ROOT / "scripts" / "engine-resources.py"
+    script = ROOT / "scripts" / "dev" / "engine-resources.py"
+    for candidate in (
+        engine_dir.parent / "scripts" / "dev" / "engine-resources.py",
+        engine_dir.parent / "scripts" / "engine-resources.py",
+    ):
+        if candidate.is_file():
+            script = candidate
+            break
     resources = Path(out_path) / "engine-resources.json"
     res = subprocess.run(
         [

@@ -4,7 +4,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location("check_pr_title", Path(__file__).with_name("check-pr-title.py"))
+spec = importlib.util.spec_from_file_location("check_pr_title", Path(__file__).resolve().parents[1] / "ci" / "check-pr-title.py")
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
 scanner = checker.load_scanner()

@@ -11,7 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
-    "prepare_release_assets", ROOT / "scripts/prepare-release-assets.py"
+    "prepare_release_assets", ROOT / "scripts/release/prepare-release-assets.py"
 )
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
@@ -172,7 +172,7 @@ def test_the_signing_job_writes_the_same_pinned_installer(tmp_path):
     subprocess.run(
         [
             sys.executable,
-            str(ROOT / "scripts/prepare-release-assets.py"),
+            str(ROOT / "scripts/release/prepare-release-assets.py"),
             "--pinned-install-ps1",
             str(written),
             "--tag",
@@ -347,7 +347,7 @@ def test_every_published_package_is_a_release_of_main():
         steps = jobs[job]["steps"]
         assert any(s.get("with", {}).get("name") == artifact for s in steps)
         run = next(s["run"] for s in steps if "Publish the" in s.get("name", ""))
-        assert run.rstrip().endswith(f"scripts/publish-package.py {dist}")
+        assert run.rstrip().endswith(f"scripts/release/publish-package.py {dist}")
     # Published releases carry forward compatible prefix caches in prefix-cache.json.
     reg_prefix = jobs["register-prefix-caches"]
     assert set(reg_prefix["needs"]) == {"validate", *published}
@@ -355,7 +355,7 @@ def test_every_published_package_is_a_release_of_main():
     reg_run = next(
         s["run"] for s in reg_prefix["steps"] if "prefix-cache.json" in s.get("name", "")
     )
-    assert "scripts/publish-prefix-caches.py" in reg_run
+    assert "scripts/release/publish-prefix-caches.py" in reg_run
     assert "--register-engine" in reg_run and "--from-engine auto" in reg_run
     # The GitHub release comes last, once every package is published, and only when asked for with
     # all platforms.
@@ -436,7 +436,7 @@ def test_every_published_package_is_a_release_of_main():
 
 def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
     mod_spec = importlib.util.spec_from_file_location(
-        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+        "run_ci_manifest", ROOT / "scripts/ci/run-ci-manifest.py"
     )
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
@@ -561,7 +561,7 @@ def test_ci_changes_classifier_and_simulator_coverage():
 
 def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     mod_spec = importlib.util.spec_from_file_location(
-        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+        "run_ci_manifest", ROOT / "scripts/ci/run-ci-manifest.py"
     )
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)

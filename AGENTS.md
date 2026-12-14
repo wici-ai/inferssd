@@ -133,10 +133,10 @@ approximate lengths; actual token counts depend on the tokenizer and chat templa
 
 | Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
-| Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) |
-| Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/inferssd/preflight.py](scripts/inferssd/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/reference/machine-profile.md](docs/reference/machine-profile.md) |
-| Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/inferssd/check-native.py](scripts/inferssd/check-native.py) · [docs/development/testing.md](docs/development/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs, optional `--both-orders`) on fresh servers using the default 512-token prompt (4K prompt optional) and record exact SHA, hardware class, backend, model/quant, and counters | [scripts/inferssd/compare-local.py](scripts/inferssd/compare-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
+| Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/dev/preflight.py](scripts/dev/preflight.py) |
+| Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/dev/preflight.py](scripts/dev/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/reference/machine-profile.md](docs/reference/machine-profile.md) |
+| Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/dev/check-native.py](scripts/dev/check-native.py) · [docs/development/testing.md](docs/development/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
+| Runtime, model, placement, or perf | Compare base vs. candidate on the same device (reproducible + default configs, optional `--both-orders`) on fresh servers using the default 512-token prompt (4K prompt optional) and record exact SHA, hardware class, backend, model/quant, and counters | [scripts/dev/compare-local.py](scripts/dev/compare-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
 
 ## Review workflow and responsibility boundaries
 
@@ -170,7 +170,7 @@ approximate lengths; actual token counts depend on the tokenizer and chat templa
   credentials, private repo links, and AI tool attribution/trailers out of code, branches, commits, PRs, and issues.
 - **Repository cleanliness:** Do not add tool-specific or nested AI instruction files or directories (`CLAUDE.md`,
   `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely
-  in this root `AGENTS.md` and `docs/`. Enforced by [scripts/inferssd/check-layout.py](scripts/inferssd/check-layout.py).
+  in this root `AGENTS.md` and `docs/`. Enforced by [scripts/ci/check-layout.py](scripts/ci/check-layout.py).
 - **Licensing & attribution:**
   - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) declare licensing for InferSSD source at the repository root.
     Do **not** add per-file `SPDX-License-Identifier` headers to InferSSD files.
@@ -183,6 +183,6 @@ approximate lengths; actual token counts depend on the tokenizer and chat templa
 - **PR titles:** Printable ASCII, `<= 72` characters, format `area: summary` (multiple areas separated by `, `;
   imperative lowercase verb unless starting with an accepted proper noun; no trailing period; no `test` area — use
   the module under test; reverts use `area: revert "summary"`). Checked by
-  [scripts/check-pr-title.py](scripts/check-pr-title.py).
+  [scripts/ci/check-pr-title.py](scripts/ci/check-pr-title.py).
   - Allowed areas: `engine`, `ggml`, `cuda`, `metal`, `vulkan`, `cpu`, `server`, `model`, `framework`, `bench`, `ci`,
     `docs`, `build`, `scripts`, `repo`.

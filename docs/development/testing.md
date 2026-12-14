@@ -8,7 +8,7 @@ limit they need. A test joins by calling `inferssd_ci_test(<executable target> <
 A missing executable, a skipped test or zero selected tests fails the job.
 
 On Linux and Windows, the reusable build workflow (`ci-native-build.yml` on `main`) compiles `inferssd-ci-tests`
-once, exports a portable manifest (`scripts/inferssd/run-ci-manifest.py`), and distributes the binaries across
+once, exports a portable manifest (`scripts/ci/run-ci-manifest.py`), and distributes the binaries across
 8 independent test shards. On macOS, 4 parallel shards each build only the CMake test targets assigned to
 that shard (plus CLI/smoke targets on the final shard). Within each shard, portable tests and the allowlisted
 pure-compute CPU sink cases run in parallel, while `RUN_SERIAL`, memory-envelope/`device` cases, and (on

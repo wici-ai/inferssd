@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Positive and negative examples for the runtime boundaries we enforce."""
 from pathlib import Path
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
 from runtime_boundaries import framework_issues, source_issues
 
 

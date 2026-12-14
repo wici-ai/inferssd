@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Optional
 
 # The framework beside this script reads a build's GPU backends, whether or not it is installed.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "framework" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "framework" / "src"))
 from inferssd.launch.resources import cmake_gpu_backends  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--build", required=True, type=Path)
 parser.add_argument("--output", required=True, type=Path)
-parser.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[1] / "engine")
+parser.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[2] / "engine")
 args = parser.parse_args()
 platform = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, "linux")
 executable = ".exe" if platform == "windows" else ""

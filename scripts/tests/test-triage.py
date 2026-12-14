@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("triage", Path(__file__).with_name("triage.py"))
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("triage", Path(__file__).resolve().parents[1] / "ci" / "triage.py")
 triage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(triage)
 sys.path.insert(0, str(ROOT / "framework" / "src"))

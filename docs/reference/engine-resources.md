@@ -32,7 +32,7 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
 
 `revision`, `build`, `date` and `branch` say which source the engine was built
 from: the commit, the branch's commit count up to it, the commit's day (UTC) and
-the branch. `scripts/engine-resources.py` reads them from the checkout's Git
+the branch. `scripts/dev/engine-resources.py` reads them from the checkout's Git
 metadata, so a local build and the installer's build record them the same way;
 `inferssd --version --json` reports them, with the build's `label`,
 `<yymmdd>.<build>.<commit>`. A shallow clone counts only the commits it
@@ -68,7 +68,7 @@ Normal process ownership, memory policy and runtime evidence checks still apply.
 From a source checkout, generate the descriptor after building:
 
 ```sh
-python3 scripts/engine-resources.py --build build-linux-cuda --output engine-resources.json
+python3 scripts/dev/engine-resources.py --build build-linux-cuda --output engine-resources.json
 ```
 
 This inspects the schema without running a model, and reads the GPU backends from

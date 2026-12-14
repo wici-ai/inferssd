@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/inferssd/compare-local.py."""
+"""Unit tests for scripts/dev/compare-local.py."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -12,7 +12,7 @@ import tempfile
 import threading
 import unittest
 
-spec = importlib.util.spec_from_file_location("compare_local", Path(__file__).with_name("compare-local.py"))
+spec = importlib.util.spec_from_file_location("compare_local", Path(__file__).resolve().parents[1] / "dev" / "compare-local.py")
 compare_local = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare_local)
 
@@ -32,7 +32,7 @@ def _sample_probs(tok_id):
 
 
 def _make_fake_repo(root: Path, revision_marker: str, template_text: str):
-    """Create a minimal git repo + fake build dir accepted by scripts/engine-resources.py."""
+    """Create a minimal git repo + fake build dir accepted by scripts/dev/engine-resources.py."""
     engine = root / "engine"
     tpl_dir = engine / "models" / "templates"
     tpl_dir.mkdir(parents=True, exist_ok=True)

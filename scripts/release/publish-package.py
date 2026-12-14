@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Publish a released platform package and point its package list at it.
 
-Usage: APP_VERSIONING_TOKEN=... scripts/publish-package.py DIST_DIR
+Usage: APP_VERSIONING_TOKEN=... scripts/release/publish-package.py DIST_DIR
 
 DIST_DIR holds one release's macOS tar.gz or Windows ZIP (Vulkan or CUDA), named by its version,
 and its .json; the Release workflow publishes each package of a release. The archive goes to

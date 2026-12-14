@@ -24,7 +24,7 @@ INTERNAL = re.compile(
 TASK = re.compile(r"\btask[ -]?#?[0-9]+\b", re.IGNORECASE)
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 COMMENT = re.compile(r"^\s*(?://|/\*|\*|#)")
-SELF = "scripts/public-scan.py"
+SELF = "scripts/ci/public-scan.py"
 
 
 def git(*args):

@@ -150,7 +150,7 @@ build_source() {
         cmake --build "build-$preset" --parallel "$jobs" \
             --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
     fi
-    "$py" scripts/engine-resources.py --build "build-$preset" \
+    "$py" scripts/dev/engine-resources.py --build "build-$preset" \
         --output "$release/engine-resources.json"
     "$release/venv/bin/inferssd" cli --help >/dev/null
     "$release/venv/bin/inferssd" serve --help >/dev/null

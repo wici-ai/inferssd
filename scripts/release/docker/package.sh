@@ -1,16 +1,16 @@
 #!/bin/sh
 # Put an engine build and the framework in PACKAGE as the Docker image holds them
-# (scripts/docker/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
+# (scripts/release/docker/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
 # and libraries in bin, the chat templates, the licenses, and a virtual environment with the
 # framework.
 #
-# Usage, from the repository root: scripts/docker/package.sh BUILD PACKAGE
+# Usage, from the repository root: scripts/release/docker/package.sh BUILD PACKAGE
 set -eu
 build=$1
 package=$2
 
 mkdir -p "$package/bin" "$package/templates" "$package/licenses"
-python3 scripts/engine-resources.py --build "$build" --output "$package/engine-resources.json"
+python3 scripts/dev/engine-resources.py --build "$build" --output "$package/engine-resources.json"
 cp -P "$build"/bin/*.so* "$package/bin/"
 python3 - "$package" <<'PY'
 import json

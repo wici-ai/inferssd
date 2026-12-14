@@ -39,7 +39,7 @@ ggml_backend_sched_compute_splits: moe_copy split=1 input=0 tensor=blk.0.ffn_dow
 
 
 def load_sim(repo_root: Path):
-    script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+    script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
     spec = importlib.util.spec_from_file_location("moe_copy_lru_sim", script)
     if spec is None or spec.loader is None:
         raise RuntimeError("failed to create simulator module spec")
@@ -144,7 +144,7 @@ def test_cli(repo_root: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         log_path = Path(tmp) / "moe.log"
         log_path.write_text(SAMPLE_LOG, encoding="utf-8")
-        script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+        script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
         result = subprocess.run(
             [sys.executable, str(script), "--slots", "2", str(log_path)],
             check=True,
@@ -159,7 +159,7 @@ def test_prefetch_cli(repo_root: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         log_path = Path(tmp) / "moe-prompt.log"
         log_path.write_text(SAMPLE_PROMPT_PRIME_LOG, encoding="utf-8")
-        script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+        script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
         result = subprocess.run(
             [sys.executable, str(script), "--slots", "2", "--policy", "prompt", str(log_path)],
             check=True,
@@ -217,7 +217,7 @@ def test_runtime_cache_cli(repo_root: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         log_path = Path(tmp) / "moe-runtime.log"
         log_path.write_text(SAMPLE_RUNTIME_LOG, encoding="utf-8")
-        script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+        script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
         result = subprocess.run(
             [sys.executable, str(script), "--runtime", "--details", str(log_path)],
             check=True,
@@ -242,7 +242,7 @@ def test_cli_tolerates_invalid_utf8(repo_root: Path) -> None:
             b"ggml_backend_sched_moe_cache_prepare: moe_cache tensor=t backend=CUDA0 slots=2 expert_size=100 "
             b"cache_bytes=300 used=1 hits=0 misses=1 copied=100 total_hits=0 total_misses=1 total_copied=100\n"
         )
-        script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+        script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
         result = subprocess.run(
             [sys.executable, str(script), "--runtime", str(log_path)],
             check=True,
@@ -275,7 +275,7 @@ ggml_backend_sched_compute_splits: moe_cache_bypass tensor=blk.2.ffn_down_exps.w
     with tempfile.TemporaryDirectory() as tmp:
         log_path = Path(tmp) / "moe-runtime-bypass.log"
         log_path.write_text(log, encoding="utf-8")
-        script = repo_root / "scripts" / "moe-copy-lru-sim.py"
+        script = repo_root / "scripts" / "dev" / "moe-copy-lru-sim.py"
         result = subprocess.run(
             [sys.executable, str(script), "--runtime", "--details", str(log_path)],
             check=True,

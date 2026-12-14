@@ -1,6 +1,6 @@
 name: Triage
 
-# Labels new issues and assigns them to their owner; see scripts/triage.py. Pull requests are left to the
+# Labels new issues and assigns them to their owner; see scripts/ci/triage.py. Pull requests are left to the
 # automated reviewer in pr-agent.yml.
 on:
   issues:
@@ -25,4 +25,4 @@ jobs:
       - name: Label and assign
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/triage.py
+        run: python3 scripts/ci/triage.py

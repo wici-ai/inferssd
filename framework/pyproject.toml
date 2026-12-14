@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inferssd"
 # The engine's version, <yymmdd>.<build>, comes from its Git history when it is installed
-# (scripts/engine-resources.py); this one stands only for a source tree that has none.
+# (scripts/dev/engine-resources.py); this one stands only for a source tree that has none.
 version = "0+unknown"
 description = "InferSSD typed settings and owned inference runtime"
 license = {text = "Apache-2.0"}

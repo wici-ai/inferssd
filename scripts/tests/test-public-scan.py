@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location("public_scan", Path(__file__).with_name("public-scan.py"))
+spec = importlib.util.spec_from_file_location("public_scan", Path(__file__).resolve().parents[1] / "ci" / "public-scan.py")
 scanner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scanner)
 

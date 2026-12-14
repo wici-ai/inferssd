@@ -1481,7 +1481,7 @@ const json * order_on(const json & value, bool windows) {
 }
 
 // Canonical description-stripped JSON schema with sorted object keys and sorted "required" arrays (matches
-// strip_schema_descriptions in scripts/app-texts.py).
+// strip_schema_descriptions in scripts/release/app-texts.py).
 nlohmann::json strip_schema_descriptions(const json & value) {
     if (value.is_object()) {
         nlohmann::json out = nlohmann::json::object();

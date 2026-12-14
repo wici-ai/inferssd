@@ -35,7 +35,7 @@ own, found beside it. The engine is built for the M1, which every Apple silicon 
 than for the building Mac's CPU as a source build is. On an M5, the machine profile's CPU
 measurements of the two builds match at one token, which is what decode runs; in batches they
 differ by format, one way or the other. The Python packages are pinned by hash in
-`scripts/package-macos-requirements.txt`.
+`scripts/release/package-macos-requirements.txt`.
 
 `activate` does what the installer's last step does for a source build: it points
 `$INFERSSD_HOME/current` at the package and writes the `inferssd` command into
@@ -44,8 +44,8 @@ differ by format, one way or the other. The Python packages are pinned by hash i
 ## How it is made
 
 ```sh
-scripts/package-macos.sh dist          # on an Apple silicon Mac with Xcode, CMake and Ninja
-scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+scripts/release/package-macos.sh dist          # on an Apple silicon Mac with Xcode, CMake and Ninja
+scripts/release/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
 ```
 
 The first needs a clone with `main`'s history, since the build number is its commit count. It
@@ -63,7 +63,7 @@ for CUDA, at that commit, with the release's tag, which is the version, and each
 against it. macOS builds on macOS 15 and checks on macOS 15 and 26; Windows also checks
 installation without developer tools, and signs (see [the Windows package](windows-package.md)).
 Each package, once its own checks pass, reaches the CDN and its package list points at it
-(`scripts/publish-package.py`, which publishes nothing but a release's package): none waits for
+(`scripts/release/publish-package.py`, which publishes nothing but a release's package): none waits for
 the slowest, so the macOS and Vulkan packages reach the app while the CUDA one still builds. Once
 all three are published, the release job attaches the archives, manifests and pinned installers to
 the GitHub release named by the version, which tags the commit when it is published. A version

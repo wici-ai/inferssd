@@ -7,7 +7,7 @@ settings contract as Linux, and the same static settings for each launch.
 cmake --preset macos-metal
 cmake --build build-macos-metal --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe --parallel 4
 python3 -m pip install ./framework
-python3 scripts/engine-resources.py --build build-macos-metal --output engine-resources.json
+python3 scripts/dev/engine-resources.py --build build-macos-metal --output engine-resources.json
 inferssd serve --help
 ```
 

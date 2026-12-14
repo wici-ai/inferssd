@@ -7,6 +7,6 @@
 /.github/CONTRIBUTING.md @Chikati
 /.github/SECURITY.md @Chikati
 /AGENTS.md @Chikati
-/scripts/public-scan.py @Chikati
-/scripts/check-pr-title.py @Chikati
-/scripts/inferssd/check-layout.py @Chikati
+/scripts/ci/public-scan.py @Chikati
+/scripts/ci/check-pr-title.py @Chikati
+/scripts/ci/check-layout.py @Chikati

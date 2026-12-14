@@ -23,4 +23,4 @@ jobs:
       - name: Check the title
         env:
           TITLE: ${{ github.event.pull_request.title }}
-        run: python3 scripts/check-pr-title.py
+        run: python3 scripts/ci/check-pr-title.py

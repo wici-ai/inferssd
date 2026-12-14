@@ -103,7 +103,7 @@ jobs:
             echo "::error::$REVISION is not a commit of main."
             exit 1
           fi
-          # The commit's day (UTC) and main's commit count, as scripts/engine-resources.py names
+          # The commit's day (UTC) and main's commit count, as scripts/dev/engine-resources.py names
           # every build; the release's tag is the version.
           tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")"
           build="${tag##*.}"
@@ -202,7 +202,7 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/publish-package.py dist/macos
+          python3 scripts/release/publish-package.py dist/macos
 
   publish-windows-vulkan:
     needs: [validate, windows-vulkan]
@@ -222,7 +222,7 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/publish-package.py dist/windows-vulkan
+          python3 scripts/release/publish-package.py dist/windows-vulkan
 
   publish-windows-cuda:
     needs: [validate, windows-cuda]
@@ -242,7 +242,7 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/publish-package.py dist/windows-cuda
+          python3 scripts/release/publish-package.py dist/windows-cuda
 
   # Carry forward compatible published prefix caches and app profiles to the newly published
   # engine commit without re-uploading blobs, so desktop clients immediately pick them up.
@@ -271,7 +271,7 @@ jobs:
           set -euo pipefail
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required to update prefix-cache.json.' >&2; exit 1; }
           args=(
-            scripts/publish-prefix-caches.py
+            scripts/release/publish-prefix-caches.py
             --register-engine "$RELEASE_REVISION"
             --from-engine auto
             --engine-build "$RELEASE_BUILD"
@@ -327,7 +327,7 @@ jobs:
           path: dist/install-windows
       - name: Prepare both platforms and tag-pinned installers
         run: |
-          python3 scripts/prepare-release-assets.py --macos-arm64 dist/macos --windows-x64-vulkan dist/windows-vulkan \
+          python3 scripts/release/prepare-release-assets.py --macos-arm64 dist/macos --windows-x64-vulkan dist/windows-vulkan \
             --windows-x64-cuda dist/windows-cuda \
             --output release-assets --tag "$TAG" --revision "$RELEASE_REVISION" \
             --repository "$GITHUB_REPOSITORY" --signed-install-ps1 dist/install-windows/install.ps1
@@ -338,7 +338,7 @@ jobs:
         run: |
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" \
             -f target_commitish="$RELEASE_REVISION" -f previous_tag_name="$PREVIOUS" --jq .body > changes.md
-          python3 scripts/prepare-release-assets.py --release-notes release-notes.md --changes changes.md \
+          python3 scripts/release/prepare-release-assets.py --release-notes release-notes.md --changes changes.md \
             --tag "$TAG" --repository "$GITHUB_REPOSITORY"
       - name: Publish the release
         shell: bash

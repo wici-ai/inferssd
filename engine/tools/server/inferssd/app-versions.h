@@ -14,7 +14,7 @@
 // app-versions.cpp), and leave a text that differs from the known ones in any way as it is.
 
 // The descriptions, schema contracts, and canonical tool order of an app's own tools and skills on one system:
-// app-texts.json (written by scripts/app-texts.py from the requests the published prefix caches were made from).
+// app-texts.json (written by scripts/release/app-texts.py from the requests the published prefix caches were made from).
 struct server_app_texts;
 
 // A matched app profile and the parsed version from the request's User-Agent header.

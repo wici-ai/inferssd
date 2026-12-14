@@ -2,7 +2,7 @@
 """Classify how a newly captured app request compares with a published app profile (L0/L1/L2).
 
 Usage:
-  scripts/check-app-profile-diff.py --profile PROFILE.json --os macos|windows [--reference REF.json] REQUEST.json...
+  scripts/release/check-app-profile-diff.py --profile PROFILE.json --os macos|windows [--reference REF.json] REQUEST.json...
 
 Classification:
   L0 (AUTO_COMPAT):    every app tool matches its schema_sha256 contract; description/skill wording diffs are unified

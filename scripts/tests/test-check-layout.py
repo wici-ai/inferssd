@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/inferssd/check-layout.py."""
+"""Unit tests for scripts/ci/check-layout.py."""
 import importlib.util
 from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location("check_layout", Path(__file__).with_name("check-layout.py"))
+spec = importlib.util.spec_from_file_location("check_layout", Path(__file__).resolve().parents[1] / "ci" / "check-layout.py")
 check_layout = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_layout)
 

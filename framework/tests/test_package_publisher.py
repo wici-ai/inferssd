@@ -19,7 +19,7 @@ import pytest
 def test_publish_verified_package_to_its_platform_list(
     tmp_path, monkeypatch, suffix, platform, extension, listing
 ):
-    script = Path(__file__).resolve().parents[2] / "scripts/publish-package.py"
+    script = Path(__file__).resolve().parents[2] / "scripts/release/publish-package.py"
     spec = importlib.util.spec_from_file_location("publisher", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -73,7 +73,7 @@ def test_publish_verified_package_to_its_platform_list(
     ],
 )
 def test_only_a_release_package_named_by_its_version_is_published(tmp_path, monkeypatch, change):
-    script = Path(__file__).resolve().parents[2] / "scripts/publish-package.py"
+    script = Path(__file__).resolve().parents[2] / "scripts/release/publish-package.py"
     spec = importlib.util.spec_from_file_location("publisher", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

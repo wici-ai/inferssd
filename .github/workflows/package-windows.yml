@@ -22,7 +22,7 @@ on:
         type: string
         default: '["vulkan", "cuda"]'
     secrets:
-      # The signed-file store (scripts/sign-windows.ps1).
+      # The signed-file store (scripts/release/sign-windows.ps1).
       APP_VERSIONING_TOKEN:
         required: true
       # The eSigner credential. These are the windows-signing environment's secrets, which the sign
@@ -121,12 +121,12 @@ jobs:
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
-          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/release/install-cuda-redist.ps1') }}
       - name: Install the build-time CUDA toolkit
         if: matrix.backend == 'cuda'
         shell: pwsh
         env:
-          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+          INSTALLER_HASH: ${{ hashFiles('scripts/release/install-cuda-redist.ps1') }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'cuda'
           $archives = '.cache/cuda-archives'
@@ -138,7 +138,7 @@ jobs:
               return
             }
           }
-          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          scripts/release/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
           if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
       # Match compiler concurrency to the cores and memory available on the runner.
       - name: Size the build to the machine
@@ -200,7 +200,7 @@ jobs:
         run: |
           $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
-          & scripts/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
+          & scripts/release/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-windows-x64-${{ matrix.backend }}
@@ -212,7 +212,7 @@ jobs:
   # A release signs what it publishes: every code file in the packages carries WiCi AI's signature
   # or its vendor's (docs/getting-started/windows-package.md). A run by hand signs nothing. The signed packages replace the built ones, so the check runs on the published bytes.
   # Each package is signed on its own; a file the other package shares, signed first, is taken from
-  # the signed-file store (scripts/sign-windows.ps1).
+  # the signed-file store (scripts/release/sign-windows.ps1).
   sign:
     needs: build
     if: inputs.release_tag
@@ -244,7 +244,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          python scripts/prepare-release-assets.py --pinned-install-ps1 dist/installer/install.ps1 --tag $env:RELEASE_TAG --repository $env:GITHUB_REPOSITORY
+          python scripts/release/prepare-release-assets.py --pinned-install-ps1 dist/installer/install.ps1 --tag $env:RELEASE_TAG --repository $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'The pinned installer could not be written.' }
       - name: Sign every code file the packages carry
         shell: powershell
@@ -257,7 +257,7 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           $installer = @(Get-ChildItem -LiteralPath dist/installer -Filter install.ps1 -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          scripts/package-windows-sign.ps1 -Directory dist/windows-x64-${{ matrix.backend }} -File $installer
+          scripts/release/package-windows-sign.ps1 -Directory dist/windows-x64-${{ matrix.backend }} -File $installer
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-windows-x64-${{ matrix.backend }}
@@ -300,7 +300,7 @@ jobs:
         run: |
           $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
-          $checker = 'scripts/check-package-windows.ps1'
+          $checker = 'scripts/release/check-package-windows.ps1'
           if ((Get-Command $checker).Parameters.ContainsKey('Phase')) {
             & $checker -Archive $zip[0].FullName -Phase ${{ matrix.phase }}
           } elseif ('${{ matrix.phase }}' -eq 'Relocate') {

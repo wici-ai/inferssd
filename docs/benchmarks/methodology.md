@@ -23,7 +23,7 @@ Summary rates are formatted to three decimal places without changing their numer
 
 Keep the checkpoint revision, quantization, prompt, and template fixed. Use the repository's fixed prompts in [bench/prompts](../../bench/prompts/README.md) (`prompt-512.txt` by default for quick pre-PR checks; `prompt-4096.txt` optionally for long-prefill or formal 4K benchmarks).
 
-- For same-device base vs. candidate PR verification, run [scripts/inferssd/compare-local.py](../../scripts/inferssd/compare-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
+- For same-device base vs. candidate PR verification, run [scripts/dev/compare-local.py](../../scripts/dev/compare-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
 - For formal 256-token measurements, use [bench/README.md](../../bench/README.md) and [bench/FINAL.md](../../bench/FINAL.md). Keep deployment checks separate from formal timing and numerical evidence.
 
 Record:

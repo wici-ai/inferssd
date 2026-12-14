@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the profile table the server uses to unify app tool and skill texts (engine/tools/server/inferssd/app-texts.json).
 
-Usage: scripts/app-texts.py --macos REQUEST.json... --windows REQUEST.json... [--out FILE] [--profile-id ID]
+Usage: scripts/release/app-texts.py --macos REQUEST.json... --windows REQUEST.json... [--out FILE] [--profile-id ID]
 
 Each REQUEST.json is a request an app sent, as the server received it: {"headers": {...}, "body": {...}}. Give the
 requests the published prefix caches were made from, of the version named in APPS below, on the system named by the
@@ -28,7 +28,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "engine/tools/server/inferssd/app-texts.json"
 SCHEMA = "inferssd-app-profile 1"
 

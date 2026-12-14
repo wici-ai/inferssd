@@ -71,7 +71,7 @@ elif name in ("python3", "python"):
     elif args[:2] == ["-m", "inferssd.machine.backend"]:
         assert os.environ["PYTHONPATH"].endswith("/source/framework/src")
         print(os.environ.get("TEST_GPU_BACKEND", "CUDA"))
-    elif args and args[0] == "scripts/engine-resources.py":
+    elif args and args[0] == "scripts/dev/engine-resources.py":
         pathlib.Path(args[args.index("--output") + 1]).write_text("{}")
     else:
         sys.exit(subprocess.call([sys.executable, *args]))
@@ -251,12 +251,12 @@ def test_windows_installer_keeps_selected_branch_history_for_build_number(tmp_pa
 
 
 def package_name(version):
-    """The archive's name as scripts/package-macos.sh writes it."""
+    """The archive's name as scripts/release/package-macos.sh writes it."""
     return f"inferssd-{version}-macos-arm64"
 
 
 def make_package(tmp_path, version, sha256=None, *, minimum_macos="15.0"):
-    """A package as scripts/package-macos.sh lays it out, with its list, for file:// URLs."""
+    """A package as package-macos.sh lays it out, with its list, for file:// URLs."""
     import hashlib
     import json
     import tarfile

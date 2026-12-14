@@ -2,7 +2,7 @@ param(
   # The GPU backend the engine is built with, by the table the launch reads: CUDA for NVIDIA GPUs,
   # Vulkan for the others (and the CPU where there is no GPU).
   [ValidateSet('vulkan', 'cuda')][string]$Backend = 'vulkan',
-  [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
+  [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\..\dist'),
   [string]$BuildDirectory = '',
   [int]$Jobs = 2,
   # ggml-cuda's default for a CUDA 12.8+ toolkit (engine/ggml/src/ggml-cuda/CMakeLists.txt): PTX for
@@ -23,9 +23,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Package Windows on Windows x64.' }
-$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $out = [IO.Path]::GetFullPath($OutputDirectory)
-if (!$BuildDirectory) { $BuildDirectory = Join-Path $PSScriptRoot "..\build-package-windows-$Backend" }
+if (!$BuildDirectory) { $BuildDirectory = Join-Path $PSScriptRoot "..\..\build-package-windows-$Backend" }
 $build = [IO.Path]::GetFullPath($BuildDirectory)
 $suffix = "windows-x64-$Backend"
 if ((& git -C $root rev-parse --is-shallow-repository).Trim() -ne 'false') { throw 'Packaging needs full Git history for the build number.' }
@@ -196,7 +196,7 @@ try {
   foreach ($folder in 'bin', 'python') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
   $crtFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
   Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\inferssd.exe'))
-  Native $python @('-I', (Join-Path $PSScriptRoot 'engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))
+  Native $python @('-I', (Join-Path $root 'scripts\dev\engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))
   $resource = Get-Content -LiteralPath (Join-Path $stage 'resources.json') -Raw | ConvertFrom-Json
   if ($env:GITHUB_ACTIONS -eq 'true') {
     # CI checks out the immutable event SHA; retain the branch name as descriptive metadata.
@@ -259,7 +259,7 @@ if missing or leaked:
   }
   foreach ($key in 'version', 'tag', 'build', 'revision', 'date', 'branch', 'label') { $listing[$key] = $version.$key }
   [IO.File]::WriteAllText((Join-Path $out ($name+'.json')), ($listing | ConvertTo-Json -Depth 5), $utf8)
-  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Destination (Join-Path $out 'install.ps1')
+  Copy-Item -LiteralPath (Join-Path $root 'scripts\install.ps1') -Destination (Join-Path $out 'install.ps1')
   Write-Output "Packaged $archive"
 } finally {
   $absolute = [IO.Path]::GetFullPath($stage)

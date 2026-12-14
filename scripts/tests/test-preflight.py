@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/inferssd/preflight.py."""
+"""Unit tests for scripts/dev/preflight.py."""
 import importlib.util
 import os
 import pathlib
@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = pathlib.Path(__file__).with_name("preflight.py")
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "dev" / "preflight.py"
 SPEC = importlib.util.spec_from_file_location("preflight", SCRIPT)
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
@@ -19,7 +19,7 @@ class PreflightTests(unittest.TestCase):
         cases = {
             "AGENTS.md": "repo",
             "docs/development/pr-verification.md": "docs",
-            "scripts/inferssd/preflight.py": "scripts",
+            "scripts/dev/preflight.py": "scripts",
             ".github/workflows/ci.yml": "ci",
             "framework/src/inferssd/launch.py": "framework",
             "bench/stream_chat.py": "bench",
