@@ -205,8 +205,8 @@ struct common_speculative_state {
         return false;
     }
 
-    virtual bool is_hybrid_replace() const {
-        return false;
+    virtual const common_suffix_drafter * hybrid_suffix() const {
+        return nullptr;
     }
 
     virtual int32_t n_max(const common_params_speculative & params) const = 0;
@@ -1545,8 +1545,7 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
 // Lightweight O(1)-amortized incremental 4-gram suffix drafter.
 // Used either standalone (--spec-type suffix, guarded to fully GPU-homed trunk layers)
-// or auto-chained ahead of draft-mtp as an exact-width hybrid suffix-replace drafter
-// (zero extra verify rows, zero extra rollback planes, zero extra verify CUDA graphs).
+// or auto-chained ahead of draft-mtp within its verification and rollback limits.
 struct common_speculative_state_suffix : public common_speculative_state {
     llama_context       * ctx_tgt        = nullptr;
     bool                  hybrid_replace = false;
@@ -1564,8 +1563,8 @@ struct common_speculative_state_suffix : public common_speculative_state {
         return true;
     }
 
-    bool is_hybrid_replace() const override {
-        return hybrid_replace;
+    const common_suffix_drafter * hybrid_suffix() const override {
+        return hybrid_replace ? &matcher : nullptr;
     }
 
     void begin(const llama_tokens & prompt) override {
@@ -1586,8 +1585,6 @@ struct common_speculative_state_suffix : public common_speculative_state {
             return;
         }
         // Standalone suffix pauses automatically whenever any trunk routed expert layer is evicted to SSD.
-        // Hybrid suffix-replace ahead of active draft-mtp submits the exact same verify width that
-        // draft-mtp would submit anyway, saving the MTP draft steps with zero extra verify rows.
         if (!hybrid_replace && ctx_tgt != nullptr) {
             llama_ssd_homes_status st {};
             if (llama_ssd_homes_status_get(ctx_tgt, &st) && st.target > 0 && st.held < st.target) {
@@ -2332,8 +2329,7 @@ common_speculative * common_speculative_init(
                             config.type, ctx_tgt, std::move(ctx_dft)));
                     LOG_INF("%s: initialized external draft-mtp driver (gemma4-assistant)\n", __func__);
                 } else {
-                    // Chain lightweight exact-width suffix-replace ahead of draft-mtp so high-confidence
-                    // suffix matches skip MTP draft steps while keeping the identical verify batch width.
+                    // Try a matching suffix before paying for MTP draft steps.
                     impls.push_back(std::make_unique<common_speculative_state_suffix>(
                         COMMON_SPECULATIVE_TYPE_SUFFIX, ctx_tgt, /*hybrid=*/true));
                     impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.type, ctx_tgt));
@@ -2501,7 +2497,7 @@ llama_tokens common_speculative_draft(
                 continue;
             }
             impl_params.draft.n_max = chosen_len;
-        } else if (impl->is_hybrid_replace()) {
+        } else if (const auto * suffix = impl->hybrid_suffix()) {
             int32_t impl_max = impl->n_max(params);
             if (n_draft_cap >= 0) {
                 impl_max = std::min(impl_max, n_draft_cap);
@@ -2513,7 +2509,7 @@ llama_tokens common_speculative_draft(
                 if (adapt->is_probing(impl_min, impl_max)) {
                     continue;
                 }
-                target_len = adapt->best(impl_min, impl_max);
+                target_len = suffix->hybrid_width(adapt->best(impl_min, impl_max), impl_max);
             }
             if (target_len <= 0) {
                 continue;
