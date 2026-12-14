@@ -163,7 +163,7 @@ bool path_is_within(std::string_view candidate, std::string_view root) {
 bool path_is_trusted(const server_anthropic_safeguard_config & cfg, std::string_view norm_path, bool write) {
     const bool ci = cfg.case_insensitive_paths || ascii_lower(cfg.platform) == "windows";
     if (cfg.trusted_dirs.empty()) {
-        return write || path_is_within(norm_path, normalize_path(cfg.live_cwd, cfg.home_dir, {}, ci));
+        return path_is_within(norm_path, normalize_path(cfg.live_cwd, cfg.home_dir, {}, ci));
     }
     for (const auto & dir : cfg.trusted_dirs) {
         const std::string norm_dir = normalize_path(dir, cfg.home_dir, {}, ci);

@@ -337,6 +337,15 @@ static void test_permission_rules() {
     check(true, "Read", {{"file_path", "C:notes.txt"}}, "drive-relative path has no known base");
     cfg.home_dir.clear();
     check(true, "Read", {{"file_path", "~/notes.txt"}}, "unresolved home directory");
+
+    cfg.trusted_dirs.clear();
+    check(false, "Write", notes, "use the working directory when no roots are listed");
+    check(false, "Read", notes, "working directory permits reads");
+    check(true, "Write", {{"file_path", "../project-other/a.md"}}, "working directory boundary");
+    check(true, "Read", scratch, "blocked reads still require containment without listed roots");
+    cfg.live_cwd.clear();
+    check(true, "Write", notes, "missing trust metadata cannot authorize arbitrary writes");
+    check(true, "Read", notes, "missing trust metadata cannot establish read containment");
     require(errors == 0, "permission rule regressions");
 }
 
