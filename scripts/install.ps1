@@ -484,7 +484,11 @@ No administrator rights are used. Models, settings and previous releases are pre
         & cmd /c $build
         if ($LASTEXITCODE) { throw 'inferssd: building the engine failed.' }
         $resources = Join-Path $release 'engine-resources.json'
-        & $py (Join-Path $source 'scripts\engine-resources.py') --build (Join-Path $source "build-$preset") --output $resources
+        $resourcesScript = Join-Path $source 'scripts\dev\engine-resources.py'
+        if (-not (Test-Path -LiteralPath $resourcesScript -PathType Leaf)) {
+            $resourcesScript = Join-Path $source 'scripts\engine-resources.py'
+        }
+        & $py $resourcesScript --build (Join-Path $source "build-$preset") --output $resources
         if ($LASTEXITCODE) { throw 'inferssd: describing the engine failed.' }
         $inferssd = Join-Path $scripts 'inferssd.exe'
         & $inferssd cli --help | Out-Null

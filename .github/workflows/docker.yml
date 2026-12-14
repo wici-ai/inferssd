@@ -72,7 +72,9 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           tag="${RELEASE_TAG:-pr}-cuda-${{ matrix.arch }}"
-          docker build -f scripts/release/docker/cuda.Dockerfile --build-arg INFERSSD_RELEASE_TAG="$RELEASE_TAG" -t "$image:$tag" .
+          dockerfile=scripts/release/docker/cuda.Dockerfile
+          [ -f "$dockerfile" ] || dockerfile=scripts/docker/cuda.Dockerfile
+          docker build -f "$dockerfile" --build-arg INFERSSD_RELEASE_TAG="$RELEASE_TAG" -t "$image:$tag" .
           docker run --rm "$image:$tag" serve --help > /dev/null
           version=$(docker run --rm --entrypoint python3 "$image:$tag" -c \
             'import json; print(json.load(open("/opt/inferssd/engine-resources.json"))["version"])')

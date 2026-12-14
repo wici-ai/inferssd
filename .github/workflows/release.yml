@@ -202,7 +202,9 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/release/publish-package.py dist/macos
+          publisher=scripts/release/publish-package.py
+          [ -f "$publisher" ] || publisher=scripts/publish-package.py
+          python3 "$publisher" dist/macos
 
   publish-windows-vulkan:
     needs: [validate, windows-vulkan]
@@ -222,7 +224,9 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/release/publish-package.py dist/windows-vulkan
+          publisher=scripts/release/publish-package.py
+          [ -f "$publisher" ] || publisher=scripts/publish-package.py
+          python3 "$publisher" dist/windows-vulkan
 
   publish-windows-cuda:
     needs: [validate, windows-cuda]
@@ -242,7 +246,9 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
-          python3 scripts/release/publish-package.py dist/windows-cuda
+          publisher=scripts/release/publish-package.py
+          [ -f "$publisher" ] || publisher=scripts/publish-package.py
+          python3 "$publisher" dist/windows-cuda
 
   # Carry forward compatible published prefix caches and app profiles to the newly published
   # engine commit without re-uploading blobs, so desktop clients immediately pick them up.
@@ -270,8 +276,10 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required to update prefix-cache.json.' >&2; exit 1; }
+          prefix_script=scripts/release/publish-prefix-caches.py
+          [ -f "$prefix_script" ] || prefix_script=scripts/publish-prefix-caches.py
           args=(
-            scripts/release/publish-prefix-caches.py
+            "$prefix_script"
             --register-engine "$RELEASE_REVISION"
             --from-engine auto
             --engine-build "$RELEASE_BUILD"
@@ -327,7 +335,9 @@ jobs:
           path: dist/install-windows
       - name: Prepare both platforms and tag-pinned installers
         run: |
-          python3 scripts/release/prepare-release-assets.py --macos-arm64 dist/macos --windows-x64-vulkan dist/windows-vulkan \
+          prep=scripts/release/prepare-release-assets.py
+          [ -f "$prep" ] || prep=scripts/prepare-release-assets.py
+          python3 "$prep" --macos-arm64 dist/macos --windows-x64-vulkan dist/windows-vulkan \
             --windows-x64-cuda dist/windows-cuda \
             --output release-assets --tag "$TAG" --revision "$RELEASE_REVISION" \
             --repository "$GITHUB_REPOSITORY" --signed-install-ps1 dist/install-windows/install.ps1
@@ -338,7 +348,9 @@ jobs:
         run: |
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" \
             -f target_commitish="$RELEASE_REVISION" -f previous_tag_name="$PREVIOUS" --jq .body > changes.md
-          python3 scripts/release/prepare-release-assets.py --release-notes release-notes.md --changes changes.md \
+          prep=scripts/release/prepare-release-assets.py
+          [ -f "$prep" ] || prep=scripts/prepare-release-assets.py
+          python3 "$prep" --release-notes release-notes.md --changes changes.md \
             --tag "$TAG" --repository "$GITHUB_REPOSITORY"
       - name: Publish the release
         shell: bash

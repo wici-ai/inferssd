@@ -118,3 +118,29 @@ def test_the_release_workflow_names_the_tag_it_is_about_to_create(clone):
 def test_without_git_metadata_there_is_no_version(clone, tmp_path):
     shutil.rmtree(clone[0] / ".git")
     assert resources(clone, GIT_CEILING_DIRECTORIES=str(tmp_path)) == (None, None)
+
+
+def test_legacy_root_entrypoint_forwards_to_dev_script(clone):
+    commits(clone, 2)
+    engine, build = clone
+    output = build / "resources-compat.json"
+    inherited = {k: v for k, v in os.environ.items() if k != "INFERSSD_RELEASE_TAG"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(ROOT / "scripts/engine-resources.py"),
+            "--build",
+            str(build),
+            "--output",
+            str(output),
+            "--engine",
+            str(engine),
+        ],
+        env=inherited,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    value = json.loads(output.read_text())
+    assert (value["version"], value["tag"]) == ("261119.3", None)

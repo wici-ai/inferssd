@@ -178,7 +178,7 @@ From a Visual Studio x64 developer prompt, with CMake and Ninja on PATH:
 ```bat
 cmake --preset windows-llvm
 cmake --build build-windows-llvm --parallel 4 --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
-python scripts\engine-resources.py --build build-windows-llvm --output engine-resources.json
+python scripts\dev\engine-resources.py --build build-windows-llvm --output engine-resources.json
 ```
 
 Add `-DGGML_VULKAN=ON` to the first command to build the Vulkan backend. For an NVIDIA GPU use

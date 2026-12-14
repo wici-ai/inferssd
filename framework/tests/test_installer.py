@@ -33,7 +33,14 @@ if name == "uname":
 elif name == "git":
     root = pathlib.Path(args[-1])
     (root / "framework").mkdir(parents=True)
-    (root / "scripts").mkdir()
+    layout = os.environ.get("TEST_CLONE_LAYOUT", "new")
+    if layout == "legacy":
+        (root / "scripts").mkdir()
+        (root / "scripts" / "engine-resources.py").write_text("# legacy\n")
+    else:
+        (root / "scripts" / "dev").mkdir(parents=True)
+        (root / "scripts" / "dev" / "engine-resources.py").write_text("# dev\n")
+        (root / "scripts" / "engine-resources.py").write_text("# compat\n")
 elif name == "plutil":
     # plutil -extract KEY raw -o - FILE, for the package list
     value = json.loads(pathlib.Path(args[-1]).read_text())
@@ -71,7 +78,10 @@ elif name in ("python3", "python"):
     elif args[:2] == ["-m", "inferssd.machine.backend"]:
         assert os.environ["PYTHONPATH"].endswith("/source/framework/src")
         print(os.environ.get("TEST_GPU_BACKEND", "CUDA"))
-    elif args and args[0] == "scripts/dev/engine-resources.py":
+    elif args and args[0] in ("scripts/dev/engine-resources.py", "scripts/engine-resources.py"):
+        if not pathlib.Path(args[0]).is_file():
+            sys.stderr.write(f"can't open file {args[0]!r}: No such file or directory\n")
+            sys.exit(2)
         pathlib.Path(args[args.index("--output") + 1]).write_text("{}")
     else:
         sys.exit(subprocess.call([sys.executable, *args]))
@@ -217,6 +227,11 @@ def test_windows_installer_builds_the_preset_the_framework_looks_in():
     assert "$targets += ' inferssd-memprobe'" in text
     for name in ("INFERSSD_HOME", "INFERSSD_BIN_DIR", "INFERSSD_REF", "INFERSSD_JOBS"):
         assert name in text and name in INSTALLER.read_text()
+    # Both layouts: prefer scripts\dev\engine-resources.py and fall back to
+    # scripts\engine-resources.py.
+    assert r"scripts\dev\engine-resources.py" in text
+    assert r"scripts\engine-resources.py" in text
+    assert "Test-Path -LiteralPath $resourcesScript" in text
 
 
 def test_windows_installer_keeps_selected_branch_history_for_build_number(tmp_path):
@@ -444,3 +459,41 @@ def test_mac_stops_when_the_package_list_cannot_be_read(installation, tmp_path):
     assert result.returncode != 0
     assert "Cannot read the package list" in result.stderr
     assert not list((home / "releases").iterdir())
+
+
+@posix_installer
+def test_source_installer_supports_legacy_and_reorganized_layouts(installation):
+    home, _, env = installation
+    # Direction 1: current installer building a pre-reorganization tag that only
+    # has scripts/engine-resources.py.
+    res_legacy = install(
+        env,
+        TEST_SYSTEM="Linux",
+        TEST_CLONE_LAYOUT="legacy",
+        INFERSSD_REF="261208.564",
+    )
+    assert res_legacy.returncode == 0, res_legacy.stderr
+    assert home.joinpath("current/engine-resources.json").is_file()
+
+    # Direction 2: a pre-reorganization published installer calling
+    # scripts/engine-resources.py against new main.
+    legacy_installer = re.sub(
+        r"resources_script=scripts/dev/engine-resources\.py\n"
+        r"\s*if \[ ! -f \"\$resources_script\" \]; then\n"
+        r"\s*resources_script=scripts/engine-resources\.py\n"
+        r"\s*fi\n"
+        r"\s*\"\$py\" \"\$resources_script\"",
+        '"$py" scripts/engine-resources.py',
+        INSTALLER.read_text(),
+        count=1,
+    )
+    assert "scripts/dev/engine-resources.py" not in legacy_installer
+    res_compat = subprocess.run(
+        ["sh"],
+        input=legacy_installer,
+        text=True,
+        env=dict(env, TEST_SYSTEM="Linux", TEST_CLONE_LAYOUT="new"),
+        capture_output=True,
+    )
+    assert res_compat.returncode == 0, res_compat.stderr
+    assert (INSTALLER.parent / "engine-resources.py").is_file()

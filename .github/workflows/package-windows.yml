@@ -121,12 +121,12 @@ jobs:
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
-          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/release/install-cuda-redist.ps1') }}
+          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/release/install-cuda-redist.ps1', 'scripts/install-cuda-redist.ps1') }}
       - name: Install the build-time CUDA toolkit
         if: matrix.backend == 'cuda'
         shell: pwsh
         env:
-          INSTALLER_HASH: ${{ hashFiles('scripts/release/install-cuda-redist.ps1') }}
+          INSTALLER_HASH: ${{ hashFiles('scripts/release/install-cuda-redist.ps1', 'scripts/install-cuda-redist.ps1') }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'cuda'
           $archives = '.cache/cuda-archives'
@@ -138,7 +138,8 @@ jobs:
               return
             }
           }
-          scripts/release/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          $cudaInstaller = if (Test-Path -LiteralPath 'scripts/release/install-cuda-redist.ps1') { 'scripts/release/install-cuda-redist.ps1' } else { 'scripts/install-cuda-redist.ps1' }
+          & $cudaInstaller -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
           if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
       # Match compiler concurrency to the cores and memory available on the runner.
       - name: Size the build to the machine
@@ -187,11 +188,13 @@ jobs:
           if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
           if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          set "PACKAGER=scripts\release\package-windows.ps1"
+          if not exist "%PACKAGER%" set "PACKAGER=scripts\package-windows.ps1"
           if defined INFERSSD_BUILD_DIR (
             set "INFERSSD_PACKAGE_CACHE=%RUNNER_TOOL_CACHE%\wp"
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PACKAGER%" -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
           ) else (
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PACKAGER%" -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
           )
           if errorlevel 1 exit /b 1
       - name: Verify the test package inline without developer tools
@@ -200,7 +203,8 @@ jobs:
         run: |
           $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
-          & scripts/release/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
+          $checker = if (Test-Path -LiteralPath 'scripts/release/check-package-windows.ps1') { 'scripts/release/check-package-windows.ps1' } else { 'scripts/check-package-windows.ps1' }
+          & $checker -Archive $zip[0].FullName -Phase Relocate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-windows-x64-${{ matrix.backend }}
@@ -244,7 +248,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          python scripts/release/prepare-release-assets.py --pinned-install-ps1 dist/installer/install.ps1 --tag $env:RELEASE_TAG --repository $env:GITHUB_REPOSITORY
+          $prep = if (Test-Path -LiteralPath 'scripts/release/prepare-release-assets.py') { 'scripts/release/prepare-release-assets.py' } else { 'scripts/prepare-release-assets.py' }
+          python $prep --pinned-install-ps1 dist/installer/install.ps1 --tag $env:RELEASE_TAG --repository $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'The pinned installer could not be written.' }
       - name: Sign every code file the packages carry
         shell: powershell
@@ -257,7 +262,8 @@ jobs:
           APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
         run: |
           $installer = @(Get-ChildItem -LiteralPath dist/installer -Filter install.ps1 -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          scripts/release/package-windows-sign.ps1 -Directory dist/windows-x64-${{ matrix.backend }} -File $installer
+          $signer = if (Test-Path -LiteralPath 'scripts/release/package-windows-sign.ps1') { 'scripts/release/package-windows-sign.ps1' } else { 'scripts/package-windows-sign.ps1' }
+          & $signer -Directory dist/windows-x64-${{ matrix.backend }} -File $installer
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-windows-x64-${{ matrix.backend }}
@@ -300,7 +306,7 @@ jobs:
         run: |
           $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
-          $checker = 'scripts/release/check-package-windows.ps1'
+          $checker = if (Test-Path -LiteralPath 'scripts/release/check-package-windows.ps1') { 'scripts/release/check-package-windows.ps1' } else { 'scripts/check-package-windows.ps1' }
           if ((Get-Command $checker).Parameters.ContainsKey('Phase')) {
             & $checker -Archive $zip[0].FullName -Phase ${{ matrix.phase }}
           } elseif ('${{ matrix.phase }}' -eq 'Relocate') {
