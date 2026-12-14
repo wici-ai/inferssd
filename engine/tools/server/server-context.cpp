@@ -5934,16 +5934,14 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results),
-          image_gen(std::make_shared<server_image_gen>(server_image_gen_config::from_params_and_env(params))) {
+          image_gen(std::make_unique<server_image_gen>(params)) {
     init_routes();
 }
 
 server_routes::~server_routes() = default;
 
 void server_routes::shutdown() {
-    if (image_gen) {
-        image_gen->shutdown();
-    }
+    image_gen->shutdown();
 }
 
 void server_routes::init_routes() {

@@ -181,6 +181,6 @@ private:
 
     server_queue & queue_tasks;
     server_response & queue_results;
-    std::shared_ptr<server_image_gen> image_gen;
+    std::unique_ptr<server_image_gen> image_gen;
     std::unique_ptr<server_res_generator> create_response(bool bypass_sleep = false);
 };

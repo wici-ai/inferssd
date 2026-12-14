@@ -3364,37 +3364,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("INFERSSD_IMAGE_GEN_URL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--sd-server-path"}, "PATH",
-        "path to stable-diffusion.cpp sd-server executable for local Z-Image-Turbo /v1/images/generations",
-        [](common_params & params, const std::string & value) {
-            params.sd_server_path = value;
-        }
-    ).set_env("INFERSSD_SD_SERVER_PATH").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--zimage-dir"}, "DIR",
-        "directory containing Z-Image-Turbo weights (diffusion_model, Qwen3-4B llm, FLUX ae.safetensors vae)",
-        [](common_params & params, const std::string & value) {
-            params.zimage_dir = value;
-        }
-    ).set_env("INFERSSD_ZIMAGE_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--image-gen-backend"}, "BACKEND",
-        "compute backend preference for local sd-server (auto, cuda, metal, vulkan, rocm, sycl, cpu, or device name)",
-        [](common_params & params, const std::string & value) {
-            params.image_gen_backend = value;
-        }
-    ).set_env("INFERSSD_IMAGE_GEN_BACKEND").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--image-gen-idle-seconds"}, "SECONDS",
-        "idle seconds before terminating the managed sd-server sidecar to free VRAM (default: 120; 0 = disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value: cannot be negative");
-            }
-            params.image_gen_idle_seconds = value;
-        }
-    ).set_env("INFERSSD_IMAGE_GEN_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {
