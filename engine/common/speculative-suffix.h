@@ -91,14 +91,10 @@ struct common_suffix_drafter {
         begin(tokens.data(), tokens.size());
     }
 
-    // Lookup avoids the serial MTP passes. Widen to a four-row verification only
-    // after recent matches were reliable, within the request and rollback limits.
-    int32_t hybrid_width(int32_t mtp_width, int32_t cap) const {
-        if (mtp_width > 0 && min_match == kMinMatchFloor && cooldown == 0 &&
-                window_attempts >= kMinWindowAtt && acc_ewma >= kRelaxThresh) {
-            return std::min(cap, std::max<int32_t>(mtp_width, 3));
-        }
-        return mtp_width;
+    // Only use recent reliable matches to predict yield at a wider verification width.
+    double hybrid_acceptance() const {
+        return min_match == kMinMatchFloor && cooldown == 0 &&
+               window_attempts >= kMinWindowAtt && acc_ewma >= kRelaxThresh ? acc_ewma : 0.0;
     }
 
     bool prefix_diverged(const int32_t * tokens, size_t n) const {

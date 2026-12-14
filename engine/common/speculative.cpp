@@ -2509,7 +2509,7 @@ llama_tokens common_speculative_draft(
                 if (adapt->is_probing(impl_min, impl_max)) {
                     continue;
                 }
-                target_len = suffix->hybrid_width(adapt->best(impl_min, impl_max), impl_max);
+                target_len = adapt->best_suffix(impl_min, impl_max, suffix->hybrid_acceptance());
             }
             if (target_len <= 0) {
                 continue;
@@ -2627,7 +2627,7 @@ int32_t common_speculative_n_min(const common_speculative * spec, const common_p
 }
 
 static void common_speculative_adapt_add(
-        common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt) {
+        common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt, double verify_ms = 0.0) {
     const bool same_len = n == a.last;
     a.last = n;
     if (n < 0) {
@@ -2636,6 +2636,7 @@ static void common_speculative_adapt_add(
     }
     if (a.t_len.size() <= size_t(n)) {
         a.t_len.resize(n + 1, 0.0);
+        a.verify_len.resize(n + 1, 0.0);
         a.n_len.resize(n + 1, 0.0);
         a.c_len.resize(n + 1, 0);
         a.cn_len.resize(n + 1, 0);
@@ -2671,6 +2672,10 @@ static void common_speculative_adapt_add(
     // the mean of the first measurements, then the recent ones weigh more
     const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
     a.t_len[n] += wt * (ms - a.t_len[n]);
+    if (verify_ms > 0.0) {
+        double & verify = a.verify_len[n];
+        verify += (verify > 0.0 ? wt : 1.0) * (verify_ms - verify);
+    }
     if (a.in_burst && a.held == n) {
         ++a.burst_samples;
     }
@@ -2691,8 +2696,8 @@ void common_speculative_adapt::on_empty(int n_len, double draft_ms, bool graph_r
     pending_rebuilt = graph_rebuilt;
 }
 
-void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt) {
-    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted, graph_rebuilt);
+void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt, double verify_ms) {
+    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted, graph_rebuilt, verify_ms);
     pending = -1;
     pending_ms = 0.0;
     pending_rebuilt = false;
@@ -2709,6 +2714,22 @@ int common_speculative_adapt::best(int n_min, int n_max) const {
     int b = n_min;
     for (int n = n_min + 1; n <= n_max; ++n) {
         if (rate_of(n) > rate_of(b)) {
+            b = n;
+        }
+    }
+    return b;
+}
+
+int common_speculative_adapt::best_suffix(int n_min, int n_max, double acceptance) const {
+    int b = best(n_min, n_max);
+    if (b <= 0 || acceptance <= 0.0 || size_t(b) >= verify_len.size() || verify_len[b] <= 0.0) {
+        return b;
+    }
+    // Both suffix widths avoid MTP. Compare one target token plus the expected
+    // accepted prefix against measured verification time at each available width.
+    const auto suffix_rate = [&](int n) { return (1.0 + acceptance * n) / verify_len[n]; };
+    for (int n = b + 1; n <= n_max && size_t(n) < verify_len.size(); ++n) {
+        if (verify_len[n] > 0.0 && suffix_rate(n) > suffix_rate(b)) {
             b = n;
         }
     }

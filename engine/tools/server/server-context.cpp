@@ -5308,8 +5308,10 @@ private:
                 if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
                     const bool graph_rebuilt = decode_graph_rebuilt ||
                             common_speculative_last_graph_rebuilt(slot.spec.get());
-                    slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1,
-                            spec_step_ms - spec_recompute_ms, graph_rebuilt);
+                    const double block_ms = spec_step_ms - spec_recompute_ms;
+                    // An early-stopped draft verified fewer rows than its requested width.
+                    slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, block_ms, graph_rebuilt,
+                            (int) n_draft == slot.spec_draft_len ? block_ms - slot.t_spec_draft_ms : 0.0);
                     if (slot.n_spec_blocks % 16 == 0) {
                         std::string rates;
                         for (int n = 0; n < (int) slot.spec_adapt.t_len.size(); ++n) {

@@ -164,27 +164,24 @@ void test_incremental_indexing_reset_and_divergence() {
     require(d.rebuild_count == 3, "tail prefix edit triggers rebuild");
 }
 
-void test_hybrid_width() {
+void test_hybrid_acceptance() {
     common_suffix_drafter d;
     const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 201, 202, 203, 99, 1, 2, 3, 4, 5};
     std::vector<int32_t> out;
     d.begin(prompt);
     for (int i = 0; i < common_suffix_drafter::kMinWindowAtt; ++i) {
-        require(d.hybrid_width(2, 3) == 2, "do not widen before the acceptance window fills");
+        require(d.hybrid_acceptance() == 0.0, "wait for a full acceptance window");
         require(d.draft(prompt, 6, 2, out), "matching two-token draft");
         d.on_accept(2);
     }
-    require(d.hybrid_width(0, 3) == 0, "respect a plain decode decision");
-    require(d.hybrid_width(2, 2) == 2 && d.hybrid_width(1, 1) == 1, "respect request and rollback caps");
-    require(d.hybrid_width(4, 5) == 4, "retain an already wider MTP choice");
-    require(d.hybrid_width(2, 8) == 3 && d.draft(prompt, 6, d.hybrid_width(2, 3), out) &&
-            out == std::vector<int32_t>({201, 202, 203}), "widen a reliable match by using the available third row");
+    require(d.hybrid_acceptance() == 1.0, "recent matches predict full acceptance");
+    require(d.draft(prompt, 6, 3, out), "matching three-token draft");
     d.on_accept(0);
-    require(d.draft(prompt, 6, d.hybrid_width(2, 3), out), "one further matching draft");
+    require(d.draft(prompt, 6, 3, out), "one further matching draft");
     d.on_accept(0);
-    require(d.hybrid_width(2, 3) == 2, "recent rejections restore the MTP choice");
+    require(d.hybrid_acceptance() == 0.0, "recent rejections restore the MTP choice");
     d.begin(prompt);
-    require(d.hybrid_width(2, 3) == 2, "a new request starts without a width boost");
+    require(d.hybrid_acceptance() == 0.0, "a new request starts without a width boost");
 }
 
 void test_adaptive_ewma_guard_and_cooldown() {
@@ -273,7 +270,7 @@ int main() {
     test_longest_match_and_recency_tiebreak();
     test_continuation_boundaries_and_repetition();
     test_incremental_indexing_reset_and_divergence();
-    test_hybrid_width();
+    test_hybrid_acceptance();
     test_adaptive_ewma_guard_and_cooldown();
     std::fprintf(stderr, "test-speculative-suffix: ALL PASSED\n");
     return 0;

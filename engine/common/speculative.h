@@ -126,6 +126,7 @@ struct common_speculative_adapt {
     static constexpr int    max_backoff       = 2;    // max backoff exponent (skip up to (1 << max_backoff) - 1 probe slots)
 
     std::vector<double> t_len;         // ms a step at length n took, index n; 0 while unmeasured
+    std::vector<double> verify_len;    // ms for full-width verification without draft work
     std::vector<double> n_len;         // tokens it gave
     std::vector<int>    c_len;         // timing sample weight (capped on re-probe)
     std::vector<int>    cn_len;        // token/acceptance sample weight (capped on re-probe)
@@ -162,13 +163,15 @@ struct common_speculative_adapt {
     // the head drafted at length n_len and proposed nothing, its steps taking draft_ms
     void on_empty(int n_len, double draft_ms, bool graph_rebuilt = false);
     // a step at length n_len verified drafts: n_accepted of them accepted, ms with the draft steps
-    void on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt = false);
+    // pass verify_ms only for full-width blocks, excluding serial draft work
+    void on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt = false, double verify_ms = 0.0);
     // forget the step before (a prompt came between): the next step is not measured
     void interrupt() { last = -1; pending = -1; pending_ms = 0.0; pending_rebuilt = false; rebuild_skips = 0; }
 
     // the tokens a second length n gave, 0 while unmeasured
     double rate_of(int n) const;
     int    best(int n_min, int n_max) const;
+    int    best_suffix(int n_min, int n_max, double acceptance) const;
 };
 
 struct common_speculative_deleter {

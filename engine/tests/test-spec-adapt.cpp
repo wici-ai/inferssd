@@ -453,6 +453,32 @@ static int settle(double t1, double row_ms, double step_ms, int ok, int n_max, b
 }
 
 int main() {
+    // MTP favors two drafts including serial draft costs. A suffix avoids those costs at every width.
+    {
+        const auto measured = [](double verify2, double verify3) {
+            common_speculative_adapt a;
+            for (int i = 0; i < 2; ++i) { a.on_block(2, 2, 160.0, false, verify2); }
+            for (int i = 0; i < 2; ++i) { a.on_block(3, 3, 220.0, false, verify3); }
+            return a;
+        };
+        require(measured(75.9, 158.8).best_suffix(0, 3, 1.0) == 2, "steep verification costs outweigh full acceptance");
+        require(measured(75, 100).best_suffix(0, 3, 1.0) == 2, "keep the current width on a tie");
+        require(measured(0, 100).best_suffix(0, 3, 1.0) == 2, "missing baseline cost");
+        require(measured(100, 0).best_suffix(0, 3, 1.0) == 2, "missing wider cost");
+        auto a = measured(100, 132);
+        require(a.best(0, 3) == 2 && a.best_suffix(0, 3, 1.0) == 3, "skip serial MTP cost on suffix hits");
+        require(a.best_suffix(0, 3, 0.75) == 2, "lower accepted yield can make the extra row unprofitable");
+        a.on_block(4, 4, 320.0, false, 100.0);
+        a.on_block(4, 4, 320.0, true, 100.0);
+        require(a.best_suffix(0, 8, 1.0) == 3, "ignore switch and graph rebuild timing");
+        a.on_block(4, 4, 320.0, false, 100.0);
+        require(a.best_suffix(0, 8, 1.0) == 4, "flat costs favor more measured rows");
+        require(a.best_suffix(0, 2, 1.0) == 2, "respect request and rollback caps");
+        require(a.best_suffix(0, 8, 0.0) == 2, "without reliable matches use MTP choice");
+        a.on_plain(10.0);
+        a.on_plain(10.0);
+        require(a.best_suffix(0, 8, 1.0) == 0, "respect plain decode decision");
+    }
     // when >= 3 lengths exist and none are measured yet (or acceptance is poor), warm-up runs descending n_max .. n_min
     {
         common_speculative_adapt a;
