@@ -607,19 +607,28 @@ def _git_short_head(repo_dir):
     return None
 
 
+def _backends_from_cmake_cache(cache_path):
+    """Parse GPU backends from CMakeCache.txt using the same rules as inferssd.launch.resources.cmake_gpu_backends."""
+    path = Path(cache_path) if cache_path else None
+    if not path or not path.is_file():
+        return None
+    values = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        name, _, value = line.partition("=")
+        values[name.partition(":")[0].strip()] = value.strip().upper()
+    backends = [
+        label
+        for key, label in (("GGML_CUDA", "CUDA"), ("GGML_HIP", "ROCm"), ("GGML_METAL", "Metal"), ("GGML_VULKAN", "Vulkan"))
+        if values.get(key) in ("ON", "TRUE", "YES", "Y", "1")
+    ]
+    return "+".join(backends) if backends else "CPU"
+
+
 def _detect_build_backend(build_dir, machine_data=None):
-    cache = Path(build_dir) / "CMakeCache.txt" if build_dir else None
-    if cache and cache.is_file():
-        flags = {}
-        for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
-            for key in ("GGML_CUDA", "GGML_HIP", "GGML_VULKAN", "GGML_METAL"):
-                if line.startswith(key + ":"):
-                    flags[key] = line.split("=", 1)[-1].strip().upper() in ("ON", "1", "TRUE", "YES")
-        for key, label in (("GGML_CUDA", "CUDA"), ("GGML_HIP", "ROCm"), ("GGML_VULKAN", "Vulkan"), ("GGML_METAL", "Metal")):
-            if flags.get(key):
-                return label
-        if flags:
-            return "CPU"
+    if build_dir:
+        cached = _backends_from_cmake_cache(Path(build_dir) / "CMakeCache.txt")
+        if cached is not None:
+            return cached
     hard = ((machine_data or {}).get("identity") or {}).get("hard") or {}
     gpus = hard.get("gpus") or []
     if gpus and isinstance(gpus[0], dict) and gpus[0].get("backend"):
@@ -699,6 +708,22 @@ def _backend_from_descriptor(desc):
     return "+".join(seen) if seen else "CPU"
 
 
+def _descriptor_cmake_cache(desc, resources_path):
+    """Resolve the descriptor's binary relative to resources_path and locate its own build CMakeCache.txt,
+    matching inferssd.launch.resources.read_resources and inferssd.launch.live.engine_gpu_backends."""
+    binary = desc.get("binary") if isinstance(desc, dict) else None
+    if not isinstance(binary, str) or not binary.strip() or not resources_path:
+        return None
+    bin_path = (Path(resources_path).resolve().parent / binary).resolve()
+    candidates = [bin_path.parent.parent / "CMakeCache.txt"]
+    if bin_path.parent.parent.name.lower() == "bin":
+        candidates.append(bin_path.parent.parent.parent / "CMakeCache.txt")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engine=None,
                          candidate_resources=None, base_build=None, base_framework=None,
                          base_engine=None, base_resources=None, machine_path=None, model_path=None):
@@ -713,7 +738,10 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
         head_commit = _revision_from_descriptor(cand_desc)
         backend = _backend_from_descriptor(cand_desc)
         if backend is None:
-            backend = _detect_build_backend(candidate_build, machine_data)
+            desc_cache = _descriptor_cmake_cache(cand_desc, candidate_resources)
+            backend = _backends_from_cmake_cache(desc_cache) if desc_cache is not None else None
+        if backend is None:
+            backend = _detect_build_backend(None, machine_data)
     else:
         cand_eng = resolve_side_engine_dir(candidate_build, candidate_framework, explicit_engine=candidate_engine)
         head_commit = _git_short_head(cand_eng.parent) or _git_short_head(ROOT) or "unknown"
@@ -1141,9 +1169,9 @@ def _validate_responses_stream(
         ev_type = str(chunk.get("type") or ev_name or "").lower()
         if ev_type == "error" or chunk.get("error") is not None:
             raise RuntimeError(f"{label} emitted SSE error event: {chunk!r}")
+        if completed is not None:
+            raise RuntimeError(f"{label} emitted trailing SSE event {ev_type!r} after response.completed")
         if ev_type == "response.created":
-            if completed is not None:
-                raise RuntimeError(f"{label} received response.created after response.completed")
             resp_obj = chunk.get("response")
             if not isinstance(resp_obj, dict):
                 raise RuntimeError(f"{label} response.created omitted response object")
@@ -1971,14 +1999,29 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
         cx_headers = raw_cx.get("headers") or {}
         cx_t2_body = _trace_turn(raw_cx, "turn2_tool_result")
         cx_expected_tokens = None
-    if cc_t1_tokens is not None and cx_expected_tokens is not None and cc_t1_tokens == cx_expected_tokens:
+    cx_t2_body["stream"] = True
+    cx_t2_body["temperature"] = 0
+    cx_t2_body["max_output_tokens"] = n_out
+    if cx_expected_tokens is None:
+        # Targeted reruns that skipped codex_cli_trace measure the identical Codex turn 2 request
+        # independently before the concurrent abort so queued peer input_tokens remain strictly bound.
+        ref_events, _ = _http_post_sse_events(
+            base_url,
+            cx_endpoint,
+            cx_t2_body,
+            timeout,
+            headers=cx_headers,
+        )
+        ref_stream = _validate_responses_stream(
+            ref_events,
+            label="concurrent reference codex_cli turn2",
+        )
+        cx_expected_tokens = ref_stream["input_tokens"]
+    if cc_t1_tokens is not None and cc_t1_tokens == cx_expected_tokens:
         raise RuntimeError(
             f"concurrent abort/peer prompts rendered to identical length ({cx_expected_tokens}); "
             "cannot distinguish misrouted peer token count"
         )
-    cx_t2_body["stream"] = True
-    cx_t2_body["temperature"] = 0
-    cx_t2_body["max_output_tokens"] = n_out
 
     started = threading.Event()
     peer_sent = threading.Event()

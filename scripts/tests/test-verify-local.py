@@ -481,6 +481,56 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(meta_multi["head_commit"], "unknown")
             self.assertEqual(meta_multi["backend"], "ROCm+Vulkan")
 
+            # Older descriptor omitting optional gpu_backends resolves its own binary's build CMakeCache.txt,
+            # NOT the CLI --candidate-build directory (F5).
+            cpu_build = b / "cpu-build"
+            (cpu_build / "bin").mkdir(parents=True)
+            (cpu_build / "bin" / "inferssd-server").write_text("", encoding="utf-8")
+            (cpu_build / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+            metal_build = b / "metal-build"
+            metal_build.mkdir()
+            (metal_build / "CMakeCache.txt").write_text("GGML_METAL:BOOL=ON\n", encoding="utf-8")
+            desc_dir = b / "desc"
+            desc_dir.mkdir()
+            older_cpu_res = desc_dir / "engine-resources.json"
+            older_cpu_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "binary": "../cpu-build/bin/inferssd-server",
+                "revision": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+            }), encoding="utf-8")
+            meta_older_cpu = verify_local.collect_run_metadata(
+                candidate_build=metal_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=older_cpu_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_older_cpu["head_commit"], "aaaa1111bbbb")
+            self.assertEqual(meta_older_cpu["backend"], "CPU")
+
+            # Same check in reverse: older descriptor pointing to a CUDA build wins over a Metal --candidate-build.
+            cuda_build = b / "cuda-build"
+            (cuda_build / "bin").mkdir(parents=True)
+            (cuda_build / "bin" / "inferssd-server").write_text("", encoding="utf-8")
+            (cuda_build / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=ON\n", encoding="utf-8")
+            older_cuda_res = desc_dir / "cuda-resources.json"
+            older_cuda_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "binary": "../cuda-build/bin/inferssd-server",
+                "revision": "9999888877776666555544443333222211110000",
+                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+            }), encoding="utf-8")
+            meta_older_cuda = verify_local.collect_run_metadata(
+                candidate_build=metal_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=older_cuda_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_older_cuda["head_commit"], "999988887777")
+            self.assertEqual(meta_older_cuda["backend"], "CUDA")
+
     def test_run_e2e_session_full_matrix_and_negative_assertions(self):
         state = {
             "n_ctx": 131072,
@@ -745,6 +795,9 @@ class VerifyLocalTests(unittest.TestCase):
                         elif smode == "stream_mismatch":
                             out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
                             stream_chunks = ["OK"]
+                        elif smode == "late_delta":
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
+                            stream_chunks = ['{"component":"KV001","passed":true,"summary":"layout ok"']
                         else:
                             out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
                             stream_chunks = ['{"component":"KV001",', '"passed":true,"summary":"layout ok"}']
@@ -786,6 +839,12 @@ class VerifyLocalTests(unittest.TestCase):
                         parts.append(_sse_event("response.completed", {
                             "type": "response.completed", "response": completed_resp,
                         }))
+                        if has_schema and state["schema_mode"] == "late_delta":
+                            parts.append(_sse_event("response.output_text.delta", {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "delta": "}",
+                            }))
                     self._send_sse_payload(b"".join(parts))
                     return
 
@@ -920,8 +979,8 @@ class VerifyLocalTests(unittest.TestCase):
                     self.assertEqual(neg_cx_cache["scenarios"]["codex_cli_trace"]["status"], "fail")
             state["cx_turn2_cached"] = 14100
 
-            # Schema negatives: bad values, reasoning-only, extra key, incomplete status, and streamed/completed mismatch.
-            for scm in ("bad_values", "reasoning_only", "extra_key", "truncated", "stream_mismatch"):
+            # Schema negatives: bad values, reasoning-only, extra key, incomplete status, mismatch, and late delta after completed.
+            for scm in ("bad_values", "reasoning_only", "extra_key", "truncated", "stream_mismatch", "late_delta"):
                 with self.subTest(schema_mode=scm):
                     state["schema_mode"] = scm
                     neg = verify_local._run_e2e_session(
@@ -990,16 +1049,29 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertIn("timings.draft_n", neg_mtp["scenarios"]["mtp_multiturn"]["error"])
             state["draft_mode"] = "ok"
 
-            # F2/F7 negatives: duplicate stream ID, short peer tokens, cancelled-request tokens on peer, and cached > input.
-            for im in ("duplicate_concurrent_id", "short_peer_tokens", "peer_gets_abort_tokens", "cached_exceeds_input"):
-                with self.subTest(isolation_mode=im):
-                    state["cc_turn2_calls"] = 0
-                    state["last_abort_id"] = None
-                    state["isolation_mode"] = im
-                    neg_iso = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
-                    )
-                    self.assertEqual(neg_iso["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            # F2 positive targeted rerun: skipping codex_cli_trace still measures peer reference cleanly and passes.
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            state["isolation_mode"] = "ok"
+            res_targeted = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(res_targeted["scenarios"]["claude_code_trace"]["status"], "pass")
+            self.assertEqual(res_targeted["scenarios"]["concurrent_cancel_and_cache"]["status"], "pass")
+            self.assertEqual(res_targeted["scenarios"]["concurrent_cancel_and_cache"]["peer_input_tokens"], 15040)
+
+            # F2/F7 negatives: duplicate stream ID, short peer tokens, cancelled-request tokens on peer, and cached > input —
+            # both in full runs AND in targeted reruns skipping codex_cli_trace.
+            for skip_list in (["long_prompt"], ["codex_cli_trace", "long_prompt"]):
+                for im in ("duplicate_concurrent_id", "short_peer_tokens", "peer_gets_abort_tokens", "cached_exceeds_input"):
+                    with self.subTest(skip_scenarios=skip_list, isolation_mode=im):
+                        state["cc_turn2_calls"] = 0
+                        state["last_abort_id"] = None
+                        state["isolation_mode"] = im
+                        neg_iso = verify_local._run_e2e_session(
+                            dict(cfg, skip_scenarios=skip_list, run_mtp=False, run_vision=False)
+                        )
+                        self.assertEqual(neg_iso["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             state["isolation_mode"] = "ok"
 
             # F8 negative 1: active Claude stream finishes before peer arrives.
@@ -1070,6 +1142,7 @@ class VerifyLocalTests(unittest.TestCase):
             "aborted_emitted": 0,
         }
         lock = threading.Lock()
+        abort_started = threading.Event()
         peer_arrived = threading.Event()
         abort_disconnected = threading.Event()
         post_peer_leaked = threading.Event()
@@ -1094,11 +1167,12 @@ class VerifyLocalTests(unittest.TestCase):
 
                 if self.path == "/v1/responses":
                     rid = f"resp-r-{seq}"
-                    peer_arrived.set()
-                    if state["mode"] == "fast_live_3ms":
-                        abort_disconnected.wait(2.0)
-                    elif state["mode"] == "post_peer_id_leak":
-                        rid = "msg-leaked-peer"
+                    if abort_started.is_set():
+                        peer_arrived.set()
+                        if state["mode"] == "fast_live_3ms":
+                            abort_disconnected.wait(2.0)
+                        elif state["mode"] == "post_peer_id_leak":
+                            rid = "msg-leaked-peer"
                     payload = (
                         _ev("response.created", {"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
                         + _ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": "ok"})
@@ -1141,6 +1215,7 @@ class VerifyLocalTests(unittest.TestCase):
                     self.wfile.write(payload)
                     return
 
+                abort_started.set()
                 self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -1207,6 +1282,7 @@ class VerifyLocalTests(unittest.TestCase):
             # 1. Fast live stream (3 ms/tok, 512 tokens) + single-slot queued Codex peer MUST PASS and abort early.
             state["mode"] = "fast_live_3ms"
             state["aborted_emitted"] = 0
+            abort_started.clear()
             peer_arrived.clear()
             abort_disconnected.clear()
             res_fast = verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
@@ -1215,12 +1291,14 @@ class VerifyLocalTests(unittest.TestCase):
 
             # 2. F7 regression A: Anthropic message id changes mid-stream -> FAIL.
             state["mode"] = "id_change"
+            abort_started.clear()
             with self.assertRaises(RuntimeError) as ctx_id:
                 verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
             self.assertIn("changed message id mid-stream", str(ctx_id.exception))
 
             # 3. F7 regression B: canceled stream receives a different message id after peer submission -> FAIL.
             state["mode"] = "post_peer_id_leak"
+            abort_started.clear()
             peer_arrived.clear()
             post_peer_leaked.clear()
             orig_sse = verify_local._http_post_sse_events
@@ -1250,6 +1328,7 @@ class VerifyLocalTests(unittest.TestCase):
             for n_ev in (9, 16, 512):
                 with self.subTest(precompleted_events=n_ev):
                     state["n_events"] = n_ev
+                    abort_started.clear()
                     precomplete_done.clear()
 
                     def peer_after_precomplete(base_url, path, body, timeout, *, headers=None, on_request_sent=None):
