@@ -124,8 +124,9 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 
 ## Pre-PR self-check
 
-Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so
-automated device review runs immediately on a clean head. Fixed verification prompts live in
+Open PRs as **Draft** while iterating; mark **Ready for review** once the local checks below pass. A draft runs only
+the lint, Python, and title checks: marking it ready starts the full Hosted CI and the automated review together, and
+the review waits for Hosted CI before it verifies on devices. Fixed verification prompts live in
 [bench/prompts/](bench/prompts/README.md): Phase 1 A/B comparisons use [prompt-512.txt](bench/prompts/prompt-512.txt)
 by default, and Phase 2 E2E runs a mandatory long prompt — [prompt-36864.txt](bench/prompts/prompt-36864.txt)
 (`> 32,768` tokens) whenever `engine/ggml/` or `engine/src/` changed, and [prompt-4096.txt](bench/prompts/prompt-4096.txt)

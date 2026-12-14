@@ -1,6 +1,6 @@
 Describe the problem, root cause, resulting behavior, and which existing `main` mechanism this change extends. Include a minimal reproduction when useful.
 
-The title becomes the commit subject on `main`; use `area: summary` as described in [AGENTS.md](https://github.com/wici-ai/inferssd/blob/main/AGENTS.md). Keep PRs in **Draft** while iterating and mark **Ready for review** after local checks and Hosted CI pass.
+The title becomes the commit subject on `main`; use `area: summary` as described in [AGENTS.md](https://github.com/wici-ai/inferssd/blob/main/AGENTS.md). Keep PRs in **Draft** while iterating and mark **Ready for review** once local checks pass; that starts the full Hosted CI and the automated review.
 
 Validation:
 

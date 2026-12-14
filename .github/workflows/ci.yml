@@ -41,9 +41,10 @@ jobs:
         # without depending on a separately maintained remote branch.
         run: git branch upstream 8884f8314ce8ea96d62cd602b6bbf7fc25758a09
       - name: Commits to check
-        # The checkout fetches every branch. A pull request checks its own commits and a merge to main
-        # the commits it adds, so that one branch's content does not fail every other run; a run by hand
-        # checks every branch.
+        # The checkout fetches every branch. Each run checks the commits it adds, so that one branch's
+        # content does not fail every other run: a pull request its own commits, a merge to main the
+        # commits merged, and a run by hand the commits its branch has and main does not. The history of
+        # main cannot be rewritten, so a run by hand does not go back over it.
         env:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -56,6 +57,8 @@ jobs:
             range="$PR_BASE..$PR_HEAD"
           elif [ "$EVENT" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$BEFORE..$AFTER"
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            range="origin/main..$AFTER"
           fi
           echo "SCAN_RANGE=$range" >> "$GITHUB_ENV"
           echo "Checking ${range:-every branch}"
