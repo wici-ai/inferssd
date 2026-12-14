@@ -8,5 +8,6 @@ framework/tests/fixtures/** text eol=lf
 framework/tests/observe_*reference.py text eol=lf
 framework/tests/launch_numeric_cases.py text eol=lf
 
-# Benchmark prompt digests also bind the original LF bytes.
+# Benchmark prompt and real-client trace digests also bind the original LF bytes.
 bench/prompts/*.txt text eol=lf
+bench/traces/*.json text eol=lf
