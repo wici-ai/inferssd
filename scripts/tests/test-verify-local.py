@@ -85,7 +85,7 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertGreaterEqual(verify_local.numeric_context_for("4096", text4096, 256), 8192)
         self.assertEqual(verify_local.numeric_context_for("4096", text4096, 256, explicit=16384), 16384)
         self.assertGreaterEqual(verify_local.e2e_context_for("4096", text4096, 16), 8192)
-        self.assertGreaterEqual(verify_local.e2e_context_for("36864", text36k, 16), 49152)
+        self.assertEqual(verify_local.e2e_context_for("36864", text36k, 16), 57344)
         self.assertEqual(verify_local.e2e_context_for("36864", text36k, 16, explicit=65536), 65536)
 
     def test_select_long_prompt_tier_auto_and_explicit(self):
@@ -102,19 +102,91 @@ class VerifyLocalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_local.select_long_prompt_tier("24k")
 
+    def test_select_long_prompt_tier_auto_with_real_git_repo(self):
+        git_env = {
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+        }
+
+        def git(repo, *args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, env=git_env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            (repo / "engine" / "src").mkdir(parents=True)
+            (repo / "docs").mkdir(parents=True)
+            (repo / "engine" / "src" / "keep.cpp").write_text("int a = 1;\n", encoding="utf-8")
+            (repo / "docs" / "note.md").write_text("hello\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "init")
+
+            # Docs-only branch selects 4K.
+            git(repo, "checkout", "-b", "docs-only")
+            (repo / "docs" / "note.md").write_text("updated\n", encoding="utf-8")
+            git(repo, "add", "docs/note.md")
+            git(repo, "commit", "-m", "docs")
+            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "4096")
+
+            # Committed engine/src edit selects 36K.
+            git(repo, "checkout", "-b", "eng-edit", "main")
+            (repo / "engine" / "src" / "keep.cpp").write_text("int a = 2;\n", encoding="utf-8")
+            git(repo, "add", "engine/src/keep.cpp")
+            git(repo, "commit", "-m", "engine edit")
+            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "36864")
+
+            # Committed rename OUT of engine/src/ still selects 36K (checks both old and new path).
+            git(repo, "checkout", "-b", "eng-rename", "main")
+            git(repo, "mv", "engine/src/keep.cpp", "docs/moved.cpp")
+            git(repo, "commit", "-m", "move out of engine/src")
+            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "36864")
+
+            # Unresolved --base fails explicitly with actionable guidance instead of falling back to 4K.
+            with self.assertRaises(ValueError) as ctx:
+                verify_local.select_long_prompt_tier("auto", base_ref="no-such-ref", repo_root=repo)
+            self.assertIn("--base", str(ctx.exception))
+            self.assertIn("--long-prompt", str(ctx.exception))
+
+            # Repo with neither main nor origin/main fails explicitly instead of falling back to 4K.
+            repo_nomain = Path(td) / "nomain"
+            repo_nomain.mkdir()
+            git(repo_nomain, "init", "-b", "feature-only")
+            (repo_nomain / "readme.txt").write_text("hi\n", encoding="utf-8")
+            git(repo_nomain, "add", ".")
+            git(repo_nomain, "commit", "-m", "init")
+            with self.assertRaises(ValueError) as ctx2:
+                verify_local.select_long_prompt_tier("auto", repo_root=repo_nomain)
+            self.assertIn("--base", str(ctx2.exception))
+            self.assertIn("--long-prompt", str(ctx2.exception))
+
     def test_check_prefill_ubatch_fallback_catches_single_token_degradation(self):
         ok_events = [
             {"requested_tokens": 1, "configured_max": 512, "selected_ubatch": 1},
+            {"requested_tokens": 1, "configured_max": 0, "selected_ubatch": 1},
             {"requested_tokens": 4096, "configured_max": 4096, "selected_ubatch": 512},
-            {"requested_tokens": 35000, "configured_max": 4096, "selected_ubatch": 2048},
+            {"requested_tokens": 37044, "configured_max": 2048, "selected_ubatch": 2048},
         ]
         self.assertEqual(verify_local.check_prefill_ubatch_fallback(ok_events), [])
-        bad_events = ok_events + [
+        # Trailing-batch explicit refit below 256 tokens (e.g., 180 remaining tokens -> ubatch=1) must fail.
+        trailing_refit = ok_events + [
+            {"requested_tokens": 180, "configured_max": 0, "selected_ubatch": 1},
+        ]
+        hits_tail = verify_local.check_prefill_ubatch_fallback(trailing_refit)
+        self.assertEqual(len(hits_tail), 1)
+        self.assertEqual(hits_tail[0]["requested_tokens"], 180)
+
+        # Full-size collapse also fails.
+        full_collapse = ok_events + [
             {"requested_tokens": 4096, "configured_max": 4096, "selected_ubatch": 1},
         ]
-        hits = verify_local.check_prefill_ubatch_fallback(bad_events)
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0]["selected_ubatch"], 1)
+        hits_full = verify_local.check_prefill_ubatch_fallback(full_collapse)
+        self.assertEqual(len(hits_full), 1)
+        self.assertEqual(hits_full[0]["selected_ubatch"], 1)
 
     def test_validate_context_rejects_insufficient_n_ctx(self):
         props = {"default_generation_settings": {"n_ctx": 4096}}
@@ -315,13 +387,20 @@ class VerifyLocalTests(unittest.TestCase):
 
     def test_run_e2e_session_full_matrix_and_negative_assertions(self):
         state = {
-            "n_ctx": 49152,
+            "n_ctx": 57344,
             "cached_tokens_turn2": 420,
+            "fg_cached_tokens": 380,
             "long_token_count": 35000,
+            "stream_mode": "ok",
+            "cancel_mode": "ok",
+            "schema_mode": "ok",
+            "draft_mode": "ok",
             "seen_responses": False,
             "seen_vision": False,
             "seen_tool": False,
+            "concurrent_streams": 0,
         }
+        state_lock = threading.Lock()
 
         class MockE2EHandler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -392,24 +471,76 @@ class VerifyLocalTests(unittest.TestCase):
                             if any(part.get("type") == "image_url" for part in m["content"]):
                                 state["seen_vision"] = True
                     if req.get("stream"):
+                        is_cancel_probe = (req.get("max_tokens") == 256)
+                        if not req.get("tools") and not is_cancel_probe:
+                            with state_lock:
+                                state["concurrent_streams"] += 1
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
                         self.end_headers()
                         try:
-                            chunk = {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
-                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                            if is_cancel_probe and state["cancel_mode"] == "eof":
+                                return
+                            mode = state["stream_mode"]
+                            chunk1 = {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
+                            self.wfile.write(f"data: {json.dumps(chunk1)}\n\n".encode())
                             self.wfile.flush()
+                            if mode == "sse_error":
+                                self.wfile.write(b'data: {"error":{"message":"stream failure"}}\n\n')
+                                self.wfile.flush()
+                                return
+                            if mode == "eof":
+                                return
+                            chunk2 = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+                            self.wfile.write(f"data: {json.dumps(chunk2)}\n\n".encode())
+                            if (req.get("stream_options") or {}).get("include_usage") and mode != "no_usage":
+                                usage_chunk = {
+                                    "choices": [],
+                                    "usage": {"prompt_tokens": 32, "completion_tokens": 4, "total_tokens": 36},
+                                }
+                                self.wfile.write(f"data: {json.dumps(usage_chunk)}\n\n".encode())
                             self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError):
                             pass
                         return
-                    cached = state["cached_tokens_turn2"] if len(msgs) >= 4 else 0
-                    resp = {
-                        "choices": [{"message": {"role": "assistant", "content": '{"station":"AB123","ok":true}'}}],
-                        "usage": {"prompt_tokens_details": {"cached_tokens": cached}},
-                        "timings": {"cache_n": cached, "predicted_n": 8, "drafted_n": 6, "drafted_accepted": 4},
-                    }
+
+                    # Non-streaming /v1/chat/completions
+                    if req.get("response_format"):
+                        smode = state["schema_mode"]
+                        if smode == "bad_values":
+                            msg = {"role": "assistant", "content": '{"station":"bad","ok":42}'}
+                            fr = "stop"
+                        elif smode == "reasoning_only":
+                            msg = {"role": "assistant", "content": None, "reasoning_content": "thinking..."}
+                            fr = "stop"
+                        elif smode == "extra_key":
+                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true,"extra":1}'}
+                            fr = "stop"
+                        elif smode == "truncated":
+                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true}'}
+                            fr = "length"
+                        else:
+                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true}'}
+                            fr = "stop"
+                        resp = {"choices": [{"message": msg, "finish_reason": fr}]}
+                    else:
+                        last_user = str(msgs[-1].get("content", "")) if msgs else ""
+                        if "telemetry store" in last_user:
+                            cached = state["fg_cached_tokens"]
+                        elif len(msgs) >= 4:
+                            cached = state["cached_tokens_turn2"]
+                        else:
+                            cached = 0
+                        timings = {"cache_n": cached, "predicted_n": 8}
+                        if state["draft_mode"] == "ok":
+                            timings["draft_n"] = 6
+                            timings["draft_n_accepted"] = 4
+                        resp = {
+                            "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens_details": {"cached_tokens": cached}},
+                            "timings": timings,
+                        }
                     body = json.dumps(resp).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -444,7 +575,8 @@ class VerifyLocalTests(unittest.TestCase):
                 set(scenarios),
                 {
                     "stream_contract", "tool_and_grammar", "prefix_cache_multiturn",
-                    "cancel_and_slot_hygiene", "long_prompt", "mtp_multiturn", "vision_prefix",
+                    "cancel_and_slot_hygiene", "concurrent_queue_and_cancel",
+                    "long_prompt", "mtp_multiturn", "vision_prefix",
                 },
             )
             for name, info in scenarios.items():
@@ -452,26 +584,90 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertTrue(state["seen_tool"])
             self.assertTrue(state["seen_responses"])
             self.assertTrue(state["seen_vision"])
+            self.assertGreaterEqual(state["concurrent_streams"], 3)
+            self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
+            self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
             self.assertIn("Phase 2: Candidate E2E", md)
             self.assertIn("`long_prompt` | PASS", md)
+            self.assertIn("`concurrent_queue_and_cancel` | PASS", md)
 
-            # Negative check 1: zero cached_tokens on turn 2 must fail prefix_cache_multiturn.
+            # F2 negatives: SSE error, premature EOF, and omitted usage must fail tool_and_grammar.
+            for sm in ("sse_error", "eof", "no_usage"):
+                with self.subTest(stream_mode=sm):
+                    state["stream_mode"] = sm
+                    neg = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["stream_contract", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg["scenarios"]["tool_and_grammar"]["status"], "fail")
+            state["stream_mode"] = "ok"
+
+            # F3 negatives: invalid schema values, reasoning-only null content, extra keys, and length truncation.
+            for scm in ("bad_values", "reasoning_only", "extra_key", "truncated"):
+                with self.subTest(schema_mode=scm):
+                    state["schema_mode"] = scm
+                    neg = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["stream_contract", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg["scenarios"]["tool_and_grammar"]["status"], "fail")
+            state["schema_mode"] = "ok"
+
+            # F4 negatives: immediate EOF (0 bytes) on cancel probe AND lost foreground prefix cache.
+            state["cancel_mode"] = "eof"
+            neg_eof = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_eof["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
+            self.assertIn("non-terminal generation event", neg_eof["scenarios"]["cancel_and_slot_hygiene"]["error"])
+            state["cancel_mode"] = "ok"
+
+            state["fg_cached_tokens"] = 0
+            neg_fg = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_fg["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
+            self.assertIn("prefix continuity", neg_fg["scenarios"]["cancel_and_slot_hygiene"]["error"])
+            state["fg_cached_tokens"] = 380
+
+            # F5 negative: unavailable/disabled drafter (missing timings.draft_n) must fail mtp_multiturn.
+            state["draft_mode"] = "none"
+            neg_mtp = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=True, run_vision=False)
+            )
+            self.assertEqual(neg_mtp["scenarios"]["mtp_multiturn"]["status"], "fail")
+            self.assertIn("timings.draft_n", neg_mtp["scenarios"]["mtp_multiturn"]["error"])
+            state["draft_mode"] = "ok"
+
+            # Concurrency negative: SSE error on concurrent stream fails concurrent_queue_and_cancel.
+            state["stream_mode"] = "sse_error"
+            neg_conc = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_conc["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
+            state["stream_mode"] = "ok"
+
+            # Negative check: zero cached_tokens on turn 2 must fail prefix_cache_multiturn.
             state["cached_tokens_turn2"] = 0
-            neg1 = verify_local._run_e2e_session(dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False))
+            neg1 = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["long_prompt", "concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
+            )
             self.assertEqual(neg1["scenarios"]["prefix_cache_multiturn"]["status"], "fail")
             state["cached_tokens_turn2"] = 420
 
-            # Negative check 2: 36K tier rendering below 32769 tokens must fail long_prompt.
+            # Negative check: 36K tier rendering below 32769 tokens must fail long_prompt.
             state["long_token_count"] = 24000
-            neg2 = verify_local._run_e2e_session(dict(cfg, run_mtp=False, run_vision=False))
+            neg2 = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
+            )
             self.assertEqual(neg2["scenarios"]["long_prompt"]["status"], "fail")
             self.assertIn("below required floor 32769", neg2["scenarios"]["long_prompt"]["error"])
 
-            # Negative check 3: n_ctx smaller than rendered prompt must fail explicitly.
+            # Negative check: n_ctx smaller than rendered prompt must fail explicitly.
             state["long_token_count"] = 35000
             state["n_ctx"] = 32768
-            neg3 = verify_local._run_e2e_session(dict(cfg, run_mtp=False, run_vision=False))
+            neg3 = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
+            )
             self.assertEqual(neg3["scenarios"]["long_prompt"]["status"], "fail")
             self.assertIn("cannot hold", neg3["scenarios"]["long_prompt"]["error"])
         finally:

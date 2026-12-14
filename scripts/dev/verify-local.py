@@ -13,11 +13,15 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
   2. `tool_and_grammar`: streaming `/v1/chat/completions` tool schema + `json_schema` with regex shorthand
      escapes (`\\d`, `\\w`, `\\s`) and `/v1/responses` (`additional_tools` + call-less `function_call_output`).
   3. `prefix_cache_multiturn`: multi-turn `cache_prompt: true` reuse (`cached_tokens > 0`) + reasoning toggle.
-  4. `cancel_and_slot_hygiene`: mid-stream client disconnect recovery + follow-up foreground continuity (`-np 1`).
-  5. `long_prompt`: mandatory `4k` (`prompt-4096.txt`) or `36k` (`prompt-36864.txt`, crossing 8K KV grow,
+  4. `cancel_and_slot_hygiene`: mid-stream client disconnect after non-terminal generation + recovery + foreground
+     prefix continuity (`cached_tokens > 0`).
+  5. `concurrent_queue_and_cancel`: decoupled concurrent request handling (two simultaneous streaming requests plus
+     a mid-stream abort while a second request is concurrently in flight/queued — passes via queuing under `-np 1`
+     and exercises parallel slots under `-np > 1`).
+  6. `long_prompt`: mandatory `4k` (`prompt-4096.txt`) or `36k` (`prompt-36864.txt`, crossing 8K KV grow,
      16K Metal 2 GiB, 23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal thresholds) with explicit context
      validation and anti-`ubatch=1` silent-fallback assertion via `ssd.prefill.graph`.
-  6. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
+  7. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
 """
 
 import argparse
@@ -34,6 +38,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -179,10 +184,65 @@ def resolve_prompt(tier=None, explicit_path=None):
     return path, data.decode("utf-8"), actual
 
 
+def _parse_nul_name_status(raw):
+    """Parse `git diff --name-status -z` output, returning both old and new paths for renames/copies."""
+    tokens = [tok for tok in raw.split("\0") if tok]
+    paths = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        code = status[0] if status else ""
+        if code in ("R", "C"):
+            if idx + 1 < len(tokens):
+                paths.append(tokens[idx])
+                paths.append(tokens[idx + 1])
+            idx += 2
+        else:
+            if idx < len(tokens):
+                paths.append(tokens[idx])
+            idx += 1
+    return paths
+
+
+def _parse_nul_porcelain(raw):
+    """Parse `git status --porcelain -z` output, returning both sides of any staged/unstaged rename."""
+    entries = raw.split("\0")
+    paths = []
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if len(entry) <= 3:
+            continue
+        xy = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.append(path)
+        if ("R" in xy or "C" in xy) and idx < len(entries):
+            old_path = entries[idx]
+            idx += 1
+            if old_path:
+                paths.append(old_path)
+    return paths
+
+
 def _git_changed_files(base_ref=None, repo_root=ROOT):
     root = Path(repo_root)
-    ref = base_ref
-    if not ref:
+    if base_ref:
+        probe = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            raise ValueError(
+                f"cannot resolve --base ref {base_ref!r} in {root} for --long-prompt auto; "
+                "pass a valid --base <ref> or choose --long-prompt 4k|36k explicitly"
+            )
+        ref = base_ref
+    else:
+        ref = None
         for cand in ("origin/main", "main"):
             probe = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"],
@@ -192,32 +252,39 @@ def _git_changed_files(base_ref=None, repo_root=ROOT):
             if probe.returncode == 0:
                 ref = cand
                 break
-    files = set()
-    if ref:
-        diff = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-only", f"{ref}...HEAD"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        if diff.returncode == 0:
-            files.update(line.strip() for line in diff.stdout.splitlines() if line.strip())
-    status = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain"],
+        if not ref:
+            raise ValueError(
+                f"cannot find origin/main or main in {root} for --long-prompt auto; "
+                "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
+            )
+
+    diff = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-status", "-z", f"{ref}...HEAD"],
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
     )
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            if len(line) > 3:
-                entry = line[3:].strip()
-                if " -> " in entry:
-                    a, b = entry.split(" -> ", 1)
-                    files.add(a.strip())
-                    files.add(b.strip())
-                elif entry:
-                    files.add(entry)
+    if diff.returncode != 0:
+        err = (diff.stderr or "").strip() or f"exit {diff.returncode}"
+        raise ValueError(
+            f"git diff {ref}...HEAD failed in {root} ({err}) for --long-prompt auto; "
+            "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
+        )
+    files = set(_parse_nul_name_status(diff.stdout))
+
+    status = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "-z"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if status.returncode != 0:
+        err = (status.stderr or "").strip() or f"exit {status.returncode}"
+        raise ValueError(
+            f"git status failed in {root} ({err}) for --long-prompt auto; "
+            "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
+        )
+    files.update(_parse_nul_porcelain(status.stdout))
     return sorted(files), ref
 
 
@@ -239,7 +306,7 @@ def select_long_prompt_tier(spec="auto", *, base_ref=None, repo_root=ROOT, chang
     ]
     if engine_hits:
         return "36864", f"auto ({len(engine_hits)} engine/ggml or engine/src change(s) vs {ref}, e.g. {engine_hits[0]})"
-    return "4096", f"auto (no engine/ggml or engine/src changes vs {ref or 'working tree'})"
+    return "4096", f"auto (no engine/ggml or engine/src changes vs {ref})"
 
 
 def numeric_context_for(prompt_tier, prompt_text, output_tokens, explicit=None):
@@ -290,13 +357,23 @@ def validate_context(prompt_ids, props, output_tokens, *, flag_hint="--numeric-c
     return context
 
 
-def check_prefill_ubatch_fallback(prefill_graphs, *, min_requested=256):
-    """Return ssd.prefill.graph entries where a multi-token prefill silently collapsed to ubatch=1."""
+def check_prefill_ubatch_fallback(prefill_graphs):
+    """Return ssd.prefill.graph entries where a multi-token prefill collapsed to ubatch<=1.
+
+    Explicit refit fallbacks emit configured_max=0 (engine/src/llama-context.cpp) and may report a
+    trailing batch smaller than 256 tokens; any requested_tokens > 1 with selected_ubatch <= 1 is
+    flagged, while legitimate single-token requests (requested_tokens <= 1) are retained.
+    """
     bad = []
     for ev in prefill_graphs or ():
         req = ev.get("requested_tokens")
         sel = ev.get("selected_ubatch")
-        if isinstance(req, int) and isinstance(sel, int) and req >= min_requested and sel <= 1:
+        cfg_max = ev.get("configured_max")
+        if not (isinstance(req, int) and isinstance(sel, int)):
+            continue
+        if req <= 1 or sel > 1:
+            continue
+        if cfg_max == 0 or cfg_max is None or (isinstance(cfg_max, int) and cfg_max > 1):
             bad.append(ev)
     return bad
 
@@ -717,6 +794,7 @@ def _http_post_sse(base_url, path, body, timeout):
     )
     chunks = []
     done = False
+    event_name = ""
     deadline = time.monotonic() + timeout
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -726,18 +804,92 @@ def _http_post_sse(base_url, path, body, timeout):
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"SSE stream on {path} exceeded {timeout}s")
                 line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    event_name = ""
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip().lower()
+                    continue
                 if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
                     done = True
                     break
-                if payload:
-                    chunks.append(json.loads(payload))
+                if not payload:
+                    continue
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"malformed SSE JSON on {path}: {payload[:200]}") from exc
+                if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+                    raise RuntimeError(f"SSE stream error on {path}: {chunk}")
+                chunks.append(chunk)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:400]
         raise RuntimeError(f"HTTP {exc.code} from {path}: {err_body}") from exc
     return chunks, done
+
+
+def _is_nonterminal_generation_chunk(chunk):
+    """Return True if an OpenAI chat SSE chunk carries non-terminal generated output."""
+    if not isinstance(chunk, dict) or chunk.get("error") is not None:
+        return False
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    for ch in choices:
+        if not isinstance(ch, dict) or ch.get("finish_reason") is not None:
+            continue
+        delta = ch.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+            return True
+    return False
+
+
+def _validate_oai_chat_stream(chunks, done, *, label, require_usage=True):
+    """Validate a complete OpenAI chat SSE stream: chunks, output, finish_reason, [DONE], and usage."""
+    if not chunks:
+        raise RuntimeError(f"{label} returned zero SSE chunks")
+    if not done:
+        raise RuntimeError(f"{label} ended before receiving data: [DONE]")
+    finish_reason = None
+    saw_output = False
+    usage = None
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            raise RuntimeError(f"{label} emitted non-object SSE chunk: {chunk!r}")
+        if chunk.get("error") is not None:
+            raise RuntimeError(f"{label} emitted SSE error chunk: {chunk['error']!r}")
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if isinstance(choices, list):
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                delta = ch.get("delta")
+                if isinstance(delta, dict) and (
+                    delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")
+                ):
+                    saw_output = True
+                if ch.get("finish_reason") is not None:
+                    finish_reason = ch["finish_reason"]
+    if not saw_output:
+        raise RuntimeError(f"{label} produced no content, reasoning, or tool_call deltas")
+    if finish_reason is None:
+        raise RuntimeError(f"{label} never emitted a finish_reason before [DONE]")
+    if require_usage:
+        if not isinstance(usage, dict):
+            raise RuntimeError(f"{label} omitted final usage counts despite stream_options.include_usage=true")
+        pt = usage.get("prompt_tokens")
+        ct = usage.get("completion_tokens")
+        tt = usage.get("total_tokens")
+        if not (isinstance(pt, int) and pt > 0 and isinstance(ct, int) and ct > 0 and isinstance(tt, int) and tt == pt + ct):
+            raise RuntimeError(f"{label} reported invalid usage counts: {usage!r}")
+    return {"chunks": len(chunks), "finish_reason": finish_reason, "usage": usage}
 
 
 def _make_tiny_png_data_uri(width=16, height=16):
@@ -772,6 +924,48 @@ def _extract_cached_tokens(resp):
     if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
         return timings["cache_n"]
     return 0
+
+
+def _extract_chat_content(resp):
+    """Return ONLY the final assistant message content string (never falling back to reasoning_content)."""
+    choices = resp.get("choices") if isinstance(resp, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return None, None
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = msg.get("content")
+    return (content if isinstance(content, str) else None), first.get("finish_reason")
+
+
+def _validate_station_schema_response(resp):
+    """Strictly validate the station_status json_schema response against required keys, types, and regexes."""
+    content, finish_reason = _extract_chat_content(resp)
+    if content is None or not content.strip():
+        raise RuntimeError("json_schema structured output returned empty or null final message content")
+    if finish_reason == "length":
+        raise RuntimeError(f"json_schema structured output was truncated (finish_reason='length'): {content[:200]}")
+    try:
+        obj = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"json_schema structured output is not valid JSON: {content[:200]}") from exc
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"json_schema structured output must be a JSON object, got {type(obj).__name__}")
+    required = {"station", "ok"}
+    allowed = {"station", "ok", "note"}
+    missing = sorted(required - set(obj))
+    extra = sorted(set(obj) - allowed)
+    if missing:
+        raise RuntimeError(f"json_schema structured output missing required key(s): {missing}")
+    if extra:
+        raise RuntimeError(f"json_schema structured output has disallowed extra key(s): {extra}")
+    if not isinstance(obj["station"], str) or not re.fullmatch(r"[A-Z]{2}\d{3}", obj["station"]):
+        raise RuntimeError(f"json_schema 'station' failed pattern ^[A-Z]{{2}}\\d{{3}}$: {obj['station']!r}")
+    if type(obj["ok"]) is not bool:
+        raise RuntimeError(f"json_schema 'ok' must be boolean, got {obj['ok']!r}")
+    if "note" in obj:
+        if not isinstance(obj["note"], str) or not re.fullmatch(r"[a-z]+\s*[a-z]*", obj["note"]):
+            raise RuntimeError(f"json_schema 'note' failed pattern ^[a-z]+\\s*[a-z]*$: {obj['note']!r}")
+    return content, obj
 
 
 def _extract_chat_text(resp):
@@ -864,6 +1058,7 @@ def _e2e_tool_and_grammar(cfg):
     tool_body = {
         "model": "inferssd-local",
         "stream": True,
+        "stream_options": {"include_usage": True},
         "temperature": 0,
         "max_tokens": cfg["e2e_output_tokens"],
         "tool_choice": "auto",
@@ -891,15 +1086,14 @@ def _e2e_tool_and_grammar(cfg):
         ],
     }
     tool_chunks, tool_done = _http_post_sse(base_url, "/v1/chat/completions", tool_body, timeout)
-    if not tool_chunks:
-        raise RuntimeError("tool streaming request returned zero SSE chunks")
+    tool_stream = _validate_oai_chat_stream(tool_chunks, tool_done, label="tool streaming", require_usage=True)
 
     # 2. Structured output json_schema with regex shorthand escapes (\d+, \s*)
     schema_body = {
         "model": "inferssd-local",
         "stream": False,
         "temperature": 0,
-        "max_tokens": max(24, cfg["e2e_output_tokens"]),
+        "max_tokens": max(256, cfg["e2e_output_tokens"] * 8),
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -922,9 +1116,7 @@ def _e2e_tool_and_grammar(cfg):
         ],
     }
     _, schema_resp = _http_post_json(base_url, "/v1/chat/completions", schema_body, timeout)
-    schema_text = _extract_chat_text(schema_resp)
-    if not schema_text.strip():
-        raise RuntimeError("json_schema structured output returned empty content")
+    schema_text, schema_obj = _validate_station_schema_response(schema_resp)
 
     # 3. /v1/responses compatibility: additional_tools + call-less function_call_output
     resp_body = {
@@ -967,11 +1159,17 @@ def _e2e_tool_and_grammar(cfg):
         raise RuntimeError(f"/v1/responses returned unexpected payload: {str(responses_out)[:200]}")
 
     return {
-        "tool_sse_chunks": len(tool_chunks),
-        "tool_done": tool_done,
+        "tool_sse_chunks": tool_stream["chunks"],
+        "tool_done": True,
+        "tool_finish_reason": tool_stream["finish_reason"],
+        "tool_usage": tool_stream["usage"],
         "schema_chars": len(schema_text),
+        "schema_station": schema_obj["station"],
         "responses_id": responses_out.get("id"),
-        "detail": f"tool_sse={len(tool_chunks)} chunks, json_schema={len(schema_text)} chars, /v1/responses ok",
+        "detail": (
+            f"tool_sse={tool_stream['chunks']} chunks ({tool_stream['finish_reason']}), "
+            f"json_schema valid ({schema_obj['station']}), /v1/responses ok"
+        ),
     }
 
 
@@ -1058,48 +1256,87 @@ def _e2e_prefix_cache_multiturn(cfg):
     }
 
 
-def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
-    """Abort an active streaming request mid-flight on the single-slot (-np 1) server and verify clean recovery."""
-    base_url = cfg["base_url"]
-    timeout = cfg["timeout"]
+def _abort_active_chat_stream(base_url, messages, timeout, *, on_first_generation=None, hold_s=0.0):
+    """Open a streaming chat request, wait for a non-terminal generation event, then drop the socket."""
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
-
-    cancel_body = json.dumps({
+    body = json.dumps({
         "model": "inferssd-local",
         "stream": True,
         "temperature": 0,
         "max_tokens": 256,
         "cache_prompt": False,
-        "messages": [
-            {"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a long detailed report."},
-        ],
+        "messages": messages,
     }).encode("utf-8")
 
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    first_chunk_bytes = 0
+    received_bytes = 0
+    nonterminal_chunks = 0
+    event_name = ""
     try:
-        conn.request("POST", "/v1/chat/completions", body=cancel_body,
+        conn.request("POST", "/v1/chat/completions", body=body,
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status != 200:
             body_preview = resp.read(256).decode("utf-8", errors="replace")
             raise RuntimeError(f"cancel probe returned HTTP {resp.status}: {body_preview}")
-        # Read until at least one SSE data line arrives so the server slot is actively generating.
         deadline = time.monotonic() + min(timeout, 120)
         while time.monotonic() < deadline:
-            line = resp.readline()
-            if not line:
+            raw_line = resp.readline()
+            if not raw_line:
                 break
-            first_chunk_bytes += len(line)
-            if line.startswith(b"data:"):
+            received_bytes += len(raw_line)
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                event_name = ""
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip().lower()
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            if not payload:
+                continue
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
+            if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+                raise RuntimeError(f"cancel probe received SSE error: {chunk}")
+            if _is_nonterminal_generation_chunk(chunk):
+                nonterminal_chunks += 1
+                if on_first_generation is not None:
+                    on_first_generation()
+                if hold_s > 0:
+                    time.sleep(hold_s)
                 break
     finally:
         # Abruptly drop socket mid-stream without draining the response.
         conn.close()
 
-    # Immediately issue a follow-up request on the same single-slot server.
+    if nonterminal_chunks <= 0 or received_bytes <= 0:
+        raise RuntimeError(
+            "cancel probe ended before emitting a non-terminal generation event "
+            f"(bytes={received_bytes}, nonterminal_chunks={nonterminal_chunks})"
+        )
+    return received_bytes, nonterminal_chunks
+
+
+def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
+    """Abort an active streaming request mid-flight and verify recovery plus foreground prefix continuity."""
+    base_url = cfg["base_url"]
+    timeout = cfg["timeout"]
+    first_chunk_bytes, nonterminal_chunks = _abort_active_chat_stream(
+        base_url,
+        [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a long detailed report."}],
+        timeout,
+    )
+
+    # Immediately issue a follow-up request on the server.
     _, recovery = _http_post_json(
         base_url,
         "/v1/chat/completions",
@@ -1116,8 +1353,9 @@ def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
     if not _extract_chat_text(recovery).strip():
         raise RuntimeError("post-cancel follow-up request returned empty content")
 
-    # Re-check foreground conversation continuity if prior prefix turn ran.
-    fg_ok = False
+    # Re-check foreground conversation continuity using observable prefix-cache reuse when prior turn ran.
+    fg_cached = None
+    fg_ok = None
     if foreground_messages:
         _, fg = _http_post_json(
             base_url,
@@ -1137,13 +1375,142 @@ def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
         )
         if not _extract_chat_text(fg).strip():
             raise RuntimeError("foreground follow-up after cancel returned empty content")
+        fg_cached = _extract_cached_tokens(fg)
+        if fg_cached <= 0:
+            raise RuntimeError(
+                f"foreground follow-up after cancel lost prefix continuity (cached_tokens={fg_cached})"
+            )
         fg_ok = True
 
     return {
         "aborted_after_bytes": first_chunk_bytes,
+        "aborted_after_chunks": nonterminal_chunks,
         "foreground_continuity": fg_ok,
-        "detail": f"socket dropped after {first_chunk_bytes}B, single-slot recovery ok"
-        + (", foreground continuity ok" if fg_ok else ""),
+        "foreground_cached_tokens": fg_cached,
+        "detail": f"socket dropped after {first_chunk_bytes}B ({nonterminal_chunks} chunk), recovery ok"
+        + (f", foreground continuity ok (cached_tokens={fg_cached})" if fg_ok else ""),
+    }
+
+
+def _e2e_concurrent_queue_and_cancel(cfg):
+    """Exercise concurrent request arrival (queuing under -np 1, parallel under -np > 1) and mid-flight cancel.
+
+    Asserts completion semantics and isolation without assuming parallel timing overlap, so the same
+    scenario covers server defer-queue behavior today and multi-slot execution when enabled later.
+    """
+    base_url = cfg["base_url"]
+    timeout = cfg["timeout"]
+    n_out = cfg["e2e_output_tokens"]
+
+    # Sub-check A: two simultaneous streaming requests with distinct prompts both complete cleanly.
+    barrier = threading.Barrier(2)
+    pair_results = {}
+    pair_errors = {}
+
+    def _run_stream(key, prompt):
+        try:
+            barrier.wait(timeout=min(timeout, 30))
+            body = {
+                "model": "inferssd-local",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0,
+                "max_tokens": n_out,
+                "cache_prompt": False,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            chunks, done = _http_post_sse(base_url, "/v1/chat/completions", body, timeout)
+            pair_results[key] = _validate_oai_chat_stream(
+                chunks, done, label=f"concurrent stream {key}", require_usage=True
+            )
+        except Exception as exc:
+            pair_errors[key] = exc
+
+    t_a = threading.Thread(
+        target=_run_stream,
+        args=("A", "Reply with one concise sentence naming rail corridor ALPHA."),
+    )
+    t_b = threading.Thread(
+        target=_run_stream,
+        args=("B", "Reply with one concise sentence naming rail corridor BRAVO."),
+    )
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=timeout + 15)
+    t_b.join(timeout=timeout + 15)
+    if t_a.is_alive() or t_b.is_alive():
+        raise RuntimeError("concurrent streaming pair timed out")
+    if pair_errors:
+        detail = "; ".join(f"{k}: {v}" for k, v in sorted(pair_errors.items()))
+        raise RuntimeError(f"concurrent streaming pair failed: {detail}")
+
+    # Sub-check B: abort request 1 mid-stream while request 2 is concurrently in flight / queued.
+    started = threading.Event()
+    peer_result = {}
+    peer_error = {}
+    abort_result = {}
+    abort_error = {}
+
+    def _run_aborted():
+        try:
+            nbytes, nchunks = _abort_active_chat_stream(
+                base_url,
+                [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a detailed multi-paragraph audit."}],
+                timeout,
+                on_first_generation=started.set,
+                hold_s=0.05,
+            )
+            abort_result["bytes"] = nbytes
+            abort_result["chunks"] = nchunks
+        except Exception as exc:
+            abort_error["err"] = exc
+            started.set()
+
+    def _run_peer():
+        try:
+            if not started.wait(timeout=min(timeout, 120)):
+                raise RuntimeError("timed out waiting for peer stream to enter generation")
+            if abort_error:
+                return
+            body = {
+                "model": "inferssd-local",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0,
+                "max_tokens": n_out,
+                "cache_prompt": False,
+                "messages": [{"role": "user", "content": "Acknowledge concurrent peer recovery in one sentence."}],
+            }
+            chunks, done = _http_post_sse(base_url, "/v1/chat/completions", body, timeout)
+            peer_result["stream"] = _validate_oai_chat_stream(
+                chunks, done, label="concurrent queued peer", require_usage=True
+            )
+        except Exception as exc:
+            peer_error["err"] = exc
+
+    t1 = threading.Thread(target=_run_aborted)
+    t2 = threading.Thread(target=_run_peer)
+    t1.start()
+    t2.start()
+    t1.join(timeout=timeout + 15)
+    t2.join(timeout=timeout + 15)
+    if t1.is_alive() or t2.is_alive():
+        raise RuntimeError("concurrent abort + peer check timed out")
+    if abort_error:
+        raise RuntimeError(f"concurrent abort probe failed: {abort_error['err']}")
+    if peer_error:
+        raise RuntimeError(f"concurrent peer failed after sibling abort: {peer_error['err']}")
+    if "stream" not in peer_result:
+        raise RuntimeError("concurrent peer did not produce a result")
+
+    return {
+        "pair_chunks": {k: pair_results[k]["chunks"] for k in ("A", "B")},
+        "aborted_after_bytes": abort_result["bytes"],
+        "peer_finish_reason": peer_result["stream"]["finish_reason"],
+        "detail": (
+            f"2 simultaneous streams ok (A={pair_results['A']['chunks']}, B={pair_results['B']['chunks']} chunks); "
+            f"abort ({abort_result['bytes']}B) + concurrent peer ok ({peer_result['stream']['finish_reason']})"
+        ),
     }
 
 
@@ -1196,16 +1563,31 @@ def _e2e_mtp_multiturn(cfg):
         text = _extract_chat_text(resp)
         if not text.strip():
             raise RuntimeError(f"MTP turn {idx} returned empty response")
-        timings = resp.get("timings") or {}
+        timings = resp.get("timings") if isinstance(resp.get("timings"), dict) else {}
+        draft_n = timings.get("draft_n")
+        draft_accepted = timings.get("draft_n_accepted")
+        if not isinstance(draft_n, int) or draft_n <= 0:
+            raise RuntimeError(
+                f"MTP turn {idx} reported no speculative drafting (timings.draft_n={draft_n!r}); "
+                "drafter is unavailable or disabled (use a model with a native MTP head or pass --draft-model)"
+            )
+        if not isinstance(draft_accepted, int) or draft_accepted < 0 or draft_accepted > draft_n:
+            raise RuntimeError(
+                f"MTP turn {idx} reported invalid timings.draft_n_accepted={draft_accepted!r} "
+                f"for draft_n={draft_n}"
+            )
         turns.append({
             "turn": idx,
             "predicted_n": timings.get("predicted_n"),
-            "drafted_n": timings.get("drafted_n"),
-            "drafted_accepted": timings.get("drafted_accepted"),
+            "draft_n": draft_n,
+            "draft_n_accepted": draft_accepted,
         })
     return {
         "turns": turns,
-        "detail": f"2 adaptive-draft turns ok (drafted={[t.get('drafted_n') for t in turns]})",
+        "detail": (
+            f"2 adaptive-draft turns ok (draft_n={[t['draft_n'] for t in turns]}, "
+            f"accepted={[t['draft_n_accepted'] for t in turns]})"
+        ),
     }
 
 
@@ -1269,6 +1651,7 @@ def _run_e2e_session(cfg):
         ("tool_and_grammar", lambda: _e2e_tool_and_grammar(cfg)),
         ("prefix_cache_multiturn", lambda: _e2e_prefix_cache_multiturn(cfg)),
         ("cancel_and_slot_hygiene", lambda: _e2e_cancel_and_slot_hygiene(cfg, fg_messages)),
+        ("concurrent_queue_and_cancel", lambda: _e2e_concurrent_queue_and_cancel(cfg)),
         ("long_prompt", lambda: _e2e_long_prompt(cfg)),
     ]
     if cfg.get("run_mtp"):
@@ -1588,7 +1971,7 @@ def main(argv=None):
     parser.add_argument("--numeric-context", type=int,
                         help="Shared --context for Phase 1 numeric mode (auto-sized if omitted)")
     parser.add_argument("--e2e-context", type=int,
-                        help="Shared --context for Phase 2 E2E server (default: 8192 for 4k, 49152 for 36k)")
+                        help="Shared --context for Phase 2 E2E server (auto-sized in 8192-token steps: 8192 for 4k, 57344 for default 36k)")
     parser.add_argument("--configs", default="numeric,default",
                         help="Comma-separated Phase 1 configs: numeric,default (default: numeric,default)")
     parser.add_argument("--both-orders", action="store_true",
@@ -1615,6 +1998,17 @@ def main(argv=None):
     run_phase2 = mode in ("all", "e2e")
     if run_phase1 and not args.base_build:
         raise SystemExit(f"--base-build is required for --mode {mode}")
+
+    short_text = long_tier = long_reason = long_text = None
+    e2e_ctx = None
+    if run_phase2:
+        try:
+            _, short_text, _ = resolve_prompt("512")
+            long_tier, long_reason = select_long_prompt_tier(args.long_prompt, base_ref=args.base)
+            _, long_text, _ = resolve_prompt(long_tier)
+            e2e_ctx = e2e_context_for(long_tier, long_text, args.e2e_output_tokens, explicit=args.e2e_context)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -1688,10 +2082,6 @@ def main(argv=None):
 
     e2e_result = None
     if run_phase2:
-        _, short_text, _ = resolve_prompt("512")
-        long_tier, long_reason = select_long_prompt_tier(args.long_prompt, base_ref=args.base)
-        _, long_text, _ = resolve_prompt(long_tier)
-        e2e_ctx = e2e_context_for(long_tier, long_text, args.e2e_output_tokens, explicit=args.e2e_context)
         print(f"[STEP] Phase 2: running candidate E2E suite (long_prompt={long_tier} [{long_reason}], n_ctx={e2e_ctx}) ...")
         e2e_result = run_e2e(
             build_dir=args.candidate_build,

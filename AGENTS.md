@@ -126,17 +126,17 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 
 Open PRs as **Draft** while iterating; mark **Ready for review** only after local checks and Hosted CI pass so
 automated device review runs immediately on a clean head. Fixed verification prompts live in
-[bench/prompts/](bench/prompts/README.md): use [prompt-512.txt](bench/prompts/prompt-512.txt) by default for pre-PR
-checks; [prompt-4096.txt](bench/prompts/prompt-4096.txt) is **optional** (use it when verifying long-prefill,
-KV-spill, or formal benchmark changes, as 4K runs take much longer on weaker hardware). The filenames give
-approximate lengths; actual token counts depend on the tokenizer and chat template.
+[bench/prompts/](bench/prompts/README.md): Phase 1 A/B comparisons use [prompt-512.txt](bench/prompts/prompt-512.txt)
+by default, and Phase 2 E2E runs a mandatory long prompt — [prompt-36864.txt](bench/prompts/prompt-36864.txt)
+(`> 32,768` tokens) whenever `engine/ggml/` or `engine/src/` changed, and [prompt-4096.txt](bench/prompts/prompt-4096.txt)
+otherwise. The filenames give approximate lengths; actual token counts depend on the tokenizer and chat template.
 
 | Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
 | Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/dev/preflight.py](scripts/dev/preflight.py) |
 | Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/dev/preflight.py](scripts/dev/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/reference/machine-profile.md](docs/reference/machine-profile.md) |
 | Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/dev/check-native.py](scripts/dev/check-native.py) · [docs/development/testing.md](docs/development/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, server, placement, or perf | Run unified same-device verification: Phase 1 base vs. candidate `512`-token A/B (`numeric` + `default`, optional `--both-orders`) plus Phase 2 single-server candidate E2E (streaming contract, tool/JSON-schema regex/`/v1/responses`, multi-turn prefix cache + reasoning, mid-stream cancel recovery, and mandatory long prompt — auto-selected `4K` generally or `36K` crossing `32,768` tokens whenever `engine/ggml/` or `engine/src/` changes, asserting no `ubatch=1` fallback; add `--mtp` or `--mmproj` when touching those paths). Record exact SHAs, hardware class, backend, model/quant, counters, and E2E results | [scripts/dev/verify-local.py](scripts/dev/verify-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
+| Runtime, model, server, placement, or perf | Run unified same-device verification: Phase 1 base vs. candidate `512`-token A/B (`numeric` + `default`, optional `--both-orders`) plus Phase 2 single-server candidate E2E (streaming contract, tool/JSON-schema regex/`/v1/responses`, multi-turn prefix cache + reasoning, mid-stream cancel recovery + foreground prefix continuity, concurrent request queuing/cancel isolation, and mandatory long prompt — auto-selected `4K` generally or `36K` crossing `32,768` tokens whenever `engine/ggml/` or `engine/src/` changes, asserting no `ubatch=1` fallback; add `--mtp` or `--mmproj` when touching those paths). Record exact SHAs, hardware class, backend, model/quant, counters, and E2E results | [scripts/dev/verify-local.py](scripts/dev/verify-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
 
 ## Review workflow and responsibility boundaries
 
