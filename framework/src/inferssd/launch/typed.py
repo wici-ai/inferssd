@@ -168,6 +168,7 @@ PROFILES: dict[str, Optional[str]] = {
     "qwen4exp": None,  # Qwen3.8-Flash-Next
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
+    "minimax-m3": None,
 }
 # Architectures with a routed SSD executor in llama_ssd::describe_experts.
 SSD_ARCHITECTURES = {
@@ -176,6 +177,7 @@ SSD_ARCHITECTURES = {
     "kimi-k3": "kimi-k3",
     "qwen4exp": "qwen4exp",
     "qwen35moe": "qwen35moe",
+    "minimax-m3": "minimax-m3",
 }
 # The default launch profile also covers ordinary-graph models.
 ARCHITECTURES = {**SSD_ARCHITECTURES, "gemma4": "gemma4"}

@@ -611,6 +611,7 @@ def test_routed_estimate_reserves_vram_for_other_compute_processes(tmp_path):
         ("qwen35moe", "ffn_up_exps.scale", "unsupported per-expert scales"),
         ("qwen4exp", "ffn_gate_up_exps.weight", "mixes separate and fused gate/up"),
         ("qwen35moe", None, ""),
+        ("minimax-m3", None, ""),
     ],
 )
 def test_explicit_target_requires_a_supported_ssd_path(

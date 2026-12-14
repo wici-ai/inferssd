@@ -732,6 +732,7 @@ def qwen_like(arch="qwen4exp"):
         (qwen_like, "qwen4exp"),
         (partial(qwen_like, "qwen35moe"), "qwen35moe"),
         (partial(qwen_like, "kimi-k3"), "kimi-k3"),
+        (partial(qwen_like, "minimax-m3"), "minimax-m3"),
     ],
 )
 def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
