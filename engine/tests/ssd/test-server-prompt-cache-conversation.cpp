@@ -204,6 +204,26 @@ static void test_chat_request_reports_the_opening() {
     require(prefix(one_turn, "conversation_prefix_chars") == system + first,
             "the opening ends after the first user message");
 
+    const auto fetched = [&](const std::string & text) {
+        const json messages = json::array({ { {"role", "system"}, {"content", "Be brief."} },
+                                             { {"role", "user"}, {"content", text} } });
+        return parse(messages.dump().c_str());
+    };
+    const std::string header = "\nWeb page content:\n---\n";
+    for (size_t end : { 32, 4095, 4096, 4097, 8192 }) {
+        const std::string page = header + std::string(end - header.size(), 'a') + "\n---\n\n";
+        const auto summary = fetched(page + "Summarize.");
+        const std::string page_prefix = system + "<|im_start|>user\n" + page;
+        require(prefix(summary, "context_prefix_chars") == page_prefix &&
+                prefix(fetched(page + "Find the price."), "context_prefix_chars") == page_prefix,
+                "the fetched page can be reused with a different question");
+        require(summary.at("prompt") == page_prefix + "Summarize.<|im_end|>\n<|im_start|>assistant\n",
+                "the page checkpoint leaves the prompt unchanged");
+        require(!fetched("Notes:\n---\n" + page).contains("context_prefix_chars"), "ordinary pasted text is unchanged");
+        require(!fetched(page).contains("context_prefix_chars"), "a missing question has no boundary");
+    }
+    require(!fetched("Web page content:\n---\n---\nAsk").contains("context_prefix_chars"), "missing page");
+
     const json later = parse(R"([{"role": "system", "content": "Be brief."},
                                  {"role": "user", "content": "What is two plus two?"},
                                  {"role": "assistant", "content": "Four."},

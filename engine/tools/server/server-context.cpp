@@ -4700,7 +4700,8 @@ private:
                             if (llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
                                 slot.prompt_batch.n_kept                   = n_kept;
                                 slot.prompt_batch.kept_row_end             = batch.n_tokens;
-                                slot.prompt_batch.kept_materialize_on_save = false;
+                                // Preserve a branch inside the shared prefix before the final batch reuses the keep buffer.
+                                slot.prompt_batch.kept_materialize_on_save = n_kept < slot.task->points.n_shared;
                                 if (n_tokens_prev == 0) {
                                     force_single_slot_batch = true;
                                 }
@@ -5033,11 +5034,12 @@ private:
             i_next = i + n_tokens;
 
             for (auto & slot : slots) {
-                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
-                    checkpoint_decoded_prompt(slot);
-                }
+                // Attach the in-batch checkpoint before saving the shared prefix that contains it.
                 if (slot.prompt_batch.n_kept > 0 && slot.prompt_batch.kept_row_end <= i_next && slot.task) {
                     checkpoint_kept_state(slot);
+                }
+                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
+                    checkpoint_decoded_prompt(slot);
                 }
             }
 
