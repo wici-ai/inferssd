@@ -49,7 +49,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
+          manifest_script=scripts/ci/run-ci-manifest.py
+          [ -f "$manifest_script" ] || manifest_script=scripts/inferssd/run-ci-manifest.py
+          python3 "$manifest_script" export \
             --build-dir "$INFERSSD_BUILD_DIR" \
             --source-dir "$PWD" \
             --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
@@ -98,7 +100,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $buildDir = $env:INFERSSD_BUILD_DIR
-          python scripts/inferssd/run-ci-manifest.py export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
+          $manifestScript = if (Test-Path -LiteralPath 'scripts/ci/run-ci-manifest.py') { 'scripts/ci/run-ci-manifest.py' } else { 'scripts/inferssd/run-ci-manifest.py' }
+          python $manifestScript export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = Join-Path $env:RUNNER_TEMP 'windows-ci-bundle.zip'
           $paths = Join-Path $buildDir 'ci-bundle-paths.txt'

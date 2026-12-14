@@ -12,16 +12,20 @@ once, exports a portable manifest (`scripts/inferssd/run-ci-manifest.py`), and d
 8 independent test shards. On macOS, 4 parallel shards each build only the CMake test targets assigned to
 that shard (plus CLI/smoke targets on the final shard). Within each shard, portable tests and the allowlisted
 pure-compute CPU sink cases run in parallel, while `RUN_SERIAL`, memory-envelope/`device` cases, and (on
-macOS) GPU-initializing binaries run serially. The required `cpu-unit` check aggregates `linux-build` and all
-Linux shards; the required `python` check aggregates Python 3.9, 3.12, and 3.14.
+macOS) GPU-initializing binaries run serially. A lightweight `changes` job checks whether any native engine,
+CMake, or native CI files changed; non-native pull requests and merges (such as docs-only or Python-only
+changes) skip the native build and shard jobs while the required `cpu-unit` aggregate gate still completes
+cleanly. The required `cpu-unit` check aggregates `changes`, `linux-build`, and all Linux shards; the required
+`python` check aggregates Python 3.9, 3.12, and 3.14.
 
 Same-repository pull requests, pushes to `main`, and manual runs can use dedicated warm builders configured
 via repository Actions variables (`INFERSSD_LINUX_CI_BUILD_RUNNER`, `INFERSSD_LINUX_BUILD_RUNNER`,
 `INFERSSD_WINDOWS_CI_BUILD_RUNNER`, `INFERSSD_WINDOWS_PR_RUNNER`, `INFERSSD_WINDOWS_BUILD_RUNNER`,
 `INFERSSD_WINDOWS_CUDA_BUILD_RUNNER`, and non-PR `INFERSSD_MACOS_BUILD_RUNNER`), retaining compatible CMake
 and Ninja outputs in the runner tool cache keyed by CMake inputs, toolchain identity, and configure flags.
-Fork pull requests stay on hosted runners (with optional `INFERSSD_*_CI_RUNNER` / `*_HEAVY_TEST_RUNNER` /
-`INFERSSD_WINDOWS_SSD_RUNNER` overrides). Native builds use `sccache`, supporting an optional GCS bucket
+Test shards and fork pull requests default to standard public hosted runners (`ubuntu-24.04`, `macos-15`,
+`windows-2025`), with optional `INFERSSD_*_CI_RUNNER` / `*_HEAVY_TEST_RUNNER` / `INFERSSD_WINDOWS_SSD_RUNNER`
+overrides when set. Native builds use `sccache`, supporting an optional GCS bucket
 (`SCCACHE_GCS_BUCKET` / `INFERSSD_SCCACHE_GCS_BUCKET`) on self-hosted runners and Actions cache on hosted
 runners.
 

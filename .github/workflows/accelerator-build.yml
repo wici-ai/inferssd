@@ -139,12 +139,12 @@ jobs:
         with:
           # A relative path keeps the cache version the same on both Windows runner drives.
           path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
-          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/release/install-cuda-redist.ps1', 'scripts/install-cuda-redist.ps1') }}
       - name: CUDA toolkit
         # The compiler, runtime, CCCL and cuBLAS archives, each checked against NVIDIA's manifest.
         shell: pwsh
         env:
-          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+          INSTALLER_HASH: ${{ hashFiles('scripts/release/install-cuda-redist.ps1', 'scripts/install-cuda-redist.ps1') }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'cuda'
           $archives = '.cache/cuda-archives'
@@ -158,7 +158,8 @@ jobs:
               return
             }
           }
-          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          $cudaScript = if (Test-Path -LiteralPath 'scripts/release/install-cuda-redist.ps1') { 'scripts/release/install-cuda-redist.ps1' } else { 'scripts/install-cuda-redist.ps1' }
+          & $cudaScript -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
           if ($persistent) { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
       - name: Set up Windows compiler cache
         uses: ./.github/actions/windows-compiler-cache

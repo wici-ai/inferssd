@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   SCCACHE_GHA_ENABLED: "true"
@@ -138,16 +139,127 @@ jobs:
           PYTHON_CHECKS: ${{ needs.python-check.result }}
         run: test "$PYTHON_CHECKS" = success
 
-  linux-build:
+  changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.detect.outputs.native }}
+    steps:
+      - name: Classify changed paths
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          NATIVE_PATTERNS = (
+              re.compile(r"^engine/"),
+              re.compile(r"^CMakeLists\.txt$"),
+              re.compile(r"^CMakePresets\.json$"),
+              re.compile(r"^\.github/workflows/ci\.yml$"),
+              re.compile(r"^\.github/workflows/ci-native-build\.yml$"),
+              re.compile(r"^\.github/actions/"),
+              re.compile(r"^scripts/(.*/)?run-ci-manifest\.py$"),
+              re.compile(r"^scripts/(.*/)?engine-resources\.py$"),
+          )
+
+          def write_out(native: bool, reason: str) -> None:
+              val = "true" if native else "false"
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"native={val}\n")
+              print(f"native={val} ({reason})")
+
+          event = os.environ.get("EVENT", "")
+          repo = os.environ.get("REPO", "")
+          if event == "workflow_dispatch":
+              write_out(True, "workflow_dispatch runs full native CI")
+              raise SystemExit(0)
+
+          paths: list[str] = []
+          try:
+              if event == "pull_request":
+                  pr_num = os.environ.get("PR_NUMBER", "")
+                  if not pr_num:
+                      write_out(True, "missing pull_request number; fail-safe native=true")
+                      raise SystemExit(0)
+                  raw = subprocess.check_output(
+                      ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr_num}/files"],
+                      text=True,
+                  )
+                  dec = json.JSONDecoder()
+                  idx = 0
+                  items = []
+                  while idx < len(raw):
+                      chunk = raw[idx:].lstrip()
+                      if not chunk:
+                          break
+                      obj, end = dec.raw_decode(chunk)
+                      if isinstance(obj, list):
+                          items.extend(obj)
+                      idx += len(raw[idx:]) - len(chunk) + end
+                  if not items or len(items) >= 3000:
+                      write_out(True, f"PR file list size {len(items)} (empty or API cap); fail-safe native=true")
+                      raise SystemExit(0)
+                  for item in items:
+                      for key in ("filename", "previous_filename"):
+                          val = item.get(key)
+                          if val:
+                              paths.append(val)
+              elif event == "push":
+                  before = os.environ.get("BEFORE", "")
+                  after = os.environ.get("AFTER", "")
+                  if not before or set(before) == {"0"} or not after:
+                      write_out(True, "missing push before SHA; fail-safe native=true")
+                      raise SystemExit(0)
+                  raw = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/compare/{before}...{after}"],
+                      text=True,
+                  )
+                  data = json.loads(raw)
+                  files = data.get("files") or []
+                  if not files or len(files) >= 300:
+                      write_out(True, f"push compare files {len(files)} (empty or API cap); fail-safe native=true")
+                      raise SystemExit(0)
+                  for item in files:
+                      for key in ("filename", "previous_filename"):
+                          val = item.get(key)
+                          if val:
+                              paths.append(val)
+              else:
+                  write_out(True, f"unhandled event {event!r}; fail-safe native=true")
+                  raise SystemExit(0)
+          except Exception as exc:
+              write_out(True, f"API error ({exc}); fail-safe native=true")
+              raise SystemExit(0)
+
+          matched = [p for p in paths if any(pat.search(p) for pat in NATIVE_PATTERNS)]
+          if matched:
+              write_out(True, f"{len(matched)} native/build path(s) changed, e.g. {matched[0]}")
+          else:
+              write_out(False, f"{len(paths)} non-native path(s) changed")
+          PY
+
+  linux-build:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'
+    needs: changes
     # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
     uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@main
     with:
       platform: linux
 
   cpu-unit-shard:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: linux-build
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'
+    needs: [changes, linux-build]
     runs-on: ${{ matrix.shard <= 4 && vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
@@ -195,20 +307,29 @@ jobs:
             | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
 
   cpu-unit:
-    # Retain the required check after every native Linux shard has finished.
+    # Retain the required check after every native Linux shard has finished (or pass immediately when native CI is skipped).
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    needs: [linux-build, cpu-unit-shard]
+    needs: [changes, linux-build, cpu-unit-shard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Check every Linux native test shard
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          NATIVE_CHANGED: ${{ needs.changes.outputs.native }}
           BUILD_CHECK: ${{ needs.linux-build.result }}
           NATIVE_CHECKS: ${{ needs.cpu-unit-shard.result }}
-        run: test "$BUILD_CHECK" = success && test "$NATIVE_CHECKS" = success
+        run: |
+          test "$CHANGES_RESULT" = success
+          if [ "$NATIVE_CHANGED" != true ]; then
+            echo "No native engine or build files changed; skipped Linux native suite."
+            exit 0
+          fi
+          test "$BUILD_CHECK" = success && test "$NATIVE_CHECKS" = success
 
   macos:
-    if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
+    if: (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))) && needs.changes.outputs.native == 'true'
+    needs: changes
     runs-on: ${{ vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER) || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
     strategy:
@@ -297,15 +418,16 @@ jobs:
           grep -q '148/148 tests passed' mac-operators.log
 
   windows-build:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'
+    needs: changes
     # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
     uses: wici-ai/inferssd/.github/workflows/ci-native-build.yml@main
     with:
       platform: windows
 
   windows:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: windows-build
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'
+    needs: [changes, windows-build]
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     strategy:

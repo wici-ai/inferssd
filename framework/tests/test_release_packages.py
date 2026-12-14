@@ -476,16 +476,28 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+    changes = ci["jobs"]["changes"]
+    assert changes["runs-on"] == "ubuntu-24.04"
+    assert "native" in changes["outputs"]
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
     assert 1 <= len(shards) <= 4
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
-    assert "needs" not in ci["jobs"]["macos"]
-    assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert ci["jobs"]["macos"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["macos"]["if"]
+    assert ci["jobs"]["cpu-unit-shard"]["needs"] == ["changes", "linux-build"]
     assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
-    assert ci["jobs"]["windows"]["needs"] == "windows-build"
+    assert ci["jobs"]["windows"]["needs"] == ["changes", "windows-build"]
     assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
     assert "cpu-smoke" not in ci["jobs"]
     assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
+    assert ci["jobs"]["linux-build"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["linux-build"]["if"]
+    assert ci["jobs"]["windows-build"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["windows-build"]["if"]
+    assert set(ci["jobs"]["cpu-unit"]["needs"]) == {"changes", "linux-build", "cpu-unit-shard"}
+    cpu_unit_run = ci["jobs"]["cpu-unit"]["steps"][0]["run"]
+    assert 'test "$CHANGES_RESULT" = success' in cpu_unit_run
+    assert 'if [ "$NATIVE_CHANGED" != true ]' in cpu_unit_run
     assert ci["jobs"]["linux-build"]["uses"].split("@") == [
         "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
         "main",
