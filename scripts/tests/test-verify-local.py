@@ -372,7 +372,14 @@ class VerifyLocalTests(unittest.TestCase):
         t.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
-            res = verify_local._send_request(url, "hello", 1, timeout=10)
+            # Simulate a coarse Windows GetTickCount64 monotonic_ns clock (15.6 ms ticks):
+            # _send_request must use high-resolution perf_counter_ns just like bench/stream_chat.py.
+            orig_mono_ns = verify_local.time.monotonic_ns
+            verify_local.time.monotonic_ns = lambda: 1_000_000_000
+            try:
+                res = verify_local._send_request(url, "hello", 1, timeout=10)
+            finally:
+                verify_local.time.monotonic_ns = orig_mono_ns
             self.assertEqual(res["tokens"], [42])
             self.assertEqual(len(res["probs"]), 1)
             self.assertEqual(res["prompt_ms"], 12.5)

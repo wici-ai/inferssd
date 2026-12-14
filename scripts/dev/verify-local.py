@@ -1076,13 +1076,15 @@ def _send_request(base_url, prompt_text, n_out, fields=None, timeout=600,
     }
     body.update(fields or {})
     records = []
-    start_ns = time.monotonic_ns()
+    # Match bench/stream_chat.py's high-resolution perf_counter_ns clock so Windows (where
+    # time.monotonic_ns uses 15.6 ms GetTickCount64 ticks) records strictly increasing milestones.
+    start_ns = time.perf_counter_ns()
     with urllib.request.urlopen(sc.request(base_url + "/completion", body), timeout=rem()) as r:
         for event in sc.events(r):
             if time.monotonic() > deadline:
                 raise TimeoutError(f"request exceeded {timeout}s deadline")
-            records.append({"event": event, "monotonic_ns": time.monotonic_ns()})
-    end_ns = time.monotonic_ns()
+            records.append({"event": event, "monotonic_ns": time.perf_counter_ns()})
+    end_ns = time.perf_counter_ns()
     summary = sc.summarize(records, start_ns, end_ns, ids, n_out)
     probs = [
         [[c["id"], c["logprob"]] for c in p["top_logprobs"]] + [[p["id"], p["logprob"]]]
