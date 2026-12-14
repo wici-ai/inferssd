@@ -798,11 +798,16 @@ struct common_speculative_state_dflash : public common_speculative_state {
         const llama_pos first_pos = batch.pos
                 ? batch.pos[rows.front()]
                 : (llama_memory_seq_pos_max(llama_get_memory(target), target_seq_id) - (llama_pos) rows.size() + 1);
-        if (first_pos < 0 || first_pos > llama_memory_seq_pos_max(mem, 0) + 1) {
-            // The target can restore a cached prefix for which we have no captured rows.
+        if (first_pos < 0) {
             return true;
         }
-        if (!llama_memory_seq_rm(mem, 0, first_pos, -1)) {
+        // A target-only restore can leave a gap in the draft cache. DFlash2 can propose
+        // from the fresh suffix at its original positions. The full target verifies it.
+        const bool gap = first_pos > llama_memory_seq_pos_max(mem, 0) + 1;
+        if (gap && !selector_top_k) {
+            return true;
+        }
+        if (!llama_memory_seq_rm(mem, 0, gap ? 0 : first_pos, -1)) {
             return false;
         }
 
@@ -871,12 +876,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
     void draft(const common_params_speculative & params, const llama_tokens & prompt,
             llama_token last, llama_pos pos0, llama_tokens & result) override {
-        GGML_UNUSED(pos0);
         last_draft_graph_rebuilt = false;
         auto * ctx = draft_context.get();
         auto * mem = llama_get_memory(ctx);
-        const llama_pos start = (llama_pos) prompt.size();
-        // A checkpoint restore may skip target prefill. Only draft with a matching injected prefix.
+        const llama_pos start = selector_top_k ? pos0 : (llama_pos) prompt.size();
+        // Only draft when the injected rows reach the current target position.
         if (start <= 0 || llama_memory_seq_pos_max(mem, 0) < start - 1 || !llama_memory_seq_rm(mem, 0, start, -1)) {
             return;
         }

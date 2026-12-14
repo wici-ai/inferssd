@@ -598,6 +598,11 @@ bool run_speculative_case(
             }
         }
 
+        // Simulate a target-only cache restore before the first verification. DFlash2 must
+        // resume from these rows and still match the target's greedy output after rollback.
+        if (generated.size() == 1 && common_speculative_paired_type(dft_model) == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            common_speculative_clear(spec);
+        }
         const llama_pos base_pos = (llama_pos) hist.size();
         common_batch_clear(batch);
         common_batch_add(batch, last, base_pos, { 0 }, true);

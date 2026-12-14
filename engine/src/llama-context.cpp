@@ -562,7 +562,7 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+            if (output_reserve(params.n_seq_max, params.n_seq_max) < params.n_seq_max) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
 
@@ -4825,7 +4825,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     n_queued_tokens += n_tokens;
 
     // reserve output buffer
-    if (output_reserve(n_tokens) < n_tokens) {
+    if (output_reserve(n_tokens, n_tokens) < n_tokens) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_tokens);
         return -2;
     };
@@ -5420,7 +5420,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         }
 
         // reserve output buffer
-        if (output_reserve(n_outputs_all) < n_outputs_all) {
+        if (!output_reserve(n_outputs_all, n_tokens_all)) {
             LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
             return -2;
         };
@@ -5865,7 +5865,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -5896,9 +5896,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     embd_nextn.size = cparams.embeddings_nextn ? (size_t) hparams.n_embd_h() *
         (cparams.embeddings_nextn_masked ? (size_t) n_outputs_max : (size_t) n_batch) : 0;
 
+    // Layer captures include all rows of this batch, including rows without logits.
     for (bool enabled : cparams.embeddings_layer_inp) {
         if (enabled) {
-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
+            embd_layer_inp_float_count += (size_t) n_embd * n_tokens;
         }
     }
 
@@ -5986,7 +5987,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il]) {
             embd_layer_inp[il] = buffer_view<float>{
-                (float *) (base + offset), (size_t) n_embd * n_batch};
+                (float *) (base + offset), (size_t) n_embd * n_tokens};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
             embd_layer_inp[il] = {nullptr, 0};
@@ -8219,7 +8220,7 @@ void llama_context::opt_epoch_iter(
         }
 
         // reserve output buffer
-        if (output_reserve(n_outputs_all) < n_outputs_all) {
+        if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
             LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
             GGML_ABORT("TODO: handle this error");
         };
