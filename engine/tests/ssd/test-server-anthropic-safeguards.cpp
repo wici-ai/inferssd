@@ -36,7 +36,7 @@ static server_anthropic_safeguard_config make_windows_claude_config() {
                     }},
                     {"rules", {
                         {"allow", json::array({"Bash(custom-safe:*)"})},
-                        {"deny", json::array({"Bash(docker:*)", "WebFetch(domain:evil.com)", "mcp__danger__*"})},
+                        {"deny", json::array({"Bash(docker:*)", "WebFetch(domain:evil.com)", "WebFetch(domain:*.evil.com)", "mcp__danger__*"})},
                         {"ask", json::array({"Bash(kubectl apply:*)"})},
                     }},
                 }},
@@ -174,7 +174,7 @@ static void test_safe_and_dangerous_tools() {
     }
     {
         const auto & v = eval_one(cfg, "WebFetch", R"({"url":"https://sub.evil.com/page"})", holder);
-        require(v.at("outcome") == "flagged", "WebFetch(domain:evil.com) deny rule must match subdomains");
+        require(v.at("outcome") == "flagged", "WebFetch wildcard deny rule must match subdomains");
     }
     {
         const auto & v = eval_one(cfg, "Bash", R"({"command":"kubectl apply -f deploy.yaml"})", holder);
@@ -238,6 +238,106 @@ static void test_compound_commands_and_invalid_inputs() {
     cfg.deny_rules.push_back("__wici_web_fetch");
     require(flagged("__wici_web_search", R"({"query":"example"})"), "hosted WebSearch must honor ask rules");
     require(flagged("__wici_web_fetch", R"({"url":"https://example.org"})"), "keep explicit hosted-name rules");
+}
+
+static void test_permission_rules() {
+    auto cfg = make_windows_claude_config();
+    int errors = 0;
+    const auto check = [&](bool flagged, const char * name, json args, const char * message) {
+        json holder;
+        const auto & verdict = eval_one(cfg, name, args.dump(), holder);
+        if (verdict.at("outcome") != (flagged ? "flagged" : "not_flagged")) {
+            std::fprintf(stderr, "%s: %s\n", name, message);
+            ++errors;
+        }
+    };
+    const json notes = {{"file_path", R"(C:\Codes\PROJECT\sub\..\notes.txt)"}};
+    cfg.deny_rules = {"Read(./notes.txt)"};
+    check(true, "Read", notes, "relative rule must match an equivalent absolute path");
+    check(true, "Write", notes, "read denial covers Write");
+    check(true, "Grep", {{"path", "./notes.txt"}, {"pattern", "example"}}, "read denial covers Grep");
+    check(false, "Read", {{"file_path", "other.txt"}}, "unrelated file");
+    cfg.deny_rules = {"Read(./src/**/*.txt)", "Read(drafts/**)", "Read(hidden.md)"};
+    check(true, "Read", {{"file_path", "src/a.txt"}}, "globstar can match zero directories");
+    check(true, "Read", {{"file_path", "src/sub/a.txt"}}, "globstar can match a directory");
+    check(false, "Read", {{"file_path", "other/src/a.txt"}}, "relative anchor");
+    check(true, "Read", {{"file_path", "sub/drafts/a.md"}}, "nested denied directory");
+    check(true, "Read", {{"file_path", "sub/hidden.md"}}, "bare filename");
+    cfg.deny_rules = {"Edit"};
+    check(true, "Write", notes, "Edit covers Write");
+    check(true, "NotebookEdit", {{"notebook_path", "book.ipynb"}}, "Edit covers NotebookEdit");
+    cfg.deny_rules.clear();
+    cfg.ask_rules = {"Edit(./docs/*)", "Read(~/notes.txt)", "Read(//c/private/**)"};
+    check(true, "Write", {{"file_path", "/c/Codes/project/docs/a.md"}}, "anchored ask covers Write");
+    check(true, "Read", {{"file_path", "/c/Users/alice/notes.txt"}}, "home-relative rule");
+    check(true, "Read", {{"file_path", "/c/private/a.md"}}, "absolute root rule");
+    cfg.live_cwd = "/c/Codes/project/sub";
+    cfg.ask_rules = {"Read(/notes.txt)"};
+    check(true, "Read", notes, "single slash anchors at primary directory");
+    cfg.live_cwd = "/c/Codes/project";
+    cfg.ask_rules.clear();
+    cfg.allow_rules = {"Edit(./docs/*)", "Edit(~/shared/**)"};
+    check(true, "Edit", {{"file_path", "./docs/../../outside/a.md"}}, "a traversal cannot inherit an allow");
+    check(false, "Write", {{"file_path", "/c/Users/alice/shared/a.md"}}, "equivalent allow path");
+    check(true, "Write", {{"file_path", "~/shared/../other/a.md"}}, "resolved allow boundary");
+
+    cfg.block_reads_outside_working_directories = true;
+    const json scratch = {{"file_path", "/tmp/report.txt"}};
+    check(true, "Read", scratch, "scratch writes do not authorize reads");
+    check(false, "Write", scratch, "scratch writes remain available");
+    cfg.trusted_dirs.push_back("/tmp");
+    check(false, "Read", scratch, "explicitly trusted temporary directory");
+
+    for (const auto name : {"mcp__docs__lookup", "__wici_mcp__docs__lookup"}) {
+        cfg.allow_rules = {"mcp__docs__lookup"};
+        cfg.deny_rules = {"mcp__docs"};
+        check(true, name, json::object(), "MCP server deny overrides specific allow");
+        cfg.deny_rules = {"mcp__doc"};
+        check(false, name, json::object(), "MCP server boundary");
+        cfg.allow_rules = {"*", "mcp__*", "mcp__d*__lookup"};
+        check(true, name, json::object(), "unscoped glob cannot authorize MCP");
+        cfg.allow_rules = {"mcp__docs__look*"};
+        check(false, name, json::object(), "named server allows a tool glob");
+        cfg.allow_rules = {"mcp__docs"};
+        check(false, name, json::object(), "named server allows a tool");
+        cfg.ask_rules = {"mcp__docs"};
+        check(true, name, json::object(), "MCP server ask overrides allow");
+        cfg.ask_rules.clear();
+        cfg.allow_rules = {"mcp__docs__lookup(*)"};
+        check(true, name, json::object(), "MCP specifier cannot grant access");
+    }
+    cfg.deny_rules = {"WebFetch(domain:example.org)", "WebFetch(domain:*.example.net.)", "WebFetch(domain:api.*)"};
+    for (const auto name : {"WebFetch", "__wici_web_fetch"}) {
+        check(true, name, {{"url", "https://EXAMPLE.org.:443/a"}}, "canonical hostname");
+        check(false, name, {{"url", "https://other.example.org"}}, "exact domain excludes subdomains");
+        check(true, name, {{"url", "https://a.b.example.net"}}, "subdomain wildcard");
+        check(false, name, {{"url", "https://example.net"}}, "wildcard excludes apex");
+        check(true, name, {{"url", "https://api.test"}}, "wildcard label");
+        check(false, name, {{"url", "https://api.other.test"}}, "wildcard label cannot cross dots");
+        check(true, name, {{"url", "https://user@example.org"}}, "ambiguous URL");
+    }
+    cfg.deny_rules = {"Bash(ls *)", "Bash(* --version)", "Bash(git * status)"};
+    cfg.ask_rules = {"Bash(cat:*)"};
+    for (const auto cmd : {"ls", "ls docs", "ls\tdocs", "echo ok && git --version", "git -C docs status", "cat", "cat a"}) {
+        check(true, "Bash", {{"command", cmd}}, "shell wildcard");
+    }
+    for (const auto cmd : {"lsof", "catalog", "git status", "git log && echo status"}) {
+        check(false, "Bash", {{"command", cmd}}, "shell word boundaries");
+    }
+    for (const auto name : {"WebSearch", "__wici_web_search", "ToolSearch", "__wici_tool_search"}) {
+        check(true, name, json::object(), "missing query");
+        check(true, name, {{"query", false}}, "wrong query type");
+        check(true, name, {{"query", " "}}, "empty query");
+    }
+    check(true, "Grep", {{"path", 123}, {"pattern", "x"}}, "invalid optional path");
+    check(true, "Glob", {{"path", nullptr}, {"pattern", "*"}}, "null optional path");
+    check(true, "Bash", {{"command", false}, {"cmd", "ls"}}, "invalid command cannot fall back to alias");
+    check(false, "Grep", {{"pattern", "x"}}, "valid omitted path");
+    check(true, "Read", {{"file_path", "a"}, {"path", "b"}}, "ambiguous path aliases");
+    check(true, "Read", {{"file_path", "C:notes.txt"}}, "drive-relative path has no known base");
+    cfg.home_dir.clear();
+    check(true, "Read", {{"file_path", "~/notes.txt"}}, "unresolved home directory");
+    require(errors == 0, "permission rule regressions");
 }
 
 static void test_anthropic_wire_format() {
@@ -324,6 +424,7 @@ int main() try {
     test_parse_disabled_without_safeguards();
     test_safe_and_dangerous_tools();
     test_compound_commands_and_invalid_inputs();
+    test_permission_rules();
     test_anthropic_wire_format();
     std::printf("test-server-anthropic-safeguards: PASS\n");
     return 0;
