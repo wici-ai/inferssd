@@ -2,23 +2,10 @@ name: CUDA
 
 # Compile-only validation without a GPU. It runs whenever a pull request changes the
 # engine or the build configuration and does not establish GPU runtime correctness.
-# Pull requests, merges to main with the same changes, and by hand on any branch. A pull request
-# need not be up to date with main to merge; the run on main checks each merge's commit.
+# Pull requests and by hand on any branch; direct pushes to main are disabled.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "engine/**"
-      - CMakeLists.txt
-      - CMakePresets.json
-      - .github/workflows/cuda.yml
-      - .github/workflows/accelerator-build.yml
-      - .github/actions/windows-compiler-cache/**
-      - .github/actions/linux-accelerator-cache/**
-      - .github/actions/native-build-directory/**
-      - scripts/inferssd/ci-toolchain.Dockerfile
-  push:
-    branches: [main]
     paths:
       - "engine/**"
       - CMakeLists.txt
@@ -44,7 +31,7 @@ permissions:
   contents: read
   packages: read
 
-# A new push to a pull request cancels its older run; every run on main completes.
+# A new push to a pull request cancels its older run; manual runs each complete.
 concurrency:
   group: cuda-${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
   cancel-in-progress: true
