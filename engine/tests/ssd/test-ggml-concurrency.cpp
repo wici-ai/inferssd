@@ -120,12 +120,6 @@ void custom_op_verify_1t(struct ggml_tensor * dst, const struct ggml_tensor * a,
     }
 }
 
-bool abort_always(void * userdata) {
-    auto * count = static_cast<int *>(userdata);
-    (*count)++;
-    return true;
-}
-
 bool test_cpu_gdn_concat() {
     // Uneven channel partition and a transposed view with padding like the fused QKV+gate projection.
     constexpr int channels = 257, pitch = 384;
@@ -192,6 +186,12 @@ bool test_cpu_gdn_planes() {
     }
     ggml_free(ctx);
     return ok;
+}
+
+bool abort_always(void * userdata) {
+    auto * count = static_cast<int *>(userdata);
+    (*count)++;
+    return true;
 }
 
 bool test_cpu_single_thread_bypass() {
@@ -702,12 +702,12 @@ int main() {
     ok = test_cpu_single_thread_bypass() && ok;
     std::printf("  cpu_single_thread_bypass: %s\n", ok ? "OK" : "FAIL");
 
-    ok = test_cpu_gdn_concat() && ok;
-    ok = test_cpu_gdn_planes() && ok;
-
     const bool ok_cancel = test_cpu_multithread_cancel_and_reuse();
     std::printf("  cpu_multithread_cancel_and_reuse: %s\n", ok_cancel ? "OK" : "FAIL");
     ok = ok && ok_cancel;
+
+    ok = test_cpu_gdn_concat() && ok;
+    ok = test_cpu_gdn_planes() && ok;
 
     const bool ok_alloc = test_gallocr_wave_deferred_free();
     std::printf("  gallocr_wave_deferred_free: %s\n", ok_alloc ? "OK" : "FAIL");
