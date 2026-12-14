@@ -399,22 +399,53 @@ class VerifyLocalTests(unittest.TestCase):
             "seen_vision": False,
             "seen_tool": False,
             "concurrent_streams": 0,
+            "isolation_mode": "ok",
+            "req_seq": 0,
+            "last_abort_id": None,
+            "last_abort_tokens": None,
+            "track_cancel_close": False,
         }
         state_lock = threading.Lock()
+        cancel_release = threading.Event()
+        first_cancel_closed = threading.Event()
+
+        def _mock_tokenize(msgs):
+            """Deterministic mock chat tokenizer: shared BOS [1], distinct role tokens, per-word token IDs."""
+            if msgs and len(str(msgs[0].get("content", ""))) > 50000:
+                return list(range(1, state["long_token_count"] + 1))
+            role_id = {"system": 2, "user": 3, "assistant": 4}
+            toks = [1]  # shared template start token (<|im_start|>)
+            for m in msgs or []:
+                toks.append(role_id.get(m.get("role"), 5))
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    content = " ".join(str(p.get("text", "img")) for p in content if isinstance(p, dict))
+                for word in str(content).split():
+                    toks.append(100 + (sum(ord(ch) for ch in word) % 9000))
+                toks.append(9)  # turn end marker
+            toks.append(10)  # generation prompt marker
+            return toks
 
         class MockE2EHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *_args):
                 return
 
+            def _send_json(self, code, obj):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_GET(self):
                 if self.path == "/props":
-                    body = json.dumps({"default_generation_settings": {"n_ctx": state["n_ctx"]}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(200, {"default_generation_settings": {"n_ctx": state["n_ctx"]}})
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_POST(self):
@@ -423,27 +454,19 @@ class VerifyLocalTests(unittest.TestCase):
                 req = json.loads(raw.decode("utf-8"))
                 if self.path == "/apply-template":
                     msgs = req.get("messages") or []
-                    content = str(msgs[0].get("content", "")) if msgs else ""
-                    count = state["long_token_count"] if len(content) > 50000 else 512
-                    body = json.dumps({"tokens": list(range(1, count + 1))}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(200, {"tokens": _mock_tokenize(msgs)})
                     return
                 if self.path == "/completion":
                     n_out = int(req.get("n_predict", 1))
                     n_in = len(req.get("prompt") or [])
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
+                    parts = []
                     for i in range(n_out):
                         ev = {
                             "tokens": [40 + i],
                             "tokens_predicted": i + 1,
                             "completion_probabilities": [_sample_probs(40 + i)],
                         }
-                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                        parts.append(f"data: {json.dumps(ev)}\n\n".encode())
                     final = {
                         "stop": True,
                         "stop_type": "limit",
@@ -452,15 +475,17 @@ class VerifyLocalTests(unittest.TestCase):
                         "tokens_evaluated": n_in,
                         "timings": {"prompt_n": n_in, "predicted_n": n_out, "prompt_ms": 25.0, "predicted_ms": 10.0},
                     }
-                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+                    parts.append(f"data: {json.dumps(final)}\n\n".encode())
+                    payload = b"".join(parts)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                     return
                 if self.path == "/v1/responses":
                     state["seen_responses"] = True
-                    body = json.dumps({"id": "resp_1", "output": [{"type": "message", "content": "AB123"}]}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(200, {"id": "resp_1", "output": [{"type": "message", "content": "AB123"}]})
                     return
                 if self.path == "/v1/chat/completions":
                     if req.get("tools"):
@@ -471,38 +496,89 @@ class VerifyLocalTests(unittest.TestCase):
                             if any(part.get("type") == "image_url" for part in m["content"]):
                                 state["seen_vision"] = True
                     if req.get("stream"):
-                        is_cancel_probe = (req.get("max_tokens") == 256)
+                        is_cancel_probe = bool(req.get("ignore_eos"))
+                        track_close = bool(state["track_cancel_close"])
+                        with state_lock:
+                            state["req_seq"] += 1
+                            cid = f"cmpl-{state['req_seq']}"
+                        pt = len(_mock_tokenize(msgs))
+                        last_content = str(msgs[-1].get("content", "")) if msgs else ""
+                        is_alpha = "ALPHA" in last_content
+                        is_bravo = "BRAVO" in last_content
+                        is_peer = "concurrent peer recovery" in last_content
                         if not req.get("tools") and not is_cancel_probe:
                             with state_lock:
                                 state["concurrent_streams"] += 1
+                        if is_cancel_probe:
+                            with state_lock:
+                                state["last_abort_id"] = cid
+                                state["last_abort_tokens"] = pt
+
+                        # Inject F7 isolation faults when requested by negative subtests.
+                        imode = state["isolation_mode"]
+                        if imode == "duplicate_alpha" and (is_alpha or is_bravo):
+                            cid = "cmpl-shared-alpha"
+                            pt = len(_mock_tokenize([{"role": "user", "content": "Reply with one concise sentence naming rail corridor ALPHA."}]))
+                        elif imode == "swapped_ab" and (is_alpha or is_bravo):
+                            if is_alpha:
+                                pt = pt + 100
+                            else:
+                                pt = max(1, pt - 100)
+                        elif imode == "peer_gets_abort_both" and is_peer:
+                            cid = state["last_abort_id"] or cid
+                            pt = state["last_abort_tokens"] or pt
+                        elif imode == "peer_gets_abort_id" and is_peer:
+                            cid = state["last_abort_id"] or cid
+                        elif imode == "peer_gets_abort_tokens" and is_peer:
+                            pt = state["last_abort_tokens"] or pt
+
+                        self.close_connection = True
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
+
+                        def send_sse(raw_bytes):
+                            self.wfile.write(f"{len(raw_bytes):x}\r\n".encode() + raw_bytes + b"\r\n")
+                            self.wfile.flush()
+
                         try:
                             if is_cancel_probe and state["cancel_mode"] == "eof":
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
                                 return
                             mode = state["stream_mode"]
-                            chunk1 = {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
-                            self.wfile.write(f"data: {json.dumps(chunk1)}\n\n".encode())
-                            self.wfile.flush()
+                            chunk1 = {"id": cid, "choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
+                            send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
                             if mode == "sse_error":
-                                self.wfile.write(b'data: {"error":{"message":"stream failure"}}\n\n')
+                                send_sse(b'data: {"error":{"message":"stream failure"}}\n\n')
+                                self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                                 return
                             if mode == "eof":
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
                                 return
-                            chunk2 = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
-                            self.wfile.write(f"data: {json.dumps(chunk2)}\n\n".encode())
+                            if is_cancel_probe and state["cancel_mode"] == "ok":
+                                # Hold active generation open until client disconnects (or test cleanup).
+                                while not cancel_release.wait(0.02):
+                                    send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
+                                return
+                            chunk2 = {"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]}
+                            send_sse(f"data: {json.dumps(chunk2)}\n\n".encode())
                             if (req.get("stream_options") or {}).get("include_usage") and mode != "no_usage":
                                 usage_chunk = {
+                                    "id": cid,
                                     "choices": [],
-                                    "usage": {"prompt_tokens": 32, "completion_tokens": 4, "total_tokens": 36},
+                                    "usage": {"prompt_tokens": pt, "completion_tokens": 4, "total_tokens": pt + 4},
                                 }
-                                self.wfile.write(f"data: {json.dumps(usage_chunk)}\n\n".encode())
-                            self.wfile.write(b"data: [DONE]\n\n")
+                                send_sse(f"data: {json.dumps(usage_chunk)}\n\n".encode())
+                            send_sse(b"data: [DONE]\n\n")
+                            self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
-                            pass
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            if is_cancel_probe and track_close:
+                                first_cancel_closed.set()
                         return
 
                     # Non-streaming /v1/chat/completions
@@ -541,13 +617,10 @@ class VerifyLocalTests(unittest.TestCase):
                             "usage": {"prompt_tokens_details": {"cached_tokens": cached}},
                             "timings": timings,
                         }
-                    body = json.dumps(resp).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(200, resp)
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), MockE2EHandler)
@@ -565,6 +638,7 @@ class VerifyLocalTests(unittest.TestCase):
                 "long_prompt_reason": "unit test",
                 "e2e_output_tokens": 2,
                 "timeout": 15,
+                "cancel_order_timeout_s": 0.4,
                 "skip_scenarios": [],
                 "run_mtp": True,
                 "run_vision": True,
@@ -585,6 +659,7 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertTrue(state["seen_responses"])
             self.assertTrue(state["seen_vision"])
             self.assertGreaterEqual(state["concurrent_streams"], 3)
+            self.assertEqual(scenarios["cancel_and_slot_hygiene"]["recovery_shared_tokens"], 1)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
@@ -612,7 +687,7 @@ class VerifyLocalTests(unittest.TestCase):
                     self.assertEqual(neg["scenarios"]["tool_and_grammar"]["status"], "fail")
             state["schema_mode"] = "ok"
 
-            # F4 negatives: immediate EOF (0 bytes) on cancel probe AND lost foreground prefix cache.
+            # F4 negatives: immediate EOF (0 bytes), zero cached tokens, AND recovery-only template prefix (cached=1).
             state["cancel_mode"] = "eof"
             neg_eof = verify_local._run_e2e_session(
                 dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
@@ -621,12 +696,14 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertIn("non-terminal generation event", neg_eof["scenarios"]["cancel_and_slot_hygiene"]["error"])
             state["cancel_mode"] = "ok"
 
-            state["fg_cached_tokens"] = 0
-            neg_fg = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
-            )
-            self.assertEqual(neg_fg["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
-            self.assertIn("prefix continuity", neg_fg["scenarios"]["cancel_and_slot_hygiene"]["error"])
+            for bad_fg_cached in (0, 1):
+                with self.subTest(bad_fg_cached=bad_fg_cached):
+                    state["fg_cached_tokens"] = bad_fg_cached
+                    neg_fg = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_fg["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
+                    self.assertIn("recovery shared prefix", neg_fg["scenarios"]["cancel_and_slot_hygiene"]["error"])
             state["fg_cached_tokens"] = 380
 
             # F5 negative: unavailable/disabled drafter (missing timings.draft_n) must fail mtp_multiturn.
@@ -637,6 +714,46 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(neg_mtp["scenarios"]["mtp_multiturn"]["status"], "fail")
             self.assertIn("timings.draft_n", neg_mtp["scenarios"]["mtp_multiturn"]["error"])
             state["draft_mode"] = "ok"
+
+            # F7 negatives: duplicate ALPHA id/payload, swapped A/B, and misrouted peer (abort id / abort tokens / both).
+            for im in ("duplicate_alpha", "swapped_ab", "peer_gets_abort_both", "peer_gets_abort_id", "peer_gets_abort_tokens"):
+                with self.subTest(isolation_mode=im):
+                    state["isolation_mode"] = im
+                    neg_iso = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_iso["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
+            state["isolation_mode"] = "ok"
+
+            # F8 negative 1: active stream finishes with finish_reason + [DONE] before peer arrives.
+            state["cancel_mode"] = "finish_early"
+            neg_fin = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_fin["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
+            self.assertIn("before peer submission", neg_fin["scenarios"]["concurrent_queue_and_cancel"]["error"])
+            state["cancel_mode"] = "ok"
+
+            # F8 negative 2: peer POST is held until after the active stream closes its socket -> must fail ordering.
+            first_cancel_closed.clear()
+            state["track_cancel_close"] = True
+            orig_sse = verify_local._http_post_sse
+
+            def delayed_peer_sse(base_url, path, body, timeout, *, on_request_sent=None):
+                if on_request_sent is not None:
+                    first_cancel_closed.wait(timeout=2.0)
+                return orig_sse(base_url, path, body, timeout, on_request_sent=on_request_sent)
+
+            verify_local._http_post_sse = delayed_peer_sse
+            try:
+                neg_ord = verify_local._run_e2e_session(
+                    dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+                )
+            finally:
+                verify_local._http_post_sse = orig_sse
+                state["track_cancel_close"] = False
+            self.assertEqual(neg_ord["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
+            self.assertIn("ordering failed", neg_ord["scenarios"]["concurrent_queue_and_cancel"]["error"])
 
             # Concurrency negative: SSE error on concurrent stream fails concurrent_queue_and_cancel.
             state["stream_mode"] = "sse_error"
@@ -671,6 +788,7 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(neg3["scenarios"]["long_prompt"]["status"], "fail")
             self.assertIn("cannot hold", neg3["scenarios"]["long_prompt"]["error"])
         finally:
+            cancel_release.set()
             srv.shutdown()
             srv.server_close()
 

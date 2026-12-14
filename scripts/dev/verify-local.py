@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -784,51 +785,85 @@ def _http_post_json(base_url, path, body, timeout):
         raise RuntimeError(f"HTTP {exc.code} from {path}: {err_body}") from exc
 
 
-def _http_post_sse(base_url, path, body, timeout):
-    data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(
-        base_url + path,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def _parse_sse_response(resp, path, deadline):
+    """Read an HTTPResponse carrying text/event-stream, rejecting SSE error events and malformed JSON."""
     chunks = []
     done = False
     event_name = ""
+    for raw in resp:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"SSE stream on {path} exceeded timeout")
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            event_name = ""
+            continue
+        if line.startswith("event:"):
+            event_name = line[6:].strip().lower()
+            continue
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            done = True
+            break
+        if not payload:
+            continue
+        try:
+            chunk = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"malformed SSE JSON on {path}: {payload[:200]}") from exc
+        if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+            raise RuntimeError(f"SSE stream error on {path}: {chunk}")
+        chunks.append(chunk)
+    return chunks, done
+
+
+def _http_post_sse(base_url, path, body, timeout, *, on_request_sent=None):
+    data = json.dumps(body).encode("utf-8")
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
+    resp = None
     deadline = time.monotonic() + timeout
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            if r.status != 200:
-                raise RuntimeError(f"HTTP {r.status} from {path}")
-            for raw in r:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"SSE stream on {path} exceeded {timeout}s")
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    event_name = ""
-                    continue
-                if line.startswith("event:"):
-                    event_name = line[6:].strip().lower()
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    done = True
-                    break
-                if not payload:
-                    continue
-                try:
-                    chunk = json.loads(payload)
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError(f"malformed SSE JSON on {path}: {payload[:200]}") from exc
-                if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
-                    raise RuntimeError(f"SSE stream error on {path}: {chunk}")
-                chunks.append(chunk)
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"HTTP {exc.code} from {path}: {err_body}") from exc
-    return chunks, done
+        conn.request("POST", path, body=data, headers={"Content-Type": "application/json"})
+        if on_request_sent is not None:
+            on_request_sent()
+        resp = conn.getresponse()
+        if resp.status != 200:
+            err_body = resp.read(400).decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {resp.status} from {path}: {err_body}")
+        return _parse_sse_response(resp, path, deadline)
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _apply_template_tokens(base_url, messages, timeout):
+    """Return authoritative rendered prompt token IDs from /apply-template for a chat messages list."""
+    sc = _load_stream_chat()
+    _, resp = _http_post_json(base_url, "/apply-template", {"messages": messages}, timeout)
+    tokens = resp.get("tokens") if isinstance(resp, dict) else None
+    if not sc.token_list(tokens) or not tokens:
+        raise RuntimeError(f"/apply-template did not return nonempty token IDs: {str(resp)[:200]}")
+    return tokens
+
+
+def _common_prefix_len(a, b):
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
 
 
 def _is_nonterminal_generation_chunk(chunk):
@@ -849,12 +884,31 @@ def _is_nonterminal_generation_chunk(chunk):
     return False
 
 
-def _validate_oai_chat_stream(chunks, done, *, label, require_usage=True):
-    """Validate a complete OpenAI chat SSE stream: chunks, output, finish_reason, [DONE], and usage."""
+def _is_terminal_chat_chunk(chunk):
+    """Return True if an OpenAI chat SSE chunk reports a non-null finish_reason."""
+    if not isinstance(chunk, dict):
+        return False
+    choices = chunk.get("choices")
+    if not isinstance(choices, list):
+        return False
+    return any(isinstance(ch, dict) and ch.get("finish_reason") is not None for ch in choices)
+
+
+def _validate_oai_chat_stream(
+    chunks,
+    done,
+    *,
+    label,
+    require_usage=True,
+    require_id=False,
+    expected_prompt_tokens=None,
+):
+    """Validate a complete OpenAI chat SSE stream: stable id, output, finish_reason, [DONE], and usage."""
     if not chunks:
         raise RuntimeError(f"{label} returned zero SSE chunks")
     if not done:
         raise RuntimeError(f"{label} ended before receiving data: [DONE]")
+    stream_id = None
     finish_reason = None
     saw_output = False
     usage = None
@@ -863,6 +917,14 @@ def _validate_oai_chat_stream(chunks, done, *, label, require_usage=True):
             raise RuntimeError(f"{label} emitted non-object SSE chunk: {chunk!r}")
         if chunk.get("error") is not None:
             raise RuntimeError(f"{label} emitted SSE error chunk: {chunk['error']!r}")
+        cid = chunk.get("id")
+        if cid is not None:
+            if not isinstance(cid, str) or not cid.strip():
+                raise RuntimeError(f"{label} emitted invalid completion id: {cid!r}")
+            if stream_id is None:
+                stream_id = cid
+            elif stream_id != cid:
+                raise RuntimeError(f"{label} mixed completion IDs within one stream: {stream_id!r} vs {cid!r}")
         if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
         choices = chunk.get("choices")
@@ -877,11 +939,13 @@ def _validate_oai_chat_stream(chunks, done, *, label, require_usage=True):
                     saw_output = True
                 if ch.get("finish_reason") is not None:
                     finish_reason = ch["finish_reason"]
+    if require_id and not stream_id:
+        raise RuntimeError(f"{label} omitted completion id")
     if not saw_output:
         raise RuntimeError(f"{label} produced no content, reasoning, or tool_call deltas")
     if finish_reason is None:
         raise RuntimeError(f"{label} never emitted a finish_reason before [DONE]")
-    if require_usage:
+    if require_usage or expected_prompt_tokens is not None:
         if not isinstance(usage, dict):
             raise RuntimeError(f"{label} omitted final usage counts despite stream_options.include_usage=true")
         pt = usage.get("prompt_tokens")
@@ -889,7 +953,11 @@ def _validate_oai_chat_stream(chunks, done, *, label, require_usage=True):
         tt = usage.get("total_tokens")
         if not (isinstance(pt, int) and pt > 0 and isinstance(ct, int) and ct > 0 and isinstance(tt, int) and tt == pt + ct):
             raise RuntimeError(f"{label} reported invalid usage counts: {usage!r}")
-    return {"chunks": len(chunks), "finish_reason": finish_reason, "usage": usage}
+        if expected_prompt_tokens is not None and pt != expected_prompt_tokens:
+            raise RuntimeError(
+                f"{label} prompt_tokens mismatch: got {pt}, expected {expected_prompt_tokens}"
+            )
+    return {"id": stream_id, "chunks": len(chunks), "finish_reason": finish_reason, "usage": usage}
 
 
 def _make_tiny_png_data_uri(width=16, height=16):
@@ -1256,8 +1324,65 @@ def _e2e_prefix_cache_multiturn(cfg):
     }
 
 
-def _abort_active_chat_stream(base_url, messages, timeout, *, on_first_generation=None, hold_s=0.0):
-    """Open a streaming chat request, wait for a non-terminal generation event, then drop the socket."""
+def _assert_stream_still_active(conn, resp, probe_timeout_s=0.015):
+    """Verify the active SSE stream has NOT already terminated (finish_reason, [DONE], error, or EOF)."""
+    sock = conn.sock or getattr(getattr(resp.fp, "raw", None), "_sock", None)
+    if sock is None:
+        raise RuntimeError("cancel probe socket was already closed before abort")
+    prev_timeout = sock.gettimeout()
+    sock.settimeout(probe_timeout_s)
+    event_name = ""
+    try:
+        for _ in range(16):
+            try:
+                raw_line = resp.readline()
+            except (TimeoutError, socket.timeout):
+                return
+            if not raw_line:
+                raise RuntimeError("cancel probe reached EOF before peer submission and abort completed")
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                event_name = ""
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip().lower()
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                raise RuntimeError("cancel probe emitted data: [DONE] before peer submission and abort completed")
+            if not payload:
+                continue
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
+            if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+                raise RuntimeError(f"cancel probe received SSE error before abort: {chunk}")
+            if _is_terminal_chat_chunk(chunk):
+                raise RuntimeError(
+                    "cancel probe already emitted finish_reason before peer submission and abort completed"
+                )
+    finally:
+        try:
+            sock.settimeout(prev_timeout)
+        except OSError:
+            pass
+
+
+def _abort_active_chat_stream(
+    base_url,
+    messages,
+    timeout,
+    *,
+    on_first_generation=None,
+    wait_before_close=None,
+    wait_timeout_s=15.0,
+    require_id=False,
+):
+    """Open a streaming chat request, wait for a non-terminal generation event, optionally wait for
+    a peer submission barrier while confirming the stream stays active, then drop the socket."""
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
@@ -1265,14 +1390,17 @@ def _abort_active_chat_stream(base_url, messages, timeout, *, on_first_generatio
         "model": "inferssd-local",
         "stream": True,
         "temperature": 0,
-        "max_tokens": 256,
+        "max_tokens": 512,
+        "ignore_eos": True,
         "cache_prompt": False,
         "messages": messages,
     }).encode("utf-8")
 
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    resp = None
     received_bytes = 0
     nonterminal_chunks = 0
+    stream_id = None
     event_name = ""
     try:
         conn.request("POST", "/v1/chat/completions", body=body,
@@ -1307,35 +1435,53 @@ def _abort_active_chat_stream(base_url, messages, timeout, *, on_first_generatio
                 raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
             if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
                 raise RuntimeError(f"cancel probe received SSE error: {chunk}")
+            cid = chunk.get("id") if isinstance(chunk, dict) else None
+            if isinstance(cid, str) and cid.strip():
+                stream_id = cid
             if _is_nonterminal_generation_chunk(chunk):
                 nonterminal_chunks += 1
                 if on_first_generation is not None:
                     on_first_generation()
-                if hold_s > 0:
-                    time.sleep(hold_s)
+                if wait_before_close is not None:
+                    if not wait_before_close.wait(timeout=min(timeout, wait_timeout_s)):
+                        raise RuntimeError(
+                            "concurrent cancellation ordering failed: peer request was not submitted before abort timeout"
+                        )
+                    _assert_stream_still_active(conn, resp)
                 break
     finally:
         # Abruptly drop socket mid-stream without draining the response.
-        conn.close()
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     if nonterminal_chunks <= 0 or received_bytes <= 0:
         raise RuntimeError(
             "cancel probe ended before emitting a non-terminal generation event "
             f"(bytes={received_bytes}, nonterminal_chunks={nonterminal_chunks})"
         )
-    return received_bytes, nonterminal_chunks
+    if require_id and not stream_id:
+        raise RuntimeError("cancel probe omitted completion id")
+    return {"bytes": received_bytes, "chunks": nonterminal_chunks, "id": stream_id}
 
 
 def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
     """Abort an active streaming request mid-flight and verify recovery plus foreground prefix continuity."""
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
-    first_chunk_bytes, nonterminal_chunks = _abort_active_chat_stream(
+    abort = _abort_active_chat_stream(
         base_url,
         [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a long detailed report."}],
         timeout,
     )
 
+    recovery_msgs = [{"role": "user", "content": "Reply with OK after cancellation recovery."}]
     # Immediately issue a follow-up request on the server.
     _, recovery = _http_post_json(
         base_url,
@@ -1346,17 +1492,34 @@ def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
             "temperature": 0,
             "max_tokens": cfg["e2e_output_tokens"],
             "cache_prompt": False,
-            "messages": [{"role": "user", "content": "Reply with OK after cancellation recovery."}],
+            "messages": recovery_msgs,
         },
         timeout,
     )
     if not _extract_chat_text(recovery).strip():
         raise RuntimeError("post-cancel follow-up request returned empty content")
 
-    # Re-check foreground conversation continuity using observable prefix-cache reuse when prior turn ran.
+    # Re-check foreground conversation continuity beyond any template prefix shared with recovery.
     fg_cached = None
     fg_ok = None
+    recovery_shared = None
+    fg_expected_shared = None
     if foreground_messages:
+        fg_followup_msgs = [
+            *foreground_messages,
+            {"role": "user", "content": "Confirm the name of the telemetry store."},
+        ]
+        recovery_tokens = _apply_template_tokens(base_url, recovery_msgs, timeout)
+        fg_followup_tokens = _apply_template_tokens(base_url, fg_followup_msgs, timeout)
+        fg_prev_tokens = _apply_template_tokens(base_url, foreground_messages[:-1], timeout)
+        recovery_shared = _common_prefix_len(recovery_tokens, fg_followup_tokens)
+        fg_expected_shared = _common_prefix_len(fg_prev_tokens, fg_followup_tokens)
+        if fg_expected_shared <= recovery_shared:
+            raise RuntimeError(
+                "foreground continuity fixture cannot distinguish foreground prefix from recovery "
+                f"(fg_expected_shared={fg_expected_shared}, recovery_shared={recovery_shared})"
+            )
+
         _, fg = _http_post_json(
             base_url,
             "/v1/chat/completions",
@@ -1366,48 +1529,61 @@ def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
                 "temperature": 0,
                 "max_tokens": cfg["e2e_output_tokens"],
                 "cache_prompt": True,
-                "messages": [
-                    *foreground_messages,
-                    {"role": "user", "content": "Confirm the name of the telemetry store."},
-                ],
+                "messages": fg_followup_msgs,
             },
             timeout,
         )
         if not _extract_chat_text(fg).strip():
             raise RuntimeError("foreground follow-up after cancel returned empty content")
         fg_cached = _extract_cached_tokens(fg)
-        if fg_cached <= 0:
+        if fg_cached <= recovery_shared:
             raise RuntimeError(
-                f"foreground follow-up after cancel lost prefix continuity (cached_tokens={fg_cached})"
+                "foreground follow-up after cancel did not exceed recovery shared prefix "
+                f"(cached_tokens={fg_cached} <= recovery_shared={recovery_shared}, "
+                f"expected foreground prefix ~{fg_expected_shared})"
             )
         fg_ok = True
 
     return {
-        "aborted_after_bytes": first_chunk_bytes,
-        "aborted_after_chunks": nonterminal_chunks,
+        "aborted_after_bytes": abort["bytes"],
+        "aborted_after_chunks": abort["chunks"],
         "foreground_continuity": fg_ok,
         "foreground_cached_tokens": fg_cached,
-        "detail": f"socket dropped after {first_chunk_bytes}B ({nonterminal_chunks} chunk), recovery ok"
-        + (f", foreground continuity ok (cached_tokens={fg_cached})" if fg_ok else ""),
+        "recovery_shared_tokens": recovery_shared,
+        "foreground_expected_shared_tokens": fg_expected_shared,
+        "detail": f"socket dropped after {abort['bytes']}B ({abort['chunks']} chunk), recovery ok"
+        + (f", foreground continuity ok (cached_tokens={fg_cached} > recovery_shared={recovery_shared})" if fg_ok else ""),
     }
 
 
 def _e2e_concurrent_queue_and_cancel(cfg):
     """Exercise concurrent request arrival (queuing under -np 1, parallel under -np > 1) and mid-flight cancel.
 
-    Asserts completion semantics and isolation without assuming parallel timing overlap, so the same
-    scenario covers server defer-queue behavior today and multi-slot execution when enabled later.
+    Binds every streaming response to its exact request via stable distinct completion IDs and
+    authoritative rendered prompt token counts (/apply-template == usage.prompt_tokens), and
+    synchronizes cancellation on actual peer request transmission while verifying the active stream
+    has not already terminated.
     """
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
     n_out = cfg["e2e_output_tokens"]
 
-    # Sub-check A: two simultaneous streaming requests with distinct prompts both complete cleanly.
+    # Sub-check A: two simultaneous streaming requests with distinct rendered prompt lengths.
+    msgs_a = [{"role": "user", "content": "Reply with one concise sentence naming rail corridor ALPHA."}]
+    excerpt_b = " ".join(cfg["short_prompt_text"].split()[:120])
+    msgs_b = [{"role": "user", "content": excerpt_b + "\nReply with one concise sentence naming rail corridor BRAVO."}]
+    expected_a = len(_apply_template_tokens(base_url, msgs_a, timeout))
+    expected_b = len(_apply_template_tokens(base_url, msgs_b, timeout))
+    if expected_a == expected_b:
+        raise RuntimeError(
+            f"concurrent isolation prompts rendered to identical length ({expected_a}); cannot distinguish swapped streams"
+        )
+
     barrier = threading.Barrier(2)
     pair_results = {}
     pair_errors = {}
 
-    def _run_stream(key, prompt):
+    def _run_stream(key, messages, expected_pt):
         try:
             barrier.wait(timeout=min(timeout, 30))
             body = {
@@ -1417,23 +1593,22 @@ def _e2e_concurrent_queue_and_cancel(cfg):
                 "temperature": 0,
                 "max_tokens": n_out,
                 "cache_prompt": False,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": messages,
             }
             chunks, done = _http_post_sse(base_url, "/v1/chat/completions", body, timeout)
             pair_results[key] = _validate_oai_chat_stream(
-                chunks, done, label=f"concurrent stream {key}", require_usage=True
+                chunks,
+                done,
+                label=f"concurrent stream {key}",
+                require_usage=True,
+                require_id=True,
+                expected_prompt_tokens=expected_pt,
             )
         except Exception as exc:
             pair_errors[key] = exc
 
-    t_a = threading.Thread(
-        target=_run_stream,
-        args=("A", "Reply with one concise sentence naming rail corridor ALPHA."),
-    )
-    t_b = threading.Thread(
-        target=_run_stream,
-        args=("B", "Reply with one concise sentence naming rail corridor BRAVO."),
-    )
+    t_a = threading.Thread(target=_run_stream, args=("A", msgs_a, expected_a))
+    t_b = threading.Thread(target=_run_stream, args=("B", msgs_b, expected_b))
     t_a.start()
     t_b.start()
     t_a.join(timeout=timeout + 15)
@@ -1443,9 +1618,23 @@ def _e2e_concurrent_queue_and_cancel(cfg):
     if pair_errors:
         detail = "; ".join(f"{k}: {v}" for k, v in sorted(pair_errors.items()))
         raise RuntimeError(f"concurrent streaming pair failed: {detail}")
+    if pair_results["A"]["id"] == pair_results["B"]["id"]:
+        raise RuntimeError(
+            f"concurrent streams shared identical completion id {pair_results['A']['id']!r}"
+        )
 
-    # Sub-check B: abort request 1 mid-stream while request 2 is concurrently in flight / queued.
+    # Sub-check B: abort request 1 mid-stream ONLY after request 2's HTTP POST is sent while request 1 is active.
+    abort_msgs = [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a detailed multi-paragraph audit."}]
+    peer_msgs = [{"role": "user", "content": "Acknowledge concurrent peer recovery in one sentence."}]
+    expected_abort = len(_apply_template_tokens(base_url, abort_msgs, timeout))
+    expected_peer = len(_apply_template_tokens(base_url, peer_msgs, timeout))
+    if expected_abort == expected_peer:
+        raise RuntimeError(
+            f"concurrent abort/peer prompts rendered to identical length ({expected_peer}); cannot distinguish misrouted peer"
+        )
+
     started = threading.Event()
+    peer_sent = threading.Event()
     peer_result = {}
     peer_error = {}
     abort_result = {}
@@ -1453,15 +1642,17 @@ def _e2e_concurrent_queue_and_cancel(cfg):
 
     def _run_aborted():
         try:
-            nbytes, nchunks = _abort_active_chat_stream(
-                base_url,
-                [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a detailed multi-paragraph audit."}],
-                timeout,
-                on_first_generation=started.set,
-                hold_s=0.05,
+            abort_result.update(
+                _abort_active_chat_stream(
+                    base_url,
+                    abort_msgs,
+                    timeout,
+                    on_first_generation=started.set,
+                    wait_before_close=peer_sent,
+                    wait_timeout_s=min(timeout, float(cfg.get("cancel_order_timeout_s", 15.0))),
+                    require_id=True,
+                )
             )
-            abort_result["bytes"] = nbytes
-            abort_result["chunks"] = nchunks
         except Exception as exc:
             abort_error["err"] = exc
             started.set()
@@ -1469,7 +1660,7 @@ def _e2e_concurrent_queue_and_cancel(cfg):
     def _run_peer():
         try:
             if not started.wait(timeout=min(timeout, 120)):
-                raise RuntimeError("timed out waiting for peer stream to enter generation")
+                raise RuntimeError("timed out waiting for active stream to enter generation")
             if abort_error:
                 return
             body = {
@@ -1479,14 +1670,26 @@ def _e2e_concurrent_queue_and_cancel(cfg):
                 "temperature": 0,
                 "max_tokens": n_out,
                 "cache_prompt": False,
-                "messages": [{"role": "user", "content": "Acknowledge concurrent peer recovery in one sentence."}],
+                "messages": peer_msgs,
             }
-            chunks, done = _http_post_sse(base_url, "/v1/chat/completions", body, timeout)
+            chunks, done = _http_post_sse(
+                base_url,
+                "/v1/chat/completions",
+                body,
+                timeout,
+                on_request_sent=peer_sent.set,
+            )
             peer_result["stream"] = _validate_oai_chat_stream(
-                chunks, done, label="concurrent queued peer", require_usage=True
+                chunks,
+                done,
+                label="concurrent queued peer",
+                require_usage=True,
+                require_id=True,
+                expected_prompt_tokens=expected_peer,
             )
         except Exception as exc:
             peer_error["err"] = exc
+            peer_sent.set()
 
     t1 = threading.Thread(target=_run_aborted)
     t2 = threading.Thread(target=_run_peer)
@@ -1502,14 +1705,24 @@ def _e2e_concurrent_queue_and_cancel(cfg):
         raise RuntimeError(f"concurrent peer failed after sibling abort: {peer_error['err']}")
     if "stream" not in peer_result:
         raise RuntimeError("concurrent peer did not produce a result")
+    if peer_result["stream"]["id"] == abort_result["id"]:
+        raise RuntimeError(
+            f"concurrent peer received aborted stream completion id {abort_result['id']!r}"
+        )
 
     return {
+        "pair_ids": {k: pair_results[k]["id"] for k in ("A", "B")},
+        "pair_prompt_tokens": {k: pair_results[k]["usage"]["prompt_tokens"] for k in ("A", "B")},
         "pair_chunks": {k: pair_results[k]["chunks"] for k in ("A", "B")},
+        "aborted_id": abort_result["id"],
         "aborted_after_bytes": abort_result["bytes"],
+        "peer_id": peer_result["stream"]["id"],
+        "peer_prompt_tokens": peer_result["stream"]["usage"]["prompt_tokens"],
         "peer_finish_reason": peer_result["stream"]["finish_reason"],
         "detail": (
-            f"2 simultaneous streams ok (A={pair_results['A']['chunks']}, B={pair_results['B']['chunks']} chunks); "
-            f"abort ({abort_result['bytes']}B) + concurrent peer ok ({peer_result['stream']['finish_reason']})"
+            f"2 simultaneous streams ok (A={expected_a} tok, B={expected_b} tok, distinct ids); "
+            f"abort ({abort_result['bytes']}B, id={abort_result['id']}) + concurrent peer ok "
+            f"({expected_peer} tok, id={peer_result['stream']['id']})"
         ),
     }
 
