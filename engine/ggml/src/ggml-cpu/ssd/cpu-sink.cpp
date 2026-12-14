@@ -1018,6 +1018,7 @@ struct ssd_cpu_sink {
         const char * up = nullptr, * gate = nullptr, * down = nullptr;
         const uint8_t * input = nullptr; // its row's quantized input
         float weight = 0;
+        int up_columns = 1; // two adjacent routes of an expert use 2 on the first and 0 on the second
         float * hidden = nullptr, * hidden_up = nullptr;
         float * output = nullptr;
         const float * up_bias = nullptr, * gate_bias = nullptr, * down_bias = nullptr;
@@ -1041,6 +1042,7 @@ struct ssd_cpu_sink {
     size_t quant_input_stride = 0, quant_hidden_stride = 0;
     // Selected from the expert tensor types by prepare(); up and gate share one quantized input.
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
+    ggml_vec_dot_rows_t rows_up_gate = nullptr, rows_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     bool bf16_up_gate = false, bf16_down = false;
 
@@ -1793,6 +1795,7 @@ struct ssd_cpu_sink {
         work_chunks.resize(phase_items.size() + 1);
         work_chunks[0] = 0;
         for (size_t k = 0; k < phase_items.size(); ++k) {
+            if (!is_down && !phase_items[k].up_columns) { work_chunks[k + 1] = work_chunks[k]; continue; }
             const int first = dynamic_first_row(phase_items[k], is_down);
             work_chunks[k + 1] = work_chunks[k] + (rows - first + dynamic_chunk_rows - 1) / dynamic_chunk_rows;
         }
@@ -1891,7 +1894,21 @@ struct ssd_cpu_sink {
                     }
                 } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
                     // g and u as they are: the coordinator gates the whole row (quantize_activation)
-                    if (!ub && !gb && !pre_weight) {
+                    if (rows_up_gate) {
+                        if (!w.up_columns || begin >= end) { return; }
+                        // Read each weight block once for both input columns. Activation, down and
+                        // slot-order reduction still run independently for each route.
+                        const void * in[2];
+                        float * up[2], * gate[2];
+                        for (int c = 0; c < w.up_columns; ++c) {
+                            const auto & item = (&w)[c];
+                            in[c] = item.input;
+                            up[c] = item.hidden_up + begin;
+                            gate[c] = item.hidden + begin;
+                        }
+                        rows_up_gate(latent, end - begin, w.up + begin * row_bytes_up, row_bytes_up, in, up, w.up_columns);
+                        rows_up_gate(latent, end - begin, w.gate + begin * row_bytes_gate, row_bytes_gate, in, gate, w.up_columns);
+                    } else if (!ub && !gb && !pre_weight) {
                         for (int row = begin; row < end; ++row) {
                             dot_up(latent, &w.hidden_up[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                             dot_gate(latent, &w.hidden[row], 0, w.gate + row * row_bytes_gate, 0, w.input, 0, 1);
@@ -1938,7 +1955,13 @@ struct ssd_cpu_sink {
                         if (ready_first || first_down) { w.output[row] = scaled; }
                         else { w.output[row] += scaled; }
                     };
-                    if (bf16_down) {
+                    if (rows_down) {
+                        // READY_FIRST gives each route its own output until the ordered reduction.
+                        const void * in = w.down_quant;
+                        float * out = w.output + begin;
+                        rows_down(hidden, end - begin, w.down + begin * row_bytes_down, row_bytes_down, &in, &out, 1);
+                        for (int row = begin; row < end; ++row) { store_down(row, w.output[row]); }
+                    } else if (bf16_down) {
                         const auto * down_bf16 = reinterpret_cast<const ggml_bf16_t *>(w.down_quant);
                         int row = begin;
                         for (; row + 3 < end; row += 4) {
@@ -4489,6 +4512,15 @@ struct ssd_cpu_sink {
         const ssd_cpu_expert_kernels & k = kernels_of(index);
         const int32_t layer = layout.layers[index].id;
         dot_up = k.dot[SSD_EXPERT_UP]; dot_gate = k.dot[SSD_EXPERT_GATE]; dot_down = k.dot[SSD_EXPERT_DOWN];
+        const auto & format = layout.formats[layout.layers[index].format];
+        const auto up_type = ggml_type(format.role[SSD_EXPERT_UP].type);
+        rows_up_gate = nonblocking_down_sched && latent == 2048 && hidden == 512 &&
+            activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU && !weight_before_ffn && !up_bias && !gate_bias &&
+            up_type == ggml_type(format.role[SSD_EXPERT_GATE].type) && (up_type == GGML_TYPE_Q4_K || up_type == GGML_TYPE_Q5_K)
+            ? ggml_get_type_traits_cpu(up_type)->vec_dot_rows : nullptr;
+        const auto down_type = ggml_type(format.role[SSD_EXPERT_DOWN].type);
+        rows_down = ready_first && hidden == 512 && (down_type == GGML_TYPE_Q5_K || down_type == GGML_TYPE_Q6_K)
+            ? ggml_get_type_traits_cpu(down_type)->vec_dot_rows : nullptr;
         quantize_input = k.quantize_input; quantize_hidden = k.quantize_hidden;
         bf16_up_gate = k.bf16[SSD_EXPERT_UP] && k.bf16[SSD_EXPERT_GATE];
         bf16_down = k.bf16[SSD_EXPERT_DOWN];
@@ -4864,7 +4896,7 @@ struct ssd_cpu_sink {
                 continue;
             }
 
-            const auto compute_start = sink_clock::now();
+            auto compute_start = sink_clock::now();
             phase_items.clear();
             for (size_t k = 0; k < batch.size(); ++k) {
                 const size_t i = batch[k];
@@ -4884,6 +4916,9 @@ struct ssd_cpu_sink {
                     phase_items.push_back(work_item(i, data, routes[route].weight, phase_items.size(),
                         expert_output.data() + route * size_t(latent), staged_quant_hidden.data() + route * quant_hidden_stride,
                         quant_input.data() + size_t(routes[route].row) * quant_input_stride));
+                    if (rows_up_gate && work == up_gate_work && route_begin[i + 1] - route_begin[i] == 2) {
+                        phase_items.back().up_columns = j == route_begin[i] ? 2 : 0;
+                    }
                 }
             }
             // an expert's share of a phase's time: its routes' share of the phase's items
@@ -4910,7 +4945,10 @@ struct ssd_cpu_sink {
                     expert_cpu_us[i] += share(i, up_gate_us);
                     expert_stage[i] = 1;
                 }
-                continue;
+                // When every request joined this phase and none needs a ring read, all three roles
+                // are pinned RAM hits. Reuse the same ordered items for the down phase.
+                if (!io_requests.empty() || batch.size() != requests.size()) { continue; }
+                compute_start = sink_clock::now();
             }
 
             const auto phase_start = sink_clock::now();

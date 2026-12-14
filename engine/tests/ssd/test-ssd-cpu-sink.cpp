@@ -5175,6 +5175,32 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
             (unsigned long long) one.cache_hits, (unsigned long long) one.cache_admitted);
     };
 
+    // Two-block down projections: compare the batched routes with the blocking, single-dot schedule.
+    {
+        fixture mixed;
+        mixed.latent = 2048; mixed.hidden = 512; mixed.experts = 2;
+        mixed.layer_types = { { 1, GGML_TYPE_Q4_K }, { 2, GGML_TYPE_Q5_K } };
+        mixed.layer_down_types = { { 1, GGML_TYPE_Q5_K }, { 2, GGML_TYPE_Q6_K } };
+        make_synthetic(mixed);
+        auto rows = make_sink(inputs, mixed, threads, depth);
+        scoped_fixture_input blocking(inputs, "nonblocking_down_sched", "0");
+        scoped_fixture_input ordered(inputs, "ready_first", "0");
+        auto own = make_sink(inputs, mixed, threads, depth);
+        const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU };
+        for (int layer : { 1, 2 }) {
+            activation_case(inputs, "short_down_graph", mixed, rows.get(), layer,
+                    rows_input(mixed, 1, layer), { 0, 1 }, { .75f, .25f }, swiglu);
+            for (const auto & step : { make_rows(layer, 2, { 0, 1, 1, 0, 0, 1 }),
+                                      make_rows(layer, 2, { 0, 1, 1, -1 }) }) {
+                const auto input = rows_input(mixed, step.rows(), layer);
+                ssd_cpu_sink_stats stats = {};
+                const auto a = run_rows_step(inputs, mixed, rows.get(), step, input, true, swiglu, stats);
+                const auto b = run_rows_step(inputs, mixed, own.get(), step, input, false, swiglu, stats);
+                require(same_bits(a, b), "batched expert projections differ from the single-dot schedule");
+            }
+        }
+    }
+
     // LRU: three tokens of both layers, four rows of four slots each, with repeats in and across rows, empty slots and
     // an empty row; at most five experts a step, six slots a layer
     {
