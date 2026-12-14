@@ -13,14 +13,15 @@ inferssd serve --help
 
 Use `--resources engine-resources.json` and `-m` pointing to the first GGUF
 shard. All shards must be present. The launch picks the model profile (`dsv`, `muse`,
-`qwen4exp`, `qwen35moe`, `gemma4`, or `kimi-k3`) from the GGUF's architecture (dense decoders
-without routed experts also launch without a profile), and each launch writes to a new
-run directory. Settings are optional. See the
+`qwen4exp`, `qwen35moe`, `gemma4`, `kimi-k3`, or `minimax-m3`) from the GGUF's architecture.
+Dense decoders without routed experts also launch without a profile. Each launch writes
+to a new run directory. Settings are optional. See the
 [quick start](quickstart.md#prepare-a-launch).
 
 The engine indexes routed experts from the GGUF headers without copying model weights.
 The `dsv` and `muse` profiles use chat templates from the deployment resources.
-The `qwen4exp`, `qwen35moe`, `gemma4` and `kimi-k3` profiles keep the template embedded in their GGUF.
+The `qwen4exp`, `qwen35moe`, `gemma4`, `kimi-k3` and `minimax-m3` profiles keep the template
+embedded in their GGUF.
 
 Metal computes the dense layers. The CPU sink streams and caches routed experts within
 the [host memory budget](../reference/configuration.md). The
