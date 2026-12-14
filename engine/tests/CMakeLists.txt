@@ -1047,6 +1047,16 @@ if (TARGET ssd-vram-tier-gpu OR GGML_CUDA)
     set_tests_properties(cuda_memory_reserve PROPERTIES LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 endif()
 
+if (GGML_CUDA AND GGML_CUDA_GRAPHS)
+    find_package(CUDAToolkit REQUIRED)
+    if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.4)
+        add_executable(test-cuda-graph-gemm ssd/test-cuda-graph-gemm.cpp)
+        target_link_libraries(test-cuda-graph-gemm PRIVATE ggml ggml-cuda CUDA::cudart)
+        add_test(NAME cuda_graph_gemm COMMAND test-cuda-graph-gemm)
+        set_tests_properties(cuda_graph_gemm PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
 

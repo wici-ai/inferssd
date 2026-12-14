@@ -2343,6 +2343,21 @@ static const cublas_force_compute_type & ggml_cuda_cublas_get_force_compute_type
     return compute_type;
 }
 
+#if defined(GGML_CUDA_USE_GRAPHS) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11040
+// cuBLAS can capture stream-ordered allocations in the graph. Keep SGEMM scratch in the
+// stream's pool instead, so graph reserve, replay and eviction see the same memory.
+// cublasSetWorkspace recommends 32 MiB on sm90+ and 4 MiB on earlier architectures.
+static size_t ggml_cuda_sgemm_workspace_size(int cc) {
+    return (cc >= 900 ? 32u : 4u) << 20;
+}
+
+// Pool allocations are 128-byte aligned. cuBLAS requires 256-byte alignment.
+static constexpr size_t sgemm_workspace_alignment = 256;
+static size_t ggml_cuda_sgemm_pool_size(int cc) {
+    return ggml_cuda_pool_alloc_size(ggml_cuda_sgemm_workspace_size(cc) + sgemm_workspace_alignment - 1);
+}
+#endif
+
 static void ggml_cuda_op_mul_mat_cublas(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
@@ -2488,9 +2503,19 @@ static void ggml_cuda_op_mul_mat_cublas(
         const float alpha = 1.0f;
         const float beta = 0.0f;
 
-        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
+        const cublasHandle_t handle = ctx.cublas_handle(id);
+        CUBLAS_CHECK(cublasSetStream(handle, stream));
+#if defined(GGML_CUDA_USE_GRAPHS) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11040
+        ggml_cuda_pool_alloc<char> workspace;
+        if (ctx.stream_capturing) {
+            // cublasSetStream resets the workspace, even when the stream does not change.
+            char * raw = workspace.alloc(ctx.pool(id), ggml_cuda_sgemm_pool_size(cc));
+            const uintptr_t aligned = GGML_PAD(reinterpret_cast<uintptr_t>(raw), sgemm_workspace_alignment);
+            CUBLAS_CHECK(cublasSetWorkspace(handle, reinterpret_cast<void *>(aligned), ggml_cuda_sgemm_workspace_size(cc)));
+        }
+#endif
         CUBLAS_CHECK(
-            cublasSgemm(ctx.cublas_handle(id), CUBLAS_OP_T, CUBLAS_OP_N,
+            cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     row_diff, src1_ncols, ne10,
                     &alpha, src0_ddf_i,  ne00,
                             src1_ddf1_i, ne10,
@@ -3471,7 +3496,13 @@ static size_t ggml_cuda_op_mul_mat_cublas_pool_size(const ggml_tensor * src0, co
             (src1->type != GGML_TYPE_F16 ? ggml_cuda_pool_alloc_size(cols*ne10*sizeof(half)) : 0) +
             (compute_32f ? 0 : ggml_cuda_pool_alloc_size(rows*cols*sizeof(half)));
     }
-    return (src0->type != GGML_TYPE_F32 ? ggml_cuda_pool_alloc_size(rows*ne00*sizeof(float)) : 0) +
+    size_t workspace = 0;
+#if defined(GGML_CUDA_USE_GRAPHS) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11040
+    if (cc >= GGML_CUDA_CC_AMPERE && !(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft))) {
+        workspace = ggml_cuda_sgemm_pool_size(cc);
+    }
+#endif
+    return workspace + (src0->type != GGML_TYPE_F32 ? ggml_cuda_pool_alloc_size(rows*ne00*sizeof(float)) : 0) +
         (src1->type != GGML_TYPE_F32 ? ggml_cuda_pool_alloc_size(cols*ne10*sizeof(float)) : 0);
 }
 
