@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+# Upstream context Copyright (c) 2025-2026 SandAI.
+diff --git a/configs/magi2_preview_one_gpu.json b/configs/magi2_preview_one_gpu.json
+new file mode 100644
+index 0000000..b8f50fd
+--- /dev/null
++++ b/configs/magi2_preview_one_gpu.json
+@@ -0,0 +1,4 @@
++{
++  "extends": "magi2_preview.json",
++  "engine_config": {"cp_size": 1, "ep_size": 1}
++}
+diff --git a/inference/flash_mh_moe/triton/mh_moe_fwd.py b/inference/flash_mh_moe/triton/mh_moe_fwd.py
+index cc2cffc..028db81 100644
+--- a/inference/flash_mh_moe/triton/mh_moe_fwd.py
++++ b/inference/flash_mh_moe/triton/mh_moe_fwd.py
+@@ -223,6 +223,8 @@ def _scatter_back(
+ def _select_block_config() -> tuple[int, int, int, int, int]:
+     """(BLOCK_T, BLOCK_DH, BLOCK_DE, NUM_STAGES, NUM_WARPS) for d_head=256."""
+     major, _ = torch.cuda.get_device_capability()
++    if major == 12:  # Desktop Blackwell has less shared memory per SM than Hopper.
++        return (32, 64, 32, 1, 4)
+     if major >= 10:  # Blackwell
+         return (128, 64, 32, 2, 8)
+     return (128, 64, 32, 2, 8)  # Hopper
+diff --git a/inference/infra/checkpoint/load_checkpoint.py b/inference/infra/checkpoint/load_checkpoint.py
+index afc2a52..c76bad1 100644
+--- a/inference/infra/checkpoint/load_checkpoint.py
++++ b/inference/infra/checkpoint/load_checkpoint.py
+@@ -15,6 +15,7 @@
+ """Checkpoint loading for MAGI-2 models."""
+
+ import gc
++import os
+
+ import torch
+
+@@ -36,7 +37,18 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
+         f"hidden={arch.hidden_size}, MoE experts={arch.moe_config.num_experts}"
+     )
+
++    batch = os.environ.get("INFERSSD_MAGI2_BATCH")
++    if batch and env_is_true("SKIP_LOAD_MODEL"):
++        raise ValueError("Streaming experts requires a real preview checkpoint")
+     model = Transformer(arch, ep_size=config.engine_config.ep_size)
++    if batch:
++        from inferssd_magi2 import bind_experts
++        from inference.infra.checkpoint.magi2_checkpointing import read_safetensors_weight_map
++        from inference.infra.distributed import psm
++        from inference.model.magi2_preview import CoreMultiHeadMoE
++
++        bind_experts(model, read_safetensors_weight_map(config.engine_config.load),
++                     CoreMultiHeadMoE, psm.get_local_rank("ep"), int(batch))
+     print_rank_0(f"[magi2] Model built, params_dtype={arch.params_dtype}")
+
+     if env_is_true("SKIP_LOAD_MODEL"):
+diff --git a/inference/model/magi2_preview.py b/inference/model/magi2_preview.py
+index 6c02404..fc00eea 100644
+--- a/inference/model/magi2_preview.py
++++ b/inference/model/magi2_preview.py
+@@ -31,12 +31,6 @@ import torch.nn.functional as F
+ import triton
+ import triton.language as tl
+ from einops import rearrange, repeat
+-from flash_attn_interface import flash_attn_3_cuda
+-from magi_attn_extensions.fa3_interface_with_sink import (
+-    FA3VarlenFuncWithSink,
+-    fa3_func_with_sink,
+-    fa3_varlen_func_with_sink,
+-)
+ from magi_compiler import magi_compile, magi_register_custom_op
+ from inference.flash_mh_moe import (
+     compute_topk_probs_and_indices as _mh_moe_compute_topk,
+@@ -2111,6 +2105,9 @@ def _fa3_varlen_func_with_sink_inference(
+     sink_layout: str,
+     deterministic: bool = False,
+ ) -> torch.Tensor:
++    from flash_attn_interface import flash_attn_3_cuda
++    from magi_attn_extensions.fa3_interface_with_sink import FA3VarlenFuncWithSink, fa3_varlen_func_with_sink
++
+     if torch.is_grad_enabled():
+         return fa3_varlen_func_with_sink(
+             q,
+@@ -2193,7 +2190,10 @@ def _flash_attn_with_sink_impl(
+         )
+         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+
+-    if cu_seqlens_q is not None:
++    if os.environ.get("INFERSSD_MAGI2_BATCH") and torch.cuda.get_device_capability(q.device)[0] == 12:
++        from inferssd_magi2_attention import preview_attention
++        out = preview_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, attn_sinks, attn_softcap)
++    elif cu_seqlens_q is not None:
+         out = _fa3_varlen_func_with_sink_inference(
+             q,
+             k,
+@@ -2208,6 +2208,7 @@ def _flash_attn_with_sink_impl(
+             deterministic=os.environ.get("MAGI2_DETERMINISTIC", "0") == "1",
+         )
+     else:
++        from magi_attn_extensions.fa3_interface_with_sink import fa3_func_with_sink
+         out = fa3_func_with_sink(
+             q.unsqueeze(0),
+             k.unsqueeze(0),
+@@ -2544,12 +2545,15 @@ class CoreMultiHeadMoE(nn.Module):
+                 self.local_flatten_num_experts, self.d_head, dtype=torch.float32
+             )
+         )
++        self.ssd_experts = None
++        expert_device = "meta" if os.environ.get("INFERSSD_MAGI2_BATCH") else None
+         self.W_gate = nn.Parameter(
+             torch.empty(
+                 self.local_flatten_num_experts,
+                 self.d_head,
+                 self.d_expert,
+                 dtype=config.params_dtype,
++                device=expert_device,
+             )
+         )
+         self.W_up = nn.Parameter(
+@@ -2558,6 +2562,7 @@ class CoreMultiHeadMoE(nn.Module):
+                 self.d_head,
+                 self.d_expert,
+                 dtype=config.params_dtype,
++                device=expert_device,
+             )
+         )
+         self.W_down = nn.Parameter(
+@@ -2566,6 +2571,7 @@ class CoreMultiHeadMoE(nn.Module):
+                 self.d_expert,
+                 self.d_head,
+                 dtype=config.params_dtype,
++                device=expert_device,
+             )
+         )
+         self.router = nn.Module()
+@@ -2606,6 +2612,8 @@ class CoreMultiHeadMoE(nn.Module):
+         topk_probs: torch.Tensor,
+         topk_indices: torch.Tensor,
+     ) -> torch.Tensor:
++        if self.ssd_experts is not None:
++            return self.ssd_experts(x_heads, topk_probs, topk_indices)
+         gather_ids, probs, expert_offsets = _mh_moe_global_sort(
+             topk_probs=topk_probs,
+             topk_indices=topk_indices,
+diff --git a/inference/pipeline/inference_engine.py b/inference/pipeline/inference_engine.py
+index dce0c8f..1dc21d0 100644
+--- a/inference/pipeline/inference_engine.py
++++ b/inference/pipeline/inference_engine.py
+@@ -497,7 +497,12 @@ class Magi2InferenceEngine:
+
+         torch.cuda.reset_peak_memory_stats()
+         print_mem_info_rank_0("[magi2] before preview denoise")
+-        latent, latent_audio = self.sampler.sample(sampler_input)
++        if os.environ.get("INFERSSD_MAGI2_BATCH"):
++            from inferssd_magi2 import sample_with_expert_cache
++
++            latent, latent_audio = sample_with_expert_cache(self.sampler, sampler_input)
++        else:
++            latent, latent_audio = self.sampler.sample(sampler_input)
+         print_mem_info_rank_0("[magi2] after preview denoise")
+
+         OffloadUtils.maybe_offload(self.model, self._preview_mode)
+diff --git a/inference/infra/checkpoint/magi2_checkpointing.py b/inference/infra/checkpoint/magi2_checkpointing.py
+--- a/inference/infra/checkpoint/magi2_checkpointing.py
++++ b/inference/infra/checkpoint/magi2_checkpointing.py
+@@ -56,6 +56,12 @@ def read_safetensors_weight_map(checkpoint_dir: str) -> dict[str, str]:
+     if os.path.exists(index_path):
+         with open(index_path) as f:
+             weight_map = json.load(f)["weight_map"]
++        if os.environ.get("INFERSSD_MAGI2_BATCH"):
++            for shard in set(weight_map.values()):
++                if (not isinstance(shard, str) or os.path.basename(shard) != shard
++                        or not shard.endswith(".safetensors")):
++                    raise ValueError(f"Expected a Safetensors shard filename, got {shard!r}")
++
+         return {key: os.path.join(checkpoint_dir, shard) for key, shard in weight_map.items()}
+
+     single_path = os.path.join(checkpoint_dir, _SINGLE_NAME)

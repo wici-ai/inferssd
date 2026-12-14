@@ -187,6 +187,12 @@ source tree.
    template from https://huggingface.co/thinkingmachines/Inkling-2-Mini
    (revision b85c3cfa615f), released by Thinking Machines Lab under Apache-2.0.
 
+7. SandAI MAGI-2 Preview
+   https://github.com/SandAI-org/MAGI-2-preview
+   The integration patch in engine/examples/magi2/ targets revision
+   f68a0f9bbccbea56e0177a9bd912abc3b18ffe61.
+   Copyright (c) 2026 SandAI. Licensed under the Apache License, Version 2.0.
+
 MIT permission notice for entries 1-5 and the MIT templates of entry 6
 ----------------------------------------------------------------------
 

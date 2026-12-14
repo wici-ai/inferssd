@@ -200,6 +200,7 @@ See the [quick start](docs/quickstart.md#one-command-installation) for upgrades 
 - [Quick start](docs/quickstart.md)
 - [Supported models](docs/model-compatibility.md)
 - [Versions and engine resources](docs/engine-resources.md)
+- [MAGI-2 Preview video generation with streamed experts on Linux](engine/examples/magi2/README.md)
 
 ## Contributing
 
