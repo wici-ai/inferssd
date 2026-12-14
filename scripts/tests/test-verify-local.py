@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -789,6 +790,205 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertIn("cannot hold", neg3["scenarios"]["long_prompt"]["error"])
         finally:
             cancel_release.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_concurrent_cancel_id_consistency_and_buffered_completion_regressions(self):
+        """Regression tests for F7 (ID transitions before/after peer) and F8 (buffered vs. fast live streams)."""
+        state = {
+            "mode": "fast_live_3ms",
+            "n_events": 512,
+            "req_seq": 0,
+            "aborted_emitted": 0,
+        }
+        lock = threading.Lock()
+        peer_arrived = threading.Event()
+        abort_disconnected = threading.Event()
+        post_peer_leaked = threading.Event()
+        precomplete_done = threading.Event()
+        stop_all = threading.Event()
+
+        def _tok(msgs):
+            toks = [1]
+            for m in msgs or []:
+                for w in str(m.get("content", "")).split():
+                    toks.append(100 + (sum(ord(ch) for ch in w) % 9000))
+                toks.append(9)
+            return toks
+
+        class ChunkedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                return
+
+            def _json(self, obj):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                msgs = req.get("messages") or []
+                if self.path == "/apply-template":
+                    self._json({"tokens": _tok(msgs)})
+                    return
+                if self.path != "/v1/chat/completions":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                with lock:
+                    state["req_seq"] += 1
+                    cid = f"cmpl-r-{state['req_seq']}"
+                pt = len(_tok(msgs))
+                last_text = str(msgs[-1].get("content", "")) if msgs else ""
+                is_cancel = bool(req.get("ignore_eos"))
+                is_peer = "concurrent peer recovery" in last_text
+
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+                def send_sse(raw):
+                    b = raw if isinstance(raw, bytes) else f"data: {json.dumps(raw)}\n\n".encode("utf-8")
+                    self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                    self.wfile.flush()
+
+                def end_chunked():
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+
+                mode = state["mode"]
+                try:
+                    if is_cancel:
+                        if mode == "role_id_change":
+                            send_sse({"id": "cmpl-role-a", "choices": [{"delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+                            send_sse({"id": "cmpl-content-b", "choices": [{"delta": {"content": "hi"}, "finish_reason": None}]})
+                            stop_all.wait(0.5)
+                            return
+                        if mode == "post_peer_id_leak":
+                            send_sse({"id": cid, "choices": [{"delta": {"content": "hi"}, "finish_reason": None}]})
+                            peer_arrived.wait(2.0)
+                            send_sse({"id": "cmpl-leaked-peer", "choices": [{"delta": {"content": "peer-leak"}, "finish_reason": None}]})
+                            post_peer_leaked.set()
+                            stop_all.wait(0.5)
+                            return
+                        if mode == "precompleted":
+                            for i in range(state["n_events"]):
+                                send_sse({"id": cid, "choices": [{"delta": {"content": f"t{i}"}, "finish_reason": None}]})
+                            send_sse({"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]})
+                            send_sse(b"data: [DONE]\n\n")
+                            end_chunked()
+                            precomplete_done.set()
+                            return
+                        if mode == "fast_live_3ms":
+                            # Fast live stream emitting every 3 ms; stops as soon as client disconnects.
+                            for i in range(512):
+                                send_sse({"id": cid, "choices": [{"delta": {"content": f"t{i}"}, "finish_reason": None}]})
+                                state["aborted_emitted"] = i + 1
+                                if stop_all.wait(0.003):
+                                    break
+                            return
+                    if is_peer:
+                        peer_arrived.set()
+                        if mode == "fast_live_3ms":
+                            # Single-slot behavior: queued peer waits until the canceled stream disconnects.
+                            abort_disconnected.wait(2.0)
+                        elif mode == "post_peer_id_leak":
+                            cid = "cmpl-leaked-peer"
+                    send_sse({"id": cid, "choices": [{"delta": {"content": "ok"}, "finish_reason": None}]})
+                    send_sse({"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    if (req.get("stream_options") or {}).get("include_usage"):
+                        send_sse({"id": cid, "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": 2, "total_tokens": pt + 2}})
+                    send_sse(b"data: [DONE]\n\n")
+                    end_chunked()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    if is_cancel:
+                        abort_disconnected.set()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            _, short_text, _ = verify_local.resolve_prompt("512")
+            base_cfg = {
+                "base_url": url,
+                "short_prompt_text": short_text,
+                "e2e_output_tokens": 2,
+                "timeout": 10,
+                "cancel_order_timeout_s": 2.0,
+            }
+
+            # 1. Fast live stream (3 ms/tok, 512 tokens) + single-slot queued peer MUST PASS and abort early.
+            state["mode"] = "fast_live_3ms"
+            state["aborted_emitted"] = 0
+            peer_arrived.clear()
+            abort_disconnected.clear()
+            res_fast = verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+            self.assertNotEqual(res_fast["aborted_id"], res_fast["peer_id"])
+            self.assertLess(state["aborted_emitted"], 100)
+
+            # 2. F7 regression A: ID changes between initial role chunk and first content chunk -> FAIL.
+            state["mode"] = "role_id_change"
+            with self.assertRaises(RuntimeError) as ctx_role:
+                verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+            self.assertIn("changed completion id mid-stream", str(ctx_role.exception))
+
+            # 3. F7 regression B: canceled stream receives a delta with peer's ID after peer submission -> FAIL.
+            state["mode"] = "post_peer_id_leak"
+            peer_arrived.clear()
+            post_peer_leaked.clear()
+            orig_sse = verify_local._http_post_sse
+
+            def peer_wait_leak(base_url, path, body, timeout, *, on_request_sent=None):
+                def _signal_after_leak():
+                    post_peer_leaked.wait(2.0)
+                    time.sleep(0.01)
+                    if on_request_sent is not None:
+                        on_request_sent()
+                return orig_sse(
+                    base_url, path, body, timeout,
+                    on_request_sent=_signal_after_leak if on_request_sent is not None else None,
+                )
+
+            verify_local._http_post_sse = peer_wait_leak
+            try:
+                with self.assertRaises(RuntimeError) as ctx_leak:
+                    verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+                self.assertIn("changed completion id mid-stream", str(ctx_leak.exception))
+            finally:
+                verify_local._http_post_sse = orig_sse
+
+            # 4. F8 regression: stream pre-completes with 9, 16, or 512 events + [DONE] before peer POST -> FAIL.
+            state["mode"] = "precompleted"
+            for n_ev in (9, 16, 512):
+                with self.subTest(precompleted_events=n_ev):
+                    state["n_events"] = n_ev
+                    precomplete_done.clear()
+
+                    def peer_after_precomplete(base_url, path, body, timeout, *, on_request_sent=None):
+                        if on_request_sent is not None:
+                            precomplete_done.wait(2.0)
+                            time.sleep(0.02)
+                        return orig_sse(base_url, path, body, timeout, on_request_sent=on_request_sent)
+
+                    verify_local._http_post_sse = peer_after_precomplete
+                    try:
+                        with self.assertRaises(RuntimeError) as ctx_pre:
+                            verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+                        self.assertIn("before peer submission", str(ctx_pre.exception))
+                    finally:
+                        verify_local._http_post_sse = orig_sse
+        finally:
+            stop_all.set()
             srv.shutdown()
             srv.server_close()
 

@@ -14,7 +14,7 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      escapes (`\\d`, `\\w`, `\\s`) and `/v1/responses` (`additional_tools` + call-less `function_call_output`).
   3. `prefix_cache_multiturn`: multi-turn `cache_prompt: true` reuse (`cached_tokens > 0`) + reasoning toggle.
   4. `cancel_and_slot_hygiene`: mid-stream client disconnect after non-terminal generation + recovery + foreground
-     prefix continuity (`cached_tokens > 0`).
+     prefix continuity (`cached_tokens` exceeding the template prefix shared with recovery).
   5. `concurrent_queue_and_cancel`: decoupled concurrent request handling (two simultaneous streaming requests plus
      a mid-stream abort while a second request is concurrently in flight/queued — passes via queuing under `-np 1`
      and exercises parallel slots under `-np > 1`).
@@ -34,8 +34,10 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -1324,51 +1326,154 @@ def _e2e_prefix_cache_multiturn(cfg):
     }
 
 
-def _assert_stream_still_active(conn, resp, probe_timeout_s=0.015):
-    """Verify the active SSE stream has NOT already terminated (finish_reason, [DONE], error, or EOF)."""
-    sock = conn.sock or getattr(getattr(resp.fp, "raw", None), "_sock", None)
-    if sock is None:
-        raise RuntimeError("cancel probe socket was already closed before abort")
-    prev_timeout = sock.gettimeout()
-    sock.settimeout(probe_timeout_s)
-    event_name = ""
-    try:
-        for _ in range(16):
-            try:
-                raw_line = resp.readline()
-            except (TimeoutError, socket.timeout):
-                return
-            if not raw_line:
-                raise RuntimeError("cancel probe reached EOF before peer submission and abort completed")
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line:
-                event_name = ""
-                continue
-            if line.startswith("event:"):
-                event_name = line[6:].strip().lower()
-                continue
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                raise RuntimeError("cancel probe emitted data: [DONE] before peer submission and abort completed")
-            if not payload:
-                continue
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
-            if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
-                raise RuntimeError(f"cancel probe received SSE error before abort: {chunk}")
-            if _is_terminal_chat_chunk(chunk):
+def _bind_chunk_id(chunk, stream_id, *, require_id, label):
+    """Bind completion id on the first observed chunk and reject any subsequent change or invalid id."""
+    if not isinstance(chunk, dict):
+        return stream_id
+    cid = chunk.get("id")
+    if cid is not None:
+        if not isinstance(cid, str) or not cid.strip():
+            raise RuntimeError(f"{label} emitted invalid completion id: {cid!r}")
+        if stream_id is None:
+            return cid
+        if cid != stream_id:
+            raise RuntimeError(f"{label} changed completion id mid-stream: {stream_id!r} -> {cid!r}")
+        return stream_id
+    if require_id and isinstance(chunk.get("choices"), list):
+        raise RuntimeError(f"{label} omitted completion id on chat chunk")
+    return stream_id
+
+
+class _RawSSEReader:
+    """Minimal HTTP/1.1 SSE reader over a raw socket supporting zero-wait buffered snapshot draining."""
+
+    def __init__(self, sock, initial_bytes, *, chunked=False, content_length=None):
+        self.sock = sock
+        self.raw_buf = bytearray(initial_bytes)
+        self.chunked = chunked
+        self.content_length = content_length
+        self.chunk_rem = None  # None: expecting chunk-size CRLF; >0: reading data; 0: expecting trailing CRLF
+        self.body_buf = bytearray()
+        self.total_decoded = 0
+        self.eof = False
+        self.chunked_done = False
+
+    def is_terminated(self):
+        return (
+            self.chunked_done
+            or self.eof
+            or (self.content_length is not None and self.total_decoded >= self.content_length)
+        )
+
+    def _decode_chunked(self):
+        while not self.chunked_done:
+            if self.chunk_rem is None:
+                nl = self.raw_buf.find(b"\r\n")
+                if nl < 0:
+                    return
+                size_line = bytes(self.raw_buf[:nl]).split(b";", 1)[0].strip()
+                del self.raw_buf[: nl + 2]
+                if not size_line:
+                    continue
+                size = int(size_line, 16)
+                if size == 0:
+                    self.chunked_done = True
+                    return
+                self.chunk_rem = size
+            if self.chunk_rem > 0:
+                take = min(self.chunk_rem, len(self.raw_buf))
+                if take == 0:
+                    return
+                self.body_buf.extend(self.raw_buf[:take])
+                self.total_decoded += take
+                del self.raw_buf[:take]
+                self.chunk_rem -= take
+            if self.chunk_rem == 0:
+                if len(self.raw_buf) < 2:
+                    return
+                del self.raw_buf[:2]
+                self.chunk_rem = None
+
+    def _pump(self):
+        if self.chunked:
+            self._decode_chunked()
+        elif self.raw_buf:
+            if self.content_length is not None:
+                rem = max(0, self.content_length - self.total_decoded)
+                take = min(rem, len(self.raw_buf))
+                if take:
+                    self.body_buf.extend(self.raw_buf[:take])
+                    self.total_decoded += take
+                    del self.raw_buf[:take]
+            else:
+                self.body_buf.extend(self.raw_buf)
+                self.total_decoded += len(self.raw_buf)
+                self.raw_buf.clear()
+
+    def readline_blocking(self, deadline):
+        while True:
+            self._pump()
+            nl = self.body_buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self.body_buf[: nl + 1])
+                del self.body_buf[: nl + 1]
+                return line
+            if self.is_terminated():
+                if self.body_buf:
+                    line = bytes(self.body_buf)
+                    self.body_buf.clear()
+                    return line
+                return b""
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("SSE read exceeded deadline")
+            self.sock.settimeout(rem)
+            data = self.sock.recv(65536)
+            if not data:
+                self.eof = True
+            else:
+                self.raw_buf.extend(data)
+
+    def _socket_has_buffered_data(self):
+        if hasattr(self.sock, "pending") and self.sock.pending() > 0:
+            return True
+        readable, _, _ = select.select([self.sock], [], [], 0.0)
+        return bool(readable)
+
+    def drain_buffered_lines(self, *, max_bytes=4 * 1024 * 1024):
+        """Drain every byte already buffered in user-space or the OS socket buffer without waiting.
+
+        Zero-timeout polling distinguishes already-sent data (even hundreds of pre-completed SSE
+        events) from ongoing live generation (e.g. a fast stream emitting every few milliseconds).
+        """
+        drained = 0
+        while not self.is_terminated():
+            if not self._socket_has_buffered_data():
+                break
+            if drained >= max_bytes:
                 raise RuntimeError(
-                    "cancel probe already emitted finish_reason before peer submission and abort completed"
+                    f"cancel probe exceeded {max_bytes}-byte buffered snapshot limit; "
+                    "cannot establish active stream state"
                 )
-    finally:
-        try:
-            sock.settimeout(prev_timeout)
-        except OSError:
-            pass
+            data = self.sock.recv(65536)
+            if not data:
+                self.eof = True
+                break
+            self.raw_buf.extend(data)
+            drained += len(data)
+            self._pump()
+        self._pump()
+        lines = []
+        while True:
+            nl = self.body_buf.find(b"\n")
+            if nl < 0:
+                break
+            lines.append(bytes(self.body_buf[: nl + 1]))
+            del self.body_buf[: nl + 1]
+        if self.is_terminated() and self.body_buf:
+            lines.append(bytes(self.body_buf))
+            self.body_buf.clear()
+        return lines
 
 
 def _abort_active_chat_stream(
@@ -1382,10 +1487,11 @@ def _abort_active_chat_stream(
     require_id=False,
 ):
     """Open a streaming chat request, wait for a non-terminal generation event, optionally wait for
-    a peer submission barrier while confirming the stream stays active, then drop the socket."""
+    a peer submission barrier while draining all already-buffered bytes (0.0s wait) to verify ID
+    consistency and active non-terminal state, then drop the socket."""
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 80
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     body = json.dumps({
         "model": "inferssd-local",
         "stream": True,
@@ -1396,22 +1502,68 @@ def _abort_active_chat_stream(
         "messages": messages,
     }).encode("utf-8")
 
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    resp = None
+    sock = socket.create_connection((host, port), timeout=timeout)
+    if parsed.scheme == "https":
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
     received_bytes = 0
     nonterminal_chunks = 0
     stream_id = None
     event_name = ""
     try:
-        conn.request("POST", "/v1/chat/completions", body=body,
-                     headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            body_preview = resp.read(256).decode("utf-8", errors="replace")
-            raise RuntimeError(f"cancel probe returned HTTP {resp.status}: {body_preview}")
+        req_head = (
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        sock.sendall(req_head + body)
+
         deadline = time.monotonic() + min(timeout, 120)
+        hdr_buf = bytearray()
+        while b"\r\n\r\n" not in hdr_buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("cancel probe timed out waiting for HTTP headers")
+            sock.settimeout(rem)
+            data = sock.recv(4096)
+            if not data:
+                raise RuntimeError("cancel probe reached EOF before HTTP response headers")
+            hdr_buf.extend(data)
+            if len(hdr_buf) > 65536:
+                raise RuntimeError("cancel probe HTTP response headers exceeded 64 KiB")
+
+        sep = hdr_buf.index(b"\r\n\r\n")
+        header_lines = hdr_buf[:sep].decode("iso-8859-1", errors="replace").split("\r\n")
+        status_parts = header_lines[0].split(" ", 2)
+        status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+        if status_code != 200:
+            preview = bytes(hdr_buf[sep + 4 : sep + 260]).decode("utf-8", errors="replace")
+            raise RuntimeError(f"cancel probe returned HTTP {status_code}: {preview}")
+
+        chunked = False
+        content_length = None
+        for hline in header_lines[1:]:
+            if ":" not in hline:
+                continue
+            k, v = hline.split(":", 1)
+            kl = k.strip().lower()
+            vl = v.strip().lower()
+            if kl == "transfer-encoding" and "chunked" in vl:
+                chunked = True
+            elif kl == "content-length" and vl.isdigit():
+                content_length = int(vl)
+
+        reader = _RawSSEReader(
+            sock,
+            hdr_buf[sep + 4 :],
+            chunked=chunked,
+            content_length=None if chunked else content_length,
+        )
+
         while time.monotonic() < deadline:
-            raw_line = resp.readline()
+            raw_line = reader.readline_blocking(deadline)
             if not raw_line:
                 break
             received_bytes += len(raw_line)
@@ -1435,9 +1587,11 @@ def _abort_active_chat_stream(
                 raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
             if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
                 raise RuntimeError(f"cancel probe received SSE error: {chunk}")
-            cid = chunk.get("id") if isinstance(chunk, dict) else None
-            if isinstance(cid, str) and cid.strip():
-                stream_id = cid
+            stream_id = _bind_chunk_id(chunk, stream_id, require_id=require_id, label="cancel probe")
+            if _is_terminal_chat_chunk(chunk):
+                raise RuntimeError(
+                    "cancel probe emitted finish_reason before emitting a non-terminal generation event"
+                )
             if _is_nonterminal_generation_chunk(chunk):
                 nonterminal_chunks += 1
                 if on_first_generation is not None:
@@ -1447,17 +1601,51 @@ def _abort_active_chat_stream(
                         raise RuntimeError(
                             "concurrent cancellation ordering failed: peer request was not submitted before abort timeout"
                         )
-                    _assert_stream_still_active(conn, resp)
+                    buffered_lines = reader.drain_buffered_lines()
+                    for b_raw in buffered_lines:
+                        received_bytes += len(b_raw)
+                        b_line = b_raw.decode("utf-8", errors="replace").strip()
+                        if not b_line:
+                            event_name = ""
+                            continue
+                        if b_line.startswith("event:"):
+                            event_name = b_line[6:].strip().lower()
+                            continue
+                        if not b_line.startswith("data:"):
+                            continue
+                        b_payload = b_line[5:].strip()
+                        if b_payload == "[DONE]":
+                            raise RuntimeError(
+                                "cancel probe emitted data: [DONE] before peer submission and abort completed"
+                            )
+                        if not b_payload:
+                            continue
+                        try:
+                            b_chunk = json.loads(b_payload)
+                        except json.JSONDecodeError as exc:
+                            raise RuntimeError(
+                                f"cancel probe received malformed SSE JSON: {b_payload[:200]}"
+                            ) from exc
+                        if event_name == "error" or (
+                            isinstance(b_chunk, dict) and b_chunk.get("error") is not None
+                        ):
+                            raise RuntimeError(f"cancel probe received SSE error before abort: {b_chunk}")
+                        stream_id = _bind_chunk_id(
+                            b_chunk, stream_id, require_id=require_id, label="cancel probe"
+                        )
+                        if _is_terminal_chat_chunk(b_chunk):
+                            raise RuntimeError(
+                                "cancel probe already emitted finish_reason before peer submission and abort completed"
+                            )
+                    if reader.is_terminated():
+                        raise RuntimeError(
+                            "cancel probe reached end of stream before peer submission and abort completed"
+                        )
                 break
     finally:
-        # Abruptly drop socket mid-stream without draining the response.
-        if resp is not None:
-            try:
-                resp.close()
-            except OSError:
-                pass
+        # Abruptly drop socket mid-stream without draining further responses.
         try:
-            conn.close()
+            sock.close()
         except OSError:
             pass
 
