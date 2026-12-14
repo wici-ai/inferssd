@@ -2360,7 +2360,10 @@ static void ggml_compute_forward_concat_f32(
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = src0->ne[dim];
 
-    if (nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
+    // GDN appends a few transposed tokens to each channel's state. Split by
+    // channel as for contiguous rows, even when there is only one sequence.
+    const bool short_tail = dim == 0 && nb11 == sizeof(float) && ne10 <= 4;
+    if (nb00 == sizeof(float) && (nb10 == sizeof(float) || short_tail) && nb0 == sizeof(float)) {
         const int64_t nr = ne3 * ne2 * ne1;
         int64_t ir0, ir1;
         const int64_t q = nr / nth;
@@ -2380,7 +2383,11 @@ static void ggml_compute_forward_concat_f32(
                 if (ne00 > 0) {
                     memcpy(y, x0, (size_t) ne00 * sizeof(float));
                 }
-                if (ne0 > ne00) {
+                if (nb10 != sizeof(float)) {
+                    for (int64_t i = 0; i < ne10; ++i) {
+                        memcpy(y + (ne00 + i) * sizeof(float), x1 + i * nb10, sizeof(float));
+                    }
+                } else if (ne0 > ne00) {
                     memcpy(y + (size_t) ne00 * sizeof(float), x1, (size_t) (ne0 - ne00) * sizeof(float));
                 }
             } else if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
@@ -12116,6 +12123,51 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+        // Carry each row through the whole verification batch in L1. Rollback planes are
+        // write-only here, so stream them out without displacing the next input rows.
+        if (planes && !kda && S_v == 128 && n_seqs == 1 && n_tokens >= 2 && n_tokens <= 4 &&
+                params->nth >= 8 && (uintptr_t) planes->data % 64 == 0 && planes->nb[1] % 64 == 0) {
+            float decay[4];
+            for (int t = 0; t < n_tokens; ++t) {
+                decay[t] = expf(*(const float *) ((const char *) src_g->data + t*nbg2 + iv1*nbg1));
+            }
+            for (int j = 0; j < 128; ++j) {
+                alignas(64) float row[128];
+                const float * in = s_src + j*128;
+                for (int t = 0; t < n_tokens; ++t) {
+                    const float * q = (const float *) ((const char *) src_q->data + t*nbq2 + iq1*nbq1);
+                    const float * k = (const float *) ((const char *) src_k->data + t*nbk2 + ik1*nbk1);
+                    const float * v = (const float *) ((const char *) src_v->data + t*nbv2 + iv1*nbv1);
+                    const float beta = *(const float *) ((const char *) src_beta->data + t*nbb2 + iv1*nbb1);
+                    float * out = plane(n_tokens - 1 - t) + j*128;
+                    __m256 sk[4] = {}, sq[4] = {};
+                    const __m256 factor = _mm256_set1_ps(decay[t]);
+                    // Match ggml_vec_dot_f32's four accumulators and reduction order.
+                    for (int i = 0; i < 128; i += 8) {
+                        const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(in + i), factor);
+                        _mm256_store_ps(row + i, x);
+                        sk[(i/8)%4] = _mm256_fmadd_ps(x, _mm256_loadu_ps(k + i), sk[(i/8)%4]);
+                    }
+                    float sum_k, sum_q;
+                    GGML_F32_VEC_REDUCE(sum_k, sk);
+                    const __m256 d = _mm256_set1_ps((v[j] - sum_k) * beta);
+                    for (int i = 0; i < 128; i += 8) {
+                        const __m256 x = _mm256_fmadd_ps(_mm256_loadu_ps(k + i), d, _mm256_load_ps(row + i));
+                        _mm256_stream_ps(out + i, x);
+                        _mm256_store_ps(row + i, x);
+                        sq[(i/8)%4] = _mm256_fmadd_ps(x, _mm256_loadu_ps(q + i), sq[(i/8)%4]);
+                    }
+                    GGML_F32_VEC_REDUCE(sum_q, sq);
+                    attn_data[t*128*H + j] = sum_q * scale;
+                    in = row;
+                }
+            }
+            _mm_sfence();
+            continue;
+        }
+#endif
 
         for (int64_t t = 0; t < n_tokens; t++) {
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
