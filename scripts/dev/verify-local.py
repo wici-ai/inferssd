@@ -1601,46 +1601,42 @@ def _abort_active_chat_stream(
                         raise RuntimeError(
                             "concurrent cancellation ordering failed: peer request was not submitted before abort timeout"
                         )
-                    buffered_lines = reader.drain_buffered_lines()
-                    for b_raw in buffered_lines:
-                        received_bytes += len(b_raw)
-                        b_line = b_raw.decode("utf-8", errors="replace").strip()
-                        if not b_line:
-                            event_name = ""
-                            continue
-                        if b_line.startswith("event:"):
-                            event_name = b_line[6:].strip().lower()
-                            continue
-                        if not b_line.startswith("data:"):
-                            continue
-                        b_payload = b_line[5:].strip()
-                        if b_payload == "[DONE]":
-                            raise RuntimeError(
-                                "cancel probe emitted data: [DONE] before peer submission and abort completed"
-                            )
-                        if not b_payload:
-                            continue
-                        try:
-                            b_chunk = json.loads(b_payload)
-                        except json.JSONDecodeError as exc:
-                            raise RuntimeError(
-                                f"cancel probe received malformed SSE JSON: {b_payload[:200]}"
-                            ) from exc
-                        if event_name == "error" or (
-                            isinstance(b_chunk, dict) and b_chunk.get("error") is not None
-                        ):
-                            raise RuntimeError(f"cancel probe received SSE error before abort: {b_chunk}")
-                        stream_id = _bind_chunk_id(
-                            b_chunk, stream_id, require_id=require_id, label="cancel probe"
-                        )
-                        if _is_terminal_chat_chunk(b_chunk):
-                            raise RuntimeError(
-                                "cancel probe already emitted finish_reason before peer submission and abort completed"
-                            )
-                    if reader.is_terminated():
+
+                # Even without a peer, the final result can carry both a delta and finish_reason.
+                when = "before peer submission and abort completed" if wait_before_close is not None else "before abort"
+                for b_raw in reader.drain_buffered_lines():
+                    received_bytes += len(b_raw)
+                    b_line = b_raw.decode("utf-8", errors="replace").strip()
+                    if not b_line:
+                        event_name = ""
+                        continue
+                    if b_line.startswith("event:"):
+                        event_name = b_line[6:].strip().lower()
+                        continue
+                    if not b_line.startswith("data:"):
+                        continue
+                    b_payload = b_line[5:].strip()
+                    if b_payload == "[DONE]":
+                        raise RuntimeError(f"cancel probe emitted data: [DONE] {when}")
+                    if not b_payload:
+                        continue
+                    try:
+                        b_chunk = json.loads(b_payload)
+                    except json.JSONDecodeError as exc:
                         raise RuntimeError(
-                            "cancel probe reached end of stream before peer submission and abort completed"
-                        )
+                            f"cancel probe received malformed SSE JSON: {b_payload[:200]}"
+                        ) from exc
+                    if event_name == "error" or (
+                        isinstance(b_chunk, dict) and b_chunk.get("error") is not None
+                    ):
+                        raise RuntimeError(f"cancel probe received SSE error before abort: {b_chunk}")
+                    stream_id = _bind_chunk_id(
+                        b_chunk, stream_id, require_id=require_id, label="cancel probe"
+                    )
+                    if _is_terminal_chat_chunk(b_chunk):
+                        raise RuntimeError(f"cancel probe already emitted finish_reason {when}")
+                if reader.is_terminated():
+                    raise RuntimeError(f"cancel probe reached end of stream {when}")
                 break
     finally:
         # Abruptly drop socket mid-stream without draining further responses.

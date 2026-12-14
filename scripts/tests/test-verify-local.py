@@ -550,6 +550,13 @@ class VerifyLocalTests(unittest.TestCase):
                                 return
                             mode = state["stream_mode"]
                             chunk1 = {"id": cid, "choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
+                            chunk2 = {"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]}
+                            if is_cancel_probe and state["cancel_mode"] == "coalesced_finish":
+                                # The final chat result can flush a pending delta and finish_reason together.
+                                send_sse(f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\n".encode())
+                                send_sse(b"data: [DONE]\n\n")
+                                self.wfile.write(b"0\r\n\r\n")
+                                return
                             send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
                             if mode == "sse_error":
                                 send_sse(b'data: {"error":{"message":"stream failure"}}\n\n')
@@ -565,7 +572,6 @@ class VerifyLocalTests(unittest.TestCase):
                                 while not cancel_release.wait(0.02):
                                     send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
                                 return
-                            chunk2 = {"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]}
                             send_sse(f"data: {json.dumps(chunk2)}\n\n".encode())
                             if (req.get("stream_options") or {}).get("include_usage") and mode != "no_usage":
                                 usage_chunk = {
@@ -695,6 +701,10 @@ class VerifyLocalTests(unittest.TestCase):
             )
             self.assertEqual(neg_eof["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
             self.assertIn("non-terminal generation event", neg_eof["scenarios"]["cancel_and_slot_hygiene"]["error"])
+
+            state["cancel_mode"] = "coalesced_finish"
+            with self.assertRaisesRegex(RuntimeError, "finish_reason"):
+                verify_local._e2e_cancel_and_slot_hygiene(cfg)
             state["cancel_mode"] = "ok"
 
             for bad_fg_cached in (0, 1):
