@@ -59,8 +59,8 @@ and `vram.reserve_mib` settings against the build's backends (`CUDA`, `ROCm` or
 GPU lane on integrated Vulkan GPUs. Without the `gpu_backends` field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
-machine's GPUs. The `qwen4exp`, `qwen35moe`, `gemma4`, `kimi-k3` and `minimax-m3`
-profiles launch with the chat template in their GGUF. Missing selected resources or incompatible
+machine's GPUs. Only `dsv` and `muse` select bundled chat templates by default.
+Other profiles use the chat template in their GGUF. Missing selected resources or incompatible
 contract versions fail before engine startup. The descriptor is an operator's
 explicit deployment contract, not a claim that untrusted binaries were verified.
 Normal process ownership, memory policy and runtime evidence checks still apply.

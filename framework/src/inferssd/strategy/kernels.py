@@ -63,6 +63,8 @@ def expert_format_refusal(layout: Mapping[str, Any]) -> Optional[str]:
         inputs = {}
         for role in ("up", "gate", "down"):
             weight = str(roles[role]["type"]).upper()
+            if role == "gate" and weight == "NONE" and roles[role]["bytes"] == 0:
+                continue
             input_type = VEC_DOT_TYPE.get(weight)
             columns = layout["hidden"] if role == "down" else layout["latent"]
             if (
@@ -72,7 +74,7 @@ def expert_format_refusal(layout: Mapping[str, Any]) -> Optional[str]:
             ):
                 return f"the CPU expert executor cannot compute {weight} experts"
             inputs[role] = input_type
-        if inputs["up"] != inputs["gate"]:
+        if "gate" in inputs and inputs["up"] != inputs["gate"]:
             return (
                 "the CPU expert executor multiplies up and gate against one quantized input, but "
                 f"up={roles['up']['type'].upper()} and gate={roles['gate']['type'].upper()} need "
@@ -93,12 +95,15 @@ def _gpu_layer_refusal(up: str, gate: str, down: str, latent: int, hidden: int) 
         return _RETIRED_PAIR
     if not (0 < latent <= 16384 and 0 < hidden <= 16384):
         return "unsupported generic VRAM expert geometry"
-    for weight, width in ((up, latent), (gate, latent), (down, hidden)):
+    weights = [(up, latent), (down, hidden)]
+    if gate != "NONE":
+        weights.insert(1, (gate, latent))
+    for weight, width in weights:
         block = WEIGHT_BLOCK.get(weight, INPUT_BLOCK.get(VEC_DOT_TYPE.get(weight, ""), 1))
         if width % block:
             return "unsupported generic VRAM expert geometry"
-    if any(weight not in GPU_EXPERT_TYPES for weight in (up, gate, down)):
-        native = "/".join(weight.lower().replace("_k", "_K") for weight in (up, gate, down))
+    if any(weight not in GPU_EXPERT_TYPES for weight, _ in weights):
+        native = "/".join(weight.lower().replace("_k", "_K") for weight, _ in weights)
         return f"GPU expert layer: no CUDA matrix-vector kernel for {native} experts"
     return None
 
@@ -119,7 +124,7 @@ def gpu_expert_refusal(
     # Older recordings contain marginal counts. Return a native reason only when it must
     # occur and no other refusal is possible, irrespective of layer pairing and ordering.
     up_counts, gate_counts, down_counts = (
-        {name: count for name, count, _ in role.formats}
+        {name: count for name, count, _ in role.formats} if role else {"NONE": experts.layers}
         for role in (experts.up, experts.gate, experts.down)
     )
     reasons = {

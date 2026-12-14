@@ -6,6 +6,7 @@ from importlib import metadata
 import pytest
 
 from inferssd.cli import main
+from inferssd.launch.typed import PROFILES
 
 
 def test_help_lists_every_command(capsys):
@@ -63,17 +64,7 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
         "date": "2026-11-06",
         "branch": "main",
         "label": "261106.202.03af979",
-        "capabilities": {
-            "model_profiles": [
-                "dsv",
-                "muse",
-                "kimi-k3",
-                "qwen4exp",
-                "qwen35moe",
-                "gemma4",
-                "minimax-m3",
-            ]
-        },
+        "capabilities": {"model_profiles": list(PROFILES)},
     }
 
 

@@ -23,7 +23,7 @@ from inferssd.launch.resources import (
     installed_resources,
     read_resources,
 )
-from inferssd.launch.typed import ARCHITECTURES, SSD_ARCHITECTURES
+from inferssd.launch.typed import SSD_ARCHITECTURES
 from inferssd.machine.characteristics import (
     BASE_SECTIONS,
     STORAGE_PREFIX,
@@ -259,23 +259,20 @@ def launch_refusal(raw: Mapping[str, Any]) -> Optional[str]:
     layout = raw["experts"]
     if layout is None:
         return None
-    if architecture not in ARCHITECTURES:
+    if architecture not in SSD_ARCHITECTURES:
         return (
             f"no model profile for the GGUF architecture {architecture}, which routed experts need"
         )
-    if architecture not in SSD_ARCHITECTURES:
-        return f"the engine has no routed SSD executor for architecture {architecture}"
-    if architecture in ("qwen35moe", "qwen4exp"):
-        # The SSD adapter accepts separate up/gate or merged gate_up roles (not both in the same
-        # layer) without per-expert scales.
-        for layer in range(raw["layers"]):
-            prefix = f"blk.{layer}.ffn_"
-            if prefix + "gate_up_exps.weight" in names and (
-                prefix + "up_exps.weight" in names or prefix + "gate_exps.weight" in names
-            ):
-                return f"SSD expert layer {layer} mixes separate and fused gate/up weights"
-            if any(prefix + role + "_exps.scale" in names for role in ("gate", "up", "down")):
-                return f"SSD expert layer {layer} uses unsupported per-expert scales"
+    # The SSD adapter accepts separate up/gate or merged gate_up roles (not both in the same
+    # layer) without per-expert scales.
+    for layer in range(raw["layers"]):
+        prefix = f"blk.{layer}.ffn_"
+        if prefix + "gate_up_exps.weight" in names and (
+            prefix + "up_exps.weight" in names or prefix + "gate_exps.weight" in names
+        ):
+            return f"SSD expert layer {layer} mixes separate and fused gate/up weights"
+        if any(prefix + role + "_exps.scale" in names for role in ("gate", "up", "down")):
+            return f"SSD expert layer {layer} uses unsupported per-expert scales"
     return expert_format_refusal(layout)
 
 

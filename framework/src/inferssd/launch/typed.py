@@ -157,30 +157,94 @@ MODEL_OPTIONS = frozenset(
     + ("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file")
 )
 
-# Each model profile's chat template: a bundled template replaces the GGUF's,
-# and None keeps the template in the GGUF. The expert count comes from the model.
-# A model with routed experts needs a profile, for the engine executes routed experts
-# by architecture; a model without them runs without one.
-PROFILES: dict[str, Optional[str]] = {
-    "dsv": "deepseek-ai-DeepSeek-V4.1.jinja",
-    "muse": "muse-spark.jinja",
-    "kimi-k3": None,
-    "qwen4exp": None,  # Qwen3.8-Flash-Next
-    "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
-    "gemma4": None,  # Gemma 4
-    "minimax-m3": None,
-}
-# Architectures with a routed SSD executor in llama_ssd::describe_experts.
-SSD_ARCHITECTURES = {
+# Keep the original profile order and defaults, including ordinary-graph variants.
+ARCHITECTURES = {
     "deepseek41": "dsv",
     "muse-spark": "muse",
     "kimi-k3": "kimi-k3",
     "qwen4exp": "qwen4exp",
     "qwen35moe": "qwen35moe",
+    "gemma4": "gemma4",
     "minimax-m3": "minimax-m3",
 }
-# The default launch profile also covers ordinary-graph models.
-ARCHITECTURES = {**SSD_ARCHITECTURES, "gemma4": "gemma4"}
+# Additional text decoders in llama_ssd::describe_experts. Only select these profiles
+# when the engine reports routed experts (e.g. a dense llama stays profile-free).
+ROUTED_ONLY = (
+    "afmoe",
+    "arctic",
+    "bailingmoe",
+    "bailingmoe2",
+    "bailingmoe3",
+    "beam",
+    "clover_moe",
+    "cohere2moe",
+    "dbrx",
+    "deepseek",
+    "deepseek2",
+    "deepseek2-ocr",
+    "deepseek32",
+    "deepseek4",
+    "dots1",
+    "dots3note",
+    "ergo",
+    "ernie4_5-moe",
+    "exaone-moe",
+    "flint",
+    "glm-dsa",
+    "glm4moe",
+    "glm5-next",
+    "gpt-oss",
+    "granite",
+    "granite_swa",
+    "granitehybrid",
+    "granitemoe",
+    "grok",
+    "grovemoe",
+    "hunyuan-moe",
+    "hy_v3",
+    "hy_v4",
+    "hy_v4_flash",
+    "inkling2",
+    "inkling2_loop",
+    "jamba",
+    "k2-horizon",
+    "kimi-k31",
+    "kimi-linear",
+    "kolibri1",
+    "laguna",
+    "lfm2moe",
+    "llama",
+    "llama4",
+    "maion-coder",
+    "maple",
+    "mellum",
+    "metis16",
+    "mimo2",
+    "minicpm",
+    "minicpm5_moe",
+    "minimax-01",
+    "minimax-m2",
+    "mistral-large4",
+    "mistral3",
+    "mistral4",
+    "nemotron_h_moe",
+    "olmoe",
+    "phimoe",
+    "qwen2moe",
+    "qwen3moe",
+    "qwen3next",
+    "qwen3vlmoe",
+    "raon1",
+    "smallthinker",
+    "step35",
+    "xing4_0",
+    "zaya1",
+)
+SSD_ARCHITECTURES = {**ARCHITECTURES, **{arch: arch for arch in ROUTED_ONLY}}
+# Only these two profiles replace the chat template embedded in the GGUF.
+PROFILES: dict[str, Optional[str]] = dict.fromkeys(SSD_ARCHITECTURES.values())
+PROFILES["dsv"] = "deepseek-ai-DeepSeek-V4.1.jinja"
+PROFILES["muse"] = "muse-spark.jinja"
 # The server's default sampling for each profile, from the model's own
 # generation config where the GGUF carries none; a request's values win.
 SAMPLING: dict[str, tuple[str, ...]] = {
@@ -550,11 +614,11 @@ def _resolve(
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
     experts = facts.experts is not None
-    profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
+    profiles = SSD_ARCHITECTURES if experts else ARCHITECTURES
+    profile = s.inputs.profile or profiles.get(facts.architecture or "")
     if not profile and experts:
         raise ValueError(
-            f"no model profile for the GGUF architecture {facts.architecture}; choose one with "
-            "--profile " + ", ".join(PROFILES)
+            f"no model profile for the GGUF architecture {facts.architecture} with routed experts"
         )
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None

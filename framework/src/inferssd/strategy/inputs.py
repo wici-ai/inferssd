@@ -20,6 +20,7 @@ from typing import Any, Optional, Protocol, cast
 
 from inferssd.configuration.settings import cpus as cpu_list
 from inferssd.contracts import ContractError
+from inferssd.engine.model import UNGATED_ARCHITECTURES
 from inferssd.machine import identity
 from inferssd.machine.characteristics import (
     COUNT,
@@ -73,11 +74,11 @@ class Experts:
     layers: int  # layers with routed experts
     count: int  # routed experts per layer
     used: Optional[int]  # routed experts per token
-    gate: Role
+    gate: Optional[Role]
     up: Role
     down: Role
-    expert_bytes: int  # the largest expert, all three roles
-    expert_read_bytes: int  # the most one expert's three role reads (whole 4 KiB pages) take
+    expert_bytes: int  # the largest expert, all active roles
+    expert_read_bytes: int  # the most one expert's role reads (whole 4 KiB pages) take
     format_bytes: tuple[tuple[str, int], ...]  # routed bytes per ggml type, the most first
 
     # Ordered, distinct (up, gate, down) combinations when counts cannot recover the GPU result.
@@ -85,7 +86,9 @@ class Experts:
     layer_formats: tuple[tuple[str, str, str], ...] = ()
 
     @property
-    def roles(self) -> tuple[Role, Role, Role]:
+    def roles(self) -> tuple[Role, ...]:
+        if self.gate is None:
+            return self.up, self.down
         return self.gate, self.up, self.down
 
     @property
@@ -99,7 +102,7 @@ class Experts:
 
         Layers may quantize their experts to different types, so the largest expert overstates
         the rest: this is the mean expert's bytes, widened to whole pages as the largest one's
-        three role reads are. It equals expert_read_bytes when every layer has one type.
+        role reads are. It equals expert_read_bytes when every layer has one type.
         """
         mean = self.routed_bytes / (self.layers * self.count)
         return mean + self.expert_read_bytes - self.expert_bytes
@@ -207,6 +210,8 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             for role in ROLES:
                 # ggml's type names, as the GGUF and every receipt spell them: Q4_K, MXFP4, IQ4_XS
                 name, size = formats[index][role]["type"].upper(), formats[index][role]["bytes"]
+                if role == "gate" and not size:
+                    continue
                 counts[role][name] += 1
                 sizes[role][name] = size
                 per_format[name] += size * experts["count"]
@@ -222,13 +227,14 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
                 *shapes[role],
             )
             for role in ROLES
+            if counts[role]
         }
         routed = {routed_tensor(layer, role) for layer, _ in layers for role in ROUTED_TENSOR_ROLES}
         found = Experts(
             layers=len(layers),
             count=experts["count"],
             used=experts["used"] or None,
-            gate=roles["gate"],
+            gate=roles.get("gate"),
             up=roles["up"],
             down=roles["down"],
             expert_bytes=experts["expert_bytes"],
@@ -373,7 +379,7 @@ EXPERTS_RECORD = record(
         "layers": POSITIVE,
         "count": POSITIVE,
         "used": nullable(POSITIVE),
-        "roles": record({role: ROLE_RECORD for role in ROLES}),
+        "roles": record({"up": ROLE_RECORD, "down": ROLE_RECORD}, {"gate": ROLE_RECORD}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
         "format_bytes": _type_bytes,
@@ -460,6 +466,12 @@ def model_facts_from(value: object) -> ModelFacts:
     found: Optional[Experts] = None
     if experts is not None:
         roles = cast(dict[str, dict[str, Any]], experts["roles"])
+        ungated = item["architecture"] in UNGATED_ARCHITECTURES
+        if ("gate" not in roles) != ungated:
+            raise ContractError("model_facts.experts.roles.gate disagrees with the architecture")
+        for fmt in experts.get("layer_formats", ()):
+            if (fmt["gate"].upper() == "NONE") != ungated:
+                raise ContractError("model_facts.experts.layer_formats has an invalid gate")
         built = {
             name: Role(
                 name,
@@ -470,13 +482,13 @@ def model_facts_from(value: object) -> ModelFacts:
                 roles[name]["rows"],
                 roles[name]["cols"],
             )
-            for name in ROLES
+            for name in roles
         }
         found = Experts(
             layers=experts["layers"],
             count=experts["count"],
             used=experts["used"],
-            gate=built["gate"],
+            gate=built.get("gate"),
             up=built["up"],
             down=built["down"],
             expert_bytes=experts["expert_bytes"],

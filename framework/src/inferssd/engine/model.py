@@ -29,7 +29,7 @@ from inferssd.machine.characteristics import (
 VERSION = 1
 # Header reads and the routed experts' layout; seconds even for many shards on a cold drive.
 TIMEOUT_S = 120.0
-ROLES = ("up", "gate", "down")
+UNGATED_ARCHITECTURES = frozenset({"ergo", "nemotron_h_moe"})
 
 
 class Completed(Protocol):
@@ -56,15 +56,17 @@ def _pair(value: object, field: str) -> None:
 
 
 ROLE = record({"type": TEXT, "bytes": POSITIVE})
+# A missing gate is exported as {"type": "none", "bytes": 0} with no read.
+GATE = record({"type": TEXT, "bytes": COUNT})
 EXPERTS = record(
     {
         "count": POSITIVE,
         "used": COUNT,
         "latent": POSITIVE,
         "hidden": POSITIVE,
-        "formats": array(record({role: ROLE for role in ROLES}), minimum=1),
+        "formats": array(record({"up": ROLE, "gate": GATE, "down": ROLE}), minimum=1),
         "layers": array(_pair, minimum=1),
-        "read_bytes": record({role: POSITIVE for role in ROLES}),
+        "read_bytes": record({"up": POSITIVE, "gate": COUNT, "down": POSITIVE}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
     }
@@ -107,6 +109,13 @@ def validate(value: object) -> dict[str, Any]:
             raise ContractError(f"model.tensors[{index}].file names no file")
     experts = model["experts"]
     if experts is not None:
+        ungated = model["architecture"] in UNGATED_ARCHITECTURES
+        if (experts["read_bytes"]["gate"] == 0) != ungated:
+            raise ContractError("model.experts.read_bytes.gate disagrees with the architecture")
+        for index, fmt in enumerate(experts["formats"]):
+            gate = fmt["gate"]
+            if (gate["type"] == "none") != ungated or (gate["bytes"] == 0) != ungated:
+                raise ContractError(f"model.experts.formats[{index}].gate has an invalid layout")
         for index, (_, format) in enumerate(experts["layers"]):
             if format >= len(experts["formats"]):
                 raise ContractError(f"model.experts.layers[{index}] names no format")

@@ -274,10 +274,10 @@ Where a launch measured a routed model's decode steps on this machine, as it is 
 now, with the selected engine, the measured dense time of a one-row step replaces the
 priced one, and `assumptions` says so.
 An explicit target is estimated where a launch runs it as its header describes it: a
-decoder needs no model profile; separated routed experts need one, a layout the SSD
-path runs and expert formats its CPU executor computes. GPU placement follows the GPU
+dense decoder needs no model profile. Routed experts require a [launcher profile](../models/compatibility.md),
+a layout the SSD path runs and expert formats its CPU executor computes. GPU placement follows the GPU
 backends of the selected engine. When its CUDA or ROCm expert tier is active, each
-routed layer's up, gate and down combination must also be executable there. The JSON
+routed layer's up, optional gate and down combination must also be executable there. The JSON
 row gives a null speed and the reason when an executor rejects the format.
 
 **Routed experts.** Routing is not uniform: a few experts take many of the

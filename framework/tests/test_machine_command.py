@@ -606,8 +606,13 @@ def test_routed_estimate_reserves_vram_for_other_compute_processes(tmp_path):
 @pytest.mark.parametrize(
     ("architecture", "extra_tensor", "refusal"),
     [
-        ("qwen3moe", None, "no model profile for the GGUF architecture qwen3moe"),
-        ("gemma4", None, "no routed SSD executor"),
+        ("unknown", None, "no model profile for the GGUF architecture unknown"),
+        ("llada-moe", None, "diffusion"),
+        ("rnd1", None, "diffusion"),
+        ("qwen3moe", None, ""),
+        ("qwen3moe", "ffn_up_exps.scale", "unsupported per-expert scales"),
+        ("hy_v4_flash", "ffn_gate_up_exps.weight", "mixes separate and fused gate/up"),
+        ("gemma4", None, ""),
         ("qwen35moe", "ffn_up_exps.scale", "unsupported per-expert scales"),
         ("qwen4exp", "ffn_gate_up_exps.weight", "mixes separate and fused gate/up"),
         ("qwen35moe", None, ""),
