@@ -4565,7 +4565,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams_check = graph_params(res, ubatch, mctx, gtype);
+    auto gparams_check = graph_params(res, ubatch, mctx, gtype);
+    gparams_check.mtp_shortlist = cpu_uma && mtp_shortlist;
     if (dense_stream.phase != nullptr) {
         dense_stream.add(ubatch.n_tokens);
     }
@@ -4656,6 +4657,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
                 auto gparams = graph_params(res, ubatch, mctx, gtype);
+                gparams.mtp_shortlist = gparams_check.mtp_shortlist;
                 if (cpu_uma) {
                     // Suppress the automatic norm hint only. Keep explicit placements.
                     gparams.cb = graph_get_cb(false);
@@ -4684,6 +4686,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                             !ggml_backend_sched_try_cpu_graph(sched.get(), gf)) {
                         // Rebuild once with normal placement, including the norm hint.
                         cpu_uma = false;
+                        gparams_check.mtp_shortlist = false;
                         continue;
                     }
                     for (auto & node : res->cpu_sink_nodes) {
@@ -9272,7 +9275,7 @@ int llama_context::decode_mtp(const llama_batch & batch_inp, const float * h) {
     return decode(batch_inp);
 }
 
-int llama_context::decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out) {
+int llama_context::decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out, bool shortlist) {
     const bool external_mtp = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
     if ((model.hparams.n_mtp == 0 && !external_mtp) || h == nullptr || batch_inp.token == nullptr || tokens_out == nullptr) {
         LLAMA_LOG_ERROR("%s: an MTP argmax draft step needs a model with an MTP head, tokens, hidden states and output buffer\n", __func__);
@@ -9287,13 +9290,18 @@ int llama_context::decode_mtp_argmax(const llama_batch & batch_inp, const float 
     struct reset {
         bool & draft;
         bool & argmax;
+        bool & limited;
         ~reset() {
             draft  = false;
             argmax = false;
+            limited = false;
         }
-    } guard{mtp_draft, mtp_argmax};
+    } guard{mtp_draft, mtp_argmax, mtp_shortlist};
     mtp_draft  = true;
     mtp_argmax = true;
+    // Follow high-ID runs (e.g. CJK) with the full head, where a prefix cannot predict the next character.
+    mtp_shortlist = shortlist && model.arch == LLM_ARCH_QWEN4EXP && batch_inp.n_tokens == 1 &&
+                    uint32_t(batch_inp.token[0]) < llm_graph_params::mtp_shortlist_rows;
     const int ret = decode(batch_inp);
     if (ret != 0) {
         return ret;
@@ -9337,10 +9345,11 @@ int32_t llama_decode_mtp_argmax(
         llama_context * ctx,
         llama_batch     batch,
         const float   * h,
-        llama_token   * tokens_out) {
+        llama_token   * tokens_out,
+        bool            verified_proposal) {
     int ret = -3;
     try {
-        ret = ctx->decode_mtp_argmax(batch, h, tokens_out);
+        ret = ctx->decode_mtp_argmax(batch, h, tokens_out, verified_proposal);
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
         ctx->discard_failed_graph();

@@ -257,7 +257,7 @@ struct llama_context {
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
     int decode_mtp(const llama_batch & batch_inp, const float * h);
-    int decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out);
+    int decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out, bool shortlist);
 
     //
     // state save/load
@@ -578,6 +578,7 @@ private:
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
     bool mtp_draft  = false;
     bool mtp_argmax = false;
+    bool mtp_shortlist = false;
     std::vector<float> mtp_h;
     std::vector<llama_token> mtp_tokens;
 

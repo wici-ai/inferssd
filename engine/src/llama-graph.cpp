@@ -1688,6 +1688,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
     mtp_argmax       (params.mtp_argmax),
+    mtp_shortlist    (params.mtp_shortlist),
     kv_cpu_decode_costs (params.kv_cpu_decode_costs),
     ple_reader       (params.ple_reader),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),

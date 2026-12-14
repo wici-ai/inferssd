@@ -113,7 +113,8 @@ LLAMA_API int32_t llama_decode_mtp_argmax(
         struct llama_context * ctx,
         struct llama_batch     batch,
         const float          * h,
-        llama_token          * tokens_out);
+        llama_token          * tokens_out,
+        bool                   verified_proposal = false); // only if the target verifies every token
 
 LLAMA_API void llama_set_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid, bool value);

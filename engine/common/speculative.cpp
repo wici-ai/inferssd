@@ -1317,11 +1317,11 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
 
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
         llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
-        bool need_prob, bool need_h_next) {
+        bool need_prob, bool need_h_next, bool verified_proposal) {
     common_batch_clear(batch);
     common_batch_add(batch, token, pos, { seq_id }, true);
     if (!need_prob) {
-        if (llama_decode_mtp_argmax(ctx, batch, h.data(), &best) != 0) {
+        if (llama_decode_mtp_argmax(ctx, batch, h.data(), &best, verified_proposal) != 0) {
             LOG_WRN("%s: the MTP draft step at position %d failed\n", __func__, pos);
             return false;
         }
@@ -1505,7 +1505,8 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
             const llama_pos step_pos = is_mem_shared ? (pos_last + 1) : (pos_last + 1 + k);
             llama_token best;
             double p = 1.0;
-            if (!common_speculative_mtp_step(ctx_run, batch, h_step, tok, step_pos, seq_id, best, p, need_prob, need_h_next)) {
+            if (!common_speculative_mtp_step(ctx_run, batch, h_step, tok, step_pos, seq_id, best, p,
+                                             need_prob, need_h_next, /* verified_proposal */ true)) {
                 break;
             }
             if (track_reuse && (llama_perf_context(ctx_run).n_reused == n_reused_before ||

@@ -94,10 +94,10 @@ void common_speculative_print_stats(const common_speculative * spec);
 // A step of the model's MTP draft head (draft-mtp) in the target's context: TOKEN at position POS of SEQ_ID, read with H,
 // the hidden state of the position before it. On success H holds the hidden state the step left when NEED_H_NEXT is true
 // (which the next step reads), BEST is the head's most likely next token, and P is its softmax probability when NEED_PROB
-// is true (1.0 otherwise); false when the step failed.
+// is true (1.0 otherwise); false when the step failed. Only a target-verified proposal may use a reduced draft head.
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
         llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
-        bool need_prob = false, bool need_h_next = true);
+        bool need_prob = false, bool need_h_next = true, bool verified_proposal = false);
 
 // The draft length that pays on this machine, for a draft head whose steps cost time (MTP). Each length 0 .. n_max
 // keeps the tokens a step at that length gave and the time it took, draft steps included, as measured, and the

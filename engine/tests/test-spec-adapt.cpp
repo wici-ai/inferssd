@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-graph.h"
 #include "speculative.h"
 
 #include <algorithm>
@@ -453,6 +454,16 @@ static int settle(double t1, double row_ms, double step_ms, int ok, int n_max, b
 }
 
 int main() {
+    {
+        llm_graph_params full = {};
+        full.gtype = LLM_GRAPH_TYPE_DECODER_MTP;
+        full.mtp_argmax = true;
+        auto proposal = full;
+        proposal.mtp_shortlist = true;
+        require(full.allow_reuse(full) && proposal.allow_reuse(proposal), "same MTP projection reuses graph");
+        require(!full.allow_reuse(proposal) && !proposal.allow_reuse(full), "exact and shortlisted MTP graphs differ");
+    }
+
     // when >= 3 lengths exist and none are measured yet (or acceptance is poor), warm-up runs descending n_max .. n_min
     {
         common_speculative_adapt a;

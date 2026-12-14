@@ -1668,7 +1668,17 @@ void llm_build_qwen4exp::build_mtp_draft(ggml_tensor * embd, int * sections) {
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // A row prefix keeps token IDs unchanged. The full target still samples every position
+    // and emits its own token whenever a candidate misses, including IDs outside the prefix.
+    constexpr int64_t draft_rows = llm_graph_params::mtp_shortlist_rows;
+    ggml_tensor * head = model.output;
+    if (mtp_shortlist && mtp_argmax && n_tokens == 1 && n_outputs == 1 && loras->empty() &&
+            model.n_devices() <= 1 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            head->type == GGML_TYPE_Q8_0 && ggml_is_matrix(head) && ggml_is_contiguous(head) &&
+            head->ne[1] > draft_rows) {
+        head = ggml_view_2d(ctx0, head, head->ne[0], draft_rows, head->nb[1], 0);
+    }
+    cur = build_lora_mm(head, cur);
     cb(cur, "result_output", -1);
     if (mtp_argmax) {
         ggml_tensor * argmax = ggml_argmax(ctx0, cur);

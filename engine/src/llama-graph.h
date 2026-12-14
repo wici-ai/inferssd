@@ -862,6 +862,8 @@ struct llm_graph_params {
     const std::vector<float> * mtp_h = nullptr;
     // compute greedy argmax on the backend instead of transferring MTP logits to the host
     bool mtp_argmax = false;
+    static constexpr int64_t mtp_shortlist_rows = 65536;
+    bool mtp_shortlist = false;
 
     // measured place.costs bandwidth/latency terms for spilled-KV 1-token CPU decode gating
     llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs = {};
@@ -940,6 +942,7 @@ struct llm_graph_params {
             arch  == other.arch  &&
             gtype == other.gtype &&
             mtp_argmax == other.mtp_argmax &&
+            mtp_shortlist == other.mtp_shortlist &&
             kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
             ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&
@@ -1082,6 +1085,7 @@ struct llm_graph_context {
     const llama_expert_homes * const expert_homes;
     const std::vector<float> * const mtp_h;
     const bool mtp_argmax;
+    const bool mtp_shortlist;
     const llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs;
     ssd::ple_reader * const ple_reader;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
