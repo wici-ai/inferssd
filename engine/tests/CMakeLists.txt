@@ -1108,6 +1108,12 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     set_tests_properties(test-server-prompt-cache-cancel PROPERTIES TIMEOUT 60)
     inferssd_ci_test(test-server-prompt-cache-cancel test-server-prompt-cache-cancel)
 
+    llama_build_and_test(ssd/test-server-image-gen.cpp)
+    target_include_directories(test-server-image-gen PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-image-gen PRIVATE server-context cpp-httplib)
+    set_tests_properties(test-server-image-gen PROPERTIES TIMEOUT 30)
+    inferssd_ci_test(test-server-image-gen test-server-image-gen)
+
     llama_build_and_test(ssd/test-server-response-reader.cpp)
     target_include_directories(test-server-response-reader PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-response-reader PRIVATE server-context)
