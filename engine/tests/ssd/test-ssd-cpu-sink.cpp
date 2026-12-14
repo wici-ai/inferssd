@@ -2639,19 +2639,19 @@ static void frozen_machine_room_case() {
     require(bool(made), made.error);
     uint64_t used = 0;
     require(ssd::host::native::process_use(used), "frozen room: the process's use cannot be read");
-    const uint64_t far = uint64_t(1) << 50; // more memory than any machine has
+    const uint64_t beyond = uint64_t(1) << 50; // more memory than any machine has
     ssd::host::client_config config;
-    config.machine_room_bytes = used + far;
+    config.machine_room_bytes = used + beyond;
     const auto configured = made.value->configure(config);
     require(bool(configured), configured.error);
     const auto measured = made.value->measure(0);
     require(bool(measured), measured.error);
     const uint64_t available = measured.value.available;
-    // the process's use moves by far less than 1 GiB between this function's read of it and the ledger's
-    require(measured.value.system && available <= far + (1ull << 30) && available + (1ull << 30) >= far,
+    // the process's use moves by much less than 1 GiB between this function's read of it and the ledger's
+    require(measured.value.system && available <= beyond + (1ull << 30) && available + (1ull << 30) >= beyond,
             "frozen room: the ledger did not read the fixture's figure: available=" + std::to_string(available));
     std::printf("case=frozen_machine_room status=PASS available_less_figure=%lld\n",
-            (long long) (int64_t(available) - int64_t(far)));
+            (long long) (int64_t(available) - int64_t(beyond)));
 }
 #endif
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
