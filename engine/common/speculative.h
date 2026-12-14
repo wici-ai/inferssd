@@ -35,6 +35,9 @@ bool common_speculative_has_adaptive(const common_speculative * spec);
 // True if SPEC's most recent draft was produced by an adaptive implementation.
 bool common_speculative_curr_is_adaptive(const common_speculative * spec);
 
+// True if SPEC's most recent draft was produced by a hybrid-replace implementation (e.g. suffix).
+bool common_speculative_curr_is_hybrid_replace(const common_speculative * spec);
+
 // True if SPEC's most recent draft or target-batch ingest incurred a compute graph rebuild.
 bool common_speculative_last_graph_rebuilt(const common_speculative * spec);
 
@@ -148,8 +151,8 @@ struct common_speculative_adapt {
     int    burst_samples    = 0;       // clean timing samples collected inside the active burst
     int    probe_clock      = 0;       // logical counter stamped into probe_gen
     int    best_prev        = -1;      // previous best length seen in steady state
-    double best_ref_rate    = 0.0;     // reference rate of best_prev for regime-change detection
-    bool   warm_high_first  = true;    // when true and n_lens >= 3, warm {n_max, n_max - 1} first with early exit
+    double best_ref_rate      = 0.0;   // reference rate of best_prev for regime-change detection
+    bool   warm_high_first    = true;  // when true and n_lens >= 3, warm {n_max, n_max - 1} first with early exit
 
     // the draft length for a step that drafts from n_min to n_max tokens
     int choose(int n_min, int n_max);

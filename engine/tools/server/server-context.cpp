@@ -5305,7 +5305,9 @@ private:
                 slot.n_spec_blocks++;
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
-                if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
+                if (slot.spec_adaptive &&
+                        (common_speculative_curr_is_adaptive(slot.spec.get()) ||
+                         common_speculative_curr_is_hybrid_replace(slot.spec.get()))) {
                     const bool graph_rebuilt = decode_graph_rebuilt ||
                             common_speculative_last_graph_rebuilt(slot.spec.get());
                     slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1,

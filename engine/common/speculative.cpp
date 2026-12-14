@@ -1340,23 +1340,12 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
         if (n_vocab <= 0) {
             return false;
         }
-        int32_t best_id = 0;
-        float   best_v  = logits[0];
-        for (int32_t t = 1; t < n_vocab; ++t) {
-            if (logits[t] > best_v) {
-                best_v  = logits[t];
-                best_id = t;
-            }
-        }
+        const int32_t best_id = common_sampler_argmax(logits, n_vocab);
+        const float   best_v  = logits[best_id];
         best = (llama_token) best_id;
-        // Single-precision expf accumulated in double; skip the negligible tail (< exp(-25) ≈ 1.4e-11)
-        // to avoid redundant transcendental evaluations across large vocabularies.
         double sum = 0.0;
         for (int32_t t = 0; t < n_vocab; ++t) {
-            const float d = logits[t] - best_v;
-            if (d > -25.0f) {
-                sum += (double) std::exp(d);
-            }
+            sum += std::exp((double) logits[t] - (double) best_v);
         }
         p = sum > 0.0 ? 1.0 / sum : 0.0;
     }
@@ -2047,6 +2036,10 @@ bool common_speculative_curr_is_adaptive(const common_speculative * spec) {
     return spec && spec->curr_impl && common_speculative_type_is_adaptive(spec->curr_impl->type);
 }
 
+bool common_speculative_curr_is_hybrid_replace(const common_speculative * spec) {
+    return spec && spec->curr_impl && spec->curr_impl->is_hybrid_replace();
+}
+
 bool common_speculative_last_graph_rebuilt(const common_speculative * spec) {
     if (!spec) {
         return false;
@@ -2562,7 +2555,7 @@ llama_tokens common_speculative_draft(
             spec->curr_impl = impl.get(); // set current implementation for stats
             impl->n_gen_drafts++;
             impl->n_gen_tokens += result.size();
-            if (adapt && !is_adaptive) {
+            if (adapt && !is_adaptive && !impl->is_hybrid_replace()) {
                 adapt->interrupt();
             }
 
@@ -2672,9 +2665,36 @@ static void common_speculative_adapt_add(
     if (ms <= 0.0) {
         return;
     }
-    // the mean of the first measurements, then the recent ones weigh more
-    const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
-    a.t_len[n] += wt * (ms - a.t_len[n]);
+    // Clamp transient upward timing outliers ONLY for n <= 1 so a single SSD cache-miss
+    // spike cannot prematurely drop n=1 down to plain decode (n=0), while allowing n >= 2
+    // to observe true latency and descend cleanly to n - 1 when extra verify rows cause
+    // SSD misses. Downward moves remain unclamped so cache warm-up reflects immediately.
+    if (n <= 1 && a.c_len[n] == 1 && a.in_burst && !a.burst_is_reprobe && a.t_len[n] > 0.0) {
+        ++a.c_len[n];
+        if (ms < 0.72 * a.t_len[n]) {
+            // Sample 1 of warmup was a cold miss / cache-shrink outlier; adopt the warm sample 2 directly.
+            a.t_len[n] = ms;
+        } else {
+            const double eff_ms = (ms > 1.75 * a.t_len[n]) ? (1.5 * a.t_len[n]) : ms;
+            a.t_len[n] += 0.5 * (eff_ms - a.t_len[n]);
+        }
+    } else if (n == 1 && a.in_burst && a.burst_is_reprobe && a.burst_samples == 0 &&
+               a.c_len[n] <= common_speculative_adapt::reprobe_prior_cap &&
+               a.t_len[n] > 0.0 && ms < 0.70 * a.t_len[n]) {
+        // Re-probing n=1 after a cold-cache / host_room warmup spike: if the first clean re-probe
+        // sample is >= 30% faster than the stale timing prior, adopt it directly so a 2-sample
+        // re-probe burst is not dragged below n=0 by a poisoned warmup outlier.
+        a.t_len[n] = ms;
+        a.c_len[n] = 1;
+    } else {
+        double eff_ms = ms;
+        if (n <= 1 && a.c_len[n] >= 2 && a.t_len[n] > 0.0) {
+            eff_ms = std::min(ms, 1.75 * a.t_len[n]);
+        }
+        // the mean of the first measurements, then the recent ones weigh more
+        const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
+        a.t_len[n] += wt * (eff_ms - a.t_len[n]);
+    }
     if (a.in_burst && a.held == n) {
         ++a.burst_samples;
     }
@@ -2719,6 +2739,27 @@ int common_speculative_adapt::best(int n_min, int n_max) const {
     return b;
 }
 
+static int common_speculative_adapt_probe_every(
+        const common_speculative_adapt & a, int n_min, int n_max, int b, double r_b) {
+    // When stuck at plain decode (b == 0) despite healthy n=1 acceptance and no
+    // backoff yet (e.g. after a transient warmup spike), re-probe n=1 sooner instead
+    // of waiting the full 64-step window. Also allow one fast steady-state re-probe
+    // when n=1 only has its 2-sample warmup measurements (c_len[1] <= 2) unless n=2
+    // already confirmed linear SSD-bound row cost (>= 2.6x plain decode).
+    const bool n2_not_ssd_bound = (n_max <= 1) ||
+        (size_t(2) >= a.t_len.size() || a.t_len[2] <= 0.0 ||
+         size_t(0) >= a.t_len.size() || a.t_len[0] <= 0.0 ||
+         a.t_len[2] < 2.6 * a.t_len[0]);
+    if (b == 0 && n_min == 0 && n_max >= 1 &&
+            size_t(1) < a.n_len.size() && a.n_len[1] >= 1.5 &&
+            (size_t(1) >= a.probe_backoff.size() || a.probe_backoff[1] == 0) &&
+            (size_t(1) >= a.t_len.size() || a.t_len[1] <= 0.0 || 2.0 / a.t_len[1] >= r_b ||
+             (n2_not_ssd_bound && size_t(1) < a.c_len.size() && a.c_len[1] <= 2))) {
+        return std::max(common_speculative_adapt::burst, common_speculative_adapt::probe_every / 4);
+    }
+    return common_speculative_adapt::probe_every;
+}
+
 bool common_speculative_adapt::is_probing(int n_min, int n_max) const {
     if (n_max <= 0) {
         return false;
@@ -2728,7 +2769,9 @@ bool common_speculative_adapt::is_probing(int n_min, int n_max) const {
         return false;
     }
     const int n_lens = n_max - n_min + 1;
-    return in_burst || hold > 0 || n_warm < n_lens || n_best >= probe_every;
+    const int b = best(n_min, n_max);
+    const int eff_probe_every = common_speculative_adapt_probe_every(*this, n_min, n_max, b, rate_of(b));
+    return in_burst || hold > 0 || n_warm < n_lens || n_best >= eff_probe_every;
 }
 
 int common_speculative_adapt::choose(int n_min, int n_max) {
@@ -2857,7 +2900,8 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
         n_best = std::max(n_best, probe_every - burst);
     }
 
-    if (++n_best > probe_every) {
+    const int eff_probe_every = common_speculative_adapt_probe_every(*this, n_min, n_max, b, r_b);
+    if (++n_best > eff_probe_every) {
         n_best = 0;
         // Among eligible non-best lengths (probe_wait == 0), pick smallest probe_gen,
         // tie-breaking by smallest |n - b| (adjacent first), then highest rate_of(n).

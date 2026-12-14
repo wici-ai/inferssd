@@ -385,6 +385,43 @@ public:
         return false;
     }
 
+    // Remove seq_id from all cells with pos in [p0, p1); returns the lowest cell index freed, or size() if none.
+    uint32_t seq_rm_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+        uint32_t new_head = pos.size();
+        auto & sp = seq_pos[seq_id];
+        if (sp.empty() || p0 >= p1) {
+            return new_head;
+        }
+        if (sp.rbegin()->first < p0 || sp.begin()->first >= p1) {
+            return new_head;
+        }
+        if (p1 == std::numeric_limits<llama_pos>::max()) {
+            // Tail removal (MTP draft cleanup / speculative rollback):
+            // walk backwards from end() in O(K) so seq_range_on_rm keeps seq_range contiguous.
+            while (!sp.empty()) {
+                auto last = std::prev(sp.end());
+                if (last->first < p0) {
+                    break;
+                }
+                const uint32_t i = last->second;
+                if (seq_rm(i, seq_id) && i < new_head) {
+                    new_head = i;
+                }
+            }
+            return new_head;
+        }
+        auto it = sp.lower_bound({ p0, 0 });
+        while (it != sp.end() && it->first < p1) {
+            const uint32_t i = it->second;
+            ++it;
+            if (seq_rm(i, seq_id) && i < new_head) {
+                new_head = i;
+            }
+        }
+        return new_head;
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

@@ -1866,7 +1866,17 @@ void llama_context::sync_cpu_sink_layer_priority() {
     std::vector<int32_t> preferred;
     preferred.reserve(model.hparams.n_layer_all());
     homed.reserve(homes->held_layers());
-    for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+    // Prioritize unheld MTP draft layer(s) ahead of unheld trunk layers: the draft head runs on
+    // every speculative draft step with zero inter-layer prefetching, so keeping its active experts
+    // resident avoids unhidden SSD stalls during draft_mtp.
+    for (uint32_t il = model.hparams.n_layer; il < model.hparams.n_layer_all(); ++il) {
+        if (!homes->is_held(int(il))) {
+            preferred.push_back(int32_t(il));
+        } else {
+            homed.push_back(int32_t(il));
+        }
+    }
+    for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
         if (!homes->is_held(int(il))) {
             preferred.push_back(int32_t(il));
         } else {
