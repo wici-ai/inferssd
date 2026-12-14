@@ -278,12 +278,14 @@ void add_pair(pair_list & pairs, const std::string & id, const std::string & sta
     std::vector<std::pair<std::string, std::string>> forms = {
         {id_back, stand_in_back},
         {id_fwd, stand_in_fwd},
-        {replace_char(id_back, '\\', "\\\\"), replace_char(stand_in_back, '\\', "\\\\")},
     };
-    if (id != id_back && id != id_fwd && stand_in != stand_in_back && stand_in != stand_in_fwd) {
-        forms.emplace_back(id, stand_in);
+    // Neither normalized spelling matches a path with both separators. Give the original and its JSON spelling
+    // first claim on their stand-ins so the reverse map restores the exact directory the client sent.
+    if (id != id_back && id != id_fwd) {
+        add(id, stand_in);
         forms.emplace_back(replace_char(id, '\\', "\\\\"), replace_char(stand_in, '\\', "\\\\"));
     }
+    forms.emplace_back(replace_char(id_back, '\\', "\\\\"), replace_char(stand_in_back, '\\', "\\\\"));
     const auto drive = [](const std::string & s) {
         return s.size() >= 2 && s[1] == ':' && std::isalpha((unsigned char) s[0]);
     };

@@ -1202,6 +1202,18 @@ static void test_windows_spellings() {
                 "forward-slash cwd arguments round-trip for " + fwd_cwd);
     }
 
+    // A path built from a Windows root and a slash-separated suffix keeps its stand-in in both spellings.
+    json mixed = claude_code_env_request(env.home, "D:\\src/site", "/");
+    const json mixed_before = mixed;
+    const server_identifier_map mixed_map = server_identifiers_apply(mixed, env);
+    const std::string project = env.home_stand_in + "\\project";
+    require(env_text_of(mixed).find(" - Primary working directory: " + project + "\n") != std::string::npos &&
+                json::parse(args_of(mixed)).at("file_path") == project + "/notes.txt",
+            "mixed-separator working directory and tool arguments use the same stand-in: " + args_of(mixed));
+    require(mixed_map.to_identifiers(env_text_of(mixed), false) == env_text_of(mixed_before) &&
+                mixed_map.to_identifiers(args_of(mixed), false) == args_of(mixed_before),
+            "mixed-separator working directory and tool arguments round-trip");
+
     // Forward-slash path already matching the Windows stand-in must stay a no-op instead of turning '/' into '\'.
     server_identifier_env infer_win;
     infer_win.home          = "C:\\Users\\infer";
