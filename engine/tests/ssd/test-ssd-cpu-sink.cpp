@@ -2263,6 +2263,37 @@ static void prefetch_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("case=prefetch_spill_twice status=SKIP reason=linux_pread_interposition\n");
     std::printf("case=prefetch_spill_last status=SKIP reason=linux_pread_interposition\n");
 #endif
+    // Drain an idle-window queue before the next layer. Only experts whose reads
+    // actually started may displace warm entries, regardless of disk timing.
+    // Repeat with failed role reads so a partially overwritten entry cannot be reused.
+    for (const char * fail_every : { "0", "2" }) {
+        scoped_fixture_input fault(inputs, "prefetch_fail_every", fail_every);
+        require(inputs.set("prefetch_depth", "8") == 0, "set prefetch depth");
+        stderr_capture log;
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 16 * unit, { 1, 2 }, 8);
+        begin_cache(sink.get(), 1, 1);
+        const std::vector<int32_t> warm = { 10, 11, 12, 13, 14, 15, 16, 17 };
+        const std::vector<float> weights(warm.size(), .125f);
+        cache_case(inputs, "cancel_warm1", f, sink.get(), 1, input, { 1 }, { 1.f }, 0, 1);
+        cache_case(inputs, "cancel_warm2", f, sink.get(), 2, input, warm, weights, 0, 8);
+        begin_cache(sink.get(), 1, 2);
+        const int32_t hint[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 8);
+        cache_case(inputs, "cancel_hint", f, sink.get(), 1, input, { 1 }, { 1.f }, 1, 0);
+        begin_cache(sink.get(), 1, 3);
+        const auto evicted = cache_snapshot(sink.get()).evictions;
+        cache_case(inputs, "cancel_revisit", f, sink.get(), 2, input, warm, weights, 8 - evicted, -1);
+        sink.reset();
+        const auto report = log.read();
+        const std::string key = " started_r=";
+        const auto pos = report.find(key);
+        require(pos != std::string::npos, "missing started ranks");
+        const auto start = pos + key.size();
+        const auto ranks = report.substr(start, report.find(' ', start) - start);
+        require(std::count(ranks.begin(), ranks.end(), '1') == int(evicted),
+                "untouched prefetch evicted a resident, started_r=" + ranks + " evictions=" + std::to_string(evicted));
+    }
     std::printf("CPU_SINK_PREFETCH_OK\n");
 }
 // build_moe_ffn's one-token CPU graph: MUL_MAT_ID gate/up over the full expert
@@ -5202,6 +5233,24 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
             const auto held = same_residents(inputs, f, rows.get(), own.get(), layer, f.experts, 41, token++, "rows_lru_residents");
             require(!held.empty(), "rows_lru: the RAM cache holds none of the steps' experts");
         }
+    }
+
+    // The first row misses on 7. The oldest resident, 5, is needed by the second row, so evict 6.
+    for (const char * name : { "lru", "count_decay2" }) {
+        scoped_fixture_input policy(inputs, "cache_policy", name);
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 2 * unit, { 1 }, 2);
+        begin_cache(sink.get(), 41, 1);
+        cache_case(inputs, "rows_warm_pair", f, sink.get(), 1, rows_input(f, 1, 1), { 5, 6 }, { .5f, .5f }, 0, 2);
+        begin_cache(sink.get(), 41, 2);
+        const auto step = make_rows(1, 1, { 7, 5 });
+        const auto input = rows_input(f, step.rows(), 2);
+        ssd_cpu_sink_stats stats = {};
+        const auto output = run_rows_step(inputs, f, sink.get(), step, input, true, situ, stats);
+        rows_match_graph(f, step, input, output, "rows_preserve_later_hit");
+        require(stats.cache_hits == 1 && stats.cache_misses == 1 && stats.cache_admitted == 1 &&
+                stats.read_requests == 3 && cache_snapshot(sink.get()).evictions == 1,
+                std::string(name) + ": an earlier miss displaced a later row's resident expert");
     }
 
     // count_decay2: a token's heat counts its first row. Expert 5 only later rows select; once every slot is taken, the

@@ -700,6 +700,7 @@ struct ssd_cpu_sink {
         int32_t layer = -1, expert = -1;
         int rank = -1;        // in the hint
         bool checked = false; // seen by the run of its layer (used_r)
+        sink_cache::prefetch_prior prior;
         int entry = -1;
         uint64_t generation = 0;
         ssd_cpu_sink_source role[3] = {};
@@ -1421,7 +1422,14 @@ struct ssd_cpu_sink {
             }
             const bool ok = !job.failed && job.done == job.reads;
             if (ok) { ++prefetch.ready; } else if (job.failed) { ++prefetch.failed; } else { ++prefetch.cancelled; }
-            cache.prefetch_done(job.entry, job.generation, ok);
+            // A queued read can be dropped without touching the slot. Once a reader
+            // started or the new entry was published, the old contents cannot be restored.
+            if (!job.started && !job.activated) {
+                cache.prefetch_restore(job.entry, job.generation, job.prior);
+            } else if (job.generation == cache.generation) {
+                cache.prefetch_issued(job.prior);
+                cache.prefetch_done(job.entry, job.generation, ok);
+            }
             it = prefetch.jobs.erase(it);
         }
         const bool urgent_reads = !prefetch.urgent.empty();
@@ -1647,7 +1655,7 @@ struct ssd_cpu_sink {
             bool resolved = expert < layout.experts;
             for (int role = 0; role < 3 && resolved; ++role) { resolved = source_of(next, expert, role, &job->role[role]); }
             if (!resolved) { ++prefetch.unresolved; continue; }
-            job->entry = cache.prefetch_reserve(policy.layer, expert, job->role, &keep);
+            job->entry = cache.prefetch_reserve(policy.layer, expert, job->role, &keep, &job->prior);
             if (job->entry == -2) { ++prefetch.skip_cached; continue; }
             if (job->entry < 0) { ++prefetch.no_slot; continue; }
             job->generation = cache.generation;
@@ -4685,7 +4693,7 @@ struct ssd_cpu_sink {
                 row_requests.back().cache_hit = row_requests.back().cache_admit = -1;
                 row_union.push_back(i);
             }
-            cache.prepare(row_requests, layer, current, row > 0);
+            cache.prepare(row_requests, layer, current, row > 0, row == 0 && ntokens > 1 ? &requests : nullptr);
             for (size_t j = 0; j < row_requests.size(); ++j) {
                 auto & r = requests[row_union[j]];
                 if (r.cache_hit < 0 && r.cache_admit < 0) {

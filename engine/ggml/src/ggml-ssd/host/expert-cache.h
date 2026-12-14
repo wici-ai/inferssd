@@ -597,7 +597,14 @@ struct expert_cache {
         if (target >= before) { return before; }
         const uint64_t started = ggml_time_us();
         const uint64_t released_before = stats.released_bytes;
-        const auto idle = [](const entry & e) { return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight; };
+        // Regrowth enables slots before their first touch. Disabling those slots
+        // cannot relieve memory pressure and would repeat the full reclaim scan.
+        // Phase resizes and full drains still apply to all enabled slots.
+        const bool resident_only = guard_reclaim && !strict && arena && target != 0;
+        if (resident_only && !stats.committed_bytes) { return before; }
+        const auto idle = [resident_only](const entry & e) {
+            return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+        };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
             const uint64_t bytes = slot_bytes(index);
@@ -1221,6 +1228,10 @@ struct expert_cache {
     // Enables slots evenly across active (non-homed) layers until `target` are enabled; disables none.
     void enable_to(size_t target) {
         if (layers.empty()) { return; }
+        // A busy layer may still exceed its share after a guard reclaim.
+        // Charge those slots to the total before filling other layers.
+        size_t enabled = enabled_slots();
+        if (enabled >= target) { return; }
         const auto wanted = uniform_wanted(target, true);
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
@@ -1230,13 +1241,15 @@ struct expert_cache {
                 if (entries[i].enabled) { continue; }
                 entries[i].enabled = true; ++have;
                 stats.enabled_bytes = add(stats.enabled_bytes, slot_bytes(i));
+                if (++enabled == target) { return; }
             }
         }
     }
     // later: a later row of a decode run of several rows (the sink's prepare_rows_cache), which computes its rows after
     // all of their lookups. What its earlier rows hit stays protected and what they admitted stays reserved, and a
     // reserved entry is a hit, as the rows' own runs found it once the earlier row had admitted it.
-    void prepare(std::vector<expert_request> & requests, int32_t id, ssd_cpu_sink_stats & current, bool later = false) {
+    void prepare(std::vector<expert_request> & requests, int32_t id, ssd_cpu_sink_stats & current, bool later = false,
+                 const std::vector<expert_request> * batch = nullptr) {
         if (!active || paused || !stats.budget_bytes) { return; }
         auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == id; });
         if (found == layers.end()) { return; }
@@ -1251,6 +1264,9 @@ struct expert_cache {
         const bool repeat = l.seen && l.token == token;
         // Entries from a skipped token are not a previous-token window.
         const bool previous = l.seen && l.token != UINT64_MAX && l.token + 1 == token;
+        // Protect later rows' resident experts before the first admission. Only the requesting row
+        // records the hit and touches the entry. The window policy still expires against row zero.
+        const auto & known = batch && policy != window ? *batch : requests;
         for (size_t i = l.begin; i < l.begin + l.count; ++i) {
             auto & e = entries[i];
             if (e.leases) { throw std::runtime_error("CPU sink prepare with an outstanding cache lease"); }
@@ -1259,10 +1275,14 @@ struct expert_cache {
             if (!e.enabled) { e.reserved = false; continue; }
             if (!e.valid) { e.reserved = false; continue; }
             if (e.layer_index != layer_index) { continue; }
-            auto r = std::find_if(requests.begin(), requests.end(), [&](const expert_request & request) { return request.id == e.id; });
-            if ((policy == window && !repeat && (!previous || r == requests.end())) ||
-                    (r != requests.end() && !matches(e, *r))) {
+            auto r = std::find_if(known.begin(), known.end(), [&](const expert_request & request) {
+                return request.id == e.id && request.vram_slot < 0;
+            });
+            if ((policy == window && !repeat && (!previous || r == known.end())) ||
+                    (r != known.end() && !matches(e, *r))) {
                 e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+            } else if (batch && r != known.end()) {
+                e.protected_now = true;
             }
         }
         l.seen = true; l.token = token;
@@ -1599,6 +1619,7 @@ struct expert_cache {
                 else { high = middle - 1; }
             }
             more = low - before;
+            if (!more) { return; }
         }
         enable_to(before + size_t(more));
         if (quiet && enabled_slots() == before) { return; }
