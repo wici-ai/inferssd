@@ -11,6 +11,6 @@ rules is the root **[AGENTS.md](https://github.com/wici-ai/inferssd/blob/main/AG
   [Code of Conduct](https://github.com/wici-ai/inferssd/blob/main/.github/CODE_OF_CONDUCT.md).
 - **Before opening a large PR:** Open an issue using the repository forms before implementing new modalities, runtime
   policies, or broad interface changes.
-- **Security reports:** See
-  [.github/SECURITY.md](https://github.com/wici-ai/inferssd/blob/main/.github/SECURITY.md) instead of opening a public
+- **Security reports:** See the
+  [Security Policy](https://github.com/wici-ai/inferssd/blob/main/.github/SECURITY.md) instead of opening a public
   issue.
