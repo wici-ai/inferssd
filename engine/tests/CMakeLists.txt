@@ -400,7 +400,8 @@ if (NOT GGML_METAL AND NOT GGML_VULKAN)
     target_compile_definitions(test-graph-lane PRIVATE SSD_TEST_GRAPH_LANE_DIRECT=1)
 endif()
 add_test(NAME graph_lane COMMAND test-graph-lane)
-# The decode cost fit compares timed GPU runs at different row counts.
+# Its cases on a real GPU time that GPU's runs. The cost-fit cases on the synthetic device read a clock of
+# their own and do not depend on the machine's load.
 set_tests_properties(graph_lane PROPERTIES RUN_SERIAL TRUE)
 # Hosted Linux and Windows runners have no GPU for the lane; the test passes there without running it.
 if (APPLE)
