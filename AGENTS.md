@@ -163,8 +163,9 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
 ## Pull requests, titles, and licensing
 
 - **Workflow & branches:** Use a short branch name without tool names or internal identifiers (slashes such as
-  `fix/...` or `feat/...` are fine). PRs are squash-merged, so the PR title becomes the commit subject on `main`. Use
-  the [PR template](.github/pull_request_template.md). Document affected memory ownership, thread lifetimes, and
+  `fix/...` or `feat/...` are fine). PRs are squash-merged, so the PR title becomes the commit subject on `main` and
+  the PR description its body; CI checks both for public-content hygiene. Use the
+  [PR template](.github/pull_request_template.md). Document affected memory ownership, thread lifetimes, and
   resource limits.
 - **Upstream `llama.cpp` fixes:** Accepted when they affect InferSSD — demonstrate the InferSSD impact, keep the diff
   minimal, and state whether current upstream has the same bug.
