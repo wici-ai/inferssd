@@ -1,4 +1,5 @@
 #include "inferssd/adaptive-prefill.h"
+#include "inferssd/identifiers.h"
 #include "server-chat.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -62,6 +63,23 @@ int main(int argc, char ** argv) {
     server_adaptive_sessions sessions;
     const std::string digest_a(64, 'a');
     const std::string digest_b(64, 'b');
+
+    // A literal stand-in in a follow-up makes the prefix revert to the original path.
+    const auto env = server_identifier_env::current();
+    if (env.home.size() >= 4 && !env.home_stand_in.empty() && env.home != env.home_stand_in) {
+        json body = {{"messages", json::array({
+            {{"role", "system"}, {"content", std::string(1024, 'x') + " Directory: " + env.home}},
+            {{"role", "user"}, {"content", "hello"}},
+        })}};
+        const auto first = parse_pinned(body, chat, false);
+        body["messages"][1]["content"] = env.home_stand_in;
+        const auto a = first.at("prompt").get<std::string>();
+        const auto b = parse_pinned(body, chat, false).at("prompt").get<std::string>();
+        const size_t common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
+        require(common < first.at("shared_prefix_chars").get<size_t>() &&
+                first.value("context_branch_points_chars", json::array()) == json::array({common}),
+                "checkpoint at the first changed identifier inside the shared prefix");
+    }
 
     // 1. Generic system_only request: header validation, literal <|im_end|> safety, and prefix splice.
     {
