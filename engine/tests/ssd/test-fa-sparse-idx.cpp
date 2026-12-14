@@ -50,10 +50,12 @@ float det_val(int64_t idx) {
     return (static_cast<float>(x & 0xFFFFu) / 65535.0f) - 0.5f;
 }
 
+enum class sparse_schedule { any, split_kv, rows };
+
 void run_cpu_fa_sparse_idx_case(
         int64_t hsk, int64_t hsv, int64_t nh, int64_t nr2, int64_t nr3,
         int64_t kv, int64_t nb, int64_t mask_ne3, int64_t n_idx, int32_t n_kv_max,
-        ggml_type type_kv, bool use_sinks, float softcap, int n_threads, bool compare_decode = false) {
+        ggml_type type_kv, bool use_sinks, float softcap, int n_threads, sparse_schedule schedule = sparse_schedule::any) {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     require(cpu != nullptr, "ggml_backend_cpu_init failed");
     ggml_backend_cpu_set_n_threads(cpu, n_threads);
@@ -180,7 +182,10 @@ void run_cpu_fa_sparse_idx_case(
     const auto ref = eval_graph(false);
     const auto got = eval_graph(true);
     require(ref.size() == got.size(), "output size mismatch");
-    if (compare_decode) {
+    if (schedule == sparse_schedule::rows) {
+        ggml_backend_cpu_set_use_ref(cpu, true);
+        require(got == eval_graph(true), "sparse row scheduling must agree with the reference path");
+    } else if (schedule == sparse_schedule::split_kv) {
         for (int64_t row = 0; row < nb; ++row) {
             const auto single = eval_graph(true, row);
             require(std::equal(single.begin(), single.end(), got.begin() + row * single.size()),
@@ -224,9 +229,12 @@ void test_cpu_fa_sparse_idx_vs_dense() {
     run_cpu_fa_sparse_idx_case(128, 128, 2, 1, 1,   96, 12, 1,   40,   0, GGML_TYPE_F32,  false,  0.0f, 2);
 
     // Sparse GQA verification, including an empty row and non-uniform selections.
-    for (int rows : {2, 3, 4}) {
-        run_cpu_fa_sparse_idx_case(256, 256, 2, 8, 1, 1024, rows, 1, 512, 512, GGML_TYPE_F16, rows == 4, 0.0f, 4, true);
-    }
+    run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 1024, 4, 1, 512, 0, GGML_TYPE_F16, true,  0.0f, 16, sparse_schedule::split_kv);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::split_kv);
+    // One fewer KV entry or one fewer worker leaves too little parallelism to justify a split.
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 255, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  7, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 2, 8, 1,  512, 2, 1, 128, 0, GGML_TYPE_F16, false, 0.0f, 12, sparse_schedule::rows);
 
     // Decode split-KV path (neq1 == 1, n_idx >= 512, nth = 4) and MLA 576/512
     run_cpu_fa_sparse_idx_case(256, 256, 2, 4, 1, 1024,  1, 1,  600,   0, GGML_TYPE_F16,  false,  0.0f, 4);

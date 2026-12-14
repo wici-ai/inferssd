@@ -9908,6 +9908,8 @@ static inline void ggml_fa_v_mad_gqa(
     }
 }
 
+static constexpr int64_t GGML_FA_DECODE_KV_BLOCK = 32;
+
 // GQA-fused, blocked 1-token decode FlashAttention chunk.
 // Processes up to GGML_FA_DECODE_GQA_TILE query heads sharing each KV head simultaneously so each
 // K and V row is loaded and dequantized once from DRAM instead of rk2 times, across all KV types.
@@ -9980,7 +9982,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
     float * V32            = q_tile_base + (size_t) neq2 * q_stride;
 
     static constexpr int64_t G_MAX  = GGML_FA_DECODE_GQA_TILE;
-    static constexpr int64_t KV_BLK = 32;
+    static constexpr int64_t KV_BLK = GGML_FA_DECODE_KV_BLOCK;
 
     // Pre-initialize all query heads' partial accumulators and quantized Q rows once per chunk.
     for (int64_t q_head = 0; q_head < neq2; ++q_head) {
@@ -10407,9 +10409,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t active_len = loop_hi - loop_lo;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    // Small sparse GQA batches can reuse decode's K/V loads across heads and its FP32 accumulation.
-    const bool sparse_verify = is_sparse_idx && neq1 >= 2 && neq1 <= 4 && neq2 >= 4 * nek2 &&
-        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && DK == 256 && DV == 256;
+    // A split adds a reduction and serializes the query rows. Require enough workers
+    // to at least double row parallelism and a full KV block per worker, with GQA reuse.
+    const int64_t kv_blocks = active_len / GGML_FA_DECODE_KV_BLOCK;
+    const bool sparse_verify = is_sparse_idx && neq2 > nek2 && neq1 * neq2 <= nth / 2 &&
+        kv_blocks >= nth && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
     const bool use_split_kv_path = !use_ref && (neq1 == 1 || sparse_verify) && neq3 == 1 && q->type == GGML_TYPE_F32 &&
         nek2 == nev2 && nek2 > 0 && (neq2 % nek2) == 0 &&
         (!is_sparse_idx || n_kv_max <= 0 || n_kv_max >= kv_loop_len) &&
@@ -10422,7 +10426,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const size_t per_thread     = (size_t)neq2 * (partial_stride + q_stride) + v_stride;
         GGML_ASSERT(params->wsize >= sizeof(float) * (size_t)nth * per_thread);
 
-        const int64_t n_chunks = active_len > 0 ? std::min<int64_t>(nth, std::max<int64_t>(1, (active_len + 31) / 32)) : 0;
+        const int64_t n_chunks = std::min<int64_t>(nth, (active_len + GGML_FA_DECODE_KV_BLOCK - 1) / GGML_FA_DECODE_KV_BLOCK);
 
         for (int64_t row = 0; row < neq1; ++row) {
             if (row > 0) {
