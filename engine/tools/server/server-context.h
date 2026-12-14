@@ -109,6 +109,7 @@ struct server_routes {
     ~server_routes();
 
     void init_routes();
+    void request_stop() noexcept;
     void shutdown();
 
     // note: this is not thread-safe and can only when ctx_http.is_ready is false

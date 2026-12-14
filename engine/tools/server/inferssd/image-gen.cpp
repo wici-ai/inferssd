@@ -10,13 +10,14 @@ server_image_gen::server_image_gen(const common_params & params)
     : url(params.image_gen_url), timeout_read(params.timeout_read), timeout_write(params.timeout_write) {}
 
 void server_image_gen::shutdown() {
-    stopping = true;
+    request_stop();
     std::lock_guard<std::timed_mutex> wait(slot);
 }
 
-static server_image_gen_response image_error(int status, const std::string & message) {
+static server_image_gen_response image_error(int status, const std::string & message, bool cancelled = false) {
     const char * type = status == 400 ? "invalid_request_error" : status == 499 ? "cancelled_error" : "server_error";
-    return {status, safe_json_to_str({{"error", {{"message", message}, {"type", type}, {"code", status}}}})};
+    return {status, safe_json_to_str({{"error", {{"message", message}, {"type", type}, {"code", status}}}}),
+            message, cancelled};
 }
 
 server_image_gen_response server_image_gen::handle_generations(
@@ -58,22 +59,25 @@ server_image_gen_response server_image_gen::handle_generations(
     using namespace std::chrono_literals;
     const auto cancelled = [&]() { return should_stop && should_stop(); };
     std::unique_lock<std::timed_mutex> lock(slot, std::defer_lock);
-    do {
+    for (;;) {
         if (stopping) {
-            return image_error(503, "Image service is stopping.");
+            return image_error(503, "Image service is stopping.", true);
         }
         if (cancelled()) {
-            return image_error(499, "Image request cancelled.");
+            return image_error(499, "Image request cancelled.", true);
         }
-    } while (!lock.try_lock_for(50ms));
-    if (stopping) {
-        return image_error(503, "Image service is stopping.");
+        // A client may have left during the final wait, even when the lock was acquired.
+        if (lock.owns_lock()) {
+            break;
+        }
+        lock.try_lock_for(50ms);
     }
 
     httplib::Client client(url);
     if (!client.is_valid()) {
         return image_error(500, "Invalid image generation endpoint.");
     }
+    client.set_connection_timeout(timeout_read, 0);
     client.set_read_timeout(timeout_read, 0);
     client.set_write_timeout(timeout_write, 0);
     auto pending = std::async(std::launch::async, [&]() {
@@ -89,10 +93,10 @@ server_image_gen_response server_image_gen::handle_generations(
     // Join the request before releasing its client and the shared slot.
     auto result = pending.get();
     if (stopping) {
-        return image_error(503, "Image service is stopping.");
+        return image_error(503, "Image service is stopping.", true);
     }
     if (aborted) {
-        return image_error(499, "Image request cancelled.");
+        return image_error(499, "Image request cancelled.", true);
     }
     if (!result) {
         return image_error(502, "Cannot reach the configured image service.");
@@ -122,5 +126,5 @@ server_image_gen_response server_image_gen::handle_generations(
             return image_error(502, "Image service returned an empty image.");
         }
     }
-    return {200, safe_json_to_str(reply)};
+    return {200, safe_json_to_str(reply), {}};
 }

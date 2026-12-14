@@ -2,19 +2,73 @@
 
 #include "inferssd/image-gen.h"
 #include "server-common.h"
+#include "server-context.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 static void require(bool ok, const char * message) {
     if (!ok) {
         throw std::runtime_error(message);
     }
+}
+
+static void test_route_usage(const common_params & cfg, const std::atomic<int> & calls) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("inferssd-image-usage-" + std::to_string(std::random_device{}()));
+    require(fs::create_directory(dir), "could not create usage directory");
+    struct cleanup {
+        const fs::path & dir;
+        ~cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } remove_dir{dir};
+#if defined(_WIN32)
+    _wputenv_s(L"INFERSSD_USAGE_DIR", dir.c_str());
+#else
+    setenv("INFERSSD_USAGE_DIR", dir.c_str(), 1);
+#endif
+    {
+        server_context context;
+        server_routes routes(cfg, context);
+        int checks = 0;
+        const std::function<bool()> disconnected = [&] { return ++checks >= 2; };
+        server_http_req req{{}, {}, "/v1/images/generations", {}, R"({"prompt":"leaving"})", {}, disconnected};
+        const int before = calls;
+        // The first poll admits the waiter. It disconnects before the slot is handed over.
+        require(routes.post_images_generations_oai(req)->status == 499 && calls == before,
+                "a disconnect during slot acquisition must prevent the POST");
+        req.body = "{}";
+        require(routes.post_images_generations_oai(req)->status == 400, "invalid prompt should fail");
+        routes.shutdown();
+        checks = 0;
+        req.body = R"({"prompt":"stopping"})";
+        require(routes.post_images_generations_oai(req)->status == 503 && calls == before,
+                "a stopped route must refuse new work");
+    }
+    std::ifstream in(dir / "usage-events.jsonl");
+    std::vector<json> results;
+    for (std::string line; std::getline(in, line);) {
+        auto event = json::parse(line);
+        if (event.at("type") == "usage_finalized") {
+            results.push_back(std::move(event));
+        }
+    }
+    require(results.size() == 3, "each image request must finalize exactly once");
+    for (const auto i : {0, 2}) {
+        require(results[i].at("outcome") == "cancelled" && !results[i].contains("error"),
+                "a disconnected or stopped request is cancelled");
+    }
+    require(results[1].at("outcome") == "failed" && results[1].at("error") == "A non-empty image prompt is required.",
+            "usage records the failure message");
 }
 
 static void test_validation_and_external_http_serialization() {
@@ -81,6 +135,11 @@ static void test_validation_and_external_http_serialization() {
     const int port = mock_srv.bind_to_any_port("127.0.0.1");
     require(port > 0, "failed to bind loopback mock image server");
     std::thread srv_thread([&]() { mock_srv.listen_after_bind(); });
+    struct stop_server {
+        httplib::Server & server;
+        std::thread & thread;
+        ~stop_server() { server.stop(); thread.join(); }
+    } stop{mock_srv, srv_thread};
 
     common_params cfg;
     cfg.image_gen_url = "http://127.0.0.1:" + std::to_string(port) + "/proxy/";
@@ -146,10 +205,7 @@ static void test_validation_and_external_http_serialization() {
     const bool interrupted = pending.wait_for(1s) == std::future_status::ready;
     release = true;
     const auto shutdown_response = pending.get();
-    mock_srv.stop();
-    if (srv_thread.joinable()) {
-        srv_thread.join();
-    }
+    test_route_usage(cfg, call_count);
     require(started && restarted, "slow requests must reach the mock server");
     require(left_queue && second.status == 499 && sent == 4, "cancelled waiter must leave promptly without an upstream request");
     require(stopped && first.status == 499, "in-flight cancellation must interrupt the blocking POST");

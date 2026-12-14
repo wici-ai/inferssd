@@ -262,6 +262,8 @@ int main(int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         shutdown_handler = [&](int) {
+            // The router joins HTTP workers before cleanup, including any blocked image POST.
+            routes.request_stop();
             ctx_http.stop();
         };
 
@@ -306,6 +308,7 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: model loaded\n", __func__);
 
         shutdown_handler = [&](int) {
+            routes.request_stop();
             // this will unblock start_loop()
             ctx_server.terminate();
         };

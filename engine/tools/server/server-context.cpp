@@ -5940,6 +5940,10 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
 
 server_routes::~server_routes() = default;
 
+void server_routes::request_stop() noexcept {
+    image_gen->request_stop();
+}
+
 void server_routes::shutdown() {
     image_gen->shutdown();
 }
@@ -6435,15 +6439,20 @@ void server_routes::init_routes() {
         auto res = create_response(true);
         return counted(req, [&](const server_usage_request_ptr & usage) {
             res->usage = usage;
-            const auto out = this->image_gen->handle_generations(req.body, req.should_stop);
+            // finish_usage() can finalize a pending request as soon as the main loop stops.
+            if (usage) {
+                usage->set_outcome(SERVER_USAGE_CANCELLED);
+            }
+            auto out = this->image_gen->handle_generations(req.body, req.should_stop);
             res->status       = out.status;
             res->content_type = "application/json; charset=utf-8";
-            res->data         = out.body;
-            if (usage) {
+            res->data         = std::move(out.body);
+            if (usage && !out.cancelled) {
                 if (out.status >= 200 && out.status < 300) {
                     usage->set_outcome(SERVER_USAGE_COMPLETED);
                 } else {
-                    usage->set_error(out.body);
+                    usage->set_outcome(SERVER_USAGE_FAILED);
+                    usage->set_error(out.error_message);
                 }
             }
             return std::move(res);
