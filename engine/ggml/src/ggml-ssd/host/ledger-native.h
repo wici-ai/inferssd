@@ -117,11 +117,18 @@ struct native_ledger : ledger_terms {
         return true;
     }
     bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
-        return native::available(bytes, gpus, reclaimable);
+        if (!native::available(bytes, gpus, reclaimable)) { return false; }
+        if (!machine_room) { return true; }
+        // A fixture froze the rest of the machine (ledger_terms::machine_room): only this process's use moves
+        // the room, and a give-back shows in it as soon as the pages are gone, as it does in the OS's figure.
+        uint64_t used = 0;
+        if (!native::process_use(used, gpus)) { return false; }
+        bytes = machine_room > used ? machine_room - used : 0;
+        return true;
     }
     bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
         headroom = 0;
-        return native::available(bytes, gpus, reclaimable);
+        return memory_available(bytes, reclaimable);
     }
     bool update_file_reserve() { return false; }
 

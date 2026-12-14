@@ -362,6 +362,7 @@ static ssd::host::client_config sink_host_configuration(const sink_configuration
     config.margin_bytes = std::max(config.reserve_bytes, uint64_t(headroom ? *headroom : 512) << 20);
     config.explicit_reserve_bytes = config.unified ? uint64_t(reserve ? *reserve : 0) << 20 : 0;
     config.reclaimable_file = value.policy.cache_reclaimable_file;
+    config.machine_room_bytes = value.policy.host_machine_room;
     if (const auto * budget = value.settings.integer("host.budget_mib")) { config.budget_bytes = uint64_t(*budget) << 20; }
     return config;
 }

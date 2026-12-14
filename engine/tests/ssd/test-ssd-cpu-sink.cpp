@@ -2613,6 +2613,22 @@ using probe_ledger = ssd_host_ledger;
 #else
 using probe_ledger = ssd::host::native_ledger;
 #endif
+// The fixture input host_machine_room for a case that plans against the room it measures. On macOS and Windows that
+// room is the machine's, which every other process on it moves between the case's measure and the sink's own, so a
+// shortage sized to a fraction of a slot gave a slot more or less back with nothing wrong in the sink. The input
+// freezes the rest of the machine at what it is now (host::ledger_terms::machine_room): only this process's use
+// moves the room from then on. The cgroup the runner gives these cases does that on Linux, whose ledger does not
+// read the input.
+static std::string frozen_machine_room() {
+#if defined(__linux__)
+    return "0";
+#else
+    uint64_t available = 0, used = 0;
+    require(ssd::host::native::available(available) && ssd::host::native::process_use(used),
+            "the machine's memory cannot be read");
+    return std::to_string(ssd::host::add(available, used));
+#endif
+}
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
     scoped_fixture_input policy_env(inputs, "cache_policy", "lru");
     scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
@@ -2889,6 +2905,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // decode token takes the slots back. File pages count as room (CACHE_RECLAIMABLE_FILE), so the hold alone
         // keeps the pages' room. Experts of 51 MiB keep the process's own movements far below a slot.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -2949,6 +2966,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // allow, the slots the first decode token would size are enabled, the slots committed leave the pages' room,
         // and those are owed at the first decode token.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -3117,6 +3135,7 @@ static void work_buffer_reclaim_tests(fixture_inputs & inputs, int threads, int 
     const auto attach = reinterpret_cast<attach_fn>(
         ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_backend_cpu_set_ssd_runtime_services"));
     require(attach && attach(backend, &services), "work buffer: the backend did not take the context's services");
+    scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
     probe_ledger probe;
     inputs.configure(probe, false);
     const uint64_t room = probe.measure(0).surplus() + probe.reserve;

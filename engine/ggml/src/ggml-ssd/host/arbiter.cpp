@@ -35,7 +35,8 @@ template<class T, class F> result<T> guarded(F && call) noexcept {
 bool same_config(const client_config & a, const client_config & b) noexcept {
     return a.unified == b.unified && a.reserve_bytes == b.reserve_bytes &&
         a.margin_bytes == b.margin_bytes && a.explicit_reserve_bytes == b.explicit_reserve_bytes &&
-        a.reclaimable_file == b.reclaimable_file && a.budget_bytes == b.budget_bytes;
+        a.reclaimable_file == b.reclaimable_file && a.budget_bytes == b.budget_bytes &&
+        a.machine_room_bytes == b.machine_room_bytes;
 }
 }
 namespace detail {
@@ -125,7 +126,7 @@ struct process_arbiter::impl {
         return total;
     }
     void refresh_config() noexcept {
-        uint64_t reserve = 512ull << 20, margin = reserve, explicit_reserve = 0, envelope = 0;
+        uint64_t reserve = 512ull << 20, margin = reserve, explicit_reserve = 0, envelope = 0, machine_room = 0;
         bool unified = domain_unified, reclaimable = domain_reclaimable;
         for (const auto & pair : clients) {
             if (!pair.second->configured) { continue; }
@@ -136,6 +137,7 @@ struct process_arbiter::impl {
             explicit_reserve = std::max(explicit_reserve, config.unified ? config.explicit_reserve_bytes : 0);
             // The tightest explicit envelope binds every client of the process.
             if (config.budget_bytes) { envelope = envelope ? std::min(envelope, config.budget_bytes) : config.budget_bytes; }
+            if (config.machine_room_bytes) { machine_room = config.machine_room_bytes; }
         }
         gpu_set gpus;
         for (const auto & pair : clients) { gpus.add(pair.second->gpus); }
@@ -148,6 +150,7 @@ struct process_arbiter::impl {
 #else
         budget.budget = envelope;
 #endif
+        budget.machine_room = machine_room;
     }
     room measure(uint64_t extra, bool full_boost, uint64_t excluding = 0) const {
         // Copies share only the cached descriptor reader. Projection never
