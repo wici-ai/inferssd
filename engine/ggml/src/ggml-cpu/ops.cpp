@@ -2360,10 +2360,9 @@ static void ggml_compute_forward_concat_f32(
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = src0->ne[dim];
 
-    // GDN appends a few transposed tokens to each channel's state. Split by
-    // channel as for contiguous rows, even when there is only one sequence.
-    const bool short_tail = dim == 0 && nb11 == sizeof(float) && ne10 <= 4;
-    if (nb00 == sizeof(float) && (nb10 == sizeof(float) || short_tail) && nb0 == sizeof(float)) {
+    // Partition a transposed append by output row too, even for a single sequence.
+    const bool transposed_tail = dim == 0 && nb11 == sizeof(float);
+    if (nb00 == sizeof(float) && (nb10 == sizeof(float) || transposed_tail) && nb0 == sizeof(float)) {
         const int64_t nr = ne3 * ne2 * ne1;
         int64_t ir0, ir1;
         const int64_t q = nr / nth;
@@ -12124,51 +12123,6 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
-#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
-        // Carry each row through the whole verification batch in L1. Rollback planes are
-        // write-only here, so stream them out without displacing the next input rows.
-        if (planes && !kda && S_v == 128 && n_seqs == 1 && n_tokens >= 2 && n_tokens <= 4 &&
-                params->nth >= 8 && (uintptr_t) planes->data % 64 == 0 && planes->nb[1] % 64 == 0) {
-            float decay[4];
-            for (int t = 0; t < n_tokens; ++t) {
-                decay[t] = expf(*(const float *) ((const char *) src_g->data + t*nbg2 + iv1*nbg1));
-            }
-            for (int j = 0; j < 128; ++j) {
-                alignas(64) float row[128];
-                const float * in = s_src + j*128;
-                for (int t = 0; t < n_tokens; ++t) {
-                    const float * q = (const float *) ((const char *) src_q->data + t*nbq2 + iq1*nbq1);
-                    const float * k = (const float *) ((const char *) src_k->data + t*nbk2 + ik1*nbk1);
-                    const float * v = (const float *) ((const char *) src_v->data + t*nbv2 + iv1*nbv1);
-                    const float beta = *(const float *) ((const char *) src_beta->data + t*nbb2 + iv1*nbb1);
-                    float * out = plane(n_tokens - 1 - t) + j*128;
-                    __m256 sk[4] = {}, sq[4] = {};
-                    const __m256 factor = _mm256_set1_ps(decay[t]);
-                    // Match ggml_vec_dot_f32's four accumulators and reduction order.
-                    for (int i = 0; i < 128; i += 8) {
-                        const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(in + i), factor);
-                        _mm256_store_ps(row + i, x);
-                        sk[(i/8)%4] = _mm256_fmadd_ps(x, _mm256_loadu_ps(k + i), sk[(i/8)%4]);
-                    }
-                    float sum_k, sum_q;
-                    GGML_F32_VEC_REDUCE(sum_k, sk);
-                    const __m256 d = _mm256_set1_ps((v[j] - sum_k) * beta);
-                    for (int i = 0; i < 128; i += 8) {
-                        const __m256 x = _mm256_fmadd_ps(_mm256_loadu_ps(k + i), d, _mm256_load_ps(row + i));
-                        _mm256_stream_ps(out + i, x);
-                        _mm256_store_ps(row + i, x);
-                        sq[(i/8)%4] = _mm256_fmadd_ps(x, _mm256_loadu_ps(q + i), sq[(i/8)%4]);
-                    }
-                    GGML_F32_VEC_REDUCE(sum_q, sq);
-                    attn_data[t*128*H + j] = sum_q * scale;
-                    in = row;
-                }
-            }
-            _mm_sfence();
-            continue;
-        }
-#endif
-
         for (int64_t t = 0; t < n_tokens; t++) {
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
@@ -12214,6 +12168,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 for (int64_t j = 0; j < S_v; ++j) {
                     const float * row_in  = s_src + j * S_v;
                     float       * row_out = s_out + j * S_v;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+                    // Fuse both dot products into the state passes. The scalar gate leaves
+                    // the KDA scratch free for one decayed row, avoiding partial output stores.
+                    if (!params->use_ref && planes && S_v % GGML_F32_STEP == 0) {
+                        const __m256 factor = _mm256_set1_ps(decay);
+                        __m256 sk[GGML_F32_ARR] = {}, sq[GGML_F32_ARR] = {};
+                        // Match ggml_vec_dot_f32's accumulators and reduction order.
+                        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+                            for (int l = 0; l < GGML_F32_ARR; ++l) {
+                                const int64_t idx = i + l * GGML_F32_EPR;
+                                const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(row_in + idx), factor);
+                                _mm256_storeu_ps(delta + idx, x);
+                                sk[l] = _mm256_fmadd_ps(x, _mm256_loadu_ps(k_d + idx), sk[l]);
+                            }
+                        }
+                        float sum_k, sum_q;
+                        GGML_F32_VEC_REDUCE(sum_k, sk);
+                        const __m256 d = _mm256_set1_ps((v_d[j] - sum_k) * beta_val);
+                        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+                            for (int l = 0; l < GGML_F32_ARR; ++l) {
+                                const int64_t idx = i + l * GGML_F32_EPR;
+                                const __m256 x = _mm256_fmadd_ps(_mm256_loadu_ps(k_d + idx), d, _mm256_loadu_ps(delta + idx));
+                                _mm256_storeu_ps(row_out + idx, x);
+                                sq[l] = _mm256_fmadd_ps(x, _mm256_loadu_ps(q_d + idx), sq[l]);
+                            }
+                        }
+                        GGML_F32_VEC_REDUCE(sum_q, sq);
+                        attn_data[j] = sum_q * scale;
+                        continue;
+                    }
+#endif
                     if (row_out != row_in) {
                         for (int64_t i = 0; i < S_v; ++i) {
                             row_out[i] = row_in[i] * decay;

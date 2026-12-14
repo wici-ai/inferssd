@@ -126,7 +126,7 @@ bool test_cpu_gdn_concat() {
     auto * ctx = ggml_init({ 1024 * 1024, nullptr, false });
     if (!require(ctx != nullptr, "ggml_init for GDN concat")) { return false; }
     bool ok = true;
-    for (int n : { 1, 2, 3, 4 }) {
+    for (int n : { 1, 2, 3, 4, 5, 33 }) {
         auto * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, channels);
         auto * full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pitch, n);
         auto * x = ggml_view_2d(ctx, full, channels, n, full->nb[1], 0);
@@ -150,12 +150,12 @@ bool test_cpu_gdn_concat() {
 }
 
 bool test_cpu_gdn_planes() {
-    // The AVX2 verification kernel needs eight workers and cache-line aligned rollback planes.
-    constexpr int width = 128, heads = 8, state_size = width * width * heads;
     auto * ctx = ggml_init({ 8 * 1024 * 1024, nullptr, false });
     if (!require(ctx != nullptr, "ggml_init for GDN planes")) { return false; }
     bool ok = true;
-    for (int n : { 2, 3, 4 }) {
+    constexpr int cases[][2] = {{64, 1}, {128, 2}, {128, 3}, {128, 4}, {128, 5}, {64, 8}};
+    for (const auto & [width, n] : cases) {
+        const int heads = 4, state_size = width * width * heads;
         auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads/2, n);
         auto * k = ggml_dup_tensor(ctx, q);
         auto * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads, n);
@@ -167,22 +167,26 @@ bool test_cpu_gdn_planes() {
             auto * data = static_cast<float *>(t->data);
             for (int i = 0; i < ggml_nelements(t); ++i) { data[i] = float(++seed % 97 - 48) / 512; }
         }
-        auto * cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, state_size * n + 16);
-        const size_t offset = (64 - uintptr_t(cache->data) % 64) % 64;
-        auto * planes = ggml_view_2d(ctx, cache, state_size, n, state_size * sizeof(float), offset);
+        auto * planes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, n);
         auto * out = ggml_gated_delta_net_planes(ctx, q, k, v, g, beta, state, planes);
         auto * graph = ggml_new_graph_custom(ctx, 16, false);
         ggml_build_forward_expand(graph, out);
-        ok = require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS, "GDN reference") && ok;
+        auto plan = ggml_graph_plan(graph, 1, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        plan.use_ref = true;
+        ok = require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS, "GDN reference") && ok;
         std::vector<float> ref(ggml_nelements(out) + ggml_nelements(planes));
         std::memcpy(ref.data(), out->data, ggml_nbytes(out));
         std::memcpy(ref.data() + ggml_nelements(out), planes->data, ggml_nbytes(planes));
-        std::memset(out->data, 0xff, ggml_nbytes(out));
-        std::memset(planes->data, 0xff, ggml_nbytes(planes));
-        ok = require(ggml_graph_compute_with_ctx(ctx, graph, 8) == GGML_STATUS_SUCCESS &&
-            std::memcmp(ref.data(), out->data, ggml_nbytes(out)) == 0 &&
-            std::memcmp(ref.data() + ggml_nelements(out), planes->data, ggml_nbytes(planes)) == 0,
-            "GDN attention and rollback planes differ from single-thread execution") && ok;
+        for (int threads : { 1, 7, 8 }) {
+            std::memset(out->data, 0xff, ggml_nbytes(out));
+            std::memset(planes->data, 0xff, ggml_nbytes(planes));
+            ok = require(ggml_graph_compute_with_ctx(ctx, graph, threads) == GGML_STATUS_SUCCESS &&
+                std::memcmp(ref.data(), out->data, ggml_nbytes(out)) == 0 &&
+                std::memcmp(ref.data() + ggml_nelements(out), planes->data, ggml_nbytes(planes)) == 0,
+                "GDN attention and rollback planes differ from reference") && ok;
+        }
     }
     ggml_free(ctx);
     return ok;
