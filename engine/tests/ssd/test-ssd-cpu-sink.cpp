@@ -2629,7 +2629,35 @@ static std::string frozen_machine_room() {
     return std::to_string(ssd::host::add(available, used));
 #endif
 }
+#if !defined(__linux__)
+// host_machine_room reaches the ledger: a host client configured with it measures the memory available as that figure
+// less this process's use, whatever the machine has. Were it lost on the way, the cases that plan against the room
+// would depend on the rest of the machine again and still pass on a quiet one; this fails instead.
+static void frozen_machine_room_case() {
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto made = owner->make_client();
+    require(bool(made), made.error);
+    uint64_t used = 0;
+    require(ssd::host::native::process_use(used), "frozen room: the process's use cannot be read");
+    const uint64_t far = uint64_t(1) << 50; // more memory than any machine has
+    ssd::host::client_config config;
+    config.machine_room_bytes = used + far;
+    const auto configured = made.value->configure(config);
+    require(bool(configured), configured.error);
+    const auto measured = made.value->measure(0);
+    require(bool(measured), measured.error);
+    const uint64_t available = measured.value.available;
+    // the process's use moves by far less than 1 GiB between this function's read of it and the ledger's
+    require(measured.value.system && available <= far + (1ull << 30) && available + (1ull << 30) >= far,
+            "frozen room: the ledger did not read the fixture's figure: available=" + std::to_string(available));
+    std::printf("case=frozen_machine_room status=PASS available_less_figure=%lld\n",
+            (long long) (int64_t(available) - int64_t(far)));
+}
+#endif
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
+#if !defined(__linux__)
+    frozen_machine_room_case();
+#endif
     scoped_fixture_input policy_env(inputs, "cache_policy", "lru");
     scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
     scoped_fixture_input keep_env(inputs, "cache_keep", "1");
