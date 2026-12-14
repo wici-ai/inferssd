@@ -126,6 +126,9 @@ jobs:
       - name: Mac measurement tests
         if: matrix.python != '3.14'
         run: python -m pytest -q tests/integration/test-macos-measurement.py tests/integration/test-macos-measurement-images.py
+      - name: MoE copy simulator tests
+        if: matrix.python == '3.12'
+        run: python tests/integration/test-moe-copy-lru-sim.py
 
   python:
     # Keep the existing required check and fail it if any interpreter fails.

@@ -516,6 +516,49 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
     ]
 
 
+def test_ci_changes_classifier_and_simulator_coverage():
+    yaml = pytest.importorskip("yaml")
+    import re
+
+    ci = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    # The MoE copy simulator integration test is pure Python and must run in the always-on
+    # python-check job so changes to the simulator or its test are never skipped by native gating.
+    py_runs = "\n".join(s.get("run", "") for s in ci["jobs"]["python-check"]["steps"])
+    assert "tests/integration/test-moe-copy-lru-sim.py" in py_runs
+
+    # Extract and exercise the exact NATIVE_PATTERNS regexes from the changes job.
+    detect_run = ci["jobs"]["changes"]["steps"][0]["run"]
+    raw_patterns = re.findall(r're\.compile\(r"([^"]+)"\)', detect_run)
+    assert raw_patterns
+    patterns = [re.compile(p) for p in raw_patterns]
+
+    def is_native(path: str) -> bool:
+        return any(p.search(path) for p in patterns)
+
+    # Docs-only and pure-Python simulator changes skip native builds (python-check covers them).
+    assert not is_native("docs/README.md")
+    assert not is_native("scripts/moe-copy-lru-sim.py")
+    assert not is_native("scripts/dev/moe-copy-lru-sim.py")
+    assert not is_native("tests/integration/test-moe-copy-lru-sim.py")
+
+    # Native engine, CMake, and native CI script changes trigger native builds.
+    for path in (
+        "engine/src/llama-context.cpp",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-native-build.yml",
+        "scripts/inferssd/run-ci-manifest.py",
+        "scripts/ci/run-ci-manifest.py",
+        "scripts/engine-resources.py",
+        "scripts/dev/engine-resources.py",
+    ):
+        assert is_native(path), path
+
+
 def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     mod_spec = importlib.util.spec_from_file_location(
         "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
