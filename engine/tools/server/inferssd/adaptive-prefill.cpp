@@ -214,7 +214,7 @@ std::string server_pinned_prefix_header(const server_http_req & req) {
 
 bool server_adaptive_prefill::worth_trimming(double estimated_seconds, int remaining_tokens) const {
     return has_trimmed() && estimated_seconds >= max_prefill_seconds && remaining_tokens > 0 &&
-           trimmed.suffix.size() < size_t(remaining_tokens);
+           trimmed_tokens() < size_t(remaining_tokens);
 }
 
 bool server_adaptive_prefill::append_tail(server_tokens & prefix,
@@ -252,7 +252,8 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
                                            server_tokens & out_tokens,
                                            server_prompt_points & out_points,
                                            int64_t & out_conversation_prefix,
-                                           bool * out_used_trimmed) const {
+                                           bool * out_used_trimmed,
+                                           size_t * out_replay_tokens) const {
     const llama_tokens * src_ptr = published.tokens.get_tokens_if_text_only();
     if (!active() || !src_ptr || src_ptr->empty()) {
         return false;
@@ -327,22 +328,34 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     }
     llama_tokens head(src.begin(), src.begin() + cut);
     if (mode == splice_mode::user_context && !anchor.empty()) {
-        // The published user context may include Qwen4's default effort. Only
-        // the checkpoint before that native turn remains valid if it changes.
+        // Keep matching turns pinned. Only replace a single native turn immediately
+        // after a restorable system checkpoint, preserving the stock user context.
         const size_t user = find_tokens(src, user_open);
-        if (user != std::string::npos && ends_with_tokens(src, user, anchor)) {
-            cut = user - anchor.size();
-            if (!cut || checkpoint_before(cut) != cut || !ends_with_tokens(src, cut, system_close)) {
-                return false;
-            }
+        if (user != std::string::npos) {
+            const auto is_turn = [&](const llama_tokens & tokens, size_t begin, size_t end) {
+                if (end == std::string::npos || end <= begin + anchor.size() + system_close.size()) {
+                    return false;
+                }
+                const auto first = tokens.begin() + begin;
+                const auto last  = tokens.begin() + end;
+                return std::equal(anchor.begin(), anchor.end(), first) &&
+                       std::search(first, last, system_close.begin(), system_close.end()) == last - system_close.size();
+            };
             const auto & fresh = system_fallback.suffix;
             const size_t fresh_user = find_tokens(fresh, user_open);
-            if (fresh_user == std::string::npos || fresh_user <= system_fallback.framing) {
+            if (!is_turn(fresh, system_fallback.framing, fresh_user)) {
                 return false;
             }
-            head.resize(cut);
-            head.insert(head.end(), fresh.begin() + system_fallback.framing, fresh.begin() + fresh_user);
-            head.insert(head.end(), src.begin() + user, src.end());
+            const llama_tokens turn(fresh.begin() + system_fallback.framing, fresh.begin() + fresh_user);
+            if (!ends_with_tokens(src, user, turn)) {
+                cut = user ? checkpoint_before(user - 1) : 0;
+                if (!cut || !ends_with_tokens(src, cut, system_close) || !is_turn(src, cut, user)) {
+                    return false;
+                }
+                head.resize(cut);
+                head.insert(head.end(), turn.begin(), turn.end());
+                head.insert(head.end(), src.begin() + user, src.end());
+            }
         }
     }
     server_tokens prefix(head, false);
@@ -364,6 +377,9 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     out_conversation_prefix = conv_prefix;
     if (out_used_trimmed != nullptr) {
         *out_used_trimmed = used_trimmed;
+    }
+    if (out_replay_tokens != nullptr) {
+        *out_replay_tokens = head.size() - cut;
     }
     return true;
 }
@@ -427,15 +443,14 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
         plan.mode            = server_adaptive_prefill::splice_mode::user_context;
         plan.full            = tokenize_slice(vocab, data, prefix_chars, {}, {}, ctx_end_chars);
         plan.system_fallback = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
-        // Match only the template's complete native off turn, with special-token
-        // framing intact. Literal lookalikes in client text cannot match it.
+        // Match the template's native effort marker with special-token framing intact.
+        // Literal lookalikes in client text cannot match it.
         if (sys_close == "<|im_end|>\n" && user_open == "<|im_start|>user\n") {
-            const std::string marker = "<|im_start|>system\nReasoning effort is set to ";
-            const auto off = common_tokenize(vocab, marker + "off." + sys_close + user_open, false, true);
+            const auto marker = common_tokenize(vocab, "<|im_start|>system\nReasoning effort is set to", false, true);
             const auto & fresh = plan.system_fallback;
-            if (fresh.suffix.size() >= fresh.framing + off.size() &&
-                    std::equal(off.begin(), off.end(), fresh.suffix.begin() + fresh.framing)) {
-                plan.anchor = common_tokenize(vocab, marker + "high." + sys_close, false, true);
+            if (fresh.suffix.size() >= fresh.framing + marker.size() &&
+                    std::equal(marker.begin(), marker.end(), fresh.suffix.begin() + fresh.framing)) {
+                plan.anchor = marker;
             }
         }
         if (has_user_extras && splice.contains("trim_ranges") && splice.at("trim_ranges").is_array()) {

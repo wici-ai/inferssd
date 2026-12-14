@@ -51,7 +51,7 @@ struct server_adaptive_prefill {
     server_prefix_tail trimmed;         // published prefix + runtime env + dialogue (user extras dropped)
     server_prefix_tail system_fallback; // user_context requests paired with a system-only published cache
 
-    llama_tokens anchor;       // trailing tokens right before user extras (for checkpoint matching)
+    llama_tokens anchor;       // system context suffix or opening of a native effort turn
     llama_tokens system_close; // template delimiter closing the last leading system message
     llama_tokens user_open;    // template delimiter opening the first user message
 
@@ -59,10 +59,12 @@ struct server_adaptive_prefill {
     bool        has_reply          = false; // true on turn 2+ (assistant or tool already present)
     bool        continuing         = false; // true when this conversation already trimmed user extras
     bool        pinned             = false; // true once `full` replaced the raw prompt on this task
+    size_t      replay_tokens      = 0;     // context after the restorable checkpoint, before either suffix
     int64_t     prefill_elapsed_us = 0;     // accumulated prompt eval wall time across completed batches
 
     bool active() const { return !digest.empty() && mode != splice_mode::none && !full.empty(); }
     bool has_trimmed() const { return !trimmed.empty() && trimmed.suffix.size() < full.suffix.size(); }
+    size_t trimmed_tokens() const { return replay_tokens + trimmed.suffix.size(); }
 
     bool worth_trimming(double estimated_seconds, int remaining_tokens) const;
 
@@ -74,7 +76,8 @@ struct server_adaptive_prefill {
                       server_tokens & out_tokens,
                       server_prompt_points & out_points,
                       int64_t & out_conversation_prefix,
-                      bool * out_used_trimmed = nullptr) const;
+                      bool * out_used_trimmed = nullptr,
+                      size_t * out_replay_tokens = nullptr) const;
 
     static bool append_tail(server_tokens & prefix,
                             const server_prefix_tail & tail,

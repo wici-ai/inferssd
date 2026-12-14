@@ -1274,12 +1274,25 @@ struct reasoning_choice {
 // "none" turns thinking off, or, where the template cannot, takes its least effort. An effort on the ladder above
 // takes the template's highest that does not exceed it, or its least if all of them do. "on" uses the default.
 // A model that does not think runs without thinking whatever is asked.
-static reasoning_choice resolve_reasoning_effort(const server_chat_params & opt, const std::string & effort) {
+static reasoning_choice resolve_reasoning_effort(const server_chat_params & opt, const std::string & effort,
+                                                 const json & request_kwargs) {
     const auto & reasoning = opt.reasoning;
     if (!reasoning) {
         return {false, ""};
     }
     const auto & offered = reasoning->efforts;
+    // A request's native effort already names the template mode. In particular, Qwen4's
+    // native low enables thinking even though the client-facing low switches it off.
+    const auto native = request_kwargs.find("reasoning_effort");
+    if (native != request_kwargs.end() && native->is_string()) {
+        const auto & value = native->get_ref<const std::string &>();
+        if (reasoning->can_turn_off && value == "off") {
+            return {false, value};
+        }
+        if (std::find(offered.begin(), offered.end(), value) != offered.end()) {
+            return {true, value};
+        }
+    }
     if (reasoning->can_turn_off && (effort == "minimal" || effort == "low")) {
         // Switch-only templates have no light mode. Qwen4's native low still opens <think>,
         // so use its off mode too. Match the template, since clients send model aliases.
@@ -1777,7 +1790,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("\"reasoning_effort\" must be a string");
         }
         const std::string      asked  = effort.get<std::string>();
-        const reasoning_choice choice = resolve_reasoning_effort(opt, asked);
+        const reasoning_choice choice = resolve_reasoning_effort(opt, asked, chat_template_kwargs_object);
         const std::string used = !choice.think         ? std::string("thinking off") :
                                  choice.effort.empty() ? std::string("the template's default") :
                                                          "\"" + choice.effort + "\"";

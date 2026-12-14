@@ -450,6 +450,8 @@ int main(int argc, char ** argv) {
         const std::string user = "<|im_start|>user\n";
         const std::string stock = user + "Stock environment.\n";
         const std::string high = base + start + "high.<|im_end|>\n" + stock;
+        const std::string low = base + start + "low.<|im_end|>\n" + stock;
+        const std::string xhigh = base + start + "xhigh.<|im_end|>\n" + stock;
         const std::string off = base + start + "off.<|im_end|>\n" + stock;
         const std::string tail = "User question.<|im_end|>\n<|im_start|>assistant\n<think></think>";
         const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
@@ -462,23 +464,58 @@ int main(int argc, char ** argv) {
             };
             return server_client_prefix(req, data, vocab, sessions);
         };
-        const auto plan = plan_for(off);
-        server_prompt_cache::published_entry pub{server_tokens(tokens(high), false), {base_size}};
         server_tokens out;
         server_prompt_points points;
         int64_t conv = 0;
-        require(plan.build_prompt(pub, false, 8192, out, points, conv), "restore the system checkpoint");
-        require(out.get_tokens() == tokens(off + tail) && pub.tokens.get_tokens() == tokens(high),
-                "only the native effort changes, without editing the published state");
-        require(points.n_shared == base_size && points.n_context == int64_t(tokens(off).size()),
-                "cache the computed off context after the unchanged system checkpoint");
-        pub.checkpoints.clear();
-        require(!plan.build_prompt(pub, false, 8192, out, points, conv), "no unsafe cut without a checkpoint");
-        require(plan_for(high).build_prompt(pub, false, 8192, out, points, conv) &&
-                points.n_shared == int64_t(tokens(high).size()), "high still uses its full pin");
+        for (const auto & fresh : {off, low, high, xhigh}) {
+            const auto plan = plan_for(fresh);
+            for (const auto & pinned : {off, low, high, xhigh}) {
+                server_prompt_cache::published_entry pub{server_tokens(tokens(pinned), false), {}};
+                if (fresh != pinned) {
+                    require(!plan.build_prompt(pub, false, 8192, out, points, conv), "no unsafe cut without a checkpoint");
+                    pub.checkpoints.push_back(base_size);
+                }
+                require(plan.build_prompt(pub, false, 8192, out, points, conv), "restore the native turn");
+                require(out.get_tokens() == tokens(fresh + tail) && pub.tokens.get_tokens() == tokens(pinned),
+                        "restored tokens match the fresh render without editing the published state");
+                const auto head_size = int64_t(tokens(fresh).size());
+                require(points.n_shared == (fresh == pinned ? head_size : base_size) &&
+                        points.n_context == (fresh == pinned ? 0 : head_size), "only reuse matching checkpoints");
+            }
+        }
+
+        auto plan = plan_for(off);
+        const auto extra = tokens(base + start + "high.<|im_end|>\n<|im_start|>system\nKeep me.<|im_end|>\n" + stock);
+        server_prompt_cache::published_entry pub{server_tokens(extra, false), {base_size}};
+        require(!plan.build_prompt(pub, false, 8192, out, points, conv), "never replace a second system message");
+
+        // A mid-batch abort loses the replayed stock context. Saving 33 optional tokens
+        // cannot justify replaying 1,809 context tokens plus the retained suffix.
+        plan.full.suffix.resize(244, 1);
+        plan.trimmed.suffix.resize(211, 1);
+        auto pinned = tokens(high);
+        pinned.insert(pinned.end(), 1809 + base_size - tokens(off).size(), 1);
+        pub.tokens = server_tokens(pinned, false);
+        require(plan.build_prompt(pub, false, 8192, out, points, conv, nullptr, &plan.replay_tokens), "build full replay");
+        const int total = int(out.size() - points.n_shared);
+        const int retry = int(plan.trimmed_tokens());
+        require(plan.build_prompt(pub, true, 8192, out, points, conv) && total == 2053 && retry == 2020 &&
+                retry == int(out.size() - points.n_shared), "retry cost includes all tokens after the system checkpoint");
+        server_prefill_monitor monitor;
+        monitor.begin(40, 512, total, 0, 512, retry, 0.0, 0);
+        for (int il = 0; il <= 6; ++il) {
+            if (monitor.want_layer(il)) {
+                require(monitor.on_layer_done(il, int64_t(il + 1) * 400000), "avoid a more expensive mid-batch retry");
+            }
+        }
+        require(!monitor.armed() && !monitor.triggered, "disarm once the remaining work falls below the retry cost");
+        double seconds = 0.0, tps = 0.0;
+        require(!plan.worth_trimming(64.0, total - 512) &&
+                !server_prefill_monitor::check_between_batches(total, 512, retry, 16.0, 40.0, seconds, tps),
+                "avoid a more expensive between-batch retry");
         pub.tokens = server_tokens(tokens(off), false);
-        require(plan.build_prompt(pub, false, 8192, out, points, conv) &&
-                points.n_shared == int64_t(tokens(off).size()), "matching off still uses its full pin");
+        require(plan.build_prompt(pub, false, 8192, out, points, conv, nullptr, &plan.replay_tokens) &&
+                plan.trimmed_tokens() == 211, "matching pins only replay the retained suffix");
     }
 
     // 3b. Claude Desktop Code (reminders_of_its_own == true) keeps balanced <system-reminder> tags after trim.

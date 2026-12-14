@@ -3324,7 +3324,8 @@ private:
         server_task_prompt candidate;
         bool used_trimmed = false;
         if (!task.adaptive.build_prompt(published, use_trimmed, slots.front().n_ctx,
-                candidate.tokens, candidate.points, candidate.n_conversation_prefix, &used_trimmed)) {
+                candidate.tokens, candidate.points, candidate.n_conversation_prefix, &used_trimmed,
+                &task.adaptive.replay_tokens)) {
             SRV_INF("task %d | pinned prefix skipped: build_prompt failed (digest=%.12s, trimmed=%d, published=%zu, checkpoints=%zu, mtmd=%d)\n",
                     task.id, task.adaptive.digest.c_str(), use_trimmed ? 1 : 0,
                     published.tokens.size(), published.checkpoints.size(), published.tokens.has_mtmd ? 1 : 0);
@@ -3452,7 +3453,7 @@ private:
             return false;
         }
         const int remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
-        return remaining > 0 && policy.trimmed.suffix.size() < size_t(remaining);
+        return remaining > 0 && policy.trimmed_tokens() < size_t(remaining);
     }
 
     // Transfer ownership of accounting before releasing the slot, so only the final admission
@@ -3491,7 +3492,7 @@ private:
         double seconds = 0.0;
         double tps     = 0.0;
         if (!server_prefill_monitor::check_between_batches(
-                uncached, slot.n_prompt_tokens_processed, int(policy.trimmed.suffix.size()),
+                uncached, slot.n_prompt_tokens_processed, int(policy.trimmed_tokens()),
                 policy.prefill_elapsed_us / 1e6, server_adaptive_prefill::max_prefill_seconds,
                 seconds, tps)) {
             return false;
@@ -4866,7 +4867,7 @@ private:
                         monitor_slot->task->n_tokens() - monitor_slot->n_prompt_tokens_cache,
                         monitor_start_done + i,
                         n_tokens,
-                        int(policy.trimmed.suffix.size()),
+                        int(policy.trimmed_tokens()),
                         policy.prefill_elapsed_us / 1e6,
                         t_decode_start_us);
                 if (prefill_monitor.armed()) {

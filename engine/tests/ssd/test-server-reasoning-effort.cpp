@@ -356,6 +356,18 @@ static void test_qwen4_reasoning_effort_normalization() {
     fixture configured(normalized);
     configured.opt.chat_template_kwargs["reasoning_effort"] = "\"high\"";
     require(configured.prompt("low") == norm.prompt("none"), "server default effort must not conflict with low");
+    configured.opt.chat_template_kwargs["enable_thinking"] = "false";
+    json native = explicit_off;
+    for (const char * effort : {"low", "minimal"}) {
+        native["reasoning_effort"] = effort;
+        native["chat_template_kwargs"] = {{"reasoning_effort", "high"}};
+        require(configured.prompt_of(native) == norm.prompt("high"), "explicit native high must enable thinking");
+        native["chat_template_kwargs"]["reasoning_effort"] = "low";
+        require(configured.prompt_of(native) == norm.prompt("medium"), "explicit native low must keep light thinking");
+    }
+    native["reasoning_effort"] = "high";
+    native["chat_template_kwargs"]["reasoning_effort"] = "off";
+    require(norm.prompt_of(native) == norm.prompt("none"), "explicit native off must disable thinking");
 
     // User-only (no tools, no system) must be byte-for-byte identical across all efforts.
     for (const char * effort : {static_cast<const char *>(nullptr), "none", "low", "high", "xhigh"}) {
