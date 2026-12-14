@@ -1894,7 +1894,7 @@ struct ssd_cpu_sink {
                     }
                 } else if (!is_down && ssd_cpu_sink_is_vec_glu(activation_kind)) {
                     // g and u as they are: the coordinator gates the whole row (quantize_activation)
-                    if (rows_up_gate) {
+                    if (w.up_columns != 1) {
                         if (!w.up_columns || begin >= end) { return; }
                         // Read each weight block once for both input columns. Activation, down and
                         // slot-order reduction still run independently for each route.
@@ -4514,12 +4514,14 @@ struct ssd_cpu_sink {
         dot_up = k.dot[SSD_EXPERT_UP]; dot_gate = k.dot[SSD_EXPERT_GATE]; dot_down = k.dot[SSD_EXPERT_DOWN];
         const auto & format = layout.formats[layout.layers[index].format];
         const auto up_type = ggml_type(format.role[SSD_EXPERT_UP].type);
-        rows_up_gate = nonblocking_down_sched && latent == 2048 && hidden == 512 &&
-            activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU && !weight_before_ffn && !up_bias && !gate_bias &&
-            up_type == ggml_type(format.role[SSD_EXPERT_GATE].type) && (up_type == GGML_TYPE_Q4_K || up_type == GGML_TYPE_Q5_K)
+        // The validated input rows can share any matching up/gate row kernel.
+        rows_up_gate = ntokens > 1 && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU &&
+            !weight_before_ffn && !up_bias && !gate_bias && dot_gate && up_type == ggml_type(format.role[SSD_EXPERT_GATE].type)
             ? ggml_get_type_traits_cpu(up_type)->vec_dot_rows : nullptr;
         const auto down_type = ggml_type(format.role[SSD_EXPERT_DOWN].type);
-        rows_down = ready_first && hidden == 512 && (down_type == GGML_TYPE_Q5_K || down_type == GGML_TYPE_Q6_K)
+        // These two formats have a single-column specialization for exactly two blocks.
+        rows_down = ready_first && (down_type == GGML_TYPE_Q5_K || down_type == GGML_TYPE_Q6_K) &&
+            hidden == 2 * ggml_blck_size(down_type)
             ? ggml_get_type_traits_cpu(down_type)->vec_dot_rows : nullptr;
         quantize_input = k.quantize_input; quantize_hidden = k.quantize_hidden;
         bf16_up_gate = k.bf16[SSD_EXPERT_UP] && k.bf16[SSD_EXPERT_GATE];
