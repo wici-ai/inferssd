@@ -1,4 +1,5 @@
 #include "inferssd/adaptive-prefill.h"
+#include "inferssd/identifiers.h"
 #include "server-chat.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -62,6 +63,23 @@ int main(int argc, char ** argv) {
     server_adaptive_sessions sessions;
     const std::string digest_a(64, 'a');
     const std::string digest_b(64, 'b');
+
+    // A literal stand-in in a follow-up makes the prefix revert to the original path.
+    const auto env = server_identifier_env::current();
+    if (env.home.size() >= 4 && !env.home_stand_in.empty() && env.home != env.home_stand_in) {
+        json body = {{"messages", json::array({
+            {{"role", "system"}, {"content", std::string(1024, 'x') + " Directory: " + env.home}},
+            {{"role", "user"}, {"content", "hello"}},
+        })}};
+        const auto first = parse_pinned(body, chat, false);
+        body["messages"][1]["content"] = env.home_stand_in;
+        const auto a = first.at("prompt").get<std::string>();
+        const auto b = parse_pinned(body, chat, false).at("prompt").get<std::string>();
+        const size_t common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
+        require(common < first.at("shared_prefix_chars").get<size_t>() &&
+                first.value("context_branch_points_chars", json::array()) == json::array({common}),
+                "checkpoint at the first changed identifier inside the shared prefix");
+    }
 
     // 1. Generic system_only request: header validation, literal <|im_end|> safety, and prefix splice.
     {
@@ -441,6 +459,44 @@ int main(int argc, char ** argv) {
                 claude_fb_str.find("custom-skill") == std::string::npos &&
                 claude_fb_str.find("2026-12-07") == std::string::npos,
                 "claude system_fallback n_context covers stock skills before custom-skill and date: " + claude_fb_str);
+    }
+
+    // Qwen4's native effort sits between the system checkpoint and the stock user context.
+    {
+        const std::string base = "<|im_start|>system\n# Tools\nExact schema and instructions.<|im_end|>\n";
+        const std::string start = "<|im_start|>system\nReasoning effort is set to ";
+        const std::string user = "<|im_start|>user\n";
+        const std::string stock = user + "Stock environment.\n";
+        const std::string high = base + start + "high.<|im_end|>\n" + stock;
+        const std::string off = base + start + "off.<|im_end|>\n" + stock;
+        const std::string tail = "User question.<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
+        const auto base_size = int64_t(tokens(base).size());
+        const auto plan_for = [&](const std::string & head) {
+            const json data = {
+                {"prompt", head + tail}, {"chat_input_spans", json::array()},
+                {"prefix_splice", {{"mode", "user_context"}, {"prefix_chars", head.size()},
+                    {"system_end_chars", base.size()}, {"system_close", "<|im_end|>\n"}, {"user_open", user}}},
+            };
+            return server_client_prefix(req, data, vocab, sessions);
+        };
+        const auto plan = plan_for(off);
+        server_prompt_cache::published_entry pub{server_tokens(tokens(high), false), {base_size}};
+        server_tokens out;
+        server_prompt_points points;
+        int64_t conv = 0;
+        require(plan.build_prompt(pub, false, 8192, out, points, conv), "restore the system checkpoint");
+        require(out.get_tokens() == tokens(off + tail) && pub.tokens.get_tokens() == tokens(high),
+                "only the native effort changes, without editing the published state");
+        require(points.n_shared == base_size && points.n_context == int64_t(tokens(off).size()),
+                "cache the computed off context after the unchanged system checkpoint");
+        pub.checkpoints.clear();
+        require(!plan.build_prompt(pub, false, 8192, out, points, conv), "no unsafe cut without a checkpoint");
+        require(plan_for(high).build_prompt(pub, false, 8192, out, points, conv) &&
+                points.n_shared == int64_t(tokens(high).size()), "high still uses its full pin");
+        pub.tokens = server_tokens(tokens(off), false);
+        require(plan.build_prompt(pub, false, 8192, out, points, conv) &&
+                points.n_shared == int64_t(tokens(off).size()), "matching off still uses its full pin");
     }
 
     // 3b. Claude Desktop Code (reminders_of_its_own == true) keeps balanced <system-reminder> tags after trim.

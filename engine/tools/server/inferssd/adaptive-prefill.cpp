@@ -325,7 +325,27 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     if (cut == 0 || cut > src.size() || !tail || tail->empty()) {
         return false;
     }
-    server_tokens prefix(llama_tokens(src.begin(), src.begin() + cut), false);
+    llama_tokens head(src.begin(), src.begin() + cut);
+    if (mode == splice_mode::user_context && !anchor.empty()) {
+        // The published user context may include Qwen4's default effort. Only
+        // the checkpoint before that native turn remains valid if it changes.
+        const size_t user = find_tokens(src, user_open);
+        if (user != std::string::npos && ends_with_tokens(src, user, anchor)) {
+            cut = user - anchor.size();
+            if (!cut || checkpoint_before(cut) != cut || !ends_with_tokens(src, cut, system_close)) {
+                return false;
+            }
+            const auto & fresh = system_fallback.suffix;
+            const size_t fresh_user = find_tokens(fresh, user_open);
+            if (fresh_user == std::string::npos || fresh_user <= system_fallback.framing) {
+                return false;
+            }
+            head.resize(cut);
+            head.insert(head.end(), fresh.begin() + system_fallback.framing, fresh.begin() + fresh_user);
+            head.insert(head.end(), src.begin() + user, src.end());
+        }
+    }
+    server_tokens prefix(head, false);
     int64_t conv_prefix = 0;
     int64_t ctx_prefix  = 0;
     int64_t ctx_branch  = 0;
@@ -335,6 +355,7 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     out_tokens              = std::move(prefix);
     out_points              = {};
     out_points.n_shared     = int64_t(cut);
+    ctx_prefix = std::max(ctx_prefix, int64_t(head.size())); // save the recomputed context for later turns
     out_points.n_context    = ctx_prefix > int64_t(cut) ? ctx_prefix : 0;
     if (ctx_branch > int64_t(cut) && ctx_branch < out_points.n_context) {
         out_points.branch.push_back(ctx_branch);
@@ -406,6 +427,17 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
         plan.mode            = server_adaptive_prefill::splice_mode::user_context;
         plan.full            = tokenize_slice(vocab, data, prefix_chars, {}, {}, ctx_end_chars);
         plan.system_fallback = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
+        // Match only the template's complete native off turn, with special-token
+        // framing intact. Literal lookalikes in client text cannot match it.
+        if (sys_close == "<|im_end|>\n" && user_open == "<|im_start|>user\n") {
+            const std::string marker = "<|im_start|>system\nReasoning effort is set to ";
+            const auto off = common_tokenize(vocab, marker + "off." + sys_close + user_open, false, true);
+            const auto & fresh = plan.system_fallback;
+            if (fresh.suffix.size() >= fresh.framing + off.size() &&
+                    std::equal(off.begin(), off.end(), fresh.suffix.begin() + fresh.framing)) {
+                plan.anchor = common_tokenize(vocab, marker + "high." + sys_close, false, true);
+            }
+        }
         if (has_user_extras && splice.contains("trim_ranges") && splice.at("trim_ranges").is_array()) {
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto & item : splice.at("trim_ranges")) {
