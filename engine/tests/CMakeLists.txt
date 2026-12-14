@@ -1102,6 +1102,12 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     set_tests_properties(test-server-draft-probs PROPERTIES TIMEOUT 60)
     inferssd_ci_test(test-server-draft-probs test-server-draft-probs)
 
+    llama_build_and_test(ssd/test-server-hosted-history.cpp)
+    target_include_directories(test-server-hosted-history PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-hosted-history PRIVATE server-context)
+    set_tests_properties(test-server-hosted-history PROPERTIES TIMEOUT 10)
+    inferssd_ci_test(test-server-hosted-history test-server-hosted-history)
+
     llama_build_and_test(ssd/test-server-prompt-cache-cancel.cpp)
     target_include_directories(test-server-prompt-cache-cancel PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache-cancel PRIVATE server-context)
