@@ -609,6 +609,10 @@ struct server_prompt_cache {
     // text with different token boundaries. Only consider an exact conversation opening.
     server_tokens conversation_tokens(const server_tokens & next, int64_t opening, const std::string & key) const;
 
+    // Only change token boundaries if they leave strictly less prefill than the original IDs.
+    bool reduces_prefill(const server_prompt & slot, const server_tokens & original, int64_t slot_reuse,
+                         size_t remaining, llama_context * ctx);
+
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
     bool load(

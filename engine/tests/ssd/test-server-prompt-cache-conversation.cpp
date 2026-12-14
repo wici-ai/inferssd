@@ -98,6 +98,37 @@ static void test_memory_cache() {
     require(cache.states.size() == 4, "a prompt with no known opening replaces nothing");
 }
 
+static void test_original_prefill_wins() {
+    server_prompt_cache cache(0, 0);
+    const server_tokens next({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 18 }, false);
+    const auto slot = make_prompt({}, 0);
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17 }, 6));
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 10, 11, 12 }, 6));
+    const auto saved = cache.conversation_tokens(next, 6, "");
+    llama_tokens rewritten = next.get_tokens();
+    const auto used = server_tokens_reuse_text(saved.get_tokens(), rewritten, [](llama_token id) -> std::string {
+        return id == 10 ? "a" : id == 11 ? "b" : id == 13 ? "ab" : "";
+    });
+    require(used == 9 && rewritten.size() == 14, "split reply reconciles with five tokens left");
+    const auto improves = [&](int64_t slot_reuse = 0) {
+        return cache.reduces_prefill(slot, next, slot_reuse, rewritten.size() - used, nullptr);
+    };
+    require(!improves(), "the older exact state leaves just one token");
+
+    auto & longer = cache.states.front();
+    longer.tokens = server_tokens({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 19 }, false);
+    require(improves(), "a partial match alone cannot restore the longer state");
+    require(!improves(8), "keep the live slot when the remaining work ties");
+    auto & cp = longer.checkpoints.emplace_back();
+    cp.n_tokens = 10;
+    cp.data = { 1 };
+    require(!improves(), "a restorable checkpoint leaves only three tokens");
+    cp.n_tokens = 8;
+    require(!improves(), "preserve original IDs on a checkpoint tie");
+    cp.n_tokens = 7;
+    require(improves(), "a shorter checkpoint loses to the reconciled state");
+}
+
 struct temp_dir {
     std::filesystem::path path;
 
@@ -1450,6 +1481,7 @@ static void test_responses_recommended_plugins_move() {
 int main() {
     try {
         test_supersedes();
+        test_original_prefill_wins();
         test_memory_cache();
         test_disk_cache();
         test_chat_request_reports_the_opening();

@@ -1544,6 +1544,18 @@ server_tokens server_prompt_cache::conversation_tokens(
     return {};
 }
 
+bool server_prompt_cache::reduces_prefill(const server_prompt & slot, const server_tokens & original,
+        int64_t slot_reuse, size_t remaining, llama_context * ctx) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    scan_prefix_dir();
+    const server_prompt_checkpoint * checkpoint = nullptr;
+    int64_t reuse = 0;
+    // Rank complete states and usable checkpoints exactly as load() would, without taking one.
+    best_to_load(slot, original, slot_reuse, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, ctx,
+                 &checkpoint, &reuse, {}, false, false);
+    return int64_t(remaining) < int64_t(original.size()) - reuse;
+}
+
 bool server_prompt_cache::load(
         server_prompt              & prompt,
         const server_tokens        & tokens_new,

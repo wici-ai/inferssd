@@ -1980,6 +1980,8 @@ private:
         if (saved) {
             // A stale file or a refused restore must not change the incoming tokenization.
             if (n_after != cached.size() || n_after >= tokens.size() ||
+                    !prompt_cache->reduces_prefill(slot.prompt, task.tokens, slot.prompt_reuse(task.tokens),
+                                                   tokens.size() - n_after, ctx) ||
                     !slot.prompt_load(*prompt_cache, candidate, false, prefer_longest) ||
                     slot.prompt_reuse(candidate) < int64_t(n_after)) {
                 return false;
