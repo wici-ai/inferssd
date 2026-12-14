@@ -6460,6 +6460,10 @@ void server_routes::init_routes() {
         if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
             body[SERVER_PINNED_PREFIX] = true;
         }
+        const server_anthropic_safeguard_config safeguards = server_anthropic_safeguard_parse(raw_body);
+        if (safeguards.enabled) {
+            body[SERVER_ANTHROPIC_SAFEGUARDS] = safeguards.to_json();
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,

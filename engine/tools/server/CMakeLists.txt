@@ -25,6 +25,8 @@ add_library(${TARGET} STATIC
     inferssd/identifiers.cpp
     inferssd/identifiers.h
     inferssd/runtime.h
+    inferssd/safeguards.cpp
+    inferssd/safeguards.h
     inferssd/usage.cpp
     inferssd/usage.h
     server-queue.cpp

@@ -406,6 +406,11 @@ inline constexpr const char * SERVER_FIRST_USER_TRIM_RANGES = "inferssd_first_us
 // separated out). oaicompat_chat_params_parse reads and removes it.
 inline constexpr const char * SERVER_PINNED_PREFIX = "inferssd_pinned_prefix";
 
+// A chat request field set by post_anthropic_messages when an Anthropic `/v1/messages` request includes
+// `safeguards` (Claude Code's Auto Mode `dangerous_tool_use` review). Passed unchanged into task_params and evaluated
+// locally when formatting the final Anthropic response or streaming `message_delta`.
+inline constexpr const char * SERVER_ANTHROPIC_SAFEGUARDS = "inferssd_anthropic_safeguards";
+
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
