@@ -13,13 +13,6 @@
 #include <sstream>
 #include <unordered_set>
 
-static void truncate_hosted_text(std::string & text, size_t limit) {
-    if (text.size() > limit) {
-        text.resize(limit);
-        text.resize(validate_utf8(text));
-    }
-}
-
 // The text of a Responses tool output: a string as is, or the text parts of an array joined by newlines.
 static std::string responses_output_text(const json & output) {
     if (output.is_string()) {
@@ -1072,7 +1065,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                 }
             } else if (exists_and_is_string(item, "type")) {
                 // Hosted-tool output items echoed back by stateless Responses clients (Codex CLI, ChatGPT Desktop)
-                // on subsequent turns. Preserve compact context in assistant history rather than failing with 400.
+                // on subsequent turns. Preserve the text in assistant history.
                 const std::string item_type = item.at("type").get<std::string>();
                 const auto append_assistant_note = [&](const std::string & note) {
                     if (note.empty()) {
@@ -1109,22 +1102,18 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                     }
                     note += "]";
                     if (exists_and_is_array(item, "results")) {
-                        size_t count = 0;
                         for (const auto & r : item.at("results")) {
-                            if (!r.is_object() || count >= 3) break;
+                            if (!r.is_object()) continue;
                             const std::string fn = json_value(r, "filename", std::string());
-                            std::string txt = json_value(r, "text", std::string());
-                            truncate_hosted_text(txt, 300);
+                            const std::string txt = json_value(r, "text", std::string());
                             if (!fn.empty() || !txt.empty()) {
                                 note += "\n- " + fn + ": " + txt;
-                                ++count;
                             }
                         }
                     }
                     append_assistant_note(note);
                 } else if (item_type == "code_interpreter_call") {
-                    std::string code = json_value(item, "code", std::string());
-                    truncate_hosted_text(code, 500);
+                    const std::string code = json_value(item, "code", std::string());
                     std::string logs;
                     if (exists_and_is_array(item, "outputs")) {
                         for (const auto & out : item.at("outputs")) {
@@ -1134,7 +1123,6 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                             }
                         }
                     }
-                    truncate_hosted_text(logs, 800);
                     std::string note = "[code_interpreter]\n" + code;
                     if (!logs.empty()) note += "\n[output]\n" + logs;
                     append_assistant_note(note);
@@ -1146,10 +1134,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                     const std::string srv = json_value(item, "server_label", std::string());
                     const std::string name = json_value(item, "name", std::string());
                     const std::string args = json_value(item, "arguments", std::string());
-                    std::string out = item.contains("output") && item.at("output").is_string()
-                        ? item.at("output").get<std::string>()
+                    const std::string out = item.contains("output") && (item.at("output").is_string() || item.at("output").is_array())
+                        ? responses_output_text(item.at("output"))
                         : (item.contains("error") && item.at("error").is_string() ? "error: " + item.at("error").get<std::string>() : std::string());
-                    truncate_hosted_text(out, 800);
                     append_assistant_note("[mcp_call " + srv + "." + name + "(" + args + ") => " + out + "]");
                 } else {
                     throw std::invalid_argument("Cannot determine type of 'item'");
@@ -1235,11 +1222,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
             if (function.contains("description") && function.at("description").is_string()) {
                 function["description"] = responses_tool_without_model_list(function.at("description").get<std::string>());
             }
-            const bool is_wici_hosted = name.rfind("__wici_", 0) == 0;
-            const std::string effective_context_server = !context_server.empty()
-                ? context_server
-                : (is_wici_hosted ? std::string("__wici_hosted") : std::string());
-            if (app_version_texts && effective_context_server.empty()) {
+            if (app_version_texts && context_server.empty()) {
                 if (!server_app_texts_tool(app_version_texts, function)) {
                     unmatched_tools.push_back(name);
                 }
@@ -1254,8 +1237,8 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                 {"type",     "function"},
                 {"function", function},
             });
-            if (!effective_context_server.empty()) {
-                context_tools.emplace_back(effective_context_server, chatcmpl_tools.back());
+            if (!context_server.empty()) {
+                context_tools.emplace_back(context_server, chatcmpl_tools.back());
             }
         };
         for (json resp_tool : resp_tools) {
@@ -1923,17 +1906,14 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                     const auto res_content = json_value(block, "content", json());
                     std::string summary;
                     if (res_content.is_array()) {
-                        size_t count = 0;
                         for (const auto & item : res_content) {
-                            if (!item.is_object() || count >= 5) break;
+                            if (!item.is_object()) continue;
                             const std::string title = json_value(item, "title", std::string());
                             const std::string url = json_value(item, "url", std::string());
-                            std::string snippet = json_value(item, "encrypted_content", std::string());
-                            truncate_hosted_text(snippet, 240);
+                            const std::string snippet = json_value(item, "encrypted_content", std::string());
                             if (!url.empty() || !title.empty()) {
                                 summary += "\n- " + title + " (" + url + ")";
                                 if (!snippet.empty()) summary += ": " + snippet;
-                                ++count;
                             }
                         }
                     } else if (res_content.is_object()) {
@@ -1954,8 +1934,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                             const std::string title = json_value(doc, "title", std::string());
                             if (!title.empty()) summary += " (" + title + ")";
                             if (doc.contains("source") && doc.at("source").is_object()) {
-                                std::string data = json_value(doc.at("source"), "data", std::string());
-                                truncate_hosted_text(data, 1200);
+                                const std::string data = json_value(doc.at("source"), "data", std::string());
                                 if (!data.empty()) summary += ":\n" + data;
                             }
                         } else if (res_content.contains("error_code")) {
@@ -1989,10 +1968,8 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                         if (res_content.contains("return_code") && res_content.at("return_code").is_number_integer()) {
                             summary += " exit=" + std::to_string(res_content.at("return_code").get<int>());
                         }
-                        std::string out = json_value(res_content, "stdout", std::string());
-                        std::string err = json_value(res_content, "stderr", std::string());
-                        truncate_hosted_text(out, 800);
-                        truncate_hosted_text(err, 400);
+                        const std::string out = json_value(res_content, "stdout", std::string());
+                        const std::string err = json_value(res_content, "stderr", std::string());
                         if (!out.empty()) summary += "\nstdout:\n" + out;
                         if (!err.empty()) summary += "\nstderr:\n" + err;
                     }
@@ -2023,7 +2000,6 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                             }
                         }
                     }
-                    truncate_hosted_text(text, 1200);
                     converted_content.push_back({
                         {"type", "text"},
                         {"text", "[mcp_tool_result" + std::string(json_value(block, "is_error", false) ? " error" : "") + "]\n" + text}
@@ -2091,8 +2067,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
             }
             const std::string name = json_value(tool, "name", std::string());
             const size_t sep = name.rfind("mcp__", 0) == 0 ? name.find("__", 5) : std::string::npos;
-            const bool is_wici_hosted = name.rfind("__wici_", 0) == 0;
-            const bool user_mcp = is_wici_hosted || (sep != std::string::npos && !server_claude_mcp_server_app_has(name.substr(5, sep - 5)));
+            const bool user_mcp = sep != std::string::npos && !server_claude_mcp_server_app_has(name.substr(5, sep - 5));
             if (app_version_texts && !user_mcp) {
                 if (!server_app_texts_tool(app_version_texts, tool)) {
                     unmatched_tools.push_back(name);
@@ -2107,7 +2082,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                 }}
             });
             if (user_mcp) {
-                context_tools.emplace_back(is_wici_hosted ? std::string("__wici_hosted") : name.substr(0, sep), oai_tools.back());
+                context_tools.emplace_back(name.substr(0, sep), oai_tools.back());
             }
         }
         if (oai_tools.empty()) {
