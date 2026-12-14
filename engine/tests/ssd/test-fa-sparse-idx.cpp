@@ -53,7 +53,7 @@ float det_val(int64_t idx) {
 void run_cpu_fa_sparse_idx_case(
         int64_t hsk, int64_t hsv, int64_t nh, int64_t nr2, int64_t nr3,
         int64_t kv, int64_t nb, int64_t mask_ne3, int64_t n_idx, int32_t n_kv_max,
-        ggml_type type_kv, bool use_sinks, float softcap, int n_threads) {
+        ggml_type type_kv, bool use_sinks, float softcap, int n_threads, bool compare_decode = false) {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     require(cpu != nullptr, "ggml_backend_cpu_init failed");
     ggml_backend_cpu_set_n_threads(cpu, n_threads);
@@ -107,16 +107,17 @@ void run_cpu_fa_sparse_idx_case(
         }
     }
 
-    auto eval_graph = [&](bool use_sparse_idx) -> std::vector<float> {
+    auto eval_graph = [&](bool use_sparse_idx, int64_t row = -1) -> std::vector<float> {
+        const int64_t nq = row < 0 ? nb : 1;
         const size_t ctx_size = 64 * ggml_tensor_overhead() + ggml_graph_overhead();
         ggml_init_params params = { ctx_size, nullptr, true };
         ggml_context_ptr ctx(ggml_init(params));
 
-        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hsk, nb, nh * nr2, nr3);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hsk, nq, nh * nr2, nr3);
         ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), type_kv,       hsk, kv, nh,       nr3);
         ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), type_kv,       hsv, kv, nh,       nr3);
         ggml_tensor * m = use_sparse_idx
-            ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, n_idx, nb, 1, mask_ne3)
+            ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, n_idx, nq, 1, mask_ne3)
             : ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, kv,    nb, 1, mask_ne3);
         ggml_tensor * s = use_sinks ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, nh * nr2) : nullptr;
 
@@ -141,7 +142,14 @@ void run_cpu_fa_sparse_idx_case(
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu));
         require(buf != nullptr, "alloc ctx tensors failed");
 
-        ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+        if (row < 0) {
+            ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+        } else {
+            require(use_sparse_idx && nr3 == 1, "individual decode needs a single sparse sequence");
+            for (int64_t h = 0; h < nh * nr2; ++h) {
+                ggml_backend_tensor_set(q, q_data.data() + (h * nb + row) * hsk, h * q->nb[2], hsk * sizeof(float));
+            }
+        }
         if (type_kv == GGML_TYPE_F32) {
             ggml_backend_tensor_set(k, k_f32.data(), 0, ggml_nbytes(k));
             ggml_backend_tensor_set(v, v_f32.data(), 0, ggml_nbytes(v));
@@ -154,7 +162,7 @@ void run_cpu_fa_sparse_idx_case(
             ggml_backend_tensor_set(v, v_q.data(), 0, v_q.size());
         }
         if (use_sparse_idx) {
-            ggml_backend_tensor_set(m, idx_data.data(), 0, ggml_nbytes(m));
+            ggml_backend_tensor_set(m, idx_data.data() + (row < 0 ? 0 : row * n_idx), 0, ggml_nbytes(m));
         } else {
             ggml_backend_tensor_set(m, dense_data.data(), 0, ggml_nbytes(m));
         }
@@ -172,6 +180,13 @@ void run_cpu_fa_sparse_idx_case(
     const auto ref = eval_graph(false);
     const auto got = eval_graph(true);
     require(ref.size() == got.size(), "output size mismatch");
+    if (compare_decode) {
+        for (int64_t row = 0; row < nb; ++row) {
+            const auto single = eval_graph(true, row);
+            require(std::equal(single.begin(), single.end(), got.begin() + row * single.size()),
+                    "sparse verification must agree with single-token decode");
+        }
+    }
 
     float max_diff = 0.0f;
     double mse_ab = 0.0;
@@ -207,6 +222,11 @@ void test_cpu_fa_sparse_idx_vs_dense() {
     run_cpu_fa_sparse_idx_case(128, 128, 2, 2, 1,  128,  6, 1,   48,  32, GGML_TYPE_Q8_0, true,  30.0f, 2);
     run_cpu_fa_sparse_idx_case(128, 128, 2, 2, 1,  128,  6, 1,   48,   0, GGML_TYPE_Q4_0, false,  0.0f, 2);
     run_cpu_fa_sparse_idx_case(128, 128, 2, 1, 1,   96, 12, 1,   40,   0, GGML_TYPE_F32,  false,  0.0f, 2);
+
+    // Sparse GQA verification, including an empty row and non-uniform selections.
+    for (int rows : {2, 3, 4}) {
+        run_cpu_fa_sparse_idx_case(256, 256, 2, 8, 1, 1024, rows, 1, 512, 512, GGML_TYPE_F16, rows == 4, 0.0f, 4, true);
+    }
 
     // Decode split-KV path (neq1 == 1, n_idx >= 512, nth = 4) and MLA 576/512
     run_cpu_fa_sparse_idx_case(256, 256, 2, 4, 1, 1024,  1, 1,  600,   0, GGML_TYPE_F16,  false,  0.0f, 4);
