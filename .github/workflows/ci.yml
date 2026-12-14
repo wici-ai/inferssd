@@ -72,13 +72,13 @@ jobs:
       - name: Shell and Python syntax
         run: |
           shellcheck scripts/dev/upstream-snapshot.sh bench/device/gate.sh
-          python3 -m py_compile scripts/ci/public-scan.py scripts/ci/check-pr-title.py scripts/ci/triage.py scripts/dev/preflight.py scripts/ci/check-layout.py scripts/dev/check-native.py scripts/dev/compare-local.py
+          python3 -m py_compile scripts/ci/public-scan.py scripts/ci/check-pr-title.py scripts/ci/triage.py scripts/dev/preflight.py scripts/ci/check-layout.py scripts/dev/check-native.py scripts/dev/verify-local.py
           python3 scripts/tests/test-public-scan.py
           python3 scripts/tests/test-check-pr-title.py
           python3 scripts/tests/test-triage.py
           python3 scripts/tests/test-preflight.py
           python3 scripts/tests/test-check-native.py
-          python3 scripts/tests/test-compare-local.py
+          python3 scripts/tests/test-verify-local.py
       - name: Install pinned secret scanner
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Secret scan

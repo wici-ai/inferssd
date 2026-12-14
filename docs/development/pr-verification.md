@@ -73,36 +73,54 @@ Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `lin
 iterating, and run the full `-L ci` suite before marking the PR ready. Confirm your new case appears in `-N -L ci`
 and executes without unexpected skips. See [Test gates](testing.md) for backend fixtures and resource prerequisites.
 
-## 3. Compare inference on the same device
+## 3. Verify inference on the same device (A/B compare + E2E functional & long prompt)
 
-Use the cross-platform comparator to run baseline vs. candidate on fresh servers with the same frozen
-`machine.json`, model weights, and the default verified 512-token prompt
-([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)); the 4K prompt
-([bench/prompts/prompt-4096.txt](../../bench/prompts/prompt-4096.txt)) is **optional** (only needed for
-long-prefill, KV-spill, or formal benchmark changes, since 4K runs take much longer on weaker hardware):
+Use the unified cross-platform verifier ([scripts/dev/verify-local.py](../../scripts/dev/verify-local.py)) before
+marking runtime, engine, server, model, or placement PRs ready for review. With both `--base-build` and
+`--candidate-build`, it runs two cleanly separated phases in one command:
 
 ```sh
-python3 scripts/dev/compare-local.py \
+python3 scripts/dev/verify-local.py \
   --base-build /path/to/build-main \
   --candidate-build /path/to/build-pr \
   --model /path/to/model-00001-of-N.gguf \
-  --prompt-tier 512 \
-  --configs numeric,default \
   --both-orders
 ```
 
-Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
-`--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
-descriptors; otherwise each side infers its own source tree from its `CMakeCache.txt` or framework tree),
-`--machine /path/to/machine.json` to reuse a frozen profile, or optional `--prompt-tier 4096 --output-tokens 256`
-when specifically testing long prefills or formal decode windows (pass `--numeric-context <N>` to override the
-shared numeric context). The script outputs both a Markdown table ready for the PR description and `comparison.json`
-with:
+- Pass `--mode e2e` (or omit `--base-build`) to run only Phase 2 against `--candidate-build` while iterating, or
+  `--mode compare` to run only Phase 1 A/B comparison.
+- Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
+  `--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
+  descriptors; otherwise each side infers its own source tree from `CMakeCache.txt` or its framework tree).
+- Pass `--machine /path/to/machine.json` to reuse a frozen profile, `--mtp` / `--draft-model PATH` when changing
+  speculative/MTP paths, and `--mmproj PATH` when changing multimodal/vision paths.
+- Outputs a copy-pasteable Markdown summary covering both phases and `verification.json`.
+
+### Phase 1: Base vs. candidate A/B comparison (`512` default)
+
+Runs fresh owned servers per arm on the same frozen `machine.json` using the short fixed prompt
+([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)) so decode throughput and numerical checks stay
+fast and low-noise:
 
 | Configuration | What is run and compared |
 | --- | --- |
-| `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and a shared `--context` (`4096` for the 512-token prompt; automatically scaled to `8192`+ for 4K/long prompts or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
+| `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and shared `--context` (`4096` for `512`, auto-scaled for longer custom `--prompt-tier` or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
 | `default` | Runs user defaults on the same device. Records TTFT, prompt/decode times, `demand_bytes`, `read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, per-layer `wall_us`/`wait_io_us`/`compute_us` split by `prefill`/`decode`, `launch_equal`/`launch_diff`, and `cold_page_cache`. `--both-orders` repeats in `candidate -> base` order. |
+
+### Phase 2: Candidate single-server E2E functional & mandatory long-prompt checks (`-np 1`)
+
+Starts one owned candidate server (with an isolated run-local prompt cache and context sized for the selected long
+prompt) and runs single-slot runtime scenarios that a single 512-token request does not reach:
+
+| Scenario | What it verifies |
+| --- | --- |
+| `stream_contract` | Full SSE stream, top-5 logprob, and final-count protocol on `prompt-512.txt` via `bench/stream_chat.py`. |
+| `tool_and_grammar` | Streaming `/v1/chat/completions` tool schema + `json_schema` structured output with regex shorthand escapes (`\d`, `\w`, `\s`), plus `/v1/responses` (`additional_tools` and call-less `function_call_output`). |
+| `prefix_cache_multiturn` | Multi-turn `cache_prompt: true` reuse asserting `cached_tokens > 0` on turn 2, plus `reasoning_effort` (`low` / `high`) switching on the same prefix. |
+| `cancel_and_slot_hygiene` | Mid-stream client socket drop followed immediately by normal completion and foreground prefix continuity on the single-slot (`-np 1`) server. |
+| `long_prompt` (mandatory) | `--long-prompt auto` (default) inspects `git diff <base>...HEAD`: selects **`36k`** ([prompt-36864.txt](../../bench/prompts/prompt-36864.txt), rendering `> 32,768` tokens — crossing 8K KV growth/spill, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal thresholds) whenever `engine/ggml/` or `engine/src/` changed, and **`4k`** ([prompt-4096.txt](../../bench/prompts/prompt-4096.txt), exercising multi-ubatch and `prefill_refit`) otherwise. Validates explicit `n_ctx` headroom and fails if `ssd.prefill.graph` shows silent `ubatch=1` fallback. |
+| `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying drafter KV cleanup and zero aborts. |
+| `vision_prefix` (`--mmproj`) | Embedded 16×16 PNG multimodal turn plus text follow-up turn. |
 
 For formal 256-token single-tier recordings (`512` and `4096`), you can also drive a running server directly with
 [bench/final_chat.py](../../bench/final_chat.py) and compare outputs with [bench/compare_outputs.py](../../bench/compare_outputs.py):
