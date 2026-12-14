@@ -154,9 +154,11 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
     the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests, or
     mechanical hygiene/doc blemishes directly in one verified commit instead of bouncing the PR back (never altering
     design/API choices and never introducing workarounds).
-  - **Maintainer owns:** merging clean maintainer-only paths (`.github/workflows/**`, `.github/CODEOWNERS`, root
-    `AGENTS.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md`, CI gate scripts), resolving explicit author
-    disputes or policy exceptions, handling infrastructure/`main` breakages, and triggering external PR reviews.
+  - **Maintainer owns:** merging clean maintainer-only paths (`.github/workflows/**`, `.github/actions/**`,
+    `.github/CODEOWNERS`, root `AGENTS.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md`, CI gate scripts,
+    `scripts/release/**`, and the installers `scripts/install.sh` and `scripts/install.ps1`), resolving explicit
+    author disputes or policy exceptions, handling infrastructure/`main` breakages, and triggering external PR
+    reviews.
 
 ## Pull requests, titles, and licensing
 
