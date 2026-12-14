@@ -132,19 +132,20 @@ static bool grammar_takes(const std::string & grammar_text, const std::string & 
 // With the Gemma 4 and Qwen3.6 templates the request renders with its tools and samples with a grammar from the
 // start that takes only a JSON object of the schema (Gemma 4 writes it in a ```json block); the reply parses to that
 // object as content, with no tool call.
-static void test_templates() {
+static void test_templates(bool low) {
     const json reply_object = { { "title", "Fix login redirect" },
                                 { "description", "Fix the login page redirect loop" } };
     const std::string reply = reply_object.dump();
     struct template_case {
         const char *             path;
+        std::string              low_reply;
         std::vector<std::string> takes;
     };
-    for (const template_case & t : {
-             template_case{ "models/templates/google-gemma-4-31B-it.jinja",
+    for (template_case t : {
+             template_case{ "models/templates/google-gemma-4-31B-it.jinja", "```json\n" + reply + "\n```",
                             { "```json\n" + reply + "\n```",
                               "<|channel>thought\nShort.<channel|>```json" + reply + "```" } },
-             template_case{ "models/templates/unsloth-Qwen3.6-35B-A3B.jinja",
+             template_case{ "models/templates/unsloth-Qwen3.6-35B-A3B.jinja", reply,
                             { "Short.\n</think>\n\n" + reply, "Short.\n</think>\n\n```json\n" + reply + "\n```" } },
          }) {
         server_chat_params opt{};
@@ -155,6 +156,12 @@ static void test_templates() {
         opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
         json body = server_chat_convert_responses_to_chatcmpl(
             title_request({ { "verbosity", "low" }, { "format", json::parse(title_format) } }));
+        if (low) {
+            // With thinking off the schema starts at the answer, without a thought block.
+            t.takes = { t.low_reply };
+        } else {
+            body["reasoning_effort"] = "high";
+        }
         std::vector<raw_buffer> files;
         const json params = oaicompat_chat_params_parse(body, opt, files);
         const std::string where   = t.path;
@@ -200,7 +207,8 @@ static void test_templates() {
 int main() {
     try {
         test_conversion();
-        test_templates();
+        test_templates(true);
+        test_templates(false);
         std::printf("responses text format: ok\n");
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
