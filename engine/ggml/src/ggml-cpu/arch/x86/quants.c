@@ -22,6 +22,14 @@
 
 #define UNUSED GGML_UNUSED
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GGML_ALWAYS_INLINE static __forceinline
+#define GGML_NOINLINE static __declspec(noinline)
+#else
+#define GGML_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define GGML_NOINLINE static __attribute__((noinline))
+#endif
+
 // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
 #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
 
@@ -3659,10 +3667,15 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+// PDEP is in microcode on AMD before Zen 3, where the index arithmetic without it is far faster. The body of
+// each IQ1 kernel takes the index path as a constant and is compiled into one function per path, chosen once
+// per call: a test inside the block loop, or both loops in one function, changes how clang compiles the loop
+// that runs.
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq1_s_q8_K_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc, const bool use_pdep) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
+    UNUSED(use_pdep);
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
@@ -3673,11 +3686,6 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined __AVX2__
-
-#ifdef __BMI2__
-    // PDEP only where it is an instruction: in microcode (AMD before Zen 3) the path without it is far faster.
-    const bool use_pdep = ggml_cpu_has_fast_pdep();
-#endif
 
     __m256 accum = _mm256_setzero_ps();
     float accum1 = 0;
@@ -3787,10 +3795,27 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+GGML_NOINLINE void ggml_vec_dot_iq1_s_q8_K_pdep(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_iq1_s_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, true);
+}
+#endif
+
+void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+    if (ggml_cpu_has_fast_pdep()) {
+        ggml_vec_dot_iq1_s_q8_K_pdep(n, s, bs, vx, bx, vy, by, nrc);
+        return;
+    }
+#endif
+    ggml_vec_dot_iq1_s_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, false);
+}
+
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq1_m_q8_K_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc, const bool use_pdep) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
+    UNUSED(use_pdep);
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
@@ -3810,10 +3835,6 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const __m256i mtwo8 = _mm256_set1_epi8(2);
     // VPSHUFB cannot cross 128-bit lanes so odd shifts go to upper half.
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
-#ifdef __BMI2__
-    // PDEP only where it is an instruction: in microcode (AMD before Zen 3) the path without it is far faster.
-    const bool use_pdep = ggml_cpu_has_fast_pdep();
-#endif
 
     __m256 accum1 = _mm256_setzero_ps();
     __m256 accum2 = _mm256_setzero_ps();
@@ -4000,6 +4021,22 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     UNUSED(scale);
     ggml_vec_dot_iq1_m_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
+}
+
+#if defined(__AVX2__) && defined(__BMI2__)
+GGML_NOINLINE void ggml_vec_dot_iq1_m_q8_K_pdep(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_iq1_m_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, true);
+}
+#endif
+
+void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+    if (ggml_cpu_has_fast_pdep()) {
+        ggml_vec_dot_iq1_m_q8_K_pdep(n, s, bs, vx, bx, vy, by, nrc);
+        return;
+    }
+#endif
+    ggml_vec_dot_iq1_m_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, false);
 }
 
 void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -4196,13 +4233,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define GGML_ROWS_ALWAYS_INLINE static __forceinline
-#else
-#define GGML_ROWS_ALWAYS_INLINE static inline __attribute__((always_inline))
-#endif
-
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK8_0;
@@ -4232,12 +4263,12 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE __m128i ggml_q8_K_hadd_bsums(const block_q8_K * b) {
+GGML_ALWAYS_INLINE __m128i ggml_q8_K_hadd_bsums(const block_q8_K * b) {
     const __m256i q8sums = _mm256_loadu_si256((const __m256i *)b->bsums);
     return _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4319,7 +4350,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4414,7 +4445,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4482,7 +4513,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_iq4_xs_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq4_xs_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
