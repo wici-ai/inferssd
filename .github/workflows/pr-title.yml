@@ -26,10 +26,9 @@ jobs:
         run: python3 scripts/ci/check-pr-title.py
       - name: Check the title and description for public content
         # The squash commit's message is the title and the description. The public content scan in ci.yml reads
-        # commit messages, so it would see this one only on main, after the merge.
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
+        # commit messages, so it would see this one only on main, after the merge. Both come from the event file:
+        # the job log prints a step's env, and would keep a copy of a description that is edited afterwards.
         run: |
-          printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$RUNNER_TEMP/squash-message.md"
-          python3 scripts/ci/public-scan.py --text "$RUNNER_TEMP/squash-message.md"
+          message="$RUNNER_TEMP/squash-message.md"
+          jq -r '.pull_request | .title + "\n\n" + (.body // "")' "$GITHUB_EVENT_PATH" > "$message"
+          python3 scripts/ci/public-scan.py --text "$message"
