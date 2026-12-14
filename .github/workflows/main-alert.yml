@@ -1,0 +1,28 @@
+# Tells the maintainer when a run on main does not pass. A pull request need not be up to date with main to
+# merge, so the run on main is what checks each merge, and nothing else reports its failure. It runs on the
+# self-hosted runner that holds the reviewer's tools (PR_AGENT names their entry point, see pr-agent.yml);
+# nothing from a pull request runs here.
+name: Main alert
+
+on:
+  workflow_run:
+    workflows: [CI, CUDA]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  alert:
+    # A pull request from a fork's main branch has the same branch name, so only a push counts.
+    if: >-
+      github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: [self-hosted, pr-agent]
+    timeout-minutes: 5
+    steps:
+      - name: Notify the maintainer
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: exec "$(dirname "$PR_AGENT")/alert.py" "$RUN_ID"
