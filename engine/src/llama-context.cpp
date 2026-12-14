@@ -3431,7 +3431,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 cparams.causal_attn,
                 unheld_routed_layers);
             last_prefill_refit_failure = {};
-            cpu_prefill_trimmed_this_request = false;
+            cpu_prefill_refit = {};
             cpu_prefill_used_memo = false;
             const uint32_t cur_mem_gen = memory ? memory->get_generation() : 0;
             const uint64_t cur_homes_gen = expert_homes_generation();
@@ -3759,7 +3759,7 @@ bool llama_context::prefill_refit() {
     if (cpu_sink_runtime && cpu_sink_runtime->has_active_sink()) {
         cpu_sink_runtime->release_host_imports();
     }
-    const bool can_retry_failed_after_trim = !cpu_prefill_trimmed_this_request;
+    const bool can_retry_failed_after_trim = !cpu_prefill_refit.trimmed;
     size_t free_before_trim = 0, free_after_trim = 0, total_lim = 0;
     if (initial_fail.valid && initial_fail.limiting_dev) {
         ggml_backend_dev_memory(initial_fail.limiting_dev, &free_before_trim, &total_lim);
@@ -3767,7 +3767,7 @@ bool llama_context::prefill_refit() {
     }
     // Evict and trim idle retained decode graphs ONLY after a prefill reserve has actually failed.
     const size_t trimmed_instances = trim_backend_graph_caches();
-    cpu_prefill_trimmed_this_request = true;
+    cpu_prefill_refit.trimmed = true;
 
     struct refit_probe_guard {
         bool & flag;
@@ -3814,7 +3814,7 @@ bool llama_context::prefill_refit() {
         hint.requested_tokens      = cpu_prefill_requested_tokens;
         hint.min_step              = 128;
         hint.target_already_failed = true;
-        hint.repeated_refit        = !can_retry_failed_after_trim;
+        hint.repeated_refit        = cpu_prefill_refit.repeated(failed);
         const prefill_refit_failure & tel =
             (last_prefill_refit_failure.valid && last_prefill_refit_failure.failed_ubatch == failed)
                 ? last_prefill_refit_failure
@@ -3847,6 +3847,7 @@ bool llama_context::prefill_refit() {
     }
     cparams.n_ubatch = fallback;
     cpu_prefill_selected_ubatch = fallback;
+    cpu_prefill_refit.probed_ubatch = fallback;
     if (ssd_runtime && !ssd_runtime->diagnostics.prefill_graph(cpu_prefill_requested_tokens, 0, fallback)) { return false; }
     LLAMA_LOG_WARN("[ssd_cpu_prefill_graph] event=fallback requested_tokens=%u target_ubatch=%u selected_ubatch=%u "
         "transition_ms=%.3f trimmed_graphs=%zu\n", cpu_prefill_requested_tokens, failed, fallback,
@@ -4719,6 +4720,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // the prompt pass's graph has its memory (reserved above, or the previous graph's): the VRAM tier's prefill
         // phase completes, and its reclaimer is disarmed
         cpu_prefill_reserve_pending = false;
+        cpu_prefill_refit.admitted();
         if (cpu_sink_runtime && !cpu_sink_runtime->phase_complete(false)) {
             LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after the prefill graph's reserve\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -6962,9 +6964,16 @@ uint32_t llama_prefill_ubatch_search(
     bool holds_found = false;
     // If the real graph keeps refusing successful stand-ins, free bytes measured
     // before or after releasing one can be wildly misleading. Halve and recheck.
-    const uint32_t p = hint.repeated_refit && target / 2 >= step && step % std::max(1u, granularity) == 0
-        ? (target / 2 / step) * step : hint.initial_probe;
-    if (p > 0 && p < failed) {
+    if (hint.repeated_refit && target / 2 >= step && step % std::max(1u, granularity) == 0) {
+        const uint32_t half = (target / 2 / step) * step;
+        if (reserve(half)) {
+            return half;
+        }
+        failed = half;
+    }
+    // A smaller measured estimate can still fit, even below the binary search step.
+    if (hint.initial_probe > 0 && hint.initial_probe < failed) {
+        const uint32_t p = hint.initial_probe;
         if (reserve(p)) {
             return p;
         }

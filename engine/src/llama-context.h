@@ -77,6 +77,16 @@ struct llama_prefill_ubatch_hint {
     bool     repeated_refit        = false; // the real graph refused a successful stand-in
 };
 
+// A trim allows one same-size retry per request. A successful stand-in matters only
+// until the real graph is admitted, even when another batch has the same shape.
+struct llama_prefill_refit_state {
+    bool trimmed = false;
+    uint32_t probed_ubatch = 0;
+
+    bool repeated(uint32_t failed) const { return probed_ubatch != 0 && probed_ubatch == failed; }
+    void admitted() { probed_ubatch = 0; }
+};
+
 // One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
 // granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
 uint32_t llama_prefill_estimate_ubatch(
@@ -491,7 +501,7 @@ private:
     bool in_reserve_compute_graph = false;
     bool in_refittable_prefill_reserve = false;
     bool in_prefill_refit_probe = false;
-    bool cpu_prefill_trimmed_this_request = false;
+    llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
     bool last_reserve_refused_cpu_fallback = false;
     struct prefill_refit_failure {

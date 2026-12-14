@@ -427,6 +427,49 @@ static void resident_prefill_ubatch_and_homes_protection() {
         require(got == 8064 && probes == 1, "repeated real-graph refusal must back off geometrically");
     }
 
+    // The geometric probe can fail even though the measured estimate below one search step fits.
+    const uint64_t bytes_per_row = 512ULL << 10;
+    for (uint32_t target : {256u, 16256u}) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = target == 256 ? 3840 : 23520;
+        hint.min_step = 128;
+        hint.target_already_failed = hint.repeated_refit = true;
+        hint.initial_probe = llama_prefill_estimate_ubatch(target, hint.requested_tokens, 1,
+                56ULL << 20, target * bytes_per_row, hint.min_step);
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(target, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 112;
+        }, hint);
+        require(got == 106 && probes == std::vector<uint32_t>{target / 256 * 128, 106},
+                "a rejected half-size probe must preserve a usable sub-step estimate");
+        require(llama_prefill_ubatch_search(target, 1, [](uint32_t) { return false; }, hint) == 0,
+                "report failure when even one row is refused");
+    }
+
+    // Admitting a refitted batch clears only that probe, even when the next graph is the same size.
+    {
+        llama_prefill_refit_state state;
+        state.trimmed = true;
+        state.probed_ubatch = 16256;
+        require(state.repeated(16256) && !state.repeated(8192), "only a refused stand-in is a repeat");
+        state.admitted();
+        require(state.trimmed, "successful admission must keep the per-request trim history");
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = 23520;
+        hint.min_step = 128;
+        hint.target_already_failed = true;
+        hint.repeated_refit = state.repeated(16256);
+        hint.initial_probe = llama_prefill_estimate_ubatch(16256, hint.requested_tokens, 1,
+                16000 * bytes_per_row, 16256 * bytes_per_row, hint.min_step);
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(16256, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 16000;
+        }, hint);
+        require(got == 11776 && probes == 1, "a fresh refusal after admission must use current telemetry");
+    }
+
     // Chunk boundary beats step=128 when it cuts chunk count (2669 tokens: ceil(2669/2)=1335 -> 1344).
     {
         const uint32_t est = llama_prefill_estimate_ubatch(2048, 2669, 1, 700, 1000, 128);
