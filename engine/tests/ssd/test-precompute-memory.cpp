@@ -415,6 +415,18 @@ static void resident_prefill_ubatch_and_homes_protection() {
         require(got == 896 && probes == 1, "guided search lands on 896 in 1 probe");
     }
 
+    // A repeat failure can give no useful estimate or suggest a needlessly tiny pass.
+    for (uint32_t initial : {0u, 106u, 16128u}) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = 23520;
+        hint.initial_probe = initial;
+        hint.min_step = 128;
+        hint.target_already_failed = hint.repeated_refit = true;
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(16256, 1, [&](uint32_t) { ++probes; return true; }, hint);
+        require(got == 8064 && probes == 1, "repeated real-graph refusal must back off geometrically");
+    }
+
     // Chunk boundary beats step=128 when it cuts chunk count (2669 tokens: ceil(2669/2)=1335 -> 1344).
     {
         const uint32_t est = llama_prefill_estimate_ubatch(2048, 2669, 1, 700, 1000, 128);

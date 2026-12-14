@@ -74,6 +74,7 @@ struct llama_prefill_ubatch_hint {
     uint32_t initial_probe         = 0;     // direct first probe from failure telemetry (0 = none)
     uint32_t min_step              = 256;   // search alignment granularity floor
     bool     target_already_failed = false; // skip redundant reserve(target) call
+    bool     repeated_refit        = false; // the real graph refused a successful stand-in
 };
 
 // One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
