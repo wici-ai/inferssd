@@ -22,8 +22,11 @@ permissions:
   contents: read
 
 # One run per pull request at a time; a newer event waits for the current run instead of killing its device jobs.
+# GitHub keeps only the newest waiting run of a group. An edit of the title or description, which the job skips,
+# therefore waits in a group of its own: in the shared one it would replace the waiting run of a new commit, and
+# that commit would never be reviewed.
 concurrency:
-  group: pr-agent-${{ github.event.pull_request.number || inputs.number }}
+  group: pr-agent-${{ github.event.pull_request.number || inputs.number }}${{ github.event.action == 'edited' && github.event.changes.base == null && '-text-edit' || '' }}
   cancel-in-progress: false
 
 jobs:
