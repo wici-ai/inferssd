@@ -146,7 +146,12 @@ static void test_conversion() {
     require(chat_approved.at(SERVER_USER_CONTEXT_DATA_CHARS) == data.size() + 2, "both are data");
 
     // a request without them, or without the user's context, or with no tool for the template, stays as before
-    const json alone = server_chat_convert_responses_to_chatcmpl(codex_request(false));
+    auto client = codex_request(false);
+    client["tools"].push_back(function_of("__wici_lookup", "Look up a record.", {{"type", "object"}}));
+    const json alone = server_chat_convert_responses_to_chatcmpl(client);
+    const auto client_names = names_of(alone.at("tools"));
+    require(std::find(client_names.begin(), client_names.end(), "__wici_lookup") != client_names.end(),
+            "keep client tools in the normal tool list");
     require(!alone.contains(SERVER_CONTEXT_TOOLS) && !alone.contains(SERVER_USER_CONTEXT_DATA_CHARS) &&
                 alone.at("messages").at(1).at("content") == PERMISSIONS,
             "a request without such tools: " + alone.dump());
@@ -255,6 +260,11 @@ static json claude_request(bool user_server, bool environment = true) {
 }
 
 static void test_claude_conversion() {
+    auto client = claude_request(false);
+    client["tools"].push_back({{"name", "__wici_lookup"}, {"input_schema", {{"type", "object"}}}});
+    require(!server_chat_convert_anthropic_to_oai(client).contains(SERVER_CONTEXT_TOOLS),
+            "a client name prefix alone does not identify an MCP tool");
+
     const json chat = server_chat_convert_anthropic_to_oai(claude_request(true));
     require(chat.at(SERVER_CONTEXT_TOOLS) == json::array({ "mcp__tickets__lookup_ticket" }),
             "the user's server is the context's, the app's stay: " + json_value(chat, SERVER_CONTEXT_TOOLS, json()).dump());

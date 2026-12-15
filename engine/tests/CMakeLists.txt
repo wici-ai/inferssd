@@ -400,7 +400,8 @@ if (NOT GGML_METAL AND NOT GGML_VULKAN)
     target_compile_definitions(test-graph-lane PRIVATE SSD_TEST_GRAPH_LANE_DIRECT=1)
 endif()
 add_test(NAME graph_lane COMMAND test-graph-lane)
-# The decode cost fit compares timed GPU runs at different row counts.
+# Its cases on a real GPU time that GPU's runs. The cost-fit cases on the synthetic device read a clock of
+# their own and do not depend on the machine's load.
 set_tests_properties(graph_lane PROPERTIES RUN_SERIAL TRUE)
 # Hosted Linux and Windows runners have no GPU for the lane; the test passes there without running it.
 if (APPLE)
@@ -1102,17 +1103,35 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     set_tests_properties(test-server-draft-probs PROPERTIES TIMEOUT 60)
     inferssd_ci_test(test-server-draft-probs test-server-draft-probs)
 
+    llama_build_and_test(ssd/test-server-hosted-history.cpp)
+    target_include_directories(test-server-hosted-history PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-hosted-history PRIVATE server-context)
+    set_tests_properties(test-server-hosted-history PROPERTIES TIMEOUT 10)
+    inferssd_ci_test(test-server-hosted-history test-server-hosted-history)
+
     llama_build_and_test(ssd/test-server-prompt-cache-cancel.cpp)
     target_include_directories(test-server-prompt-cache-cancel PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache-cancel PRIVATE server-context)
     set_tests_properties(test-server-prompt-cache-cancel PROPERTIES TIMEOUT 60)
     inferssd_ci_test(test-server-prompt-cache-cancel test-server-prompt-cache-cancel)
 
+    llama_build_and_test(ssd/test-server-image-gen.cpp)
+    target_include_directories(test-server-image-gen PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-image-gen PRIVATE server-context cpp-httplib)
+    set_tests_properties(test-server-image-gen PROPERTIES TIMEOUT 30)
+    inferssd_ci_test(test-server-image-gen test-server-image-gen)
+
     llama_build_and_test(ssd/test-server-response-reader.cpp)
     target_include_directories(test-server-response-reader PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-response-reader PRIVATE server-context)
     set_tests_properties(test-server-response-reader PROPERTIES TIMEOUT 10)
     inferssd_ci_test(test-server-response-reader test-server-response-reader)
+
+    llama_build_and_test(ssd/test-server-anthropic-safeguards.cpp)
+    target_include_directories(test-server-anthropic-safeguards PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-anthropic-safeguards PRIVATE server-context)
+    set_tests_properties(test-server-anthropic-safeguards PROPERTIES TIMEOUT 10)
+    inferssd_ci_test(test-server-anthropic-safeguards test-server-anthropic-safeguards)
 
     llama_build_and_test(ssd/test-server-anthropic-stream.cpp ../tools/server/server-http.cpp)
     target_include_directories(test-server-anthropic-stream PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)

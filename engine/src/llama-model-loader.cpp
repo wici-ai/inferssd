@@ -577,7 +577,8 @@ llama_model_loader::llama_model_loader(
         bool defer_experts,
         bool no_alloc,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const std::string & mtp_path)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -728,6 +729,7 @@ llama_model_loader::llama_model_loader(
             }
 
             bool allow_override_tensor = false;
+            bool replace_mtp = false;
             // A draft head published with the model (an MTP head) may carry the model's embedding and output
             // matrices too: the model's are kept, the head's copies are not loaded.
             bool keep_model_tensors = false;
@@ -755,6 +757,36 @@ llama_model_loader::llama_model_loader(
                 for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
                     keep_model_tensors |= std::strstr(gguf_get_tensor_name(ctx_gguf.get(), i), ".nextn.") != nullptr;
                 }
+                uint32_t nextn = 0;
+                if (!mtp_path.empty() && mtp_path == fname_split && get_arch() == LLM_ARCH_QWEN4EXP &&
+                        get_key(LLM_KV_NEXTN_PREDICT_LAYERS, nextn, false) && nextn == 1) {
+                    // Accept a different quantization, but never mix two versions of the draft block.
+                    uint32_t blocks = 0;
+                    get_key(LLM_KV_BLOCK_COUNT, blocks);
+                    const std::string prefix = format("blk.%u.", blocks - 1);
+                    std::string arch;
+                    if (blocks <= 1 || !GGUFMeta::GKV<std::string>::set(ctx_gguf.get(), "general.architecture", arch) ||
+                            arch != arch_name || !get_weight((prefix + "nextn.eh_proj.weight").c_str())) {
+                        throw std::runtime_error("invalid Qwen4 MTP replacement architecture or block");
+                    }
+                    int64_t expected = 0;
+                    for (const auto & entry : weights_map) {
+                        if (entry.first.rfind(prefix, 0) != 0) { continue; }
+                        const auto * replacement = ggml_get_tensor(ctx, entry.first.c_str());
+                        if (entry.second.idx >= n_backbone_files || !replacement ||
+                                !ggml_are_same_shape(entry.second.tensor, replacement)) {
+                            throw std::runtime_error("missing or incompatible Qwen4 MTP tensor: " + entry.first);
+                        }
+                        ++expected;
+                    }
+                    expected += ggml_get_tensor(ctx, "token_embd.weight") != nullptr;
+                    expected += ggml_get_tensor(ctx, "output.weight") != nullptr;
+                    if (expected != gguf_get_n_tensors(ctx_gguf.get())) {
+                        throw std::runtime_error("unexpected tensor in Qwen4 MTP replacement");
+                    }
+                    replace_mtp = true;
+                    mtp_override = mtp_path;
+                }
                 const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
@@ -773,15 +805,18 @@ llama_model_loader::llama_model_loader(
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
+                if (replace_mtp && (tensor_name == "token_embd.weight" || tensor_name == "output.weight")) {
+                    continue;
+                }
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
-                    if (keep_model_tensors && it->second.idx < n_backbone_files) {
+                    if (keep_model_tensors && !replace_mtp && it->second.idx < n_backbone_files) {
                         LLAMA_LOG_INFO("%s: tensor '%s' of %s is the model's own, using the model's\n", __func__,
                             tensor_name.c_str(), fname_split);
                         continue;
                     }
                     // only override tensors of the model, not of another extra shard
-                    if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+                    if ((!allow_override_tensor && !replace_mtp) || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
                     LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);

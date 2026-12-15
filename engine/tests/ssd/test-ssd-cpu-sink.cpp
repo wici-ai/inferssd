@@ -2263,6 +2263,37 @@ static void prefetch_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("case=prefetch_spill_twice status=SKIP reason=linux_pread_interposition\n");
     std::printf("case=prefetch_spill_last status=SKIP reason=linux_pread_interposition\n");
 #endif
+    // Drain an idle-window queue before the next layer. Only experts whose reads
+    // actually started may displace warm entries, regardless of disk timing.
+    // Repeat with failed role reads so a partially overwritten entry cannot be reused.
+    for (const char * fail_every : { "0", "2" }) {
+        scoped_fixture_input fault(inputs, "prefetch_fail_every", fail_every);
+        require(inputs.set("prefetch_depth", "8") == 0, "set prefetch depth");
+        stderr_capture log;
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 16 * unit, { 1, 2 }, 8);
+        begin_cache(sink.get(), 1, 1);
+        const std::vector<int32_t> warm = { 10, 11, 12, 13, 14, 15, 16, 17 };
+        const std::vector<float> weights(warm.size(), .125f);
+        cache_case(inputs, "cancel_warm1", f, sink.get(), 1, input, { 1 }, { 1.f }, 0, 1);
+        cache_case(inputs, "cancel_warm2", f, sink.get(), 2, input, warm, weights, 0, 8);
+        begin_cache(sink.get(), 1, 2);
+        const int32_t hint[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 8);
+        cache_case(inputs, "cancel_hint", f, sink.get(), 1, input, { 1 }, { 1.f }, 1, 0);
+        begin_cache(sink.get(), 1, 3);
+        const auto evicted = cache_snapshot(sink.get()).evictions;
+        cache_case(inputs, "cancel_revisit", f, sink.get(), 2, input, warm, weights, 8 - evicted, -1);
+        sink.reset();
+        const auto report = log.read();
+        const std::string key = " started_r=";
+        const auto pos = report.find(key);
+        require(pos != std::string::npos, "missing started ranks");
+        const auto start = pos + key.size();
+        const auto ranks = report.substr(start, report.find(' ', start) - start);
+        require(std::count(ranks.begin(), ranks.end(), '1') == int(evicted),
+                "untouched prefetch evicted a resident, started_r=" + ranks + " evictions=" + std::to_string(evicted));
+    }
     std::printf("CPU_SINK_PREFETCH_OK\n");
 }
 // build_moe_ffn's one-token CPU graph: MUL_MAT_ID gate/up over the full expert
@@ -2613,7 +2644,51 @@ using probe_ledger = ssd_host_ledger;
 #else
 using probe_ledger = ssd::host::native_ledger;
 #endif
+// The fixture input host_machine_room for a case that plans against the room it measures. On macOS and Windows that
+// room is the machine's, which every other process on it moves between the case's measure and the sink's own, so a
+// shortage sized to a fraction of a slot gave a slot more or less back with nothing wrong in the sink. The input
+// freezes the rest of the machine at what it is now (host::ledger_terms::machine_room): only this process's use
+// moves the room from then on. The cgroup the runner gives these cases does that on Linux, whose ledger does not
+// read the input.
+static std::string frozen_machine_room() {
+#if defined(__linux__)
+    return "0";
+#else
+    uint64_t available = 0, used = 0;
+    require(ssd::host::native::available(available) && ssd::host::native::process_use(used),
+            "the machine's memory cannot be read");
+    return std::to_string(ssd::host::add(available, used));
+#endif
+}
+#if !defined(__linux__)
+// host_machine_room reaches the ledger: a host client configured with it measures the memory available as that figure
+// less this process's use, whatever the machine has. Were it lost on the way, the cases that plan against the room
+// would depend on the rest of the machine again and still pass on a quiet one; this fails instead.
+static void frozen_machine_room_case() {
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto made = owner->make_client();
+    require(bool(made), made.error);
+    uint64_t used = 0;
+    require(ssd::host::native::process_use(used), "frozen room: the process's use cannot be read");
+    const uint64_t beyond = uint64_t(1) << 50; // more memory than any machine has
+    ssd::host::client_config config;
+    config.machine_room_bytes = used + beyond;
+    const auto configured = made.value->configure(config);
+    require(bool(configured), configured.error);
+    const auto measured = made.value->measure(0);
+    require(bool(measured), measured.error);
+    const uint64_t available = measured.value.available;
+    // the process's use moves by much less than 1 GiB between this function's read of it and the ledger's
+    require(measured.value.system && available <= beyond + (1ull << 30) && available + (1ull << 30) >= beyond,
+            "frozen room: the ledger did not read the fixture's figure: available=" + std::to_string(available));
+    std::printf("case=frozen_machine_room status=PASS available_less_figure=%lld\n",
+            (long long) (int64_t(available) - int64_t(beyond)));
+}
+#endif
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
+#if !defined(__linux__)
+    frozen_machine_room_case();
+#endif
     scoped_fixture_input policy_env(inputs, "cache_policy", "lru");
     scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
     scoped_fixture_input keep_env(inputs, "cache_keep", "1");
@@ -2889,6 +2964,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // decode token takes the slots back. File pages count as room (CACHE_RECLAIMABLE_FILE), so the hold alone
         // keeps the pages' room. Experts of 51 MiB keep the process's own movements far below a slot.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -2949,6 +3025,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // allow, the slots the first decode token would size are enabled, the slots committed leave the pages' room,
         // and those are owed at the first decode token.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -3117,6 +3194,7 @@ static void work_buffer_reclaim_tests(fixture_inputs & inputs, int threads, int 
     const auto attach = reinterpret_cast<attach_fn>(
         ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_backend_cpu_set_ssd_runtime_services"));
     require(attach && attach(backend, &services), "work buffer: the backend did not take the context's services");
+    scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
     probe_ledger probe;
     inputs.configure(probe, false);
     const uint64_t room = probe.measure(0).surplus() + probe.reserve;
@@ -5175,6 +5253,37 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
             (unsigned long long) one.cache_hits, (unsigned long long) one.cache_admitted);
     };
 
+    // Pair eligibility follows the up/gate row kernel, independently of the down projection width.
+    struct projection { int latent, hidden; ggml_type first, second; };
+    for (const auto & shape : { projection{ 2048, 512, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K },
+                                projection{ 2048, 768, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K },
+                                projection{  768, 256, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 },
+                                projection{  512, 256, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K } }) {
+        fixture mixed;
+        mixed.latent = shape.latent; mixed.hidden = shape.hidden; mixed.experts = 2;
+        mixed.layer_types = { { 1, shape.first }, { 2, shape.second } };
+        mixed.layer_down_types = { { 1, GGML_TYPE_Q5_K }, { 2, GGML_TYPE_Q6_K } };
+        make_synthetic(mixed);
+        auto rows = make_sink(inputs, mixed, threads, depth);
+        scoped_fixture_input blocking(inputs, "nonblocking_down_sched", "0");
+        scoped_fixture_input ordered(inputs, "ready_first", "0");
+        auto own = make_sink(inputs, mixed, threads, depth);
+        ssd_cpu_sink_activation swiglu = {};
+        swiglu.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU;
+        for (int layer : { 1, 2 }) {
+            activation_case(inputs, "paired_graph", mixed, rows.get(), layer,
+                    rows_input(mixed, 1, layer), { 0, 1 }, { .75f, .25f }, swiglu);
+            for (const auto & step : { make_rows(layer, 2, { 0, 1, 1, 0, 0, 1 }),
+                                      make_rows(layer, 2, { 0, 1, 1, -1 }) }) {
+                const auto input = rows_input(mixed, step.rows(), layer);
+                ssd_cpu_sink_stats stats = {};
+                const auto a = run_rows_step(inputs, mixed, rows.get(), step, input, true, swiglu, stats);
+                const auto b = run_rows_step(inputs, mixed, own.get(), step, input, false, swiglu, stats);
+                require(same_bits(a, b), "batched expert projections differ from the single-dot schedule");
+            }
+        }
+    }
+
     // LRU: three tokens of both layers, four rows of four slots each, with repeats in and across rows, empty slots and
     // an empty row; at most five experts a step, six slots a layer
     {
@@ -5202,6 +5311,24 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
             const auto held = same_residents(inputs, f, rows.get(), own.get(), layer, f.experts, 41, token++, "rows_lru_residents");
             require(!held.empty(), "rows_lru: the RAM cache holds none of the steps' experts");
         }
+    }
+
+    // The first row misses on 7. The oldest resident, 5, is needed by the second row, so evict 6.
+    for (const char * name : { "lru", "count_decay2" }) {
+        scoped_fixture_input policy(inputs, "cache_policy", name);
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 2 * unit, { 1 }, 2);
+        begin_cache(sink.get(), 41, 1);
+        cache_case(inputs, "rows_warm_pair", f, sink.get(), 1, rows_input(f, 1, 1), { 5, 6 }, { .5f, .5f }, 0, 2);
+        begin_cache(sink.get(), 41, 2);
+        const auto step = make_rows(1, 1, { 7, 5 });
+        const auto input = rows_input(f, step.rows(), 2);
+        ssd_cpu_sink_stats stats = {};
+        const auto output = run_rows_step(inputs, f, sink.get(), step, input, true, situ, stats);
+        rows_match_graph(f, step, input, output, "rows_preserve_later_hit");
+        require(stats.cache_hits == 1 && stats.cache_misses == 1 && stats.cache_admitted == 1 &&
+                stats.read_requests == 3 && cache_snapshot(sink.get()).evictions == 1,
+                std::string(name) + ": an earlier miss displaced a later row's resident expert");
     }
 
     // count_decay2: a token's heat counts its first row. Expert 5 only later rows select; once every slot is taken, the

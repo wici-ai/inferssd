@@ -454,7 +454,9 @@ struct llama_ssd_cpu_sink_runtime {
         std::lock_guard<std::mutex> lock(mutex);
         if (!sink || !vram_budget) { return; }
         char error[512] = {};
-        (void) cpu_api->vram_reserve_pass(sink, 0, error, sizeof(error));
+        if (!cpu_api->vram_release_pass(sink, error, sizeof(error))) {
+            GGML_LOG_ERROR("[ssd_vram_elastic] failed to release GPU pass working memory: %s\n", error);
+        }
     }
 
     // A prompt graph of `tokens` tokens that has its memory: the CPU workspace its routed layers need, held at that

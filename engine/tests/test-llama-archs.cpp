@@ -1324,7 +1324,7 @@ static bool test_head_facts(const size_t seed) {
             head.emplace_back(next + name.substr(last.size()), t);
         }
     }
-    const ggml_init_params params = { ggml_tensor_overhead() + 16 * sizeof(float) + GGML_MEM_ALIGN, nullptr, true };
+    const ggml_init_params params = { 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN), nullptr, true };
     ggml_context_ptr ctx(ggml_init(params));
     head.emplace_back(next + "nextn.eh_proj.weight", ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 16));
     gguf_context_ptr head_kv(gguf_init_empty());
@@ -1332,7 +1332,7 @@ static bool test_head_facts(const size_t seed) {
     save_headers_file(path_model, kv.get(), trunk);
     save_headers_file(path_head, head_kv.get(), head);
 
-    const auto facts = [](const std::vector<std::string> & files, bool mtp) {
+    const auto facts = [](const std::vector<std::string> & files, bool mtp, const std::string & mtp_path = {}) {
         std::vector<const char *> paths;
         for (const auto & file : files) {
             paths.push_back(file.c_str());
@@ -1340,7 +1340,10 @@ static bool test_head_facts(const size_t seed) {
         std::string text;
         char error[512];
         const auto append = [](const char * data, size_t size, void * user) { static_cast<std::string *>(user)->append(data, size); };
-        if (!llama_ssd_model_facts(paths.data(), paths.size(), mtp, append, &text, error, sizeof error)) {
+        const bool read = mtp_path.empty()
+            ? llama_ssd_model_facts(paths.data(), paths.size(), mtp, append, &text, error, sizeof error)
+            : llama_ssd_model_facts_with_mtp(paths.data(), paths.size(), mtp, mtp_path, append, &text, error, sizeof error);
+        if (!read) {
             throw std::runtime_error(std::string("model facts failed: ") + error);
         }
         return json::parse(text);
@@ -1375,6 +1378,55 @@ static bool test_head_facts(const size_t seed) {
     json layers = own["experts"]["layers"];
     ok = ok && layers.back()[0] == n_layer - 1;
     layers.push_back(json::array({ n_layer, layers.back()[1] }));
+
+    // An embedded block can be replaced as a whole, including its same-sized routed experts.
+    // The external file also carries the model's global matrices, which must stay in file 0.
+    for (const auto & t : trunk) {
+        if (t.first == "output.weight") { head.insert(head.begin(), t); }
+    }
+    trunk.insert(trunk.end(), head.begin(), head.end());
+    const auto embedded = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 128, 1);
+    save_headers_file(path_model, embedded.get(), trunk);
+    head.back().second = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, 16);
+    // A regular extra shard with a copy of a NextN tensor must leave the embedded head intact.
+    save_headers_file(path_head, head_kv.get(), {head.back()});
+    const json extra = facts({ path_model, path_head }, true);
+    ok = ok && extra["tensors"] == facts({ path_model }, true)["tensors"];
+    save_headers_file(path_head, head_kv.get(), head);
+    const json overlay = facts({ path_model, path_head }, true, path_head);
+    ok = ok && overlay["draft_layers"] == 1 && overlay["experts"]["layers"] == layers &&
+            overlay["experts"]["formats"] == drafting["experts"]["formats"] &&
+            overlay["tensors"].size() == drafting["tensors"].size();
+    for (const auto & t : overlay["tensors"]) {
+        const auto name = t["name"].get<std::string>();
+        ok = ok && t["file"] == (name.rfind(next, 0) == 0 ? 1 : 0);
+        if (name == head.back().first) { ok = ok && t["type"] == "f16" && t["bytes"] == 32; }
+    }
+
+    const auto rejected = [&] {
+        save_headers_file(path_head, head_kv.get(), head);
+        try {
+            facts({ path_model, path_head }, true, path_head);
+        } catch (const std::runtime_error & e) {
+            return std::strstr(e.what(), "Qwen4 MTP") != nullptr;
+        }
+        return false;
+    };
+    head.emplace_back(last + "unexpected.weight", head.back().second);
+    ok = rejected() && ok;
+    head.pop_back();
+    head.back().second = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    ok = rejected() && ok;
+    head.back().second = trunk.back().second;
+    gguf_set_val_str(head_kv.get(), "general.architecture", "llama");
+    ok = rejected() && ok;
+    gguf_set_val_str(head_kv.get(), "general.architecture", "qwen4exp");
+    head.back().first = last + "nextn.eh_proj.weight";
+    ok = rejected() && ok;
+    head.back().first = trunk.back().first;
+    head.erase(head.end() - 2);
+    ok = rejected() && ok;
+
     return ok && drafting["draft_layers"] == 1 && drafting["layers"] == n_layer &&
         drafting["files"] == json::array({ path_model, path_head }) && n_head == n_last + 1 &&
         model_tensors == own["tensors"] && drafting["experts"]["layers"] == layers &&

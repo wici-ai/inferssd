@@ -1,8 +1,10 @@
 # Default: PRs require approval from either the automated reviewer or the repository maintainer.
 * @Chikati @wici-infer
 
-# Repository governance, workflows, and CI gates require repository maintainer approval.
+# Repository governance, workflows and the composite actions they run, CI gates, release scripts, and the
+# installers require repository maintainer approval.
 /.github/workflows/ @Chikati
+/.github/actions/ @Chikati
 /.github/CODEOWNERS @Chikati
 /.github/CONTRIBUTING.md @Chikati
 /.github/SECURITY.md @Chikati
@@ -10,3 +12,6 @@
 /scripts/ci/public-scan.py @Chikati
 /scripts/ci/check-pr-title.py @Chikati
 /scripts/ci/check-layout.py @Chikati
+/scripts/release/ @Chikati
+/scripts/install.sh @Chikati
+/scripts/install.ps1 @Chikati

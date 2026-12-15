@@ -91,6 +91,12 @@ struct common_suffix_drafter {
         begin(tokens.data(), tokens.size());
     }
 
+    // Only use recent reliable matches to predict yield at a wider verification width.
+    double hybrid_acceptance() const {
+        return min_match == kMinMatchFloor && cooldown == 0 &&
+               window_attempts >= kMinWindowAtt && acc_ewma >= kRelaxThresh ? acc_ewma : 0.0;
+    }
+
     bool prefix_diverged(const int32_t * tokens, size_t n) const {
         const size_t m = indexed_tokens.size();
         if (n < m) {

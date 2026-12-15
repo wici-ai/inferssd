@@ -102,11 +102,15 @@ struct server_context {
 // forward declarations
 struct server_res_generator;
 struct server_messages_admission;
+class  server_image_gen;
 
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);
+    ~server_routes();
 
     void init_routes();
+    void request_stop() noexcept;
+    void shutdown();
 
     // note: this is not thread-safe and can only when ctx_http.is_ready is false
     void update_meta(const server_context & ctx_server) {
@@ -127,6 +131,7 @@ struct server_routes {
     server_http_context::handler_t post_chat_completions;
     server_http_context::handler_t post_responses_oai;
     server_http_context::handler_t post_transcriptions_oai;
+    server_http_context::handler_t post_images_generations_oai;
     server_http_context::handler_t post_anthropic_messages;
     server_http_context::handler_t post_anthropic_count_tokens;
     server_http_context::handler_t post_apply_template;
@@ -177,5 +182,6 @@ private:
 
     server_queue & queue_tasks;
     server_response & queue_results;
+    std::unique_ptr<server_image_gen> image_gen;
     std::unique_ptr<server_res_generator> create_response(bool bypass_sleep = false);
 };

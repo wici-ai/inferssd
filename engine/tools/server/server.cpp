@@ -194,6 +194,8 @@ int main(int argc, char ** argv) {
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
+    ctx_http.post("/v1/images/generations",    ex_wrapper(routes.post_images_generations_oai));
+    ctx_http.post("/images/generations",       ex_wrapper(routes.post_images_generations_oai));
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/v1/messages/count_tokens", ex_wrapper(routes.post_anthropic_count_tokens)); // anthropic token counting
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -243,8 +245,9 @@ int main(int argc, char ** argv) {
     if (is_router_server) {
         LOG_INF("%s: starting router server, no model will be loaded in this process\n", __func__);
 
-        clean_up = [&models_routes]() {
+        clean_up = [&models_routes, &routes]() {
             SRV_INF("%s: cleaning up before exit...\n", __func__);
+            routes.shutdown();
             if (models_routes.has_value()) {
                 models_routes->models.unload_all();
             }
@@ -259,13 +262,16 @@ int main(int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         shutdown_handler = [&](int) {
+            // The router joins HTTP workers before cleanup, including any blocked image POST.
+            routes.request_stop();
             ctx_http.stop();
         };
 
     } else {
         // setup clean up function, to be called before exit
-        clean_up = [&ctx_http, &ctx_server]() {
+        clean_up = [&ctx_http, &ctx_server, &routes]() {
             SRV_INF("%s: cleaning up before exit...\n", __func__);
+            routes.shutdown();
             ctx_http.stop();
             ctx_server.terminate();
             llama_backend_free();
@@ -302,6 +308,7 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: model loaded\n", __func__);
 
         shutdown_handler = [&](int) {
+            routes.request_stop();
             // this will unblock start_loop()
             ctx_server.terminate();
         };

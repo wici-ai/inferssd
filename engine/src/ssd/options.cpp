@@ -134,7 +134,7 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
     return required;
 }
 
-llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
+llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const std::string & mtp_path, int32_t mtp_layer)
     : settings(options.settings), debug(options.debug), probe_mode(options.probe_mode), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
@@ -144,7 +144,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
     host = std::move(registered.value);
     if (!settings.sources()->empty()) {
 #if defined(LLAMA_SSD_STORE)
-        auto opened = ssd::store::source_index::open(*settings.sources());
+        auto opened = ssd::store::source_index::open(*settings.sources(), mtp_path, mtp_layer);
         if (!opened) { throw std::runtime_error(opened.error); }
         sources = opened.value->view();
         source_owner = std::unique_ptr<void, llama_ssd_source_delete>(opened.value.release(),

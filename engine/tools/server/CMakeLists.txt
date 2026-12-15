@@ -24,7 +24,11 @@ add_library(${TARGET} STATIC
     inferssd/fast-title.h
     inferssd/identifiers.cpp
     inferssd/identifiers.h
+    inferssd/image-gen.cpp
+    inferssd/image-gen.h
     inferssd/runtime.h
+    inferssd/safeguards.cpp
+    inferssd/safeguards.h
     inferssd/usage.cpp
     inferssd/usage.h
     server-queue.cpp
@@ -57,7 +61,7 @@ endif()
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/examples/gguf-hash/deps)
-target_link_libraries(${TARGET} PUBLIC llama-common mtmd ggml-ssd-platform ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PUBLIC llama-common mtmd ggml-ssd-platform cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 if (GGML_CUDA)
     target_compile_definitions(${TARGET} PRIVATE LLAMA_SERVER_CUDA_MOE)
 endif()

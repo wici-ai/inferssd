@@ -205,8 +205,8 @@ struct common_speculative_state {
         return false;
     }
 
-    virtual bool is_hybrid_replace() const {
-        return false;
+    virtual const common_suffix_drafter * hybrid_suffix() const {
+        return nullptr;
     }
 
     virtual int32_t n_max(const common_params_speculative & params) const = 0;
@@ -798,11 +798,16 @@ struct common_speculative_state_dflash : public common_speculative_state {
         const llama_pos first_pos = batch.pos
                 ? batch.pos[rows.front()]
                 : (llama_memory_seq_pos_max(llama_get_memory(target), target_seq_id) - (llama_pos) rows.size() + 1);
-        if (first_pos < 0 || first_pos > llama_memory_seq_pos_max(mem, 0) + 1) {
-            // The target can restore a cached prefix for which we have no captured rows.
+        if (first_pos < 0) {
             return true;
         }
-        if (!llama_memory_seq_rm(mem, 0, first_pos, -1)) {
+        // A target-only restore can leave a gap in the draft cache. DFlash2 can propose
+        // from the fresh suffix at its original positions. The full target verifies it.
+        const bool gap = first_pos > llama_memory_seq_pos_max(mem, 0) + 1;
+        if (gap && !selector_top_k) {
+            return true;
+        }
+        if (!llama_memory_seq_rm(mem, 0, gap ? 0 : first_pos, -1)) {
             return false;
         }
 
@@ -871,12 +876,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
     void draft(const common_params_speculative & params, const llama_tokens & prompt,
             llama_token last, llama_pos pos0, llama_tokens & result) override {
-        GGML_UNUSED(pos0);
         last_draft_graph_rebuilt = false;
         auto * ctx = draft_context.get();
         auto * mem = llama_get_memory(ctx);
-        const llama_pos start = (llama_pos) prompt.size();
-        // A checkpoint restore may skip target prefill. Only draft with a matching injected prefix.
+        const llama_pos start = selector_top_k ? pos0 : (llama_pos) prompt.size();
+        // Only draft when the injected rows reach the current target position.
         if (start <= 0 || llama_memory_seq_pos_max(mem, 0) < start - 1 || !llama_memory_seq_rm(mem, 0, start, -1)) {
             return;
         }
@@ -1545,8 +1549,7 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
 
 // Lightweight O(1)-amortized incremental 4-gram suffix drafter.
 // Used either standalone (--spec-type suffix, guarded to fully GPU-homed trunk layers)
-// or auto-chained ahead of draft-mtp as an exact-width hybrid suffix-replace drafter
-// (zero extra verify rows, zero extra rollback planes, zero extra verify CUDA graphs).
+// or auto-chained ahead of draft-mtp within its verification and rollback limits.
 struct common_speculative_state_suffix : public common_speculative_state {
     llama_context       * ctx_tgt        = nullptr;
     bool                  hybrid_replace = false;
@@ -1564,8 +1567,8 @@ struct common_speculative_state_suffix : public common_speculative_state {
         return true;
     }
 
-    bool is_hybrid_replace() const override {
-        return hybrid_replace;
+    const common_suffix_drafter * hybrid_suffix() const override {
+        return hybrid_replace ? &matcher : nullptr;
     }
 
     void begin(const llama_tokens & prompt) override {
@@ -1586,8 +1589,6 @@ struct common_speculative_state_suffix : public common_speculative_state {
             return;
         }
         // Standalone suffix pauses automatically whenever any trunk routed expert layer is evicted to SSD.
-        // Hybrid suffix-replace ahead of active draft-mtp submits the exact same verify width that
-        // draft-mtp would submit anyway, saving the MTP draft steps with zero extra verify rows.
         if (!hybrid_replace && ctx_tgt != nullptr) {
             llama_ssd_homes_status st {};
             if (llama_ssd_homes_status_get(ctx_tgt, &st) && st.target > 0 && st.held < st.target) {
@@ -2332,8 +2333,7 @@ common_speculative * common_speculative_init(
                             config.type, ctx_tgt, std::move(ctx_dft)));
                     LOG_INF("%s: initialized external draft-mtp driver (gemma4-assistant)\n", __func__);
                 } else {
-                    // Chain lightweight exact-width suffix-replace ahead of draft-mtp so high-confidence
-                    // suffix matches skip MTP draft steps while keeping the identical verify batch width.
+                    // Try a matching suffix before paying for MTP draft steps.
                     impls.push_back(std::make_unique<common_speculative_state_suffix>(
                         COMMON_SPECULATIVE_TYPE_SUFFIX, ctx_tgt, /*hybrid=*/true));
                     impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.type, ctx_tgt));
@@ -2501,7 +2501,7 @@ llama_tokens common_speculative_draft(
                 continue;
             }
             impl_params.draft.n_max = chosen_len;
-        } else if (impl->is_hybrid_replace()) {
+        } else if (const auto * suffix = impl->hybrid_suffix()) {
             int32_t impl_max = impl->n_max(params);
             if (n_draft_cap >= 0) {
                 impl_max = std::min(impl_max, n_draft_cap);
@@ -2513,7 +2513,7 @@ llama_tokens common_speculative_draft(
                 if (adapt->is_probing(impl_min, impl_max)) {
                     continue;
                 }
-                target_len = adapt->best(impl_min, impl_max);
+                target_len = adapt->best_suffix(impl_min, impl_max, suffix->hybrid_acceptance());
             }
             if (target_len <= 0) {
                 continue;
@@ -2631,7 +2631,7 @@ int32_t common_speculative_n_min(const common_speculative * spec, const common_p
 }
 
 static void common_speculative_adapt_add(
-        common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt) {
+        common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt, double verify_ms = 0.0) {
     const bool same_len = n == a.last;
     a.last = n;
     if (n < 0) {
@@ -2640,6 +2640,7 @@ static void common_speculative_adapt_add(
     }
     if (a.t_len.size() <= size_t(n)) {
         a.t_len.resize(n + 1, 0.0);
+        a.verify_len.resize(n + 1, 0.0);
         a.n_len.resize(n + 1, 0.0);
         a.c_len.resize(n + 1, 0);
         a.cn_len.resize(n + 1, 0);
@@ -2675,6 +2676,10 @@ static void common_speculative_adapt_add(
     // the mean of the first measurements, then the recent ones weigh more
     const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
     a.t_len[n] += wt * (ms - a.t_len[n]);
+    if (verify_ms > 0.0) {
+        double & verify = a.verify_len[n];
+        verify += (verify > 0.0 ? wt : 1.0) * (verify_ms - verify);
+    }
     if (a.in_burst && a.held == n) {
         ++a.burst_samples;
     }
@@ -2695,8 +2700,8 @@ void common_speculative_adapt::on_empty(int n_len, double draft_ms, bool graph_r
     pending_rebuilt = graph_rebuilt;
 }
 
-void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt) {
-    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted, graph_rebuilt);
+void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt, double verify_ms) {
+    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted, graph_rebuilt, verify_ms);
     pending = -1;
     pending_ms = 0.0;
     pending_rebuilt = false;
@@ -2713,6 +2718,22 @@ int common_speculative_adapt::best(int n_min, int n_max) const {
     int b = n_min;
     for (int n = n_min + 1; n <= n_max; ++n) {
         if (rate_of(n) > rate_of(b)) {
+            b = n;
+        }
+    }
+    return b;
+}
+
+int common_speculative_adapt::best_suffix(int n_min, int n_max, double acceptance) const {
+    int b = best(n_min, n_max);
+    if (b <= 0 || acceptance <= 0.0 || size_t(b) >= verify_len.size() || verify_len[b] <= 0.0) {
+        return b;
+    }
+    // Both suffix widths avoid MTP. Compare one target token plus the expected
+    // accepted prefix against measured verification time at each available width.
+    const auto suffix_rate = [&](int n) { return (1.0 + acceptance * n) / verify_len[n]; };
+    for (int n = b + 1; n <= n_max && size_t(n) < verify_len.size(); ++n) {
+        if (verify_len[n] > 0.0 && suffix_rate(n) > suffix_rate(b)) {
             b = n;
         }
     }

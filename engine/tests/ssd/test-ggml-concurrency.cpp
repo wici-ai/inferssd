@@ -120,6 +120,49 @@ void custom_op_verify_1t(struct ggml_tensor * dst, const struct ggml_tensor * a,
     }
 }
 
+bool test_cpu_gdn_planes() {
+    auto * ctx = ggml_init({ 8 * 1024 * 1024, nullptr, false });
+    if (!require(ctx != nullptr, "ggml_init for GDN planes")) { return false; }
+    bool ok = true;
+    constexpr int cases[][2] = {{64, 1}, {128, 2}, {128, 3}, {128, 4}, {128, 5}, {64, 8}};
+    for (const auto & [width, n] : cases) {
+        const int heads = 4, state_size = width * width * heads;
+        auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads/2, n);
+        auto * k = ggml_dup_tensor(ctx, q);
+        auto * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads, n);
+        auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, n);
+        auto * beta = ggml_dup_tensor(ctx, g);
+        auto * state = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, state_size);
+        int seed = 0;
+        for (auto * t : { q, k, v, g, beta, state }) {
+            auto * data = static_cast<float *>(t->data);
+            for (int i = 0; i < ggml_nelements(t); ++i) { data[i] = float(++seed % 97 - 48) / 512; }
+        }
+        auto * planes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, n);
+        auto * out = ggml_gated_delta_net_planes(ctx, q, k, v, g, beta, state, planes);
+        auto * graph = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(graph, out);
+        auto plan = ggml_graph_plan(graph, 1, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        plan.use_ref = true;
+        ok = require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS, "GDN reference") && ok;
+        std::vector<float> ref(ggml_nelements(out) + ggml_nelements(planes));
+        std::memcpy(ref.data(), out->data, ggml_nbytes(out));
+        std::memcpy(ref.data() + ggml_nelements(out), planes->data, ggml_nbytes(planes));
+        for (int threads : { 1, 7, 8 }) {
+            std::memset(out->data, 0xff, ggml_nbytes(out));
+            std::memset(planes->data, 0xff, ggml_nbytes(planes));
+            ok = require(ggml_graph_compute_with_ctx(ctx, graph, threads) == GGML_STATUS_SUCCESS &&
+                std::memcmp(ref.data(), out->data, ggml_nbytes(out)) == 0 &&
+                std::memcmp(ref.data() + ggml_nelements(out), planes->data, ggml_nbytes(planes)) == 0,
+                "GDN attention and rollback planes differ from reference") && ok;
+        }
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
 bool abort_always(void * userdata) {
     auto * count = static_cast<int *>(userdata);
     (*count)++;
@@ -637,6 +680,8 @@ int main() {
     const bool ok_cancel = test_cpu_multithread_cancel_and_reuse();
     std::printf("  cpu_multithread_cancel_and_reuse: %s\n", ok_cancel ? "OK" : "FAIL");
     ok = ok && ok_cancel;
+
+    ok = test_cpu_gdn_planes() && ok;
 
     const bool ok_alloc = test_gallocr_wave_deferred_free();
     std::printf("  gallocr_wave_deferred_free: %s\n", ok_alloc ? "OK" : "FAIL");

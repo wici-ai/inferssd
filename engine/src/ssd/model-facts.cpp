@@ -3,6 +3,7 @@
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over
 // their source index), so nothing outside the engine reads a GGUF again or keeps a copy of ggml's types.
 #include "llama-ssd.h"
+#include "llama-ext.h"
 
 #include "llama-arch.h"
 #include "llama-model-loader.h"
@@ -291,7 +292,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         return;
     }
 #if defined(LLAMA_SSD_STORE)
-    auto opened = ssd::store::source_index::open(ml.paths);
+    auto opened = ssd::store::source_index::open(ml.paths, ml.mtp_override, hparams.n_layer);
     if (!opened) { throw std::runtime_error(opened.error); }
     const auto built = ssd::store::expert_layout::build(routed, opened.value->view());
     const ssd_expert_layout & layout = *built.abi();
@@ -354,13 +355,13 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
 #endif
 }
 
-std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
+std::string model_facts(const char * const * paths, size_t n_paths, bool mtp, const std::string & mtp_path) {
     // as llama_model_load_from_file takes one path and llama_model_load_from_splits several
     std::vector<std::string> splits;
     if (n_paths > 1) { splits.assign(paths, paths + n_paths); }
     llama_model_loader ml(nullptr, nullptr, nullptr, paths[0], splits, nullptr, /* use_mmap */ false,
         /* use_direct_io */ false, /* check_tensors */ false, /* defer_experts */ false, /* no_alloc */ true,
-        nullptr, nullptr);
+        nullptr, nullptr, mtp ? mtp_path : std::string());
     llama_model_params params = llama_model_default_params();
     params.use_mmap = false;
     params.no_alloc = true;
@@ -421,13 +422,18 @@ std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
 
 bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
         void (*write)(const char * text, size_t size, void * user), void * user, char * error, size_t error_size) {
+    return llama_ssd_model_facts_with_mtp(paths, n_paths, mtp, {}, write, user, error, error_size);
+}
+
+bool llama_ssd_model_facts_with_mtp(const char * const * paths, size_t n_paths, bool mtp, const std::string & mtp_path,
+        void (*write)(const char * text, size_t size, void * user), void * user, char * error, size_t error_size) {
     if (error && error_size) { error[0] = '\0'; }
     const char * path = paths && n_paths ? paths[0] : nullptr;
     try {
         if (!path || !write || std::find(paths, paths + n_paths, nullptr) != paths + n_paths) {
             throw std::invalid_argument("model facts need a model path and a writer");
         }
-        const std::string facts = model_facts(paths, n_paths, mtp);
+        const std::string facts = model_facts(paths, n_paths, mtp, mtp_path);
         write(facts.data(), facts.size(), user);
         return true;
     } catch (const std::exception & exception) {

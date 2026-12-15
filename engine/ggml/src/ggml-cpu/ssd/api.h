@@ -10,7 +10,7 @@
 // borrow it only while that backend stays loaded, just as for its other procs.
 namespace ssd { namespace cpu {
 struct api_v2 {
-    uint32_t version;   // 14: discrete GPU tier device_bytes and release (vram_device_bytes, vram_release)
+    uint32_t version;   // 15: release a GPU pass separately from idle host imports
     size_t size;
     decltype(&create_configured) create;
     decltype(&ssd_cpu_sink_run) run;
@@ -46,12 +46,13 @@ struct api_v2 {
     decltype(&ssd_cpu_prefill_release) prefill_release;
     decltype(&ssd_cpu_sink_vram_device_bytes) vram_device_bytes;
     decltype(&ssd_cpu_sink_vram_release) vram_release;
+    decltype(&ssd_cpu_sink_vram_release_pass) vram_release_pass;
 };
 using get_api_v2 = const api_v2 * (*)();
 
 // Check the prefix before accessing members from a possibly different build.
 inline bool valid(const api_v2 * api) noexcept {
-    return api && api->version == 14 && api->size == sizeof(api_v2) &&
+    return api && api->version == 15 && api->size == sizeof(api_v2) &&
         api->runtime_services_size == sizeof(runtime_services) &&
         api->create &&
         api->run &&
@@ -74,6 +75,6 @@ inline bool valid(const api_v2 * api) noexcept {
         api->prefill_destroy &&
         api->take_room && api->attach_services && api->vram_reserve_pass && api->run_rows &&
         api->prefill_reserve && api->prefill_release &&
-        api->vram_device_bytes && api->vram_release;
+        api->vram_device_bytes && api->vram_release && api->vram_release_pass;
 }
 } } // namespace ssd::cpu

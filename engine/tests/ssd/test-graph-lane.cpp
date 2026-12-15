@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -128,6 +129,8 @@ struct fake_uma_device {
     int                      extra_row_delay_us  = 0;
     int                      copied_weight_delay_us = 0;
     bool                     quad_row_delay      = false;
+    // The delays move virtual_clock_us() instead of taking wall time (the lane must be given that clock).
+    bool                     virtual_time        = false;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
     int                      in_place_weights    = 0;
@@ -298,6 +301,13 @@ void fake_uma_backend_sync(ggml_backend_t backend) {
     ctx->queued.clear();
     for (auto & fn : work) { fn(); }
 }
+// A clock that only the synthetic device moves. A case that asserts on fitted costs gives it to its lane
+// (runtime_services::clock_us) and sets virtual_time on its device: the lane then times each batch at exactly the
+// delay the device declared for it. On the wall clock one preempted batch among the few a fit takes is an outlier
+// that moves the fit, so those cases failed on a loaded machine without any defect in the lane.
+std::atomic<int64_t> virtual_us{0};
+double virtual_clock_us() { return double(virtual_us.load(std::memory_order_relaxed)); }
+
 enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
     ++ctx->dev->graph_launches;
@@ -333,7 +343,9 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
         if (copied_delay_us > 0 && copied_weights > 0) {
             total_delay_us += int64_t(copied_delay_us) * copied_weights;
         }
-        if (total_delay_us > 0) {
+        if (total_delay_us > 0 && ctx->dev->virtual_time) {
+            virtual_us.fetch_add(total_delay_us, std::memory_order_relaxed);
+        } else if (total_delay_us > 0) {
             // Busy-wait rather than sleep_for so delay resolution is accurate on Windows (15.6 ms default timer tick).
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(total_delay_us);
             while (std::chrono::steady_clock::now() < until) {}
@@ -707,6 +719,8 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         ssd::runtime_services services;
         services.gpu = provider;
         services.gpu_device = ord;
+        services.clock_us = virtual_clock_us; // exact batch times: the case asserts on fitted costs
+        dev.virtual_time = true;
         char error[512] = {};
         void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
         if (!lane) { fail(error); }
@@ -797,6 +811,8 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         ssd::runtime_services svc;
         svc.gpu = provider;
         svc.gpu_device = ord;
+        svc.clock_us = virtual_clock_us; // exact batch times: the case asserts on fitted costs
+        dev.virtual_time = true;
         char error[512] = {};
         void * lane = provider->settings->create(nullptr, &svc, error, sizeof(error));
         if (!lane) { fail(error); }
@@ -1683,6 +1699,8 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         ssd::runtime_services services;
         services.gpu = provider;
         services.gpu_device = ord;
+        services.clock_us = virtual_clock_us; // exact batch times: the case asserts on fitted costs
+        dev.virtual_time = true;
         char error[512] = {};
         void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
         if (!lane) { fail(error); }
@@ -1788,6 +1806,8 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         ssd::runtime_services services;
         services.gpu = provider;
         services.gpu_device = ord;
+        services.clock_us = virtual_clock_us; // exact batch times: the case asserts on fitted costs
+        dev.virtual_time = true;
         char error[512] = {};
         void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
         if (!lane) { fail(error); }

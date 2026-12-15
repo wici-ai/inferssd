@@ -1,10 +1,6 @@
-// reasoning_effort is fitted to what the chat template offers, as /props reports it, so each client's own words run
-// on any model: a value the template takes is used as it is; "none" turns thinking off, or takes the least effort
-// where the template cannot; an effort on the ladder minimal < low < medium < high < xhigh < max (ultra and
-// persistent above it) takes the template's highest that does not exceed it, else its least; a template with no such
-// efforts thinks as it does by default, as do "on" and any other word. The Responses and Anthropic routes reach the
-// same field; an Anthropic request that names no thinking does not think. Runs the server's own request steps on
-// fixtures and on the repository's templates; no model is loaded.
+// Fit each client's effort to the template. Low and minimal turn thinking off on Qwen4 and switch-only models.
+// Graded templates otherwise use the highest available effort at or below the request, or their least effort.
+// These tests exercise all three request formats on template fixtures without loading a model.
 #include "server-chat.h"
 #include "server-common.h"
 #include "chat.h"
@@ -124,7 +120,9 @@ static void test_switch() {
     const std::string thinks = f.prompt(nullptr);
     require(string_ends_with(thinks, "<|assistant|><think>"), "no reasoning_effort must think");
     require(string_ends_with(f.prompt("none"), "<|assistant|><think></think>"), "\"none\" must turn thinking off");
-    for (const char * effort : {"on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "banana"}) {
+    require(f.prompt("minimal") == f.prompt("none") && f.prompt("low") == f.prompt("none"),
+            "minimal and low must turn off a switch-only template");
+    for (const char * effort : {"on", "medium", "high", "xhigh", "max", "ultra", "persistent", "banana"}) {
         require(f.prompt(effort) == thinks, std::string("\"") + effort + "\" must think as the template does by default");
     }
 }
@@ -208,9 +206,16 @@ static void test_model_templates() {
         require(offers(f, true, {}, ""), std::string(path) + " must only turn thinking on and off" + offer(f));
         const std::string thinks = f.prompt(nullptr);
         require(f.prompt("none") != thinks, std::string(path) + ": \"none\" must turn thinking off");
-        for (const char * effort : {"low", "medium", "xhigh", "max"}) {
+        require(f.prompt("minimal") == f.prompt("none") && f.prompt("low") == f.prompt("none"),
+                std::string(path) + ": minimal and low must turn thinking off");
+        for (const char * effort : {"medium", "xhigh", "max"}) {
             require(f.prompt(effort) == thinks, std::string(path) + ": \"" + effort + "\" must think as by default");
         }
+    }
+    {
+        const fixture f(read_file("models/templates/unsloth-Qwen3.8-Flash-Next.jinja"));
+        require(f.prompt("low") != f.prompt("none") && f.prompt("low").find("Keep your thinking brief") != std::string::npos,
+                "Qwen3.8 must retain its own low effort despite sharing Qwen4's model architecture");
     }
     {
         const fixture f(read_file("models/templates/deepseek-ai-DeepSeek-V4.1.jinja"));
@@ -281,6 +286,8 @@ static const std::string qwen4_template = R"JINJA({%- macro render_content(conte
     {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
     {%- if role in ('system', 'user') -%}
         {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<tool_response>' + render_content(message.get('content')) + '</tool_response>' -}}
     {%- elif role == 'assistant' -%}
         {%- set reasoning = message.get('reasoning_content', '') -%}
         {{- '<|im_start|>assistant\n<think>' + reasoning + '</think>' + render_content(message.get('content')) + '<|im_end|>\n' -}}
@@ -327,6 +334,40 @@ static void test_qwen4_reasoning_effort_normalization() {
     // /props reasoning detection must remain identical.
     require(offers(raw,  true, {"xhigh", "high", "low"}, "high"), "raw Qwen4" + offer(raw));
     require(offers(norm, true, {"xhigh", "high", "low"}, "high"), "normalized Qwen4" + offer(norm));
+    for (const char * effort : {"low", "minimal", "none"}) {
+        require(norm.prompt(effort) == norm.prompt("none"), "Qwen4 chat completions must close reasoning at low effort");
+        require(norm.responses_prompt(effort) == norm.responses_prompt("none"), "Qwen4 Responses must close reasoning at low effort");
+        for (const char * mode : {"enabled", "adaptive"}) {
+            require(norm.anthropic_prompt(mode, effort) == norm.anthropic_prompt("disabled", "high"),
+                    "Qwen4 Messages must close reasoning at low effort");
+        }
+    }
+    require(norm.anthropic_prompt("adaptive", nullptr) == norm.anthropic_prompt("adaptive", "high"),
+            "Qwen4 adaptive without an effort must keep the model's default");
+    require(string_ends_with(norm.responses_prompt("high"), "<|im_start|>assistant\n<think>"),
+            "Qwen4 high effort must leave reasoning open");
+    require(norm.prompt("medium").find("Reasoning effort is set to low.") != std::string::npos,
+            "Qwen4 medium must keep its existing fallback to light thinking");
+    json explicit_off = json::parse(R"({
+        "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high",
+        "chat_template_kwargs": {"enable_thinking": false}
+    })");
+    require(norm.prompt_of(explicit_off) == norm.prompt("none"), "a request's explicit thinking switch must take precedence");
+    fixture configured(normalized);
+    configured.opt.chat_template_kwargs["reasoning_effort"] = "\"high\"";
+    require(configured.prompt("low") == norm.prompt("none"), "server default effort must not conflict with low");
+    configured.opt.chat_template_kwargs["enable_thinking"] = "false";
+    json native = explicit_off;
+    for (const char * effort : {"low", "minimal"}) {
+        native["reasoning_effort"] = effort;
+        native["chat_template_kwargs"] = {{"reasoning_effort", "high"}};
+        require(configured.prompt_of(native) == norm.prompt("high"), "explicit native high must enable thinking");
+        native["chat_template_kwargs"]["reasoning_effort"] = "low";
+        require(configured.prompt_of(native) == norm.prompt("medium"), "explicit native low must keep light thinking");
+    }
+    native["reasoning_effort"] = "high";
+    native["chat_template_kwargs"]["reasoning_effort"] = "off";
+    require(norm.prompt_of(native) == norm.prompt("none"), "explicit native off must disable thinking");
 
     // User-only (no tools, no system) must be byte-for-byte identical across all efforts.
     for (const char * effort : {static_cast<const char *>(nullptr), "none", "low", "high", "xhigh"}) {
@@ -344,9 +385,10 @@ static void test_qwen4_reasoning_effort_normalization() {
             {"role": "user", "content": "Hello"}
         ]
     })");
-    const auto parse_effort = [&](const char * effort) {
+    const auto parse_effort = [&](const char * effort, bool pinned = false) {
         json req = base_req;
         if (effort) { req["reasoning_effort"] = effort; }
+        if (pinned) { req[SERVER_PINNED_PREFIX] = true; }
         std::vector<raw_buffer> files;
         return oaicompat_chat_params_parse(req, norm.opt, files);
     };
@@ -381,8 +423,10 @@ static void test_qwen4_reasoning_effort_normalization() {
             "all efforts must share byte-identical prefix before reasoning effort directive");
     require(p_high.find("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n", shared_chars) == shared_chars,
             "reasoning effort directive must immediately precede the first user turn");
-    require(p_low.find("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\n", shared_chars) == shared_chars,
-            "low effort directive must immediately precede the first user turn");
+    require(p_low == p_off, "Qwen4 low must produce the exact off prompt with tools and a shared prefix");
+    const json pinned = parse_effort("low", true);
+    require(pinned.at("prompt") == p_off && pinned.at("prefix_splice").at("system_end_chars") == shared_chars,
+            "requesting a pinned prefix must keep the off directive outside the shared system prefix");
     require(p_off.find("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n", shared_chars) == shared_chars &&
             string_ends_with(p_off, "<|im_start|>assistant\n<think></think>"),
             "none effort must set effort=off and close think tag");
@@ -399,10 +443,27 @@ static void test_qwen4_reasoning_effort_normalization() {
         ]
     })");
     const std::string p_multi = norm.prompt_of(multi);
-    const std::string marker = "Reasoning effort is set to low.";
+    const std::string marker = "Reasoning effort is set to off.";
     const size_t first_marker = p_multi.find(marker);
     require(first_marker != std::string::npos && p_multi.find(marker, first_marker + 1) == std::string::npos,
             "reasoning effort directive must be emitted exactly once in multi-turn conversations");
+
+    const json replay = json::parse(R"({
+        "model": "inferssd", "max_tokens": 128, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+        "messages": [
+            {"role": "user", "content": "Check the result"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "earlier thinking"},
+                {"type": "tool_use", "id": "call1", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call1", "content": "tool evidence"}]}
+        ]
+    })");
+    const std::string p_replay = norm.prompt_of(server_chat_convert_anthropic_to_oai(replay));
+    require(p_replay.find("<think>earlier thinking</think>") != std::string::npos &&
+            p_replay.find("tool evidence") != std::string::npos &&
+            string_ends_with(p_replay, "<|im_start|>assistant\n<think></think>"),
+            "low must close the new generation while preserving replayed thinking and tool results");
 
     // System-only with add_generation_prompt=true must still emit the directive before assistant;
     // with add_generation_prompt=false (prefix probe) it must omit it.

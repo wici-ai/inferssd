@@ -7,6 +7,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
+#include "ggml-backend-impl.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -413,6 +414,99 @@ static void resident_prefill_ubatch_and_homes_protection() {
             return n <= 960;
         }, hint);
         require(got == 896 && probes == 1, "guided search lands on 896 in 1 probe");
+    }
+
+    // A repeat failure can give no useful estimate or suggest a needlessly tiny pass.
+    for (uint32_t initial : {0u, 106u, 16128u}) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = 23520;
+        hint.initial_probe = initial;
+        hint.min_step = 128;
+        hint.target_already_failed = hint.repeated_refit = true;
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(16256, 1, [&](uint32_t) { ++probes; return true; }, hint);
+        require(got == 8064 && probes == 1, "repeated real-graph refusal must back off geometrically");
+    }
+
+    const uint64_t bytes_per_row = 512ULL << 10;
+    // Synthetic 4 GiB UMA heap. The Q3_K pass holds 8,192,000 bytes at 256 rows
+    // and 4,915,200 at 128. Releasing it is temporary, trimming other caches is not.
+    const auto pass_bytes = [](uint32_t rows) { return rows > 1 ? 1638400u + rows * 25600u : 0u; };
+    struct refit_case { uint32_t target, room_mib, trim_mib, expected; };
+    for (const auto c : {refit_case{256, 68, 0, 114}, refit_case{128, 34, 0, 55}, refit_case{256, 68, 8, 128}}) {
+        const size_t headroom = size_t(256) << 20;
+        const size_t capacity = headroom + (size_t(c.room_mib) << 20);
+        size_t available = capacity - pass_bytes(c.target);
+        ggml_backend_device device{};
+        device.context = &available;
+        device.iface.get_memory = [](ggml_backend_dev_t dev, size_t * free, size_t * total) {
+            *total = size_t(4) << 30;
+            *free = *static_cast<size_t *>(dev->context);
+        };
+        uint64_t keep = headroom;
+        llama_prefill_rollback_pass(&device, keep, [&]() { available += pass_bytes(c.target); });
+        require(available == capacity, "refit must release the entire failed pass");
+        available += size_t(c.trim_mib) << 20;
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = c.target;
+        hint.min_step = 128;
+        hint.target_already_failed = true;
+        hint.initial_probe = llama_prefill_estimate_ubatch(c.target, c.target, 1,
+                available - keep, c.target * bytes_per_row, hint.min_step);
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(c.target, 1, [&](uint32_t n) {
+            ++probes;
+            return n * bytes_per_row + pass_bytes(n) <= available - headroom;
+        }, hint);
+        require(got == c.expected && probes == 1, "refit must credit real cache gains but reserve space for the pass");
+    }
+    {
+        uint64_t keep = 0;
+        bool released = false;
+        llama_prefill_rollback_pass(nullptr, keep, [&]() { released = true; });
+        require(released && keep == 0, "host refusals must roll back even without device telemetry");
+    }
+
+    // The geometric probe can fail even though the measured estimate below one search step fits.
+    for (uint32_t target : {256u, 16256u}) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = target == 256 ? 3840 : 23520;
+        hint.min_step = 128;
+        hint.target_already_failed = hint.repeated_refit = true;
+        hint.initial_probe = llama_prefill_estimate_ubatch(target, hint.requested_tokens, 1,
+                56ULL << 20, target * bytes_per_row, hint.min_step);
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(target, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 112;
+        }, hint);
+        require(got == 106 && probes == std::vector<uint32_t>{target / 256 * 128, 106},
+                "a rejected half-size probe must preserve a usable sub-step estimate");
+        require(llama_prefill_ubatch_search(target, 1, [](uint32_t) { return false; }, hint) == 0,
+                "report failure when even one row is refused");
+    }
+
+    // Admitting a refitted batch clears only that probe, even when the next graph is the same size.
+    {
+        llama_prefill_refit_state state;
+        state.trimmed = true;
+        state.probed_ubatch = 16256;
+        require(state.repeated(16256) && !state.repeated(8192), "only a refused stand-in is a repeat");
+        state.admitted();
+        require(state.trimmed, "successful admission must keep the per-request trim history");
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens = 23520;
+        hint.min_step = 128;
+        hint.target_already_failed = true;
+        hint.repeated_refit = state.repeated(16256);
+        hint.initial_probe = llama_prefill_estimate_ubatch(16256, hint.requested_tokens, 1,
+                16000 * bytes_per_row, 16256 * bytes_per_row, hint.min_step);
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(16256, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 16000;
+        }, hint);
+        require(got == 11776 && probes == 1, "a fresh refusal after admission must use current telemetry");
     }
 
     // Chunk boundary beats step=128 when it cuts chunk count (2669 tokens: ceil(2669/2)=1335 -> 1344).

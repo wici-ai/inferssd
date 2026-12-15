@@ -1,7 +1,7 @@
 # Native observations
 
 A launch writes the engine's events to `native-events.jsonl` in its run
-directory. The [local comparator](../../scripts/dev/compare-local.py) imports
+directory. The [local verifier](../../scripts/dev/verify-local.py) imports
 [`inferssd.launch.typed_command`](../../framework/src/inferssd/launch/typed_command.py)
 and records an event for each layer and each prompt graph by default.
 These events can take hundreds of megabytes an hour, so `inferssd serve` and

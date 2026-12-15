@@ -97,6 +97,26 @@ public:
         for (const auto & path : desc.ggufs) {
             if (!desc.read_gguf || !desc.read_gguf(g_expert_pack, path.c_str(), entries, desc.require_direct, {})) { return {}; }
         }
+        if (!desc.mtp_path.empty()) {
+            std::vector<expert_pack_entry> head;
+            if (!desc.read_gguf || !desc.read_gguf(g_expert_pack, desc.mtp_path.c_str(), head, desc.require_direct, {}) ||
+                    head.empty()) { return {}; }
+            const std::string prefix = "blk." + std::to_string(desc.mtp_layer) + ".";
+            const auto in_head = [&](const expert_pack_entry & e) {
+                return std::strncmp(e.tensor, prefix.c_str(), prefix.size()) == 0;
+            };
+            // GGUF emits contiguous IDs from zero. A partial head must never fall back to embedded rows.
+            std::unordered_map<std::string, int32_t> counts;
+            for (const auto & e : head) {
+                if (!in_head(e)) { return {}; }
+                ++counts[e.tensor];
+            }
+            for (const auto & e : entries) {
+                if (in_head(e) && e.expert_idx >= counts[e.tensor]) { return {}; }
+            }
+            entries.erase(std::remove_if(entries.begin(), entries.end(), in_head), entries.end());
+            entries.insert(entries.end(), head.begin(), head.end());
+        }
         if (entries.empty()) { return {}; }
         if (!finalize_entries(entries, desc.replace_duplicates || !desc.page_cache_packs.empty())) { return {}; }
         g_expert_pack.enabled = true;

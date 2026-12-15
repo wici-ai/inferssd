@@ -1,4 +1,5 @@
 #include "inferssd/adaptive-prefill.h"
+#include "inferssd/identifiers.h"
 #include "server-chat.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -63,6 +64,23 @@ int main(int argc, char ** argv) {
     const std::string digest_a(64, 'a');
     const std::string digest_b(64, 'b');
 
+    // A literal stand-in in a follow-up makes the prefix revert to the original path.
+    const auto env = server_identifier_env::current();
+    if (env.home.size() >= 4 && !env.home_stand_in.empty() && env.home != env.home_stand_in) {
+        json body = {{"messages", json::array({
+            {{"role", "system"}, {"content", std::string(1024, 'x') + " Directory: " + env.home}},
+            {{"role", "user"}, {"content", "hello"}},
+        })}};
+        const auto first = parse_pinned(body, chat, false);
+        body["messages"][1]["content"] = env.home_stand_in;
+        const auto a = first.at("prompt").get<std::string>();
+        const auto b = parse_pinned(body, chat, false).at("prompt").get<std::string>();
+        const size_t common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
+        require(common < first.at("shared_prefix_chars").get<size_t>() &&
+                first.value("context_branch_points_chars", json::array()) == json::array({common}),
+                "checkpoint at the first changed identifier inside the shared prefix");
+    }
+
     // 1. Generic system_only request: header validation, literal <|im_end|> safety, and prefix splice.
     {
         json body = {
@@ -103,6 +121,37 @@ int main(int argc, char ** argv) {
         const auto special_end = common_tokenize(vocab, "<|im_end|>", false, true).front();
         const auto end_count = std::count(out.get_tokens().begin(), out.get_tokens().end(), special_end);
         require(end_count == 2, "literal <|im_end|> in user text stays ordinary text (no extra special token)");
+    }
+
+    // A pinned user opener is not a replacement for a fetched page.
+    {
+        const std::string page = "Web page content:\n---\n" + std::string(512, 'p') +
+                                 "\nThe ticket costs 12345 credits.\n---\n";
+        const auto data = parse_pinned({{"messages", json::array({
+                {{"role", "system"}, {"content", "Read the page."}},
+                {{"role", "user"}, {"content", page + "What does it cost?"}},
+        })}}, chat);
+        req.headers["X-WiCi-Prefill-Prefix"] = digest_a;
+        const auto plan = server_client_prefix(req, data, vocab, sessions);
+        const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
+        const std::string system = "<|im_start|>system\n" + std::string(640, 's') + "<|im_end|>\n";
+        const int64_t shared = tokens(system).size();
+        server_prompt_cache::published_entry pub{server_tokens(tokens(system + "<|im_start|>user\nstock"), false), {shared}};
+        server_tokens out;
+        server_prompt_points pts;
+        int64_t opening = 0;
+        require(plan.build_prompt(pub, false, 4096, out, pts, opening), "build pinned WebFetch");
+        const auto text = common_detokenize(vocab, out.get_tokens(), true);
+        require(text.find(page + "What does it cost?") != std::string::npos &&
+                text.find("stock") == std::string::npos, "retain page and question in the final pinned input");
+        require(plan.mode == server_adaptive_prefill::splice_mode::system_only && pts.n_context == 0,
+                "a page checkpoint is independent of the context splice");
+        const auto size = int64_t(out.size());
+        require(pts.n_page > shared && pts.n_page < size - 4, "keep the page inside the final batch");
+        require(pts.keep_position(shared, size - 4, true) == pts.n_page &&
+                pts.keep_position(shared, size - 4, false) == size - 4, "only use a page checkpoint for caching");
+        require(server_prompt_batch_end(shared, size, size, pts, size, false, false, false) == size,
+                "the page does not force a second weight pass");
     }
 
     // 2. Responses (Codex-style) system_context: pin at </collaboration_mode> checkpoint, keep extras in full,
@@ -441,6 +490,81 @@ int main(int argc, char ** argv) {
                 claude_fb_str.find("custom-skill") == std::string::npos &&
                 claude_fb_str.find("2026-12-07") == std::string::npos,
                 "claude system_fallback n_context covers stock skills before custom-skill and date: " + claude_fb_str);
+    }
+
+    // Qwen4's native effort sits between the system checkpoint and the stock user context.
+    {
+        const std::string base = "<|im_start|>system\n# Tools\nExact schema and instructions.<|im_end|>\n";
+        const std::string start = "<|im_start|>system\nReasoning effort is set to ";
+        const std::string user = "<|im_start|>user\n";
+        const std::string stock = user + "Stock environment.\n";
+        const std::string high = base + start + "high.<|im_end|>\n" + stock;
+        const std::string low = base + start + "low.<|im_end|>\n" + stock;
+        const std::string xhigh = base + start + "xhigh.<|im_end|>\n" + stock;
+        const std::string off = base + start + "off.<|im_end|>\n" + stock;
+        const std::string tail = "User question.<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
+        const auto base_size = int64_t(tokens(base).size());
+        const auto plan_for = [&](const std::string & head) {
+            const json data = {
+                {"prompt", head + tail}, {"chat_input_spans", json::array()},
+                {"prefix_splice", {{"mode", "user_context"}, {"prefix_chars", head.size()},
+                    {"system_end_chars", base.size()}, {"system_close", "<|im_end|>\n"}, {"user_open", user}}},
+            };
+            return server_client_prefix(req, data, vocab, sessions);
+        };
+        server_tokens out;
+        server_prompt_points points;
+        int64_t conv = 0;
+        for (const auto & fresh : {off, low, high, xhigh}) {
+            const auto plan = plan_for(fresh);
+            for (const auto & pinned : {off, low, high, xhigh}) {
+                server_prompt_cache::published_entry pub{server_tokens(tokens(pinned), false), {}};
+                if (fresh != pinned) {
+                    require(!plan.build_prompt(pub, false, 8192, out, points, conv), "no unsafe cut without a checkpoint");
+                    pub.checkpoints.push_back(base_size);
+                }
+                require(plan.build_prompt(pub, false, 8192, out, points, conv), "restore the native turn");
+                require(out.get_tokens() == tokens(fresh + tail) && pub.tokens.get_tokens() == tokens(pinned),
+                        "restored tokens match the fresh render without editing the published state");
+                const auto head_size = int64_t(tokens(fresh).size());
+                require(points.n_shared == (fresh == pinned ? head_size : base_size) &&
+                        points.n_context == (fresh == pinned ? 0 : head_size), "only reuse matching checkpoints");
+            }
+        }
+
+        auto plan = plan_for(off);
+        const auto extra = tokens(base + start + "high.<|im_end|>\n<|im_start|>system\nKeep me.<|im_end|>\n" + stock);
+        server_prompt_cache::published_entry pub{server_tokens(extra, false), {base_size}};
+        require(!plan.build_prompt(pub, false, 8192, out, points, conv), "never replace a second system message");
+
+        // A mid-batch abort loses the replayed stock context. Saving 33 optional tokens
+        // cannot justify replaying 1,809 context tokens plus the retained suffix.
+        plan.full.suffix.resize(244, 1);
+        plan.trimmed.suffix.resize(211, 1);
+        auto pinned = tokens(high);
+        pinned.insert(pinned.end(), 1809 + base_size - tokens(off).size(), 1);
+        pub.tokens = server_tokens(pinned, false);
+        require(plan.build_prompt(pub, false, 8192, out, points, conv, nullptr, &plan.replay_tokens), "build full replay");
+        const int total = int(out.size() - points.n_shared);
+        const int retry = int(plan.trimmed_tokens());
+        require(plan.build_prompt(pub, true, 8192, out, points, conv) && total == 2053 && retry == 2020 &&
+                retry == int(out.size() - points.n_shared), "retry cost includes all tokens after the system checkpoint");
+        server_prefill_monitor monitor;
+        monitor.begin(40, 512, total, 0, 512, retry, 0.0, 0);
+        for (int il = 0; il <= 6; ++il) {
+            if (monitor.want_layer(il)) {
+                require(monitor.on_layer_done(il, int64_t(il + 1) * 400000), "avoid a more expensive mid-batch retry");
+            }
+        }
+        require(!monitor.armed() && !monitor.triggered, "disarm once the remaining work falls below the retry cost");
+        double seconds = 0.0, tps = 0.0;
+        require(!plan.worth_trimming(64.0, total - 512) &&
+                !server_prefill_monitor::check_between_batches(total, 512, retry, 16.0, 40.0, seconds, tps),
+                "avoid a more expensive between-batch retry");
+        pub.tokens = server_tokens(tokens(off), false);
+        require(plan.build_prompt(pub, false, 8192, out, points, conv, nullptr, &plan.replay_tokens) &&
+                plan.trimmed_tokens() == 211, "matching pins only replay the retained suffix");
     }
 
     // 3b. Claude Desktop Code (reminders_of_its_own == true) keeps balanced <system-reminder> tags after trim.

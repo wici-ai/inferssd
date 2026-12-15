@@ -1,5 +1,6 @@
 #include "options.h"
 #include "../common.h"
+#include "../../src/llama-ext.h"
 #include "llama-ssd.h"
 
 #include <algorithm>
@@ -39,18 +40,21 @@ void common_ssd_print_schema() {
     std::puts(output.data());
 }
 
-bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards, bool mtp) {
+bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards,
+        bool mtp, const std::string & mtp_path) {
     // the files the model loads from, as common_init_from_params takes them
     common_params_model model;
     model.path   = path;
     model.shards = shards;
+    if (mtp) { model.mtp_path = mtp_path; }
     const std::vector<std::string> paths = model.get_paths();
     std::vector<const char *> c_paths;
     for (const auto & item : paths) { c_paths.push_back(item.c_str()); }
     std::string facts;
     char error[1024];
     const auto append = [](const char * text, size_t size, void * user) { static_cast<std::string *>(user)->append(text, size); };
-    if (!llama_ssd_model_facts(c_paths.data(), c_paths.size(), mtp, append, &facts, error, sizeof error)) {
+    if (!llama_ssd_model_facts_with_mtp(c_paths.data(), c_paths.size(), mtp, model.mtp_path,
+            append, &facts, error, sizeof error)) {
         std::fprintf(stderr, "error: %s\n", error);
         return false;
     }

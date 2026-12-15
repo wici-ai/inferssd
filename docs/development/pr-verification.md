@@ -73,36 +73,55 @@ Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `lin
 iterating, and run the full `-L ci` suite before marking the PR ready. Confirm your new case appears in `-N -L ci`
 and executes without unexpected skips. See [Test gates](testing.md) for backend fixtures and resource prerequisites.
 
-## 3. Compare inference on the same device
+## 3. Verify inference on the same device (A/B compare + E2E functional & long prompt)
 
-Use the cross-platform comparator to run baseline vs. candidate on fresh servers with the same frozen
-`machine.json`, model weights, and the default verified 512-token prompt
-([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)); the 4K prompt
-([bench/prompts/prompt-4096.txt](../../bench/prompts/prompt-4096.txt)) is **optional** (only needed for
-long-prefill, KV-spill, or formal benchmark changes, since 4K runs take much longer on weaker hardware):
+Use the unified cross-platform verifier ([scripts/dev/verify-local.py](../../scripts/dev/verify-local.py)) before
+marking runtime, engine, server, model, or placement PRs ready for review. With both `--base-build` and
+`--candidate-build`, it runs two cleanly separated phases in one command:
 
 ```sh
-python3 scripts/dev/compare-local.py \
+python3 scripts/dev/verify-local.py \
   --base-build /path/to/build-main \
   --candidate-build /path/to/build-pr \
   --model /path/to/model-00001-of-N.gguf \
-  --prompt-tier 512 \
-  --configs numeric,default \
   --both-orders
 ```
 
-Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
-`--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
-descriptors; otherwise each side infers its own source tree from its `CMakeCache.txt` or framework tree),
-`--machine /path/to/machine.json` to reuse a frozen profile, or optional `--prompt-tier 4096 --output-tokens 256`
-when specifically testing long prefills or formal decode windows (pass `--numeric-context <N>` to override the
-shared numeric context). The script outputs both a Markdown table ready for the PR description and `comparison.json`
-with:
+- Pass `--mode e2e` (or omit `--base-build`) to run only Phase 2 against `--candidate-build` while iterating, or
+  `--mode compare` to run only Phase 1 A/B comparison.
+- Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
+  `--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
+  descriptors; otherwise each side infers its own source tree from `CMakeCache.txt` or its framework tree).
+- Pass `--machine /path/to/machine.json` to reuse a frozen profile, `--mtp` / `--draft-model PATH` when changing
+  speculative/MTP paths, and `--mmproj PATH` when changing multimodal/vision paths.
+- Outputs a copy-pasteable Markdown summary covering both phases and `verification.json`.
+
+### Phase 1: Base vs. candidate A/B comparison (`512` default)
+
+Runs fresh owned servers per arm on the same frozen `machine.json` using the short fixed prompt
+([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)) so decode throughput and numerical checks stay
+fast and low-noise:
 
 | Configuration | What is run and compared |
 | --- | --- |
-| `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and a shared `--context` (`4096` for the 512-token prompt; automatically scaled to `8192`+ for 4K/long prompts or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
+| `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and shared `--context` (`4096` for `512`, auto-scaled for longer custom `--prompt-tier` or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
 | `default` | Runs user defaults on the same device. Records TTFT, prompt/decode times, `demand_bytes`, `read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, per-layer `wall_us`/`wait_io_us`/`compute_us` split by `prefill`/`decode`, `launch_equal`/`launch_diff`, and `cold_page_cache`. `--both-orders` repeats in `candidate -> base` order. |
+
+### Phase 2: Candidate single-server E2E real-trace & long-turn checks (`-np 1`)
+
+Starts one owned candidate server (with an isolated run-local prompt cache and the launcher's default maximum context
+for the model and device, optionally overridden via `--e2e-context`) and always runs all four core real-trace scenarios
+from [bench/traces/](../../bench/traces/README.md) across Linux, macOS, and Windows with no hand-written default E2E
+prompts (exact rendered token counts depend on the model tokenizer and chat template):
+
+| Scenario | What it verifies |
+| --- | --- |
+| `claude_code_trace` | Replays [claude-code-multiturn.json](../../bench/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok, `turn2_tool_result` ~16.4K tok, and `output_config.effort="high"`) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
+| `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../bench/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
+| `concurrent_cancel_and_cache` | Runs both real traces concurrently: aborts an active Claude Code `turn1_initial` (`/v1/messages`) stream mid-generation while Codex CLI `turn2_tool_result` (`/v1/responses`) is queued, verifies clean slot release and distinct stream ID/token accounting for Codex, then replays Claude Code `turn2_tool_result` to confirm its prefix cache survived cancellation and protocol switching. |
+| `long_prompt` | Replays Claude Code `turn3_long` (~60K–66K total tokens / ~44K–50K uncached over `turn2`, crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries), reads actual server `n_ctx` from `/props` (failing explicitly with actual `n_ctx` and required tokens if a small-memory device cannot fit the turn), and asserts `total_input - cached > 32,768` uncached prefill tokens. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
+| `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying non-zero speculative drafting (`timings.draft_n > 0`, valid `draft_n_accepted`), drafter KV cleanup, and zero aborts. |
+| `vision_prefix` (`--mmproj`) | Embedded 16×16 PNG multimodal turn plus text follow-up turn. |
 
 For formal 256-token single-tier recordings (`512` and `4096`), you can also drive a running server directly with
 [bench/final_chat.py](../../bench/final_chat.py) and compare outputs with [bench/compare_outputs.py](../../bench/compare_outputs.py):

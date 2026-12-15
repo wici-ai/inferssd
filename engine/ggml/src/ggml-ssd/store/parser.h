@@ -23,6 +23,8 @@ struct description {
     // Reads one of them (append_gguf_source, given by the source index): the GGUF reader is ggml's, and this parser
     // links without ggml.
     bool (*read_gguf)(parser_state &, const char *, std::vector<expert_pack_entry> &, bool, source_open_hooks) = nullptr;
+    std::string mtp_path = {};
+    int32_t mtp_layer = -1;
 };
 
 // Append into the caller-owned parser state. Transport setup and immutable

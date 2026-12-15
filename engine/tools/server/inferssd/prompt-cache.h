@@ -359,6 +359,13 @@ struct server_prompt_points {
     std::vector<int64_t> branch;         // sorted, each inside the shared or the context prefix
     std::vector<int64_t> context_branch; // those of branch in the user's context (where its data, and the user's own data, starts), sorted
 
+    // Optional in-batch checkpoint. Unlike a context prefix this never stops a batch.
+    int64_t n_page = 0;
+
+    int64_t keep_position(int64_t start, int64_t end, bool cache_prompt) const {
+        return cache_prompt && n_page >= 64 && n_page > start && n_page < end ? n_page : end;
+    }
+
     // every point, sorted
     std::vector<int64_t> all() const {
         std::vector<int64_t> out = branch;
@@ -410,6 +417,7 @@ struct server_prompt_points {
         };
         move(n_shared);
         move(n_context);
+        move(n_page);
         for (auto * points : { &branch, &context_branch }) {
             for (int64_t & n : *points) {
                 move(n);
@@ -523,7 +531,9 @@ inline const server_prompt_checkpoint * server_prompt_find_checkpoint_before_pos
 }
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens,
+                        common_context_seq_rm_type removal = COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+        : cache_seq_rm_type(removal) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
         this->prefill_pause_max_pending_bytes = this->limit_size > 0
@@ -605,6 +615,14 @@ struct server_prompt_cache {
     void begin_prefill_pause();
     void end_prefill_pause();
 
+    // When a tool displaced the conversation, the next turn may spell the same assistant
+    // text with different token boundaries. Only consider an exact conversation opening.
+    server_tokens conversation_tokens(const server_tokens & next, int64_t opening, const std::string & key) const;
+
+    // Only change token boundaries if they leave strictly less prefill than the original IDs.
+    bool reduces_prefill(const server_prompt & slot, const server_tokens & original, int64_t slot_reuse,
+                         size_t remaining, llama_context * ctx);
+
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
     bool load(
@@ -649,6 +667,8 @@ struct server_prompt_cache {
     void set_idle(bool idle);
 
 private:
+    // Eviction runs during disk indexing and on the writer thread, without a live slot.
+    const common_context_seq_rm_type cache_seq_rm_type;
     struct kept_file {
         server_prompt      entry;           // the file as the cache saved it
         ssd::platform::file_identity version; // and which file that is (server_prompt_same_file)

@@ -636,6 +636,9 @@ task_params server_task::params_from_json_cmpl(
         for (const auto & [name, string_input] : code_mode_tools.items()) {
             params.code_mode.tools[name] = string_input.is_boolean() && string_input.get<bool>();
         }
+        if (data.contains(SERVER_ANTHROPIC_SAFEGUARDS)) {
+            params.anthropic_safeguards = server_anthropic_safeguard_config::from_json(data.at(SERVER_ANTHROPIC_SAFEGUARDS));
+        }
     }
 
     {
@@ -1441,6 +1444,10 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         }}
     };
 
+    if (anthropic_safeguards.enabled) {
+        res["safeguard_results"] = server_anthropic_safeguard_evaluate(anthropic_safeguards, msg.tool_calls);
+    }
+
     return res;
 }
 
@@ -1608,14 +1615,19 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
         });
     }
 
+    json message_delta_obj = {
+        {"stop_reason", stop_reason},
+        {"stop_sequence", stopping_word.empty() ? nullptr : json(stopping_word)}
+    };
+    if (anthropic_safeguards.enabled) {
+        message_delta_obj["safeguard_results"] = server_anthropic_safeguard_evaluate(anthropic_safeguards, oaicompat_msg.tool_calls);
+    }
+
     events.push_back({
         {"event", "message_delta"},
         {"data", {
             {"type", "message_delta"},
-            {"delta", {
-                {"stop_reason", stop_reason},
-                {"stop_sequence", stopping_word.empty() ? nullptr : json(stopping_word)}
-            }},
+            {"delta", std::move(message_delta_obj)},
             {"usage", {
                 {"output_tokens", n_decoded}
             }}

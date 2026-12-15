@@ -18,7 +18,7 @@ SCRIPT_TESTS = (
     "scripts/tests/test-layering.py",
     "scripts/tests/test-check-layout.py",
     "scripts/tests/test-check-native.py",
-    "scripts/tests/test-compare-local.py",
+    "scripts/tests/test-verify-local.py",
     "scripts/tests/test-public-scan.py",
     "scripts/tests/test-check-pr-title.py",
     "scripts/tests/test-triage.py",

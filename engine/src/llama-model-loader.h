@@ -123,6 +123,7 @@ struct llama_model_loader {
 
     llama_files files;
     std::vector<std::string> paths; // files[i]'s path: load_all_data opens its own handles under mmap
+    std::string mtp_override; // a validated replacement for the model's embedded NextN block
     llama_ftype ftype;
     llama_fver  fver;
 
@@ -175,7 +176,8 @@ struct llama_model_loader {
         bool defer_experts,
         bool no_alloc,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const std::string & mtp_path = {});
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type

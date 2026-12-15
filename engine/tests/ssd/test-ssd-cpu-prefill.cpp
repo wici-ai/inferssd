@@ -804,6 +804,7 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         std::vector<range> active;
         uint64_t cache_regs = 0, cache_unregs = 0, reg_attempts = 0;
         uint64_t active_cache_bytes = 0, peak_cache_bytes = 0;
+        size_t pass_bytes = 0;
         size_t last_cache_reg_bytes = 0;
         size_t min_cache_bytes = 0;
         uint64_t host_launches = 0, prefill_launches = 0;
@@ -965,7 +966,10 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         [](void *, int * s, char *, size_t) { *s = 0; return 0; },
         [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
             *c = 0; return 0; },
-        [](void *, int, char *, size_t) { return 0; } };
+        [](void *, int tokens, char *, size_t) {
+            active_mock->pass_bytes = size_t(tokens) * active_mock->latent * sizeof(float);
+            return 0;
+        } };
     static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
         [](void *) { return 1; },
         [](void *, const ssd_vram_host_job * jobs, int count, int * accepted, char *, size_t) {
@@ -1123,6 +1127,29 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         local.set_runtime_services(services);
         return local;
     };
+
+    // The heap recheck may still admit the graph. Only a subsequent host refusal rolls back the pass.
+    {
+        mock_decode_state mock;
+        mock_scope guard(active_mock, &mock);
+        fixture_inputs local = make_local(0);
+        auto host = std::make_shared<ssd::host::process_arbiter>()->make_client();
+        require(bool(host), "pass rollback host client: " + host.error);
+        if (!local.runtime.host) { local.runtime.host = host.value.get(); }
+        executor ex(local, f, threads, depth);
+        char error[512] = {};
+        const auto initial = mock.pass_bytes;
+        require(ssd_cpu_sink_vram_reserve_pass(ex.sink.get(), 1024, error, sizeof(error)), error);
+        const auto reserved = mock.pass_bytes;
+        require(reserved > initial, "pass did not reserve GPU working memory");
+        require(ssd_cpu_sink_vram_reserve_pass(ex.sink.get(), 0, error, sizeof(error)), error);
+        require(mock.pass_bytes == reserved, "an import-only heap recheck released the live pass");
+        // Ask for an impossible graph ticket without allocating any physical pages.
+        const auto room = local.runtime.host->take(1ull << 60, 0);
+        require(!room && room.code == ssd::status::resource, "expected a late host budget refusal");
+        require(ssd_cpu_sink_vram_release_pass(ex.sink.get(), error, sizeof(error)), error);
+        require(mock.pass_bytes == initial, "host refusal leaked the GPU pass");
+    }
 
     double est_cpu_exp_us = 0.0;
     auto run_decode_step = [&](executor & ex, uint64_t epoch, uint64_t token, int layer,

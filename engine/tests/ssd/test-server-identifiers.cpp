@@ -1187,6 +1187,43 @@ static void test_windows_spellings() {
     require(args == json({{"path", "C:\\Users\\infer\\app\\a.txt"}}).dump(), "JSON-escaped arguments: " + args);
     require(map.to_identifiers(args, false) == before["messages"][2]["tool_calls"][0]["function"]["arguments"],
             "the arguments come back");
+
+    // Forward-slash working directories on Windows (e.g. Git Bash/MSYS2 or cross-OS trace replay) must preserve
+    // forward slashes inside JSON-encoded tool-call arguments instead of injecting unescaped backslashes.
+    for (const std::string & fwd_cwd : { std::string("D:/src/site"), std::string("/home") + "/infer/project" }) {
+        json req = claude_code_env_request(env.home, fwd_cwd, "/");
+        const json orig = req;
+        const server_identifier_map fmap = server_identifiers_apply(req, env);
+        const std::string fargs = args_of(req);
+        const json parsed = json::parse(fargs);
+        require(parsed.at("file_path") == slash_stand_in + "/project/notes.txt",
+                "forward-slash cwd keeps valid JSON arguments for " + fwd_cwd + ": " + fargs);
+        require(fmap.to_identifiers(fargs, false) == args_of(orig),
+                "forward-slash cwd arguments round-trip for " + fwd_cwd);
+    }
+
+    // A path built from a Windows root and a slash-separated suffix keeps its stand-in in both spellings.
+    json mixed = claude_code_env_request(env.home, "D:\\src/site", "/");
+    const json mixed_before = mixed;
+    const server_identifier_map mixed_map = server_identifiers_apply(mixed, env);
+    const std::string project = env.home_stand_in + "\\project";
+    require(env_text_of(mixed).find(" - Primary working directory: " + project + "\n") != std::string::npos &&
+                json::parse(args_of(mixed)).at("file_path") == project + "/notes.txt",
+            "mixed-separator working directory and tool arguments use the same stand-in: " + args_of(mixed));
+    require(mixed_map.to_identifiers(env_text_of(mixed), false) == env_text_of(mixed_before) &&
+                mixed_map.to_identifiers(args_of(mixed), false) == args_of(mixed_before),
+            "mixed-separator working directory and tool arguments round-trip");
+
+    // Forward-slash path already matching the Windows stand-in must stay a no-op instead of turning '/' into '\'.
+    server_identifier_env infer_win;
+    infer_win.home          = "C:\\Users\\infer";
+    infer_win.home_stand_in = "C:\\Users\\infer";
+    infer_win.windows       = true;
+    json same = claude_code_env_request(infer_win.home, slash_stand_in + "/project", "/");
+    const json same_before = same;
+    const server_identifier_map same_map = server_identifiers_apply(same, infer_win);
+    require(same_map.empty() && same == same_before,
+            "forward-slash stand-in path stays untouched on Windows: " + args_of(same));
 }
 
 int main() {

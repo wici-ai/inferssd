@@ -6,6 +6,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "sampling.h"
 #include "unicode.h"
 
@@ -1225,10 +1226,10 @@ common_init_result::common_init_result(
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
     }
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = common_model_load(params.model.get_paths(), mparams, params.model.mtp_path);
     if (model == NULL) {
         return;
     }
@@ -1637,7 +1638,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     return mparams;
 }
 
-struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams,
+        const std::string & mtp_path) {
     if (paths.size() == 1) {
         return llama_model_load_from_file(paths[0].c_str(), mparams);
     }
@@ -1647,7 +1649,7 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     for (const auto & path : paths) {
         c_paths.push_back(path.c_str());
     }
-    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    return llama_model_load_from_splits_with_mtp(c_paths.data(), c_paths.size(), mparams, mtp_path);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {

@@ -120,6 +120,10 @@ server_prefix_tail tokenize_slice(const llama_vocab * vocab,
             }
             return n > 0 && n < body.size() ? int64_t(n) : 0;
         };
+        const int64_t page = prefix_tokens_at(json_value(data, "page_prefix_chars", size_t(0)));
+        if (page > 0) {
+            result.page_tail = int64_t(body.size()) - page;
+        }
         const int64_t branch_toks = prefix_tokens_at(context_branch_chars);
         const int64_t end_toks    = prefix_tokens_at(context_end_chars);
         if (end_toks > branch_toks) {
@@ -214,7 +218,7 @@ std::string server_pinned_prefix_header(const server_http_req & req) {
 
 bool server_adaptive_prefill::worth_trimming(double estimated_seconds, int remaining_tokens) const {
     return has_trimmed() && estimated_seconds >= max_prefill_seconds && remaining_tokens > 0 &&
-           trimmed.suffix.size() < size_t(remaining_tokens);
+           trimmed_tokens() < size_t(remaining_tokens);
 }
 
 bool server_adaptive_prefill::append_tail(server_tokens & prefix,
@@ -252,7 +256,8 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
                                            server_tokens & out_tokens,
                                            server_prompt_points & out_points,
                                            int64_t & out_conversation_prefix,
-                                           bool * out_used_trimmed) const {
+                                           bool * out_used_trimmed,
+                                           size_t * out_replay_tokens) const {
     const llama_tokens * src_ptr = published.tokens.get_tokens_if_text_only();
     if (!active() || !src_ptr || src_ptr->empty()) {
         return false;
@@ -325,7 +330,39 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     if (cut == 0 || cut > src.size() || !tail || tail->empty()) {
         return false;
     }
-    server_tokens prefix(llama_tokens(src.begin(), src.begin() + cut), false);
+    llama_tokens head(src.begin(), src.begin() + cut);
+    if (mode == splice_mode::user_context && !anchor.empty()) {
+        // Keep matching turns pinned. Only replace a single native turn immediately
+        // after a restorable system checkpoint, preserving the stock user context.
+        const size_t user = find_tokens(src, user_open);
+        if (user != std::string::npos) {
+            const auto is_turn = [&](const llama_tokens & tokens, size_t begin, size_t end) {
+                if (end == std::string::npos || end <= begin + anchor.size() + system_close.size()) {
+                    return false;
+                }
+                const auto first = tokens.begin() + begin;
+                const auto last  = tokens.begin() + end;
+                return std::equal(anchor.begin(), anchor.end(), first) &&
+                       std::search(first, last, system_close.begin(), system_close.end()) == last - system_close.size();
+            };
+            const auto & fresh = system_fallback.suffix;
+            const size_t fresh_user = find_tokens(fresh, user_open);
+            if (!is_turn(fresh, system_fallback.framing, fresh_user)) {
+                return false;
+            }
+            const llama_tokens turn(fresh.begin() + system_fallback.framing, fresh.begin() + fresh_user);
+            if (!ends_with_tokens(src, user, turn)) {
+                cut = user ? checkpoint_before(user - 1) : 0;
+                if (!cut || !ends_with_tokens(src, cut, system_close) || !is_turn(src, cut, user)) {
+                    return false;
+                }
+                head.resize(cut);
+                head.insert(head.end(), turn.begin(), turn.end());
+                head.insert(head.end(), src.begin() + user, src.end());
+            }
+        }
+    }
+    server_tokens prefix(head, false);
     int64_t conv_prefix = 0;
     int64_t ctx_prefix  = 0;
     int64_t ctx_branch  = 0;
@@ -334,7 +371,9 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     }
     out_tokens              = std::move(prefix);
     out_points              = {};
+    out_points.n_page       = tail->page_tail > 0 ? int64_t(out_tokens.size()) - tail->page_tail : 0;
     out_points.n_shared     = int64_t(cut);
+    ctx_prefix = std::max(ctx_prefix, int64_t(head.size())); // save the recomputed context for later turns
     out_points.n_context    = ctx_prefix > int64_t(cut) ? ctx_prefix : 0;
     if (ctx_branch > int64_t(cut) && ctx_branch < out_points.n_context) {
         out_points.branch.push_back(ctx_branch);
@@ -343,6 +382,9 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     out_conversation_prefix = conv_prefix;
     if (out_used_trimmed != nullptr) {
         *out_used_trimmed = used_trimmed;
+    }
+    if (out_replay_tokens != nullptr) {
+        *out_replay_tokens = head.size() - cut;
     }
     return true;
 }
@@ -406,6 +448,16 @@ server_adaptive_prefill server_client_prefix(const server_http_req & req,
         plan.mode            = server_adaptive_prefill::splice_mode::user_context;
         plan.full            = tokenize_slice(vocab, data, prefix_chars, {}, {}, ctx_end_chars);
         plan.system_fallback = tokenize_slice(vocab, data, sys_end_chars, {}, plan.system_close, ctx_end_chars);
+        // Match the template's native effort marker with special-token framing intact.
+        // Literal lookalikes in client text cannot match it.
+        if (sys_close == "<|im_end|>\n" && user_open == "<|im_start|>user\n") {
+            const auto marker = common_tokenize(vocab, "<|im_start|>system\nReasoning effort is set to", false, true);
+            const auto & fresh = plan.system_fallback;
+            if (fresh.suffix.size() >= fresh.framing + marker.size() &&
+                    std::equal(marker.begin(), marker.end(), fresh.suffix.begin() + fresh.framing)) {
+                plan.anchor = marker;
+            }
+        }
         if (has_user_extras && splice.contains("trim_ranges") && splice.at("trim_ranges").is_array()) {
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto & item : splice.at("trim_ranges")) {

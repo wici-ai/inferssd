@@ -7,6 +7,15 @@
 
 #include <cstdint>
 #include <map>
+#include <string>
+
+// Only an explicitly selected MTP file can replace embedded weights. An ordinary
+// extra shard may also carry NextN tensors, so its position is not a selector.
+LLAMA_API llama_model * llama_model_load_from_splits_with_mtp(
+        const char ** paths, size_t n_paths, llama_model_params params, const std::string & mtp_path);
+LLAMA_API bool llama_ssd_model_facts_with_mtp(
+        const char * const * paths, size_t n_paths, bool mtp, const std::string & mtp_path,
+        void (*write)(const char *, size_t, void *), void * user, char * error, size_t error_size);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(

@@ -45,7 +45,7 @@ struct llama_ssd_context {
     std::unique_ptr<void, llama_ssd_source_delete> gpu_transport;
     ssd::stream::runtime stream;
 
-    explicit llama_ssd_context(const llama_ssd_options & options);
+    explicit llama_ssd_context(const llama_ssd_options & options, const std::string & mtp_path = {}, int32_t mtp_layer = -1);
     struct device_binding {
         std::unique_ptr<ssd::host::context_client> host;
         ssd::runtime_services services;

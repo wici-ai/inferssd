@@ -13,16 +13,23 @@ struct source_index::implementation {
 source_index::source_index(std::unique_ptr<implementation> state) : state_(std::move(state)) {}
 source_index::~source_index() = default;
 
-result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::string> & paths) noexcept {
+result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::string> & paths,
+        const std::string & mtp_path, int32_t mtp_layer) noexcept {
     try {
         if (paths.empty()) { return {nullptr, status::invalid, "expert.source requires an index path"}; }
+        if (!mtp_path.empty() && mtp_layer < 0) {
+            return {nullptr, status::invalid, "MTP replacement requires a layer"};
+        }
         c0::description description;
         // The index opens direct handles; the CPU executor owns its read
         // ring. No transport choice or mutable environment is parsed here.
         description.io_backend = 1;
         description.require_direct = true;
         description.read_gguf = c0::append_gguf_source;
+        description.mtp_path = mtp_path;
+        description.mtp_layer = mtp_layer;
         for (const auto & path : paths) {
+            if (!mtp_path.empty() && path == mtp_path) { continue; } // opened once after the backbone
             std::unique_ptr<FILE, close_probe> probe(platform::open_stream(path.c_str()));
             if (!probe) { return {nullptr, status::io, "cannot open expert index: " + path}; }
             char magic[16] = {};

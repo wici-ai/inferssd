@@ -28,6 +28,9 @@ struct execution_policy {
     bool cache_keep = false, cache_prefill_read = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
     uint64_t cache_reserve_bytes = 512ull << 20; // the reserve a configured server runs with
+    // macOS and Windows: the rest of the machine frozen at this figure (host::ledger_terms::machine_room), for a case
+    // that sizes a shortage to a fraction of a slot; 0 leaves the OS's own figure.
+    uint64_t host_machine_room = 0;
     size_t cache_prefill_slots = 0;
     std::map<int32_t, size_t> cache_layer_quotas;
     uint64_t vram_budget = 0;

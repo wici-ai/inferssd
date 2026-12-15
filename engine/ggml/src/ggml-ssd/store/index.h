@@ -8,7 +8,9 @@
 namespace ssd { namespace store {
 class source_index {
 public:
-    [[nodiscard]] static result<std::unique_ptr<source_index>> open(const std::vector<std::string> & paths) noexcept;
+    // A loader-validated replacement head supplies every routed expert of its block.
+    [[nodiscard]] static result<std::unique_ptr<source_index>> open(const std::vector<std::string> & paths,
+            const std::string & mtp_path = {}, int32_t mtp_layer = -1) noexcept;
     ~source_index();
     source_index(const source_index &) = delete;
     source_index & operator=(const source_index &) = delete;

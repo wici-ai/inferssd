@@ -84,6 +84,8 @@ read, so a request that fails to parse is still counted:
 - `/chat/completions`, `/v1/chat/completions`
 - `/responses`, `/v1/responses`
 - `/v1/messages`
+- `/images/generations`, `/v1/images/generations` (the external service generates the images, so local token
+  counts and prompt and output times are zero)
 
 Other routes are not counted, among them `/health`, `/models`, `/props`, `/metrics`, `/tokenize`,
 `/apply-template` and `/v1/messages/count_tokens`. Neither are requests refused before they reach a route:

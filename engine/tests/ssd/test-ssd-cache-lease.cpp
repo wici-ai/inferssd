@@ -1,5 +1,5 @@
-// Inspect private metadata without creating workers, a GPU context or a payload
-// arena. Real file identities exercise version rejection and RAM lease vetoes.
+// Inspect private metadata without creating workers or a GPU context.
+// Real file identities exercise version rejection and RAM lease vetoes.
 #include "ggml-ssd/host/expert-cache.h"
 #include "test-resources.h"
 #include <algorithm>
@@ -162,12 +162,44 @@ int main() {
         size_t second = 0;
         for (size_t i = 4; i < 8; ++i) { second += c.entries[i].enabled; }
         require(second == 1 && c.entries[7].enabled); // the coldest of layer 2 went, its warmest stayed
+        // The leases leave a 3+1 split. Filling a layer's deficit when the
+        // budget cannot grow would immediately undo the guard's reclaim.
+        c.enable_to(4);
+        require(c.enabled_slots() == 4 && c.stats.enabled_bytes == 4 * c.stride);
+        c.enable_to(5);
+        require(c.enabled_slots() == 5 && c.stats.enabled_bytes == 5 * c.stride);
         // a strict shrink (a phase boundary) keeps each layer to its share and refuses a busy one
         c.enable_to(8);
         c.entries[0].leases = 1;
         bool refused = false;
         try { c.shrink_to(4, false, "test", true); } catch (const std::runtime_error &) { refused = true; }
         require(refused);
+    }
+    {
+        // A pressure reclaim must free pages on its first pass even when the
+        // layer above quota has only enabled, never-committed slots.
+        sink_cache c(configuration); c.partial_reclaim = true;
+        for (size_t i = 0; i < 2; ++i) {
+            sink_cache::layer l; l.id = int32_t(i); l.begin = i * 8; l.count = 8; c.layers.push_back(l);
+        }
+        c.entries.resize(16); lay_out(c, 3 * c.page_size, c.page_size);
+        require(!c.map_arena());
+        for (size_t i = 0; i < c.entries.size(); ++i) {
+            auto & x = c.entries[i]; x.enabled = true; x.layer_index = i / 8;
+            if (i < 5) { require(c.page_in(i)); x.valid = x.resident = true; }
+        }
+        c.stats.enabled_bytes = 16 * c.stride;
+        c.stats.committed_bytes = c.stats.valid_bytes = 5 * c.stride;
+        c.entries[0].leases = 1;
+        c.entries[1].reserved = c.entries[2].protected_now = c.entries[3].inflight = true;
+        require(c.shrink_to(15, true, "host_room", false) == 15);
+        require(c.stats.released_bytes == c.stride && !c.entries[4].enabled && c.entries[4].was_released);
+        require(c.stats.committed_bytes == 4 * c.stride && c.stats.valid_bytes == 4 * c.stride);
+        // With no reclaimable resident left, preserve the lazy slots. A strict
+        // phase boundary can still reduce the logical quota.
+        require(c.shrink_to(14, true, "host_room", false) == 15 && c.stats.shrink_ops == 1);
+        require(c.shrink_to(14, false, "prefill_phase", true) == 14 && c.stats.released_bytes == c.stride);
+        for (size_t i = 0; i < 4; ++i) { require(c.entries[i].enabled && c.entries[i].resident); }
     }
     {
         // Layers whose experts differ in size (a quantization's mix) each get slots of their own size: a budget of two
@@ -457,5 +489,5 @@ int main() {
         c.age_steps = 32; // +30 tokens -> < 1.0
         require(c.score(0, 7).second < 1.0);
     }
-    ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
+    ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

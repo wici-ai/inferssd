@@ -86,6 +86,53 @@ static void gguf_sources(const std::filesystem::path & directory) {
     require(!view.resolve(view.userdata, "blk.0.attn_q.weight", 0, 64 * 64 * 4, 1, &fd, &offset, &bytes) &&
             !view.resolve(view.userdata, "blk.0.ffn_gate_up_exps.bias", 0, 6 * 4, 4, &fd, &offset, &bytes),
             "a tensor that is not a routed expert role was indexed");
+    // A selected external head replaces only blk.1, even if the settings omit it or list it first.
+    {
+        using ssd::store::source_index;
+        const gguf_tensor trunk = { "blk.10.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 4 } };
+        const gguf_tensor up = { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 4 } };
+        const gguf_tensor gate = { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 4 } };
+        const gguf_tensor down = { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } };
+        const auto model = write_gguf(directory / "base.gguf", {trunk, up, gate, down});
+        const auto head = write_gguf(directory / "extra.gguf", {up, gate, down});
+        auto check = [&](const std::vector<std::string> & paths, const std::string & replacement) {
+            auto index = source_index::open(paths, replacement, 1);
+            require(bool(index), "MTP source index failed");
+            const auto selected = index.value->view();
+            const int shift = replacement.empty() ? 16 : 0;
+            const struct { const char * name; size_t bytes; int fill; } expected[] = {
+                {trunk.name, 3 * 68, 1}, {up.name, 3 * 68, shift + 1},
+                {gate.name, 3 * 68, shift + 17}, {down.name, 64 * 34, shift + 33},
+            };
+            for (const auto & role : expected) {
+                for (int e = 0; e < 4; ++e) {
+                    require(selected.resolve(selected.userdata, role.name, e, role.bytes, 4, &fd, &offset, &bytes) &&
+                            bytes == role.bytes, "MTP expert not found");
+                    const auto read = ssd_expert_read_of(offset, bytes);
+                    require(read.bytes <= 16384 && ssd::platform::pread_exact(fd, buffer, size_t(read.bytes), read.offset) &&
+                            static_cast<unsigned char *>(buffer)[read.data_offset] == role.fill + e, "wrong MTP expert source");
+                }
+            }
+        };
+        check({model}, {});
+        check({model}, head);
+        check({head, model}, head);
+        check({model, head}, head);
+        require(!source_index::open({model, head}), "implicit MTP override");
+        require(!source_index::open({model, model}, head, 1), "unrelated duplicate accepted");
+        require(!source_index::open({model}, head), "MTP replacement without a layer accepted");
+        require(!source_index::open({model}, head, 10), "wrong MTP layer accepted");
+        const auto mixed = write_gguf(directory / "mixed.gguf", {
+            up, gate, down, { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 4 } },
+        });
+        const auto partial = write_gguf(directory / "partial.gguf", {up, gate});
+        auto short_gate = gate;
+        short_gate.ne[2] = 2;
+        const auto short_head = write_gguf(directory / "short.gguf", {up, short_gate, down});
+        require(!source_index::open({model}, mixed, 1), "unrelated expert in MTP file accepted");
+        require(!source_index::open({model}, partial, 1), "incomplete MTP override accepted");
+        require(!source_index::open({model}, short_head, 1), "missing MTP expert IDs accepted");
+    }
     // Merged gate_up splits each expert into gate rows [0, hidden) at base offset and up rows [hidden, 2 * hidden) at base + half.
     {
         const std::filesystem::path merged_path = directory / "merged-split.gguf";

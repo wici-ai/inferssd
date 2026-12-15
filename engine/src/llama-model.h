@@ -712,6 +712,7 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";
+    std::string mtp_override; // validated replacement for the embedded draft block, also used by SSD reads
 
     llama_hparams hparams = {};
     llama_vocab   vocab;

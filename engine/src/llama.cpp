@@ -1,4 +1,5 @@
 #include "llama.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 
@@ -113,7 +114,8 @@ int64_t llama_time_us(void) {
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params,
+        const std::string & mtp_path) {
     // loading time will be recalculated after the first eval, so
     // we take page faults deferred by mmap() into consideration
     model.t_load_us = 0;
@@ -123,7 +125,9 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
 
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
-            params.check_tensors, params.defer_experts, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
+            params.check_tensors, params.defer_experts, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides,
+            mtp_path);
+        model.mtp_override = ml.mtp_override;
 
         ml.print_info();
 
@@ -186,7 +190,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         const std::string & path_model,
         std::vector<std::string> & splits,
         FILE * file,
-        struct llama_model_params params) {
+        struct llama_model_params params,
+        const std::string & mtp_path = {}) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -398,7 +403,7 @@ static struct llama_model * llama_model_load_from_file_impl(
                 props.memory_free/1024/1024);
     }
 
-    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params);
+    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params, mtp_path);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -444,6 +449,11 @@ struct llama_model * llama_model_load_from_splits(
         const char ** paths,
         size_t n_paths,
         struct llama_model_params params) {
+    return llama_model_load_from_splits_with_mtp(paths, n_paths, params, {});
+}
+
+llama_model * llama_model_load_from_splits_with_mtp(
+        const char ** paths, size_t n_paths, llama_model_params params, const std::string & mtp_path) {
     std::vector<std::string> splits;
     if (n_paths == 0) {
         LLAMA_LOG_ERROR("%s: list of splits is empty\n", __func__);
@@ -453,7 +463,8 @@ struct llama_model * llama_model_load_from_splits(
     for (size_t i = 0; i < n_paths; ++i) {
         splits.push_back(paths[i]);
     }
-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params,
+            params.mtp ? mtp_path : std::string());
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {

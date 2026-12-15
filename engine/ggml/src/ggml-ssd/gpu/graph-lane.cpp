@@ -34,9 +34,9 @@
 namespace ssd { namespace gpu {
 namespace {
 
-using lane_clock = std::chrono::steady_clock;
-double elapsed_us(lane_clock::time_point start) {
-    return std::chrono::duration<double, std::micro>(lane_clock::now() - start).count();
+// Microseconds on the steady clock: what a lane reads unless its creator supplied a clock.
+double steady_us() {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 void report(char * error, size_t size, const char * message) {
     if (error && size) { std::snprintf(error, size, "%s", message); }
@@ -623,6 +623,11 @@ struct lane {
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
+    // Every duration the lane measures, and so every cost it fits, is read from this clock
+    // (runtime_services::clock_us); null is the steady clock.
+    double (*clock_us)() = nullptr;
+    double now_us() const { return clock_us ? clock_us() : steady_us(); }
+    double elapsed_us(double start) const { return now_us() - start; }
     import_fn import_no_res = nullptr;
     weight_align_fn weight_align = nullptr;
     bool decode_host_enabled = false;
@@ -789,7 +794,7 @@ struct lane {
         uint64_t sub_rows = 0;
         ggml_context * ctx = nullptr;
         std::vector<ggml_tensor *> outputs;
-        lane_clock::time_point compute_start = {};
+        double compute_start = 0.0;
         double build_us = 0.0;
         double submit_us = 0.0;
         bool in_place = true;
@@ -1336,7 +1341,7 @@ struct lane {
         ggml_context * ctx = nullptr;
         ggml_cgraph * graph = nullptr;
         std::vector<ggml_tensor *> outputs;
-        lane_clock::time_point submit_time = {};
+        double submit_time = 0.0;
         double prep_us = 0.0;
         double overlapped_cpu_us = 0.0;
     };
@@ -1362,7 +1367,7 @@ struct lane {
         return copy;
     }
     void build_prefill_batch(prefill_batch & out, bool use_gpu_gather, bool use_gpu_post_norm, size_t norm_offset) {
-        const auto start = lane_clock::now();
+        const auto start = now_us();
         const work_slot & slot = work_slots[out.slot_idx];
         const size_t count = out.indices.size();
         const size_t nodes = count * tensors_per_expert + 4;
@@ -1863,7 +1868,7 @@ struct lane {
         }
         const size_t count = end - pos;
         const bool share_single_input = count > 0 && items[pos].single_row;
-        const auto batch_start = lane_clock::now();
+        const auto batch_start = now_us();
         const size_t nodes = count * tensors_per_expert + (share_single_input ? 1 : 0);
         ggml_init_params params{ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true};
         ggml_context * ctx = ggml_init(params);
@@ -1968,7 +1973,7 @@ struct lane {
             }
         }
         const double build_us = elapsed_us(batch_start);
-        const auto compute_start = lane_clock::now();
+        const auto compute_start = now_us();
         if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("the GPU lane's decode graph failed");
         }
@@ -1989,7 +1994,7 @@ struct lane {
         struct context_free { ggml_context *& c; ~context_free() { if (c) { ggml_free(c); c = nullptr; } } } owner{in.ctx};
         ggml_backend_synchronize(backend);
         const double compute_us = elapsed_us(in.compute_start);
-        const auto out_start = lane_clock::now();
+        const auto out_start = now_us();
         const size_t row_size = size_t(latent) * sizeof(float);
         const size_t count = in.end - in.pos;
         const bool weight_before = decode_activation.weight_before_ffn != 0;
@@ -2062,7 +2067,7 @@ struct lane {
         }
     }
     void run_pass() {
-        const auto start = lane_clock::now();
+        const auto start = now_us();
         const size_t role_nbytes[3] = {
             ggml_row_size(up_type, latent) * size_t(hidden),
             ggml_row_size(gate_type, latent) * size_t(hidden),
@@ -2081,7 +2086,7 @@ struct lane {
             total_pass_routes > size_t(ntokens) && total_pass_routes >= 128;
         const bool use_gpu_post_norm = current_can_post_norm && shared_ok && !post_norm.empty();
         if (use_gpu_gather || use_gpu_post_norm) {
-            const auto copy_start = lane_clock::now();
+            const auto copy_start = now_us();
             if (use_gpu_gather) {
                 const size_t copy_floats = size_t(ntokens) * size_t(latent);
                 if (pool.max_threads() > 1 && ntokens >= accum_token_chunk * 2 && copy_floats >= parallel_min_floats) {
@@ -2145,7 +2150,7 @@ struct lane {
         auto drain_remaining_ssd = [&]() {
             while (ssd_pos < ssd_order.size()) {
                 const lane_expert & ex = experts[ssd_order[ssd_pos++]];
-                const auto wait_start = lane_clock::now();
+                const auto wait_start = now_us();
                 const bool ready = ex.stage(ex.stage_context, ex.request, 0) != 0;
                 stats.read_wait_us += elapsed_us(wait_start);
                 if (ready) { ex.stage(ex.stage_context, ex.request, 1); }
@@ -2214,7 +2219,7 @@ struct lane {
                     if (!allow_blocking) { return b; }
                     const size_t idx = ssd_order[ssd_pos++];
                     const lane_expert & head = experts[idx];
-                    const auto wait_start = lane_clock::now();
+                    const auto wait_start = now_us();
                     const bool ready = head.stage(head.stage_context, head.request, 0) != 0;
                     stats.read_wait_us += elapsed_us(wait_start);
                     if (!ready) {
@@ -2272,7 +2277,7 @@ struct lane {
             }
             if (!inflight.ready && staged.ready) {
                 if (failure.empty()) {
-                    staged.submit_time = lane_clock::now();
+                    staged.submit_time = now_us();
                     staged.overlapped_cpu_us = 0.0;
                     if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                         failure = "the GPU lane's graph failed";
@@ -2293,14 +2298,14 @@ struct lane {
             // Never block on SSD reads before synchronizing inflight: blocking here would both delay inflight credit
             // release/accumulation and pollute inflight's GPU execution timer with read wait time.
             if (double_buf && !staged.ready && (ssd_pos < ssd_order.size() || ram_pos < ram_order.size()) && failure.empty()) {
-                const auto prep_wall = lane_clock::now();
+                const auto prep_wall = now_us();
                 staged = prepare_next(next_slot, /*allow_blocking=*/false);
                 if (staged.ready) {
                     inflight.overlapped_cpu_us += elapsed_us(prep_wall);
                     ++prefill_async_overlaps;
                 }
             }
-            const auto sync_start = lane_clock::now();
+            const auto sync_start = now_us();
             ggml_backend_synchronize(backend);
             const double sync_wait_us = elapsed_us(sync_start);
             const double compute_us = elapsed_us(inflight.submit_time);
@@ -2314,7 +2319,7 @@ struct lane {
             inflight = {};
             // Launch the already-staged next batch immediately so CPU output accumulation of completed overlaps it.
             if (staged.ready && failure.empty()) {
-                staged.submit_time = lane_clock::now();
+                staged.submit_time = now_us();
                 staged.overlapped_cpu_us = 0.0;
                 if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                     failure = "the GPU lane's graph failed";
@@ -2330,7 +2335,7 @@ struct lane {
                 free_prefill_ctx(staged);
             }
 
-            const auto add_start = lane_clock::now();
+            const auto add_start = now_us();
             if (failure.empty()) {
                 accumulate_batch(completed, !completed.used_post_norm, inflight.ready);
             }
@@ -2470,7 +2475,7 @@ struct lane {
     }
     int finish(float * output, size_t stride, ssd_vram_prefill_stats * out, char * error, size_t error_size) {
         drain();
-        const auto start = lane_clock::now();
+        const auto start = now_us();
         if (failure.empty()) {
             const size_t out_floats = size_t(ntokens) * size_t(latent);
             if (pool.max_threads() > 1 && ntokens >= accum_token_chunk * 2 && out_floats >= parallel_min_floats) {
@@ -2720,7 +2725,7 @@ struct lane {
         if (!decode_live) { return 0; }
         decode_live = false;
         if (!decode_layer_used) { return 0; }
-        const auto wait_start = lane_clock::now();
+        const auto wait_start = now_us();
         drain();
         decode_wait_us += elapsed_us(wait_start);
         decode_layer_used = false;
@@ -2807,6 +2812,7 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
         auto created = std::make_unique<lane>();
         created->device = device;
         created->host = services->host;
+        created->clock_us = services->clock_us;
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
         created->import_no_res = reg ? reinterpret_cast<lane::import_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
