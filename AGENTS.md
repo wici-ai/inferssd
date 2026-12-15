@@ -55,7 +55,7 @@ modalities, runtime policies, or broad interface changes.
 | New capability (model, backend, multi-GPU, modality) | Existing paths are unchanged, and the new path works on focused fixtures and available target hardware (telemetry confirms the intended path ran) |
 | Performance (new mechanism, changed default strategy or launch) | Measured faster on claimed devices/paths and slower on none; no measured gain, no merge |
 | Bug fix | Reproduces on `main`, disappears with the fix, and a new regression test fails when only the fix is reverted |
-| Documentation, tests, tooling | Text and links are accurate, a documentation update rewrites the passage that owns the fact (no note appended beside the old wording, no second home for the same fact), and changed tests or tools run cleanly |
+| Documentation, tests, tooling | Text and links are accurate, and changed tests or tools run cleanly |
 
 ### Blocking categories (the only reasons a PR is blocked)
 
