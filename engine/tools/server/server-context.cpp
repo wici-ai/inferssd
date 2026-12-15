@@ -1655,6 +1655,9 @@ private:
         slots.clear();
 
         const auto ctx_seq_rm_type = common_context_can_seq_rm(ctx);
+        // Sliding windows and draft-only rollback cannot trim an arbitrary cached tail.
+        const auto cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
+            ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
         // the load's passes are done: the SSD expert caches take their experts before any request
         server_ssd_preload(ctx);
         llama_set_abort_callback(ctx, server_decode_cancel::abort_callback, &decode_cancel);
@@ -1679,9 +1682,7 @@ private:
             slot.n_ctx = n_ctx_slot;
 
             slot.ctx_seq_rm_type   = ctx_seq_rm_type;
-            // a state that rolls back only a draft's rows caches prompts as one that removes no tail does
-            slot.cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
-                ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
+            slot.cache_seq_rm_type = cache_seq_rm_type;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -1773,7 +1774,7 @@ private:
         } else if (!params_base.cache_disk.empty()) {
             SRV_WRN("prompt cache is on disk in %s, size limit: %d MiB\n", params_base.cache_disk.c_str(), params_base.cache_disk_mib);
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0, cache_seq_rm_type);
             try {
                 prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
             } catch (const std::exception & e) {
@@ -1788,7 +1789,7 @@ private:
             }
             SRV_WRN("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, cache_seq_rm_type);
         } else {
             SRV_WRN("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }

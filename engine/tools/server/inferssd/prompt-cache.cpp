@@ -2264,7 +2264,7 @@ void server_prompt_cache::update() {
                     it->tokens.get_common_prefix(oldest->tokens) != oldest->tokens.size()) {
                 continue;
             }
-            if (server_prompt_can_restore_prefix(*it, oldest->n_tokens(), COMMON_CONTEXT_SEQ_RM_TYPE_FULL)) {
+            if (server_prompt_can_restore_prefix(*it, oldest->n_tokens(), cache_seq_rm_type)) {
                 return oldest;
             }
             if (!it->read_only) {

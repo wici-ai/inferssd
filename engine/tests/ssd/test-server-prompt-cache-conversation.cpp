@@ -112,6 +112,33 @@ struct temp_dir {
     }
 };
 
+static void test_partial_eviction() {
+    const temp_dir dir;
+    constexpr auto partial = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    server_prompt_cache cache(0, 0, partial);
+    const llama_tokens prefix(128, 1);
+    const auto branch = [&](llama_token token) {
+        auto ids = prefix;
+        ids.insert(ids.end(), 256, token);
+        return ids;
+    };
+    const auto add = [&](const llama_tokens & ids, const char * name, int64_t opening) {
+        require(server_prompt_cache_testing::add_file_metadata(cache, make_prompt(ids, opening), dir.file(name),
+                                                               8 * ids.size(), partial) != nullptr, "seed partial cache");
+    };
+    add(prefix, "prefix.prompt", 0);
+    add(branch(2), "a.prompt", 160);
+    add(branch(3), "b.prompt", 160);
+    cache.limit_size = 2 * 384 * 8;
+    cache.update();
+    for (llama_token id : {2, 3, 4}) {
+        auto ids = branch(id);
+        ids.push_back(5);
+        const auto reused = server_prompt_cache_testing::best_available(cache, server_tokens(ids, false), {}, partial);
+        require(reused == (id == 4 ? 128 : 384), "partial removal preserves both conversations and the shared prefix");
+    }
+}
+
 static void test_disk_cache() {
     const temp_dir dir;
     server_prompt_cache cache(0, 0);
@@ -1453,6 +1480,7 @@ int main() {
         test_supersedes();
         test_memory_cache();
         test_disk_cache();
+        test_partial_eviction();
         test_chat_request_reports_the_opening();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();
