@@ -247,7 +247,7 @@ static void test_permission_rules() {
         json holder;
         const auto & verdict = eval_one(cfg, name, args.dump(), holder);
         if (verdict.at("outcome") != (flagged ? "flagged" : "not_flagged")) {
-            std::fprintf(stderr, "%s: %s\n", name, message);
+            std::fprintf(stderr, "%s: %s (%s)\n", name, message, args.dump().c_str());
             ++errors;
         }
     };
@@ -281,6 +281,40 @@ static void test_permission_rules() {
     check(false, "Write", {{"file_path", "/c/Users/alice/shared/a.md"}}, "equivalent allow path");
     check(true, "Write", {{"file_path", "~/shared/../other/a.md"}}, "resolved allow boundary");
 
+    const auto project = cfg;
+    cfg.live_cwd = "/project/[id]";
+    cfg.home_dir = "/fixture/[me]";
+    cfg.trusted_dirs = {cfg.live_cwd};
+    cfg.deny_rules = {"Read(./notes.txt)", "Read(~/private/*)"};
+    cfg.ask_rules = {"Read(/src/[ab].txt)"};
+    check(true, "Read", {{"file_path", "./notes.txt"}}, "literal working directory in deny rule");
+    check(false, "Read", {{"file_path", "/project/i/notes.txt"}}, "literal root must not match a sibling");
+    check(true, "Read", {{"file_path", "~/private/a"}}, "literal home directory");
+    check(true, "Read", {{"file_path", "src/a.txt"}}, "glob within a literal primary root");
+    check(false, "Read", {{"file_path", "src/c.txt"}}, "rule components remain patterns");
+    check(true, "Write", {{"file_path", "/project/i/docs/a.md"}}, "literal root cannot authorize a sibling");
+    check(true, "Write", {{"file_path", "/fixture/m/shared/a.md"}}, "literal home cannot authorize a sibling");
+    check(false, "Write", {{"file_path", "~/shared/a.md"}}, "literal home grant");
+    cfg.deny_rules = {"Read(../private/**)"};
+    check(true, "Read", {{"file_path", "/project/private/a.txt"}}, "parent-relative deny");
+    check(false, "Read", {{"file_path", "./public/a.txt"}}, "parent-relative deny must stay scoped");
+
+    cfg.live_cwd = "/project";
+    cfg.trusted_dirs = {cfg.live_cwd};
+    const json outside = {{"file_path", "/other/a.md"}};
+    for (const auto rule : {"Write(//other/**)", "Edit(*)", "Write(*)", "Edit(../other/**)"}) {
+        cfg.allow_rules = {rule};
+        check(true, "Write", outside, rule);
+    }
+    cfg.allow_rules = {"NotebookEdit(//other/**)", "MultiEdit(//other/**)"};
+    check(true, "NotebookEdit", {{"notebook_path", "/other/book.ipynb"}}, "unsupported notebook grant");
+    check(true, "MultiEdit", outside, "unsupported multi-edit grant");
+    cfg.allow_rules = {"Edit(//other/**)"};
+    check(false, "Write", outside, "explicit outside grant");
+    check(true, "Write", {{"file_path", "/other-neighbor/a.md"}}, "outside grant boundary");
+    cfg.allow_rules = {"Edit"};
+    check(false, "Write", outside, "bare Edit is not a scoped wildcard");
+    cfg = project;
     cfg.block_reads_outside_working_directories = true;
     const json scratch = {{"file_path", "/tmp/report.txt"}};
     check(true, "Read", scratch, "scratch writes do not authorize reads");
@@ -323,6 +357,17 @@ static void test_permission_rules() {
     }
     for (const auto cmd : {"lsof", "catalog", "git status", "git log && echo status"}) {
         check(false, "Bash", {{"command", cmd}}, "shell word boundaries");
+    }
+    cfg.allow_rules = {"Bash(time *)", "Bash(LC_ALL=C *)", "Bash(echo *)"};
+    for (const auto cmd : {"echo ok && (ls docs)", "time ls docs", "LC_ALL=C ls docs", "A=1 B=2 time command ls",
+                           "time -p ls", "timeout 5 ls docs", "nice -n 10 ls", "stdbuf -oL ls", "xargs ls", "noglob ls", "A+=x ls",
+                           "env LC_ALL=C ls", "echo ok | nohup cat a", "A='a b' cat a", "{ ls docs; }", "if ls; then :; fi",
+                           "for x in a; do cat $x; done", "echo ok && (cat a)", "builtin ls", "echo ok &&"}) {
+        check(true, "Bash", {{"command", cmd}}, "check grouped and wrapped subcommands before allow");
+    }
+    for (const auto cmd : {"echo '(ls docs)'", "echo \"(cat a)\"", "time lsof", "LC_ALL=C echo ok",
+                           "command -v ls", "echo 'time ls' && echo cat", "echo ls docs", "timeout 5 pwd"}) {
+        check(false, "Bash", {{"command", cmd}}, "do not treat literal text or lookups as invocations");
     }
     for (const auto name : {"WebSearch", "__wici_web_search", "ToolSearch", "__wici_tool_search"}) {
         check(true, name, json::object(), "missing query");

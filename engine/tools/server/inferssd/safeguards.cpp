@@ -322,14 +322,28 @@ bool matches_file_rule(const server_anthropic_safeguard_config & cfg, std::strin
     const bool ci = cfg.case_insensitive_paths || ascii_lower(cfg.platform) == "windows";
     std::replace(pattern.begin(), pattern.end(), '\\', '/');
     const auto anchored = [&](const std::string & root) {
-        const auto norm = normalize_path(pattern, cfg.home_dir, root, ci);
-        if (norm.empty() || norm[0] != '/') {
+        // Directory names come from the client, not the rule's glob syntax.
+        auto base = normalize_path(root, cfg.home_dir, {}, ci);
+        const auto norm = pattern.empty() ? base : normalize_path(pattern, cfg.home_dir, base, ci);
+        if (base.empty() || base[0] != '/' || norm.empty() || norm[0] != '/') {
             return !allow;
         }
-        return matches_path(norm, path);
+        // A parent-relative restriction can name a sibling, but a relative
+        // grant cannot extend its root. Keep the shared ancestors literal.
+        while (!path_is_within(norm, base)) {
+            if (allow) {
+                return false;
+            }
+            base.resize(std::max<size_t>(1, base.rfind('/')));
+        }
+        return path_is_within(path, base) &&
+               (norm == base || matches_path(norm.substr(base.size()), path.substr(base.size())));
     };
-    if (pattern.rfind("//", 0) == 0 || pattern.rfind("~/", 0) == 0 || pattern == "~") {
-        return anchored({});
+    if (pattern.rfind("//", 0) == 0) {
+        return anchored("/");
+    }
+    if (pattern.rfind("~/", 0) == 0 || pattern == "~") {
+        return anchored(cfg.home_dir);
     }
     // The classifier supplies the primary working directory, not a settings file location.
     if (pattern.front() == '/') {
@@ -398,7 +412,8 @@ bool matches_permission_rule(const server_anthropic_safeguard_config & cfg, rule
                              const std::string & name, const std::string & arg) {
     const std::string r = trim_ws(rule);
     const size_t open = r.find('(');
-    if (!matches_tool_name(r.substr(0, open), name, type)) {
+    const auto tool = r.substr(0, open);
+    if (!matches_tool_name(tool, name, type)) {
         return false;
     }
     if (open == std::string::npos) {
@@ -409,11 +424,19 @@ bool matches_permission_rule(const server_anthropic_safeguard_config & cfg, rule
         return !allow;
     }
     std::string pattern = r.substr(open + 1, r.size() - open - 2);
+    if (is_file_read(name) || is_file_write(name)) {
+        // A file-tool wildcard is scoped to working directories. Only Read and
+        // Edit accept path grants; a bare tool name was handled above.
+        if (pattern == "*") {
+            return !allow || path_is_trusted(cfg, arg, false);
+        }
+        if (allow && tool != "Read" && tool != "Edit") {
+            return false;
+        }
+        return matches_file_rule(cfg, pattern, arg, allow);
+    }
     if (pattern == "*") {
         return true;
-    }
-    if (is_file_read(name) || is_file_write(name)) {
-        return matches_file_rule(cfg, pattern, arg, allow);
     }
     if (name == "WebFetch" || name == "__wici_web_fetch") {
         return pattern.rfind("domain:", 0) != 0 || matches_domain(ascii_lower(trim_ws(pattern.substr(7))), arg);
@@ -501,13 +524,42 @@ std::string check_shell_command(const server_anthropic_safeguard_config & cfg, c
     if (cmd.empty()) {
         return "Missing shell command requires user approval";
     }
-    const auto shell_denial = [&](std::string_view text) {
-        const std::string part = trim_ws(text);
-        auto denied = check_deny_rules(cfg, name, part);
-        if (denied.empty() && name != "Bash") {
-            denied = check_deny_rules(cfg, "Bash", part);
+    const auto shell_denial = [&](std::string_view text) -> std::string {
+        // Check the original command and each inner command. Never strip a
+        // prefix to grant an allow, or guess which word follows complex options.
+        std::string part = trim_ws(text);
+        while (!part.empty()) {
+            auto denied = check_deny_rules(cfg, name, part);
+            if (denied.empty() && name != "Bash") {
+                denied = check_deny_rules(cfg, "Bash", part);
+            }
+            if (!denied.empty()) {
+                return denied;
+            }
+            const auto word = part.substr(0, part.find_first_of(" \t"));
+            if (word.find_first_of("'\"\\$<>") != std::string::npos ||
+                word == "{" || word == "if" || word == "for" || word == "while" || word == "until" ||
+                word == "case" || word == "eval" || word == "function") {
+                return "Complex shell commands require user approval";
+            }
+            // Check past both assignments and append assignments (VAR+=value).
+            if (word.find('=') == std::string::npos && word != "time" && word != "timeout" && word != "nice" && word != "nohup" &&
+                word != "stdbuf" && word != "command" && word != "builtin" && word != "noglob" &&
+                word != "env" && word != "xargs" && word != "exec" && word != "!") {
+                break;
+            }
+            part = trim_ws(std::string_view(part).substr(word.size()));
+            const auto arg = part.substr(0, part.find_first_of(" \t"));
+            if (word == "command" && (arg == "-v" || arg == "-V")) {
+                break; // query only
+            }
+            if (word == "timeout" && !arg.empty() && std::isdigit(static_cast<unsigned char>(arg.front()))) {
+                part = trim_ws(std::string_view(part).substr(arg.size()));
+            } else if (!arg.empty() && arg.front() == '-') {
+                return "Shell wrapper options require user approval";
+            }
         }
-        return denied;
+        return {};
     };
 
     // Check each command against deny/ask rules. An allowed prefix only covers
@@ -529,6 +581,8 @@ std::string check_shell_command(const server_anthropic_safeguard_config & cfg, c
             }
         } else if (c == '\'' || c == '"') {
             quote = c;
+        } else if (c == '(' || c == ')') {
+            return "Shell grouping requires user approval";
         } else if (c == ';' || c == '&' || c == '|' || c == '\n' || c == '\r') {
             const auto denied = shell_denial(std::string_view(cmd).substr(start, i - start));
             if (!denied.empty()) {
@@ -539,6 +593,9 @@ std::string check_shell_command(const server_anthropic_safeguard_config & cfg, c
     }
     if (quote) {
         return "Unbalanced shell quoting requires user approval";
+    }
+    if (start == cmd.size() && (cmd.back() == '|' || (start > 1 && cmd[start - 2] == '&' && cmd.back() == '&'))) {
+        return "Incomplete shell command requires user approval";
     }
     if (const auto denied = shell_denial(std::string_view(cmd).substr(start)); !denied.empty()) {
         return denied;
