@@ -82,6 +82,7 @@ def futile(found: Survey, probes: Mapping[str, str]) -> bool:
     return (
         bool(sections)
         and not found.refresh.stale_storage
+        and not (found.lacking and "cpu" in probes)
         and all(reason in RETRIES and _probe(name) not in probes for name, reason in sections)
     )
 

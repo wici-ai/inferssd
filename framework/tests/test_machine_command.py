@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from test_decode_profiling import setup as gpu_machine
 from test_machine_identity import FakeHost, linux_tree, nvme_key, write
-from test_machine_probes import FakeRunner, replies
+from test_machine_probes import CPU_REPORT, FakeRunner, replies
 from test_machine_profile import GIB, Clock, shards
-from test_strategy_inputs import ENGINE_FIXTURE, Q4_K, Q8_0, engine_facts, moe
+from test_strategy_inputs import ENGINE_FIXTURE, Q3_K, Q4_K, Q8_0, engine_facts, moe
 from test_windows_platform import REGISTRY, MultiGroupKernel, WindowsHost
 
 from inferssd.app import catalog
@@ -272,6 +272,38 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     assert code == 0 and shown == out
     code, shown, _ = execute(["--show"], host, FakeRunner({}), tmp_path)
     assert code == 0 and shown == out[:7]
+
+
+def test_profile_model_adds_only_missing_expert_formats(tmp_path):
+    host, files, build = machine(tmp_path)
+    args = ["--model", files[0], "--build", str(build)]
+    assert execute(args, host, FakeRunner(replies()), tmp_path)[0] == 0
+    tensors, kv = moe(
+        "deepseek41",
+        layers=1,
+        experts=8,
+        used=2,
+        latent=256,
+        hidden=256,
+        gate=Q4_K,
+        up=Q4_K,
+        down=Q3_K,
+    )
+    facts = engine_facts(tensors, kv, path=files[0])
+    row = dict(CPU_REPORT["compute"][0], format="Q3_K")
+    runner = FakeRunner(
+        {
+            "inferssd-server": Completed(0, json.dumps(facts)),
+            "inferssd-cpuprobe": Completed(
+                0, json.dumps(dict(CPU_REPORT, compute=[row], skipped=[]))
+            ),
+        }
+    )
+    assert execute(args, host, runner, tmp_path)[0] == 0
+    _, (argv, _) = runner.calls
+    assert argv[-2:] == ["--formats", "Q3_K"]
+    saved = json.loads((tmp_path / "state/inferssd/machine.json").read_text())
+    assert saved["compute"]["cpu"] == CPU_REPORT["compute"] + [row]
 
 
 def test_failed_sections_set_the_exit_status(tmp_path):

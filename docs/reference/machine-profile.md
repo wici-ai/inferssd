@@ -66,11 +66,10 @@ usage error, a `--model` path that does not exist, or when another
 
 ## Launches
 
-Before a launch starts the server, it checks that the
-characteristics file exists and is current for this machine and for the drive
-that holds the model. When it is not, the launch measures what is missing
-first, printing its progress on stderr. On a new machine this takes one to
-three minutes; later launches find the file current and measure nothing.
+Before starting the server, a launch checks that the characteristics file
+covers this machine, the model's drive and its routed expert weight formats.
+It measures what is missing first, printing progress on stderr. On a new
+machine this takes one to three minutes. Later launches reuse the measurements.
 
 The launch finds the probes next to the server executable, then in the
 [engine resource descriptor](engine-resources.md)'s `probes` map, then in the
@@ -390,8 +389,10 @@ The saved file is reused section by section. A run measures:
   that was busy), except a partial `gpus` section when the machine identity
   lists no memory probe.
 
-`cpu`, `memory` and `compute` come from one CPU-probe run and are measured
-together. When nothing needs measuring, the file is left untouched.
+The CPU probe refreshes `cpu`, `memory` and `compute` together. When only
+weight formats are missing, the probe adds just those rows to `compute`.
+If that measurement fails, the saved file stays unchanged and the next
+launch needing those formats tries again.
 
 ## How long it takes
 

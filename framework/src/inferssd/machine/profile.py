@@ -444,6 +444,10 @@ def measure_formats(
     except ProbeError as error:
         progress(f"warning: the CPU probe failed for {names}: {error}")
         return []
+    for reason in skipped(report):
+        progress(f"warning: the CPU probe skipped {reason}")
+    if not report["compute"]:
+        return []
     pinned, failed = pinned_rows(cpu, probes, progress, formats)
     for line in failed:
         progress(f"warning: {names} {line}")
@@ -798,6 +802,9 @@ def profile(
         added = measure_formats(host, identity, cpu, probes, wanted, progress)
         if added:
             compute = {**compute, "cpu": compute["cpu"] + added}
+        elif base is not None and not refresh.sections and not refresh.stale_storage:
+            # A new timestamp alone would invalidate the launch's cached decode measurements.
+            return base
     if base is None or "gpus" in refresh:
         gpus, sections["gpus"] = measure_gpus(identity, probes, clock, progress, gpu_failure)
         if (

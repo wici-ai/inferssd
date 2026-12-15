@@ -639,11 +639,31 @@ def test_a_models_unmeasured_weight_formats_are_measured_at_launch_and_kept(tmp_
     assert added == path.read_text()
     kept, quiet, _ = profile_launch(tmp_path, runner=unused, machine=machine, formats=["IQ1_M"])
     assert kept == added and unused.calls == [] and quiet == []
-    # A probe that fails leaves the profile as it was; the next launch tries again.
+
+
+def test_failed_format_probe_keeps_the_saved_profile_and_decode_cache_key(tmp_path):
+    machine = linux_machine(tmp_path)
+    before, _, path = profile_launch(tmp_path, machine=machine)
     failing = FakeRunner(replies(**{"inferssd-cpuprobe": Completed(1, "", "no such type")}))
     same, lines, _ = profile_launch(tmp_path, runner=failing, machine=machine, formats=["IQ2_XXS"])
-    assert json.loads(same)["compute"] == json.loads(added)["compute"]
+    assert same == before == path.read_text()
     assert any("the CPU probe failed for IQ2_XXS" in line for line in lines)
+
+
+def test_missing_memory_probe_does_not_prevent_measuring_cpu_formats(tmp_path):
+    machine = linux_machine(tmp_path)
+    probes = dict(PATHS)
+    del probes["memory"]
+    before, _, path = profile_launch(tmp_path, machine=machine, probes=probes)
+    assert json.loads(before)["sections"]["gpus"]["status"] == "failed"
+    row = dict(CPU_REPORT["compute"][0], format="IQ1_M")
+    probe = Completed(0, json.dumps(dict(CPU_REPORT, compute=[row], skipped=[])))
+    runner = FakeRunner({"inferssd-cpuprobe": probe})
+    added, _, _ = profile_launch(
+        tmp_path, machine=machine, probes=probes, runner=runner, formats=["IQ1_M"]
+    )
+    assert added == path.read_text()
+    assert json.loads(added)["compute"]["cpu"] == json.loads(before)["compute"]["cpu"] + [row]
 
 
 def test_lacking_formats_only_of_a_profile_with_cpu_measurements(tmp_path):
