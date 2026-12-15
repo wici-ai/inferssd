@@ -10412,11 +10412,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     // Require enough workers to at least double row parallelism, with GQA reuse.
-    // One full block per worker per row amortizes the reduction over multiple
-    // blocks once we divide the workers among the rows.
+    // Budget two KV blocks per pool worker before splitting. With eight workers
+    // and two heads, reduction overhead erased gains at 256 entries on AVX2,
+    // while 512 and longer lists improved in both run orders.
     const int64_t kv_blocks = active_len / GGML_FA_DECODE_KV_BLOCK;
     const bool sparse_verify = is_sparse_idx && neq1 > 1 && neq2 > nek2 && neq1 * neq2 <= nth / 2 &&
-        kv_blocks >= nth && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+        kv_blocks >= 2 * nth && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
     bool use_split_kv_path = !use_ref && (neq1 == 1 || sparse_verify) && neq3 == 1 && q->type == GGML_TYPE_F32 &&
         nek2 == nev2 && nek2 > 0 && (neq2 % nek2) == 0 &&
         (!is_sparse_idx || n_kv_max <= 0 || n_kv_max >= kv_loop_len) &&

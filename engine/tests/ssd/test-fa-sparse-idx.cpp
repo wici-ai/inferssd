@@ -266,15 +266,15 @@ void test_cpu_fa_sparse_idx_vs_dense() {
     run_cpu_fa_sparse_idx_case(128, 128, 2, 1, 1,   96, 12, 1,   40,   0, GGML_TYPE_F32,  false,  0.0f, 2);
 
     // Full sparse GQA rows use independent groups, including an uneven worker split.
-    run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 1024, 4, 1, 512, 0, GGML_TYPE_F16, true,  0.0f, 16, sparse_schedule::split_kv);
-    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::split_kv);
+    run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 1024, 4, 1, 1024, 0, GGML_TYPE_F16, true,  0.0f, 16, sparse_schedule::split_kv);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1,  512, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::split_kv);
     run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1, 2048, 2, 1, 1024, 0, GGML_TYPE_F16, true,  0.0f,  9, sparse_schedule::split_kv);
     // 64 valid indices and 448 trailing -1 slots must stay on the row scheduler.
     run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1,   64, 2, 1, 512, 0, GGML_TYPE_F16, false, 0.0f, 8, sparse_schedule::rows);
     // One fewer KV entry or one fewer worker leaves too little parallelism to justify a split.
-    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 255, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::rows);
-    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  7, sparse_schedule::rows);
-    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  1, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 511, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 512, 0, GGML_TYPE_F16, false, 0.0f,  7, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 512, 0, GGML_TYPE_F16, false, 0.0f,  1, sparse_schedule::rows);
     run_cpu_fa_sparse_idx_case(256, 256, 2, 8, 1,  512, 2, 1, 128, 0, GGML_TYPE_F16, false, 0.0f, 12, sparse_schedule::rows);
 
     // Decode split-KV path (neq1 == 1, n_idx >= 512, nth = 4) and MLA 576/512
