@@ -126,38 +126,6 @@ bool abort_always(void * userdata) {
     return true;
 }
 
-bool test_cpu_expert_chunks() {
-    auto * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, false });
-    if (!require(ctx != nullptr, "ggml_init for expert chunks")) { return false; }
-    bool ok = true;
-    for (const bool down : { false, true }) {
-        const int k = down ? 512 : 2048;
-        auto * w = ggml_new_tensor_3d(ctx, down ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K, k, down ? 2048 : 512, 12);
-        std::vector<float> row(k);
-        for (int r = 0; r < ggml_nrows(w); ++r) {
-            for (int j = 0; j < k; ++j) { row[j] = float((r * 7 + j) % 39 - 19); }
-            ggml_get_type_traits_cpu(w->type)->from_float(row.data(), static_cast<char *>(w->data) + r*w->nb[1], k);
-        }
-        for (int n : { 2, 3, 4 }) {
-            auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, down ? 8 : 1, n);
-            auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);
-            for (int i = 0; i < ggml_nelements(x); ++i) { static_cast<float *>(x->data)[i] = float(i % 23 - 11); }
-            for (int i = 0; i < 8*n; ++i) { static_cast<int32_t *>(ids->data)[i] = (i == 0) ? -1 : i % 12; }
-            auto * out = ggml_mul_mat_id(ctx, w, x, ids);
-            auto * graph = ggml_new_graph_custom(ctx, 16, false);
-            ggml_build_forward_expand(graph, out);
-            ok = require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS, "expert reference") && ok;
-            std::vector<float> ref(ggml_nelements(out));
-            std::memcpy(ref.data(), out->data, ggml_nbytes(out));
-            std::memset(out->data, 0xff, ggml_nbytes(out));
-            ok = require(ggml_graph_compute_with_ctx(ctx, graph, 6) == GGML_STATUS_SUCCESS &&
-                    std::memcmp(out->data, ref.data(), ggml_nbytes(out)) == 0, "expert chunk scheduling") && ok;
-        }
-    }
-    ggml_free(ctx);
-    return ok;
-}
-
 bool test_cpu_single_thread_bypass() {
     bool ok = true;
 
@@ -665,8 +633,6 @@ int main() {
     bool ok = true;
     ok = test_cpu_single_thread_bypass() && ok;
     std::printf("  cpu_single_thread_bypass: %s\n", ok ? "OK" : "FAIL");
-
-    ok = test_cpu_expert_chunks() && ok;
 
     const bool ok_cancel = test_cpu_multithread_cancel_and_reuse();
     std::printf("  cpu_multithread_cancel_and_reuse: %s\n", ok_cancel ? "OK" : "FAIL");

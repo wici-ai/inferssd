@@ -4196,74 +4196,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
         o[c] = out[c];
     }
 
-#if defined(__AVXVNNIINT8__)
-    // Share the scale multiply across all verification columns. Both halves hold
-    // the same four scales so the permute broadcasts one column to all lanes.
-    if (C >= 3 && n_rows >= 8 && nb >= 64 && nb <= 128) {
-        __m256 scales[128];
-        for (int ib = 0; ib < nb; ++ib) {
-            float d[4] = {0};
-            for (int c = 0; c < C; ++c) {
-                d[c] = GGML_CPU_FP16_TO_FP32(y[c][ib].d);
-            }
-            scales[ib] = _mm256_setr_ps(d[0], d[1], d[2], d[3], d[0], d[1], d[2], d[3]);
-        }
-        for (int r = 0; r < n_rows; ++r) {
-            const block_q8_0 * x = (const block_q8_0 *)((const char *)vx_base + (size_t)r * bx);
-            __m256 acc[4] = { 0 };
-#if defined(__clang__)
-            #pragma clang loop unroll_count(4)
-#endif
-            for (int ib = 0; ib < nb; ++ib) {
-                const __m256i qx = _mm256_loadu_si256((const __m256i *)x[ib].qs);
-                const __m256 xd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
-                const __m256 d = _mm256_mul_ps(xd, scales[ib]);
-                for (int c = 0; c < C; ++c) {
-                    const __m256i qy = _mm256_loadu_si256((const __m256i *)y[c][ib].qs);
-                    const __m256 dc = _mm256_permutevar_ps(d, _mm256_set1_epi32(c));
-                    acc[c] = _mm256_fmadd_ps(dc, mul_sum_i8_pairs_float(qx, qy), acc[c]);
-                }
-            }
-            for (int c = 0; c < C; ++c) {
-                o[c][r] = hsum_float_8(acc[c]);
-            }
-        }
-        return;
-    }
-#endif
-
-    // Decode and two-token verification reuse each activation block across independent rows.
-    // Keep the original block order within each of the four accumulators.
-    int r = 0;
-    if (C <= 2) {
-        const int rows = 4 / C;
-        for (; r <= n_rows - rows; r += rows) {
-            __m256 acc[4];
-            for (int i = 0; i < 4; ++i) { acc[i] = _mm256_setzero_ps(); }
-            for (int ib = 0; ib < nb; ++ib) {
-                float yd[2];
-                __m256i qy[2];
-                for (int c = 0; c < C; ++c) {
-                    yd[c] = GGML_CPU_FP16_TO_FP32(y[c][ib].d);
-                    qy[c] = _mm256_loadu_si256((const __m256i *)y[c][ib].qs);
-                }
-                for (int i = 0; i < rows; ++i) {
-                    const block_q8_0 * x = (const block_q8_0 *)((const char *)vx_base + (size_t)(r + i) * bx);
-                    const float xd = GGML_CPU_FP16_TO_FP32(x[ib].d);
-                    const __m256i qx = _mm256_loadu_si256((const __m256i *)x[ib].qs);
-                    for (int c = 0; c < C; ++c) {
-                        const __m256 d = _mm256_set1_ps(xd * yd[c]);
-                        acc[i*C + c] = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy[c]), acc[i*C + c]);
-                    }
-                }
-            }
-            for (int i = 0; i < rows; ++i) {
-                for (int c = 0; c < C; ++c) { o[c][r + i] = hsum_float_8(acc[i*C + c]); }
-            }
-        }
-    }
-
-    for (; r < n_rows; ++r) {
+    for (int r = 0; r < n_rows; ++r) {
         const block_q8_0 * GGML_RESTRICT x = (const block_q8_0 *)((const char *)vx_base + (size_t)r * bx);
         __m256 acc[4];
         for (int c = 0; c < C; ++c) { acc[c] = _mm256_setzero_ps(); }
@@ -4598,7 +4531,6 @@ void ggml_vec_dot_q8_0_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT v
     assert(n % QK8_0 == 0 && n_cols >= 1 && n_cols <= 4);
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     switch (n_cols) {
-        case 1: ggml_vec_dot_q8_0_q8_0_rows_avx2_n(n, n_rows, vx, bx, vy, out, 1); return;
         case 2: ggml_vec_dot_q8_0_q8_0_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
         case 3: ggml_vec_dot_q8_0_q8_0_rows_avx2_n(n, n_rows, vx, bx, vy, out, 3); return;
         case 4: ggml_vec_dot_q8_0_q8_0_rows_avx2_n(n, n_rows, vx, bx, vy, out, 4); return;
@@ -4617,10 +4549,6 @@ void ggml_vec_dot_q4_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT v
         const void * const * vy, float * const * out, int n_cols) {
     assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    if (n_cols == 1 && n == 8 * QK_K) {
-        ggml_vec_dot_q4_K_q8_K_rows_avx2_n(8 * QK_K, n_rows, vx, bx, vy, out, 1);
-        return;
-    }
     switch (n_cols) {
         case 2: ggml_vec_dot_q4_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
         case 3: ggml_vec_dot_q4_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 3); return;
@@ -4640,10 +4568,6 @@ void ggml_vec_dot_q5_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT v
         const void * const * vy, float * const * out, int n_cols) {
     assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    if (n_cols == 1 && n == 2 * QK_K) {
-        ggml_vec_dot_q5_K_q8_K_rows_avx2_n(2 * QK_K, n_rows, vx, bx, vy, out, 1);
-        return;
-    }
     switch (n_cols) {
         case 1: ggml_vec_dot_q5_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 1); return;
         case 2: ggml_vec_dot_q5_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
@@ -4664,10 +4588,6 @@ void ggml_vec_dot_q6_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT v
         const void * const * vy, float * const * out, int n_cols) {
     assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    if (n_cols == 1 && n == 2 * QK_K) {
-        ggml_vec_dot_q6_K_q8_K_rows_avx2_n(2 * QK_K, n_rows, vx, bx, vy, out, 1);
-        return;
-    }
     switch (n_cols) {
         case 1: ggml_vec_dot_q6_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 1); return;
         case 2: ggml_vec_dot_q6_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;

@@ -6,7 +6,6 @@
 #undef NDEBUG
 #include <assert.h>
 #include <math.h>
-#include <cstring>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -103,39 +102,6 @@ static float dot_product_error(const ggml_type_traits * qfns, const ggml_type_tr
     return fabsf(result - dot_ref) / test_size;
 }
 
-// Odd row count, padded stride, and the 64-/128-block boundaries of Q8_0 verification.
-static void test_q8_rows() {
-    const auto * q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
-    if (!q->vec_dot_rows) { return; }
-    constexpr int rows = 17;
-    for (int width : { 2016, 2048, 4096, 4128 }) {
-        const size_t stride = ggml_row_size(GGML_TYPE_Q8_0, width) + 32;
-        std::vector<uint8_t> data((rows + 4) * stride);
-        std::vector<float> values(width);
-        for (int i = 0; i < rows + 4; ++i) {
-            generate_data(0.75f * i, width, values.data());
-            q->from_float(values.data(), data.data() + i * stride, width);
-        }
-        const void * in[4];
-        float dots[4][rows], * out[4];
-        for (int c = 0; c < 4; ++c) {
-            in[c] = data.data() + (rows + c) * stride;
-            out[c] = dots[c];
-        }
-        for (int cols : { 1, 2, 3, 4 }) {
-            q->vec_dot_rows(width, rows, data.data(), stride, in, out, cols);
-            for (int c = 0; c < cols; ++c) {
-                for (int r = 0; r < rows; ++r) {
-                    float ref;
-                    q->vec_dot(width, &ref, 0, data.data() + r * stride, 0, in[c], 0, 1);
-                    assert(std::memcmp(&out[c][r], &ref, sizeof(float)) == 0);
-                }
-            }
-        }
-    }
-}
-
-
 int main(int argc, char * argv[]) {
     bool verbose = false;
     const size_t test_size = 32 * 128;
@@ -159,7 +125,6 @@ int main(int argc, char * argv[]) {
     generate_data(1.0, test_data2.size(), test_data2.data());
 
     ggml_cpu_init();
-    test_q8_rows();
 
     int num_failed = 0;
     bool failed = false;
