@@ -10412,9 +10412,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     // Require enough workers to at least double row parallelism, with GQA reuse.
-    // Budget two KV blocks per pool worker before splitting. With eight workers
-    // and two heads, reduction overhead erased gains at 256 entries on AVX2,
-    // while 512 and longer lists improved in both run orders.
+    // Reserve two KV blocks per pool worker to amortize the barrier on short lists.
     const int64_t kv_blocks = active_len / GGML_FA_DECODE_KV_BLOCK;
     const bool sparse_verify = is_sparse_idx && neq1 > 1 && neq2 > nek2 && neq1 * neq2 <= nth / 2 &&
         kv_blocks >= 2 * nth && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
@@ -10431,7 +10429,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t workers = (nth + neq1 - 1) / neq1;
         const size_t partial_bytes = 2 * sizeof(float) * workers * neq2 * (2 + DV);
         const size_t block_bytes = sizeof(ggml_fp16_t) * GGML_FA_DECODE_KV_BLOCK * nek2 * (DK + DV);
-        use_split_kv_path = partial_bytes <= block_bytes;
+        // Each worker also needs enough of its row to amortize reduction. Four
+        // blocks per worker lost on GB10. Eight improved the four-row case on
+        // M5 Max and on GB10 with fixed placement.
+        use_split_kv_path = kv_blocks >= 8 * workers && partial_bytes <= block_bytes;
     }
 
     // A sparse mask's capacity overstates work when it contains padding or holes.
