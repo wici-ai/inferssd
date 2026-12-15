@@ -10423,6 +10423,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         (!is_sparse_idx || n_kv_max <= 0 || n_kv_max >= kv_loop_len) &&
         (active_len >= 128 || nth == 1);
 
+    if (use_split_kv_path && sparse_verify) {
+        // Every worker writes a maximum, sum and V accumulator per query head, then the
+        // reducer reads them back. Budget at most one block of unique FP16 K/V traffic
+        // for the busiest row. On M5 Max the split lost with four heads and eight
+        // workers per row, but won with two heads and four workers per row.
+        const int64_t workers = (nth + neq1 - 1) / neq1;
+        const size_t partial_bytes = 2 * sizeof(float) * workers * neq2 * (2 + DV);
+        const size_t block_bytes = sizeof(ggml_fp16_t) * GGML_FA_DECODE_KV_BLOCK * nek2 * (DK + DV);
+        use_split_kv_path = partial_bytes <= block_bytes;
+    }
+
     // A sparse mask's capacity overstates work when it contains padding or holes.
     for (int64_t row = 0; use_split_kv_path && sparse_verify && row < neq1; ++row) {
         const auto * indices = (const int32_t *) ((const char *) dst->src[3]->data + row * dst->src[3]->nb[1]);

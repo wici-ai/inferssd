@@ -266,9 +266,12 @@ void test_cpu_fa_sparse_idx_vs_dense() {
     run_cpu_fa_sparse_idx_case(128, 128, 2, 1, 1,   96, 12, 1,   40,   0, GGML_TYPE_F32,  false,  0.0f, 2);
 
     // Full sparse GQA rows use independent groups, including an uneven worker split.
-    run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 1024, 4, 1, 1024, 0, GGML_TYPE_F16, true,  0.0f, 16, sparse_schedule::split_kv);
+    run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 2048, 4, 1, 1024, 0, GGML_TYPE_F16, false, 0.0f, 16, sparse_schedule::split_kv);
     run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1,  512, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::split_kv);
     run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1, 2048, 2, 1, 1024, 0, GGML_TYPE_F16, true,  0.0f,  9, sparse_schedule::split_kv);
+    // The same eight independent query-head rows, but twice as many workers
+    // per row and larger partials make the cross-worker reduction too costly.
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 4, 1, 4096, 2, 1, 2048, 0, GGML_TYPE_F16, false, 0.0f, 16, sparse_schedule::rows);
     // 64 valid indices and 448 trailing -1 slots must stay on the row scheduler.
     run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1,   64, 2, 1, 512, 0, GGML_TYPE_F16, false, 0.0f, 8, sparse_schedule::rows);
     // One fewer KV entry or one fewer worker leaves too little parallelism to justify a split.
