@@ -10914,6 +10914,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_planes(4, 64, 4, 2, 1, true, 5));
     test_cases.emplace_back(new test_gated_delta_net_planes(8, 32, 4, 2, 2, true, 5));
     test_cases.emplace_back(new test_gated_delta_net_planes(16, 128, 2, 1, 2, false, 5));
+    test_cases.emplace_back(new test_gated_delta_net_planes(16, 128, 3, 1, 2, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_planes(16, 128, 4, 1, 2, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_planes(16, 128, 5, 1, 2, false, 5));
     // across GPU dispatches (GGML_GATED_DELTA_NET_TOKENS_PER_DISPATCH), against the CPU: two dispatches, three with two
     // sequences and the vector gate

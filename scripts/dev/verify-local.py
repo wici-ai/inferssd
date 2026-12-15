@@ -7,21 +7,26 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
   profile, verified `bench/prompts/prompt-512.txt` (default), `bench/stream_chat.py` stream/top-5-logprob
   validation, `numeric` (reproducible CPU-sink bitwise check) + `default` (user defaults, optional
   `--both-orders`), `native-events.jsonl` counters, per-layer phase timing, and `strategy.json` decision diffs.
-- Phase 2 (`e2e`, single owned candidate server): exercises single-slot (`-np 1`) runtime paths that a single
-  512-token turn cannot cover:
-  1. `stream_contract`: streaming SSE / top-5 logprob / final-count protocol on `prompt-512.txt`.
-  2. `tool_and_grammar`: streaming `/v1/chat/completions` tool schema + `json_schema` with regex shorthand
-     escapes (`\\d`, `\\w`, `\\s`) and `/v1/responses` (`additional_tools` + call-less `function_call_output`).
-  3. `prefix_cache_multiturn`: multi-turn `cache_prompt: true` reuse (`cached_tokens > 0`) + reasoning toggle.
-  4. `cancel_and_slot_hygiene`: mid-stream client disconnect after non-terminal generation + recovery + foreground
-     prefix continuity (`cached_tokens` exceeding the template prefix shared with recovery).
-  5. `concurrent_queue_and_cancel`: decoupled concurrent request handling (two simultaneous streaming requests plus
-     a mid-stream abort while a second request is concurrently in flight/queued — passes via queuing under `-np 1`
-     and exercises parallel slots under `-np > 1`).
-  6. `long_prompt`: mandatory `4k` (`prompt-4096.txt`) or `36k` (`prompt-36864.txt`, crossing 8K KV grow,
-     16K Metal 2 GiB, 23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal thresholds) with explicit context
-     validation and anti-`ubatch=1` silent-fallback assertion via `ssd.prefill.graph`.
-  7. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
+- Phase 2 (`e2e`, single owned candidate server): exercises single-slot (`-np 1`) runtime paths using two
+  versioned real client traces in `bench/traces/` (Claude Code `/v1/messages` and Codex CLI `/v1/responses`)
+  with zero hand-written default requests:
+  1. `claude_code_trace`: real Claude Code multi-turn `/v1/messages` SSE streaming, 12 tool schemas, `system` +
+     `x-anthropic-billing-header`, multi-turn `tool_use`/`tool_result` prefix-cache reuse
+     (`cache_read_input_tokens > 0`), and `output_config.effort` (`low` / `high`) switching.
+  2. `codex_cli_trace`: real Codex CLI multi-turn `/v1/responses` SSE streaming, function/namespace tool schemas,
+     multi-turn `function_call`/`function_call_output` prefix-cache reuse (`cached_tokens > 0`), and real
+     `codex exec --output-schema` (`text.format` `json_schema` with regex shorthand escapes `\\d`, `\\s`).
+  3. `concurrent_cancel_and_cache`: concurrent real Claude Code (`/v1/messages`) and Codex CLI (`/v1/responses`)
+     traces — aborts the active Claude Code stream mid-generation while Codex is queued/in-flight, verifies clean
+     slot recovery and distinct stream IDs/token counts for Codex, then replays Claude Code turn 2 to confirm
+     its ~15K–16K prefix cache survived cancellation and protocol switching.
+  4. `long_prompt`: replays Claude Code `turn3_long` (real subsequent turn of the same conversation reading
+     large engine sources, ~60K–66K total tokens reusing ~16K cached prefix) using the launcher's default max
+     context (unless `--e2e-context` is explicitly passed), reports actual server `n_ctx` from `/props` (failing
+     explicitly with actual `n_ctx` and required token count if a small-memory device cannot fit the turn),
+     asserts uncached prefill tokens (`total_input - cached > 32,768`), and checks zero multi-token `ubatch<=1`
+     fallback in `ssd.prefill.graph`.
+  5. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
 """
 
 import argparse
@@ -52,21 +57,20 @@ ROOT = Path(__file__).resolve().parents[2]
 PROMPTS = {
     "512": ("prompt-512.txt", "17ac26b4a3bc13d6c51dd10b62eb54931651d48e41ca4071c587a931a662e283"),
     "4096": ("prompt-4096.txt", "7eac0ca46f379476846f8221e2ab9617d3023c05f3655769eed523a101754dec"),
-    "36864": ("prompt-36864.txt", "eecaa7f4d965dd570a2017b45df17041498967d86c9dd8e24d9e713ec926a0ef"),
 }
-LONG_PROMPT_ALIASES = {
-    "4k": "4096",
-    "4096": "4096",
-    "36k": "36864",
-    "36864": "36864",
+TRACES = {
+    "claude_code": (
+        "claude-code-multiturn.json",
+        "884a6a58e649c750c333db1ae94998f042a02e9bd46ff21f3d707097e89b9fe2",
+    ),
+    "codex_cli": (
+        "codex-cli-multiturn.json",
+        "3ad1db0cc07eb56695fa21f4c4cf24b6a57197e334f5a7f9928ea17b19c4d90e",
+    ),
 }
-# Authoritative minimum rendered token floors ensuring each tier crosses its intended runtime threshold
-# (4K: multi-ubatch / prefill_refit; 36K: strictly > 32,768 across KV alloc, Metal, Vulkan, and CUDA).
-LONG_PROMPT_MIN_TOKENS = {
-    "4096": 3000,
-    "36864": 32769,
-}
-ENGINE_LONG_PROMPT_PREFIXES = ("engine/ggml/", "engine/src/")
+# Minimum uncached tokens (total_input - cached) required for the long-turn prefill
+# (strictly > 32,768 across KV alloc, Metal 2 GiB, Vulkan 1 GiB, and CUDA 32K thresholds).
+LONG_PROMPT_MIN_UNCACHED_TOKENS = 32769
 
 NUMERIC_SETS = ("vram.budget=0", "prefetch.depth=0", "prefill.lookahead=0", "model.engram_prefetch=0")
 NUMERIC_BATCH_ARGS = ("--batch", "512", "--ubatch", "512")
@@ -175,7 +179,7 @@ def resolve_prompt(tier=None, explicit_path=None):
         path = Path(explicit_path)
         data = path.read_bytes()
         return path, data.decode("utf-8"), hashlib.sha256(data).hexdigest()
-    key = LONG_PROMPT_ALIASES.get(str(tier).lower(), str(tier)) if tier else "512"
+    key = str(tier) if tier else "512"
     if key not in PROMPTS:
         raise ValueError(f"Unknown prompt tier {tier!r}; expected one of {sorted(PROMPTS)}")
     name, expected = PROMPTS[key]
@@ -187,129 +191,29 @@ def resolve_prompt(tier=None, explicit_path=None):
     return path, data.decode("utf-8"), actual
 
 
-def _parse_nul_name_status(raw):
-    """Parse `git diff --name-status -z` output, returning both old and new paths for renames/copies."""
-    tokens = [tok for tok in raw.split("\0") if tok]
-    paths = []
-    idx = 0
-    while idx < len(tokens):
-        status = tokens[idx]
-        idx += 1
-        code = status[0] if status else ""
-        if code in ("R", "C"):
-            if idx + 1 < len(tokens):
-                paths.append(tokens[idx])
-                paths.append(tokens[idx + 1])
-            idx += 2
-        else:
-            if idx < len(tokens):
-                paths.append(tokens[idx])
-            idx += 1
-    return paths
+def resolve_trace(key):
+    """Load and SHA-256-verify one versioned real client trace from bench/traces/."""
+    if key not in TRACES:
+        raise ValueError(f"Unknown trace {key!r}; expected one of {sorted(TRACES)}")
+    name, expected = TRACES[key]
+    path = ROOT / "bench" / "traces" / name
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise ValueError(f"Fixed trace SHA-256 mismatch for {path}: got {actual}, expected {expected}")
+    trace = json.loads(data.decode("utf-8"))
+    if not isinstance(trace, dict) or trace.get("schema") != "inferssd-trace/1":
+        raise ValueError(f"Unexpected trace schema in {path}: {trace.get('schema') if isinstance(trace, dict) else None!r}")
+    if not isinstance(trace.get("endpoint"), str) or not isinstance(trace.get("turns"), list) or not trace["turns"]:
+        raise ValueError(f"Trace {path} must define endpoint and non-empty turns list")
+    return path, trace, actual
 
 
-def _parse_nul_porcelain(raw):
-    """Parse `git status --porcelain -z` output, returning both sides of any staged/unstaged rename."""
-    entries = raw.split("\0")
-    paths = []
-    idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
-        idx += 1
-        if len(entry) <= 3:
-            continue
-        xy = entry[:2]
-        path = entry[3:]
-        if path:
-            paths.append(path)
-        if ("R" in xy or "C" in xy) and idx < len(entries):
-            old_path = entries[idx]
-            idx += 1
-            if old_path:
-                paths.append(old_path)
-    return paths
-
-
-def _git_changed_files(base_ref=None, repo_root=ROOT):
-    root = Path(repo_root)
-    if base_ref:
-        probe = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode != 0:
-            raise ValueError(
-                f"cannot resolve --base ref {base_ref!r} in {root} for --long-prompt auto; "
-                "pass a valid --base <ref> or choose --long-prompt 4k|36k explicitly"
-            )
-        ref = base_ref
-    else:
-        ref = None
-        for cand in ("origin/main", "main"):
-            probe = subprocess.run(
-                ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if probe.returncode == 0:
-                ref = cand
-                break
-        if not ref:
-            raise ValueError(
-                f"cannot find origin/main or main in {root} for --long-prompt auto; "
-                "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
-            )
-
-    diff = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-status", "-z", f"{ref}...HEAD"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if diff.returncode != 0:
-        err = (diff.stderr or "").strip() or f"exit {diff.returncode}"
-        raise ValueError(
-            f"git diff {ref}...HEAD failed in {root} ({err}) for --long-prompt auto; "
-            "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
-        )
-    files = set(_parse_nul_name_status(diff.stdout))
-
-    status = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain", "-z"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if status.returncode != 0:
-        err = (status.stderr or "").strip() or f"exit {status.returncode}"
-        raise ValueError(
-            f"git status failed in {root} ({err}) for --long-prompt auto; "
-            "pass --base <ref> or choose --long-prompt 4k|36k explicitly"
-        )
-    files.update(_parse_nul_porcelain(status.stdout))
-    return sorted(files), ref
-
-
-def select_long_prompt_tier(spec="auto", *, base_ref=None, repo_root=ROOT, changed_files=None):
-    """Select mandatory long-prompt tier (`4096` or `36864`) and human-readable reason."""
-    norm = (spec or "auto").strip().lower()
-    if norm in LONG_PROMPT_ALIASES:
-        tier = LONG_PROMPT_ALIASES[norm]
-        return tier, f"explicit --long-prompt={norm}"
-    if norm != "auto":
-        raise ValueError(f"Unsupported --long-prompt value {spec!r}; expected auto, 4k, or 36k")
-    if changed_files is None:
-        files, ref = _git_changed_files(base_ref=base_ref, repo_root=repo_root)
-    else:
-        files, ref = list(changed_files), base_ref or "supplied"
-    engine_hits = [
-        p.replace("\\", "/") for p in files
-        if p.replace("\\", "/").startswith(ENGINE_LONG_PROMPT_PREFIXES)
-    ]
-    if engine_hits:
-        return "36864", f"auto ({len(engine_hits)} engine/ggml or engine/src change(s) vs {ref}, e.g. {engine_hits[0]})"
-    return "4096", f"auto (no engine/ggml or engine/src changes vs {ref})"
+def _trace_turn(trace, turn_name):
+    for turn in trace.get("turns") or ():
+        if isinstance(turn, dict) and turn.get("name") == turn_name:
+            return json.loads(json.dumps(turn["body"]))
+    raise ValueError(f"Trace {trace.get('id')!r} has no turn named {turn_name!r}")
 
 
 def numeric_context_for(prompt_tier, prompt_text, output_tokens, explicit=None):
@@ -326,22 +230,14 @@ def numeric_context_for(prompt_tier, prompt_text, output_tokens, explicit=None):
     return max(4096, blocks * 4096)
 
 
-def e2e_context_for(long_tier, long_prompt_text, output_tokens, explicit=None):
-    """Choose an E2E --context size (multiple of 8192 matching KV n_grow_default) fitting the long prompt."""
-    if explicit is not None:
-        val = int(explicit)
-        if val <= 0:
-            raise ValueError("--e2e-context must be positive")
-        return val
-    if str(long_tier) == "36864":
-        floor = 49152
-    else:
-        floor = 8192
-    tier_hint = int(long_tier) if str(long_tier).isdigit() else 0
-    estimated = max(tier_hint, (len(long_prompt_text) + 3) // 4)
-    needed = estimated + int(output_tokens) + 1024
-    blocks = (needed + 8191) // 8192
-    return max(floor, blocks * 8192)
+def e2e_context_for(explicit=None):
+    """Return an explicit --e2e-context override, or None so the launcher uses the model/device default max context."""
+    if explicit is None:
+        return None
+    val = int(explicit)
+    if val <= 0:
+        raise ValueError("--e2e-context must be positive")
+    return val
 
 
 def validate_context(prompt_ids, props, output_tokens, *, flag_hint="--numeric-context"):
@@ -695,8 +591,196 @@ def compare_runs(base, cand):
     return out
 
 
-def format_markdown_summary(comparisons=None, e2e=None):
+def _git_short_head(repo_dir):
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short=12", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _backends_from_cmake_cache(cache_path):
+    """Parse GPU backends from CMakeCache.txt using the same rules as inferssd.launch.resources.cmake_gpu_backends."""
+    path = Path(cache_path) if cache_path else None
+    if not path or not path.is_file():
+        return None
+    values = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        name, _, value = line.partition("=")
+        values[name.partition(":")[0].strip()] = value.strip().upper()
+    backends = [
+        label
+        for key, label in (("GGML_CUDA", "CUDA"), ("GGML_HIP", "ROCm"), ("GGML_METAL", "Metal"), ("GGML_VULKAN", "Vulkan"))
+        if values.get(key) in ("ON", "TRUE", "YES", "Y", "1")
+    ]
+    return "+".join(backends) if backends else "CPU"
+
+
+def _detect_build_backend(build_dir, machine_data=None):
+    if build_dir:
+        cached = _backends_from_cmake_cache(Path(build_dir) / "CMakeCache.txt")
+        if cached is not None:
+            return cached
+    hard = ((machine_data or {}).get("identity") or {}).get("hard") or {}
+    gpus = hard.get("gpus") or []
+    if gpus and isinstance(gpus[0], dict) and gpus[0].get("backend"):
+        return str(gpus[0]["backend"])
+    if str(hard.get("platform", "")).lower() == "darwin":
+        return "Metal"
+    return "CPU"
+
+
+def _describe_public_device(machine_data):
+    """Build a public-safe hardware class label from machine.json (no hostnames, IDs, serials, or paths)."""
+    hard = ((machine_data or {}).get("identity") or {}).get("hard") or {}
+    plat_raw = str(hard.get("platform") or "").lower()
+    plat = {"darwin": "macOS", "linux": "Linux", "windows": "Windows"}.get(plat_raw, plat_raw or "unknown")
+    arch = str(hard.get("arch") or "").strip()
+    os_part = f"{plat} {arch}".strip()
+
+    ram_bytes = hard.get("ram_bytes") or ((machine_data or {}).get("memory") or {}).get("total_bytes")
+    ram_gib = round(ram_bytes / (1024 ** 3)) if isinstance(ram_bytes, (int, float)) and ram_bytes > 0 else None
+    unified = bool(((machine_data or {}).get("memory") or {}).get("unified"))
+
+    gpus = hard.get("gpus") or []
+    probe_gpus = (machine_data or {}).get("gpus") or []
+    if gpus and isinstance(gpus[0], dict) and gpus[0].get("name"):
+        gpu_name = str(gpus[0]["name"]).strip()
+        vram_bytes = gpus[0].get("vram_bytes") or 0
+        if not vram_bytes and probe_gpus and isinstance(probe_gpus[0], dict):
+            vram_bytes = probe_gpus[0].get("vram_total_bytes") or 0
+        vram_gib = round(vram_bytes / (1024 ** 3)) if isinstance(vram_bytes, (int, float)) and vram_bytes > 0 else None
+        mem_bits = []
+        if vram_gib:
+            mem_bits.append(f"{vram_gib} GiB VRAM")
+        if ram_gib:
+            mem_bits.append(f"{ram_gib} GiB {'unified ' if unified else ''}RAM")
+        hw = f"{gpu_name} ({', '.join(mem_bits)})" if mem_bits else gpu_name
+        return f"{os_part}, {hw}"
+
+    cpu = str(hard.get("cpu_brand") or "").strip()
+    if cpu:
+        if ram_gib:
+            return f"{os_part}, {cpu} ({ram_gib} GiB {'unified ' if unified else ''}RAM)"
+        return f"{os_part}, {cpu}"
+    if ram_gib:
+        return f"{os_part} ({ram_gib} GiB RAM)"
+    return os_part
+
+
+def _read_resource_descriptor(resources_path):
+    if not resources_path:
+        return None
+    try:
+        data = json.loads(Path(resources_path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _revision_from_descriptor(desc):
+    rev = desc.get("revision") if isinstance(desc, dict) else None
+    if isinstance(rev, str) and rev.strip() and rev.strip().lower() != "unknown":
+        return rev.strip()[:12]
+    return "unknown"
+
+
+def _backend_from_descriptor(desc):
+    caps = desc.get("capabilities") if isinstance(desc, dict) else None
+    if not isinstance(caps, dict) or not isinstance(caps.get("gpu_backends"), list):
+        return None
+    canonical = {"cuda": "CUDA", "hip": "ROCm", "rocm": "ROCm", "vulkan": "Vulkan", "metal": "Metal"}
+    seen = []
+    for raw in caps["gpu_backends"]:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        label = canonical.get(raw.strip().lower(), raw.strip())
+        if label not in seen:
+            seen.append(label)
+    return "+".join(seen) if seen else "CPU"
+
+
+def _descriptor_cmake_cache(desc, resources_path):
+    """Resolve the descriptor's binary relative to resources_path and locate its own build CMakeCache.txt,
+    matching inferssd.launch.resources.read_resources and inferssd.launch.live.engine_gpu_backends."""
+    binary = desc.get("binary") if isinstance(desc, dict) else None
+    if not isinstance(binary, str) or not binary.strip() or not resources_path:
+        return None
+    bin_path = (Path(resources_path).resolve().parent / binary).resolve()
+    candidates = [bin_path.parent.parent / "CMakeCache.txt"]
+    if bin_path.parent.parent.name.lower() == "bin":
+        candidates.append(bin_path.parent.parent.parent / "CMakeCache.txt")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engine=None,
+                         candidate_resources=None, base_build=None, base_framework=None,
+                         base_engine=None, base_resources=None, machine_path=None, model_path=None):
+    machine_data = None
+    if machine_path:
+        try:
+            machine_data = json.loads(Path(machine_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            machine_data = None
+    cand_desc = _read_resource_descriptor(candidate_resources)
+    if cand_desc is not None:
+        head_commit = _revision_from_descriptor(cand_desc)
+        backend = _backend_from_descriptor(cand_desc)
+        if backend is None:
+            desc_cache = _descriptor_cmake_cache(cand_desc, candidate_resources)
+            backend = _backends_from_cmake_cache(desc_cache) if desc_cache is not None else None
+        if backend is None:
+            backend = _detect_build_backend(None, machine_data)
+    else:
+        cand_eng = resolve_side_engine_dir(candidate_build, candidate_framework, explicit_engine=candidate_engine)
+        head_commit = _git_short_head(cand_eng.parent) or _git_short_head(ROOT) or "unknown"
+        backend = _detect_build_backend(candidate_build, machine_data)
+
+    base_desc = _read_resource_descriptor(base_resources)
+    if base_desc is not None:
+        base_commit = _revision_from_descriptor(base_desc)
+    elif base_build:
+        base_eng = resolve_side_engine_dir(base_build, base_framework or candidate_framework, explicit_engine=base_engine)
+        base_commit = _git_short_head(base_eng.parent)
+    else:
+        base_commit = None
+
+    return {
+        "head_commit": head_commit,
+        "base_commit": base_commit,
+        "device": _describe_public_device(machine_data) if machine_data else "unknown",
+        "backend": backend,
+        "model": Path(model_path).name if model_path else "unknown",
+    }
+
+
+def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
     sections = []
+    if metadata:
+        meta_lines = ["### Verification Summary", ""]
+        if metadata.get("base_commit") and metadata.get("head_commit"):
+            meta_lines.append(f"- **Commit:** `{metadata['base_commit']}` -> `{metadata['head_commit']}`")
+        elif metadata.get("head_commit"):
+            meta_lines.append(f"- **Head commit:** `{metadata['head_commit']}`")
+        if metadata.get("device"):
+            meta_lines.append(f"- **Device:** `{metadata['device']}`")
+        if metadata.get("backend"):
+            meta_lines.append(f"- **Backend:** `{metadata['backend']}`")
+        if metadata.get("model"):
+            meta_lines.append(f"- **Model:** `{metadata['model']}`")
+        sections.append("\n".join(meta_lines))
+
     if comparisons:
         lines = [
             "#### Phase 1: Base vs. Candidate A/B Comparison",
@@ -726,8 +810,15 @@ def format_markdown_summary(comparisons=None, e2e=None):
         sections.append("\n".join(lines))
 
     if e2e is not None:
+        hdr_bits = []
+        shown_ctx = e2e.get("actual_n_ctx") if e2e.get("actual_n_ctx") is not None else e2e.get("e2e_context")
+        if shown_ctx is not None:
+            hdr_bits.append(f"n_ctx={shown_ctx}")
+        if e2e.get("wall_s") is not None:
+            hdr_bits.append(f"wall={e2e['wall_s']}s")
+        hdr_suffix = f" ({', '.join(hdr_bits)})" if hdr_bits else ""
         lines = [
-            "#### Phase 2: Candidate E2E Functional & Long-Prompt Checks",
+            f"#### Phase 2: Candidate E2E Real-Trace Checks{hdr_suffix}",
             "",
             "| Scenario | Status | Time (s) | Details |",
             "| --- | --- | --- | --- |",
@@ -770,12 +861,17 @@ def _kill_tree(proc, run_dir):
         pass
 
 
-def _http_post_json(base_url, path, body, timeout):
+def _http_post_json(base_url, path, body, timeout, *, headers=None):
     data = json.dumps(body).encode("utf-8")
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() not in ("host", "content-length"):
+                req_headers[k] = v
     req = urllib.request.Request(
         base_url + path,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=req_headers,
         method="POST",
     )
     try:
@@ -787,9 +883,59 @@ def _http_post_json(base_url, path, body, timeout):
         raise RuntimeError(f"HTTP {exc.code} from {path}: {err_body}") from exc
 
 
-def _parse_sse_response(resp, path, deadline):
-    """Read an HTTPResponse carrying text/event-stream, rejecting SSE error events and malformed JSON."""
-    chunks = []
+def _http_get_json(base_url, path, timeout):
+    req = urllib.request.Request(base_url + path, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            return r.status, json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"HTTP {exc.code} from {path}: {err_body}") from exc
+
+
+def _read_server_n_ctx(base_url, timeout):
+    """Read the running server's actual n_ctx from /props."""
+    _, props = _http_get_json(base_url, "/props", timeout)
+    if not isinstance(props, dict) or not isinstance(props.get("default_generation_settings"), dict):
+        raise ValueError("server /props must return default_generation_settings object")
+    context = props["default_generation_settings"].get("n_ctx")
+    if type(context) is not int or context <= 0:
+        raise ValueError(f"server /props returned invalid n_ctx: {context!r}")
+    return context
+
+
+def _count_anthropic_input_tokens(base_url, body, timeout, *, headers=None):
+    """Ask /v1/messages/count_tokens for exact prompt token count; return None if unsupported (HTTP 404)."""
+    count_body = {
+        k: v for k, v in body.items()
+        if k in ("model", "system", "messages", "tools", "tool_choice", "thinking", "output_config")
+    }
+    try:
+        _, resp = _http_post_json(base_url, "/v1/messages/count_tokens", count_body, timeout, headers=headers)
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            return None
+        raise
+    n_tok = resp.get("input_tokens") if isinstance(resp, dict) else None
+    return n_tok if type(n_tok) is int and n_tok > 0 else None
+
+
+def _check_server_n_ctx(base_url, required_tokens, output_tokens, timeout, *, flag_hint="--e2e-context"):
+    """Verify server /props reports enough n_ctx for required_tokens + output_tokens."""
+    context = _read_server_n_ctx(base_url, timeout)
+    if context < required_tokens + output_tokens:
+        raise ValueError(
+            f"server actual n_ctx={context} cannot hold {required_tokens} prompt + {output_tokens} output "
+            f"= {required_tokens + output_tokens} tokens; pass {flag_hint} if memory allows or test on a "
+            "device/model with sufficient default context"
+        )
+    return context
+
+
+def _parse_sse_events(resp, path, deadline):
+    """Read an HTTPResponse carrying text/event-stream, preserving event names and rejecting errors/malformed JSON."""
+    events = []
     done = False
     event_name = ""
     for raw in resp:
@@ -814,13 +960,15 @@ def _parse_sse_response(resp, path, deadline):
             chunk = json.loads(payload)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"malformed SSE JSON on {path}: {payload[:200]}") from exc
-        if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+        if event_name == "error" or (
+            isinstance(chunk, dict) and (chunk.get("error") is not None or chunk.get("type") == "error")
+        ):
             raise RuntimeError(f"SSE stream error on {path}: {chunk}")
-        chunks.append(chunk)
-    return chunks, done
+        events.append((event_name, chunk))
+    return events, done
 
 
-def _http_post_sse(base_url, path, body, timeout, *, on_request_sent=None):
+def _http_post_sse_events(base_url, path, body, timeout, *, headers=None, on_request_sent=None):
     data = json.dumps(body).encode("utf-8")
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
@@ -829,15 +977,20 @@ def _http_post_sse(base_url, path, body, timeout, *, on_request_sent=None):
     conn = conn_cls(host, port, timeout=timeout)
     resp = None
     deadline = time.monotonic() + timeout
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() not in ("host", "content-length"):
+                req_headers[k] = v
     try:
-        conn.request("POST", path, body=data, headers={"Content-Type": "application/json"})
+        conn.request("POST", path, body=data, headers=req_headers)
         if on_request_sent is not None:
             on_request_sent()
         resp = conn.getresponse()
         if resp.status != 200:
             err_body = resp.read(400).decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {resp.status} from {path}: {err_body}")
-        return _parse_sse_response(resp, path, deadline)
+        return _parse_sse_events(resp, path, deadline)
     finally:
         if resp is not None:
             try:
@@ -848,118 +1001,6 @@ def _http_post_sse(base_url, path, body, timeout, *, on_request_sent=None):
             conn.close()
         except OSError:
             pass
-
-
-def _apply_template_tokens(base_url, messages, timeout):
-    """Return authoritative rendered prompt token IDs from /apply-template for a chat messages list."""
-    sc = _load_stream_chat()
-    _, resp = _http_post_json(base_url, "/apply-template", {"messages": messages}, timeout)
-    tokens = resp.get("tokens") if isinstance(resp, dict) else None
-    if not sc.token_list(tokens) or not tokens:
-        raise RuntimeError(f"/apply-template did not return nonempty token IDs: {str(resp)[:200]}")
-    return tokens
-
-
-def _common_prefix_len(a, b):
-    n = min(len(a), len(b))
-    for i in range(n):
-        if a[i] != b[i]:
-            return i
-    return n
-
-
-def _is_nonterminal_generation_chunk(chunk):
-    """Return True if an OpenAI chat SSE chunk carries non-terminal generated output."""
-    if not isinstance(chunk, dict) or chunk.get("error") is not None:
-        return False
-    choices = chunk.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return False
-    for ch in choices:
-        if not isinstance(ch, dict) or ch.get("finish_reason") is not None:
-            continue
-        delta = ch.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
-            return True
-    return False
-
-
-def _is_terminal_chat_chunk(chunk):
-    """Return True if an OpenAI chat SSE chunk reports a non-null finish_reason."""
-    if not isinstance(chunk, dict):
-        return False
-    choices = chunk.get("choices")
-    if not isinstance(choices, list):
-        return False
-    return any(isinstance(ch, dict) and ch.get("finish_reason") is not None for ch in choices)
-
-
-def _validate_oai_chat_stream(
-    chunks,
-    done,
-    *,
-    label,
-    require_usage=True,
-    require_id=False,
-    expected_prompt_tokens=None,
-):
-    """Validate a complete OpenAI chat SSE stream: stable id, output, finish_reason, [DONE], and usage."""
-    if not chunks:
-        raise RuntimeError(f"{label} returned zero SSE chunks")
-    if not done:
-        raise RuntimeError(f"{label} ended before receiving data: [DONE]")
-    stream_id = None
-    finish_reason = None
-    saw_output = False
-    usage = None
-    for chunk in chunks:
-        if not isinstance(chunk, dict):
-            raise RuntimeError(f"{label} emitted non-object SSE chunk: {chunk!r}")
-        if chunk.get("error") is not None:
-            raise RuntimeError(f"{label} emitted SSE error chunk: {chunk['error']!r}")
-        cid = chunk.get("id")
-        if cid is not None:
-            if not isinstance(cid, str) or not cid.strip():
-                raise RuntimeError(f"{label} emitted invalid completion id: {cid!r}")
-            if stream_id is None:
-                stream_id = cid
-            elif stream_id != cid:
-                raise RuntimeError(f"{label} mixed completion IDs within one stream: {stream_id!r} vs {cid!r}")
-        if isinstance(chunk.get("usage"), dict):
-            usage = chunk["usage"]
-        choices = chunk.get("choices")
-        if isinstance(choices, list):
-            for ch in choices:
-                if not isinstance(ch, dict):
-                    continue
-                delta = ch.get("delta")
-                if isinstance(delta, dict) and (
-                    delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")
-                ):
-                    saw_output = True
-                if ch.get("finish_reason") is not None:
-                    finish_reason = ch["finish_reason"]
-    if require_id and not stream_id:
-        raise RuntimeError(f"{label} omitted completion id")
-    if not saw_output:
-        raise RuntimeError(f"{label} produced no content, reasoning, or tool_call deltas")
-    if finish_reason is None:
-        raise RuntimeError(f"{label} never emitted a finish_reason before [DONE]")
-    if require_usage or expected_prompt_tokens is not None:
-        if not isinstance(usage, dict):
-            raise RuntimeError(f"{label} omitted final usage counts despite stream_options.include_usage=true")
-        pt = usage.get("prompt_tokens")
-        ct = usage.get("completion_tokens")
-        tt = usage.get("total_tokens")
-        if not (isinstance(pt, int) and pt > 0 and isinstance(ct, int) and ct > 0 and isinstance(tt, int) and tt == pt + ct):
-            raise RuntimeError(f"{label} reported invalid usage counts: {usage!r}")
-        if expected_prompt_tokens is not None and pt != expected_prompt_tokens:
-            raise RuntimeError(
-                f"{label} prompt_tokens mismatch: got {pt}, expected {expected_prompt_tokens}"
-            )
-    return {"id": stream_id, "chunks": len(chunks), "finish_reason": finish_reason, "usage": usage}
 
 
 def _make_tiny_png_data_uri(width=16, height=16):
@@ -983,58 +1024,334 @@ def _make_tiny_png_data_uri(width=16, height=16):
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
-def _extract_cached_tokens(resp):
-    """Return cached prompt token count reported by /v1/chat/completions or /completion."""
-    usage = resp.get("usage") if isinstance(resp, dict) else None
-    if isinstance(usage, dict):
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
-            return details["cached_tokens"]
-    timings = resp.get("timings") if isinstance(resp, dict) else None
-    if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
-        return timings["cache_n"]
-    return 0
+def _validate_anthropic_stream(
+    events,
+    *,
+    label,
+    min_input_tokens=None,
+    min_uncached_input_tokens=None,
+    require_cache_hit=False,
+    min_cache_read_tokens=None,
+):
+    """Validate a complete Anthropic /v1/messages SSE stream: message_start, deltas, message_delta, message_stop."""
+    if not events:
+        raise RuntimeError(f"{label} returned zero SSE events")
+    stream_id = None
+    saw_start = False
+    saw_stop = False
+    saw_output = False
+    stop_reason = None
+    in_uncached = None
+    cache_read = 0
+    out_tokens = None
+    text_parts = []
+    has_thinking = False
+    has_tool_use = False
+    for ev_name, chunk in events:
+        if not isinstance(chunk, dict):
+            raise RuntimeError(f"{label} emitted non-object SSE event: {chunk!r}")
+        ev_type = str(chunk.get("type") or ev_name or "").lower()
+        if ev_type == "error" or chunk.get("error") is not None:
+            raise RuntimeError(f"{label} emitted SSE error event: {chunk!r}")
+        if ev_type == "message_start":
+            saw_start = True
+            msg = chunk.get("message")
+            if not isinstance(msg, dict):
+                raise RuntimeError(f"{label} message_start omitted message object")
+            cid = msg.get("id")
+            if not isinstance(cid, str) or not cid.strip():
+                raise RuntimeError(f"{label} message_start omitted valid message id: {cid!r}")
+            if stream_id is None:
+                stream_id = cid
+            elif stream_id != cid:
+                raise RuntimeError(f"{label} mixed message IDs within one stream: {stream_id!r} vs {cid!r}")
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                in_uncached = usage.get("input_tokens")
+                if isinstance(usage.get("cache_read_input_tokens"), int):
+                    cache_read = usage["cache_read_input_tokens"]
+        elif ev_type == "content_block_start":
+            block = chunk.get("content_block")
+            if isinstance(block, dict):
+                btype = block.get("type")
+                if btype == "thinking":
+                    has_thinking = True
+                elif btype == "tool_use":
+                    has_tool_use = True
+                    saw_output = True
+        elif ev_type == "content_block_delta":
+            delta = chunk.get("delta")
+            if isinstance(delta, dict):
+                dtype = delta.get("type")
+                if dtype == "text_delta" and delta.get("text"):
+                    saw_output = True
+                    text_parts.append(delta["text"])
+                elif dtype == "thinking_delta" and delta.get("thinking"):
+                    saw_output = True
+                    has_thinking = True
+                elif dtype == "input_json_delta" and delta.get("partial_json"):
+                    saw_output = True
+                    has_tool_use = True
+        elif ev_type == "message_delta":
+            delta = chunk.get("delta")
+            if isinstance(delta, dict) and delta.get("stop_reason") is not None:
+                stop_reason = delta["stop_reason"]
+            usage = chunk.get("usage")
+            if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+                out_tokens = usage["output_tokens"]
+        elif ev_type == "message_stop":
+            saw_stop = True
+
+    if not saw_start or not stream_id:
+        raise RuntimeError(f"{label} never emitted message_start with a valid id")
+    if not saw_output:
+        raise RuntimeError(f"{label} produced no text, thinking, or tool_use deltas")
+    if stop_reason is None:
+        raise RuntimeError(f"{label} never emitted a stop_reason in message_delta")
+    if not saw_stop:
+        raise RuntimeError(f"{label} ended before receiving event: message_stop")
+    if type(in_uncached) is not int or in_uncached < 0 or type(cache_read) is not int or cache_read < 0:
+        raise RuntimeError(f"{label} reported invalid input usage: input={in_uncached!r}, cache_read={cache_read!r}")
+    total_input = in_uncached + cache_read
+    if total_input <= 0 or type(out_tokens) is not int or out_tokens <= 0:
+        raise RuntimeError(
+            f"{label} reported invalid token counts: total_input={total_input!r}, output_tokens={out_tokens!r}"
+        )
+    if min_input_tokens is not None and total_input < min_input_tokens:
+        raise RuntimeError(f"{label} rendered only {total_input} tokens, below required floor {min_input_tokens}")
+    if min_uncached_input_tokens is not None and in_uncached < min_uncached_input_tokens:
+        raise RuntimeError(
+            f"{label} evaluated only {in_uncached} uncached tokens "
+            f"(total={total_input}, cached={cache_read}), below required floor {min_uncached_input_tokens}"
+        )
+    if require_cache_hit and cache_read <= 0:
+        raise RuntimeError(f"{label} did not report any cache_read_input_tokens (got {cache_read})")
+    if min_cache_read_tokens is not None and cache_read <= min_cache_read_tokens:
+        raise RuntimeError(
+            f"{label} cache_read_input_tokens ({cache_read}) did not exceed floor ({min_cache_read_tokens})"
+        )
+    return {
+        "id": stream_id,
+        "chunks": len(events),
+        "input_tokens_uncached": in_uncached,
+        "cache_read_input_tokens": cache_read,
+        "total_input_tokens": total_input,
+        "output_tokens": out_tokens,
+        "stop_reason": stop_reason,
+        "text": "".join(text_parts),
+        "has_thinking": has_thinking,
+        "has_tool_use": has_tool_use,
+    }
 
 
-def _extract_chat_content(resp):
-    """Return ONLY the final assistant message content string (never falling back to reasoning_content)."""
-    choices = resp.get("choices") if isinstance(resp, dict) else None
-    if not isinstance(choices, list) or not choices:
-        return None, None
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
-    content = msg.get("content")
-    return (content if isinstance(content, str) else None), first.get("finish_reason")
+def _validate_responses_stream(
+    events,
+    *,
+    label,
+    min_input_tokens=None,
+    expected_input_tokens=None,
+    require_cache_hit=False,
+    min_cached_tokens=None,
+    require_streamed_text_match=False,
+):
+    """Validate a complete OpenAI /v1/responses SSE stream: response.created/deltas/response.completed and usage."""
+    if not events:
+        raise RuntimeError(f"{label} returned zero SSE events")
+    stream_id = None
+    saw_created = False
+    completed = None
+    saw_output = False
+    delta_text_parts = []
+    message_item_ids = set()
+    for ev_name, chunk in events:
+        if not isinstance(chunk, dict):
+            raise RuntimeError(f"{label} emitted non-object SSE event: {chunk!r}")
+        ev_type = str(chunk.get("type") or ev_name or "").lower()
+        if ev_type == "error" or chunk.get("error") is not None:
+            raise RuntimeError(f"{label} emitted SSE error event: {chunk!r}")
+        if completed is not None:
+            raise RuntimeError(f"{label} emitted trailing SSE event {ev_type!r} after response.completed")
+        if ev_type == "response.created":
+            resp_obj = chunk.get("response")
+            if not isinstance(resp_obj, dict):
+                raise RuntimeError(f"{label} response.created omitted response object")
+            rid = resp_obj.get("id")
+            if not isinstance(rid, str) or not rid.strip():
+                raise RuntimeError(f"{label} response.created omitted valid response id: {rid!r}")
+            if stream_id is None:
+                stream_id = rid
+            elif stream_id != rid:
+                raise RuntimeError(f"{label} mixed response IDs within one stream: {stream_id!r} vs {rid!r}")
+            saw_created = True
+        elif ev_type in ("response.in_progress", "response.completed"):
+            if not saw_created:
+                raise RuntimeError(f"{label} received {ev_type} before response.created")
+            resp_obj = chunk.get("response")
+            if not isinstance(resp_obj, dict):
+                raise RuntimeError(f"{label} {ev_type} omitted response object")
+            rid = resp_obj.get("id")
+            if not isinstance(rid, str) or not rid.strip():
+                raise RuntimeError(f"{label} {ev_type} omitted valid response id: {rid!r}")
+            if rid != stream_id:
+                raise RuntimeError(f"{label} mixed response IDs within one stream: {stream_id!r} vs {rid!r}")
+            if ev_type == "response.completed":
+                completed = resp_obj
+        elif ev_type == "response.output_item.added":
+            if not saw_created:
+                raise RuntimeError(f"{label} received {ev_type} before response.created")
+            item = chunk.get("item")
+            if isinstance(item, dict) and item.get("type") == "message":
+                iid = item.get("id")
+                if isinstance(iid, str) and iid.strip():
+                    message_item_ids.add(iid)
+        elif ev_type == "response.output_text.delta":
+            if not saw_created:
+                raise RuntimeError(f"{label} received {ev_type} before response.created")
+            iid = chunk.get("item_id")
+            if message_item_ids and iid is not None and iid not in message_item_ids:
+                raise RuntimeError(
+                    f"{label} output_text.delta item_id {iid!r} did not match added message id(s) {sorted(message_item_ids)}"
+                )
+            delta = chunk.get("delta")
+            if delta is not None:
+                if not isinstance(delta, str):
+                    raise RuntimeError(f"{label} emitted non-string output_text.delta: {delta!r}")
+                delta_text_parts.append(delta)
+                if delta:
+                    saw_output = True
+        elif "delta" in ev_type:
+            if not saw_created:
+                raise RuntimeError(f"{label} received {ev_type} before response.created")
+            if chunk.get("delta"):
+                saw_output = True
+
+    if not saw_created or not stream_id:
+        raise RuntimeError(f"{label} never emitted response.created with a valid id")
+    if not isinstance(completed, dict):
+        raise RuntimeError(f"{label} ended before receiving response.completed")
+    status = completed.get("status")
+    if status != "completed":
+        raise RuntimeError(f"{label} ended with non-completed status {status!r}")
+    output_items = completed.get("output") if isinstance(completed.get("output"), list) else []
+    text_parts = []
+    has_tool_call = False
+    has_reasoning = False
+    for item in output_items:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            iid = item.get("id")
+            if message_item_ids and iid is not None and iid not in message_item_ids:
+                raise RuntimeError(
+                    f"{label} completed message item id {iid!r} did not match added message id(s) {sorted(message_item_ids)}"
+                )
+            for part in item.get("content") or ():
+                if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+                    if part["text"]:
+                        saw_output = True
+        elif itype in ("function_call", "custom_tool_call"):
+            has_tool_call = True
+            saw_output = True
+        elif itype == "reasoning":
+            has_reasoning = True
+            saw_output = True
+    if not saw_output:
+        raise RuntimeError(f"{label} produced no output deltas or response output items")
+
+    output_text = "".join(text_parts)
+    streamed_text = "".join(delta_text_parts)
+    if require_streamed_text_match:
+        if not streamed_text.strip():
+            raise RuntimeError(f"{label} emitted no response.output_text.delta text")
+        if streamed_text != output_text:
+            raise RuntimeError(
+                f"{label} streamed output_text deltas ({streamed_text[:120]!r}) did not match "
+                f"response.completed output_text ({output_text[:120]!r})"
+            )
+
+    usage = completed.get("usage")
+    if not isinstance(usage, dict):
+        raise RuntimeError(f"{label} omitted usage in response.completed")
+    in_tokens = usage.get("input_tokens")
+    out_tokens = usage.get("output_tokens")
+    total_tokens = usage.get("total_tokens")
+    if not (
+        type(in_tokens) is int
+        and in_tokens > 0
+        and type(out_tokens) is int
+        and out_tokens > 0
+        and type(total_tokens) is int
+        and total_tokens == in_tokens + out_tokens
+    ):
+        raise RuntimeError(f"{label} reported invalid usage counts: {usage!r}")
+    details = usage.get("input_tokens_details")
+    cached_tokens = details.get("cached_tokens") if isinstance(details, dict) else 0
+    if type(cached_tokens) is not int or cached_tokens < 0:
+        raise RuntimeError(f"{label} reported invalid cached_tokens: {cached_tokens!r}")
+    if cached_tokens > in_tokens:
+        raise RuntimeError(
+            f"{label} reported cached_tokens ({cached_tokens}) exceeding input_tokens ({in_tokens})"
+        )
+    if min_input_tokens is not None and in_tokens < min_input_tokens:
+        raise RuntimeError(f"{label} rendered only {in_tokens} tokens, below required floor {min_input_tokens}")
+    if expected_input_tokens is not None and in_tokens != expected_input_tokens:
+        raise RuntimeError(
+            f"{label} input_tokens ({in_tokens}) did not match expected ({expected_input_tokens})"
+        )
+    if require_cache_hit and cached_tokens <= 0:
+        raise RuntimeError(f"{label} did not report any cached_tokens on follow-up turn (got {cached_tokens})")
+    if min_cached_tokens is not None and cached_tokens <= min_cached_tokens:
+        raise RuntimeError(
+            f"{label} cached_tokens ({cached_tokens}) did not exceed prefix-cache floor ({min_cached_tokens})"
+        )
+
+    return {
+        "id": stream_id,
+        "chunks": len(events),
+        "status": status,
+        "input_tokens": in_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": out_tokens,
+        "output_text": output_text,
+        "streamed_text": streamed_text,
+        "has_tool_call": has_tool_call,
+        "has_reasoning": has_reasoning,
+    }
 
 
-def _validate_station_schema_response(resp):
-    """Strictly validate the station_status json_schema response against required keys, types, and regexes."""
-    content, finish_reason = _extract_chat_content(resp)
-    if content is None or not content.strip():
-        raise RuntimeError("json_schema structured output returned empty or null final message content")
-    if finish_reason == "length":
-        raise RuntimeError(f"json_schema structured output was truncated (finish_reason='length'): {content[:200]}")
+def _validate_codex_schema_response(resp_summary):
+    """Strictly validate the Codex --output-schema json_schema response against keys, types, and regexes."""
+    if not isinstance(resp_summary, dict) or resp_summary.get("status") != "completed":
+        raise RuntimeError(f"json_schema structured output did not complete: {resp_summary!r}")
+    content = resp_summary.get("output_text")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("json_schema structured output returned empty or null final message output_text")
+    if "streamed_text" in resp_summary and resp_summary["streamed_text"] != content:
+        raise RuntimeError(
+            f"json_schema streamed output_text ({resp_summary['streamed_text'][:120]!r}) "
+            f"did not match completed output_text ({content[:120]!r})"
+        )
     try:
         obj = json.loads(content)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"json_schema structured output is not valid JSON: {content[:200]}") from exc
     if not isinstance(obj, dict):
         raise RuntimeError(f"json_schema structured output must be a JSON object, got {type(obj).__name__}")
-    required = {"station", "ok"}
-    allowed = {"station", "ok", "note"}
+    required = {"component", "passed", "summary"}
     missing = sorted(required - set(obj))
-    extra = sorted(set(obj) - allowed)
+    extra = sorted(set(obj) - required)
     if missing:
         raise RuntimeError(f"json_schema structured output missing required key(s): {missing}")
     if extra:
         raise RuntimeError(f"json_schema structured output has disallowed extra key(s): {extra}")
-    if not isinstance(obj["station"], str) or not re.fullmatch(r"[A-Z]{2}\d{3}", obj["station"]):
-        raise RuntimeError(f"json_schema 'station' failed pattern ^[A-Z]{{2}}\\d{{3}}$: {obj['station']!r}")
-    if type(obj["ok"]) is not bool:
-        raise RuntimeError(f"json_schema 'ok' must be boolean, got {obj['ok']!r}")
-    if "note" in obj:
-        if not isinstance(obj["note"], str) or not re.fullmatch(r"[a-z]+\s*[a-z]*", obj["note"]):
-            raise RuntimeError(f"json_schema 'note' failed pattern ^[a-z]+\\s*[a-z]*$: {obj['note']!r}")
+    if not isinstance(obj["component"], str) or not re.fullmatch(r"[A-Z]{2}\d{3}", obj["component"]):
+        raise RuntimeError(f"json_schema 'component' failed pattern ^[A-Z]{{2}}\\d{{3}}$: {obj['component']!r}")
+    if type(obj["passed"]) is not bool:
+        raise RuntimeError(f"json_schema 'passed' must be boolean, got {obj['passed']!r}")
+    if not isinstance(obj["summary"], str) or not re.fullmatch(r"[a-z]+\s+[a-z]+", obj["summary"]):
+        raise RuntimeError(f"json_schema 'summary' failed pattern ^[a-z]+\\s+[a-z]+$: {obj['summary']!r}")
     return content, obj
 
 
@@ -1107,243 +1424,214 @@ def _send_request(base_url, prompt_text, n_out, fields=None, timeout=600,
     }
 
 
-def _e2e_stream_contract(cfg):
-    req = _send_request(
-        cfg["base_url"],
-        cfg["short_prompt_text"],
-        cfg["e2e_output_tokens"],
-        timeout=cfg["timeout"],
-        context_flag_hint="--e2e-context",
+def _count_minimal_anthropic_tokens(base_url, model, timeout, *, headers=None):
+    """Measure a minimal single-word /v1/messages request via count_tokens to bound shared template tokens."""
+    n = _count_anthropic_input_tokens(
+        base_url,
+        {"model": model or "inferssd-local", "messages": [{"role": "user", "content": "ok"}]},
+        timeout,
+        headers=headers,
     )
-    return {
-        "input_tokens": req["input_tokens"],
-        "output_tokens": len(req["tokens"]),
-        "ttft_s": req["ttft_s"],
-        "detail": f"in={req['input_tokens']} tok, out={len(req['tokens'])} tok, ttft={req['ttft_s']}s",
-    }
+    return n if isinstance(n, int) and n > 0 else 0
 
 
-def _e2e_tool_and_grammar(cfg):
-    base_url = cfg["base_url"]
-    timeout = cfg["timeout"]
-    # 1. Streaming chat completion with tool schema using regex shorthand escapes (\d, \w)
-    tool_body = {
-        "model": "inferssd-local",
-        "stream": True,
-        "stream_options": {"include_usage": True},
-        "temperature": 0,
-        "max_tokens": cfg["e2e_output_tokens"],
-        "tool_choice": "auto",
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "lookup_station",
-                    "description": "Look up a rail telemetry station by code.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "station_code": {"type": "string", "pattern": r"^[A-Z]{2}\d{3}_\w+$"},
-                            "window_s": {"type": "integer", "minimum": 1, "maximum": 3600},
-                        },
-                        "required": ["station_code"],
-                        "additionalProperties": False,
-                    },
-                },
-            }
-        ],
-        "messages": [
-            {"role": "system", "content": "Use tools when asked to look up a station."},
-            {"role": "user", "content": "Look up rail station AB123_north with window 60."},
-        ],
-    }
-    tool_chunks, tool_done = _http_post_sse(base_url, "/v1/chat/completions", tool_body, timeout)
-    tool_stream = _validate_oai_chat_stream(tool_chunks, tool_done, label="tool streaming", require_usage=True)
+def _prefix_cache_floor(prefix_tokens, *, minimal_template_tokens=0, ratio=0.8, label="prefix cache"):
+    """Derive an independent lower bound for turn-2/post-cancel prefix reuse from turn-1 prompt length.
 
-    # 2. Structured output json_schema with regex shorthand escapes (\d+, \s*)
-    schema_body = {
-        "model": "inferssd-local",
-        "stream": False,
-        "temperature": 0,
-        "max_tokens": max(256, cfg["e2e_output_tokens"] * 8),
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "station_status",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "station": {"type": "string", "pattern": r"^[A-Z]{2}\d{3}$"},
-                        "ok": {"type": "boolean"},
-                        "note": {"type": "string", "pattern": r"^[a-z]+\s*[a-z]*$"},
-                    },
-                    "required": ["station", "ok"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "messages": [
-            {"role": "user", "content": "Return JSON with station AB123 and ok true."},
-        ],
-    }
-    _, schema_resp = _http_post_json(base_url, "/v1/chat/completions", schema_body, timeout)
-    schema_text, schema_obj = _validate_station_schema_response(schema_resp)
-
-    # 3. /v1/responses compatibility: additional_tools + call-less function_call_output
-    resp_body = {
-        "model": "inferssd-local",
-        "tool_choice": "auto",
-        "max_output_tokens": cfg["e2e_output_tokens"],
-        "input": [
-            {
-                "type": "additional_tools",
-                "id": "at_verify_1",
-                "role": "developer",
-                "tools": [
-                    {
-                        "type": "function",
-                        "name": "query_shelf",
-                        "description": "Query a telemetry shelf.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"shelf_id": {"type": "string", "pattern": r"^S\d+$"}},
-                            "required": ["shelf_id"],
-                            "additionalProperties": False,
-                        },
-                    }
-                ],
-            },
-            {
-                "type": "function_call_output",
-                "name": "page_snapshot",
-                "output": "active_station=AB123",
-            },
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "Acknowledge station AB123 briefly."}],
-            },
-        ],
-    }
-    _, responses_out = _http_post_json(base_url, "/v1/responses", resp_body, timeout)
-    if not isinstance(responses_out, dict) or not (responses_out.get("output") or responses_out.get("id")):
-        raise RuntimeError(f"/v1/responses returned unexpected payload: {str(responses_out)[:200]}")
-
-    return {
-        "tool_sse_chunks": tool_stream["chunks"],
-        "tool_done": True,
-        "tool_finish_reason": tool_stream["finish_reason"],
-        "tool_usage": tool_stream["usage"],
-        "schema_chars": len(schema_text),
-        "schema_station": schema_obj["station"],
-        "responses_id": responses_out.get("id"),
-        "detail": (
-            f"tool_sse={tool_stream['chunks']} chunks ({tool_stream['finish_reason']}), "
-            f"json_schema valid ({schema_obj['station']}), /v1/responses ok"
-        ),
-    }
+    Turn 1 (system + tools + user conversation history) is a byte-identical prefix of turn 2; only
+    the trailing generation prompt and KV checkpoint stride (<2% observed across Qwen3.6/3.8 and
+    DeepSeek-V4.1) can miss. Requiring >80% of turn-1 tokens (and strictly above minimal template
+    tokens) proves reuse of the conversation prefix rather than shared template framing.
+    """
+    if type(prefix_tokens) is not int or prefix_tokens <= 0:
+        raise ValueError(f"{label} prefix_tokens must be a positive int, got {prefix_tokens!r}")
+    if prefix_tokens <= minimal_template_tokens:
+        raise RuntimeError(
+            f"{label} fixture cannot distinguish conversation prefix ({prefix_tokens} tok) "
+            f"from minimal template tokens ({minimal_template_tokens} tok)"
+        )
+    return max(minimal_template_tokens, int(prefix_tokens * ratio))
 
 
-def _e2e_prefix_cache_multiturn(cfg):
+def _e2e_claude_code_trace(cfg):
+    """Replay Trace 1: real multi-turn Claude Code CLI /v1/messages request (tools, prefix cache, effort switch)."""
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
     n_out = cfg["e2e_output_tokens"]
-    sys_msg = {"role": "system", "content": "You summarize fictional rail telemetry documents concisely."}
-    turn1_user = {"role": "user", "content": cfg["short_prompt_text"]}
-    _, r1 = _http_post_json(
-        base_url,
-        "/v1/chat/completions",
-        {
-            "model": "inferssd-local",
-            "stream": False,
-            "temperature": 0,
-            "seed": 0,
-            "max_tokens": n_out,
-            "cache_prompt": True,
-            "messages": [sys_msg, turn1_user],
-        },
-        timeout,
-    )
-    a1 = _extract_chat_text(r1)
-    if not a1.strip():
-        raise RuntimeError("prefix-cache turn 1 returned empty assistant response")
+    trace = _load_cfg_trace(cfg, "claude_code")
+    endpoint = trace["endpoint"]
+    headers = trace.get("headers") or {}
 
-    _, r2 = _http_post_json(
-        base_url,
-        "/v1/chat/completions",
-        {
-            "model": "inferssd-local",
-            "stream": False,
-            "temperature": 0,
-            "seed": 0,
-            "max_tokens": n_out,
-            "cache_prompt": True,
-            "messages": [
-                sys_msg,
-                turn1_user,
-                {"role": "assistant", "content": a1},
-                {"role": "user", "content": "Now state the single most important reliability safeguard in one sentence."},
-            ],
-        },
-        timeout,
-    )
-    cached_t2 = _extract_cached_tokens(r2)
-    a2 = _extract_chat_text(r2)
-    if cached_t2 <= 0:
-        raise RuntimeError(
-            f"multi-turn prefix cache did not report any cached tokens on turn 2 (got {cached_t2})"
-        )
-    if not a2.strip():
-        raise RuntimeError("prefix-cache turn 2 returned empty assistant response")
+    t1_body = _trace_turn(trace, "turn1_initial")
+    t1_body["stream"] = True
+    t1_body["temperature"] = 0
+    t1_body["max_tokens"] = n_out
+    t1_events, _ = _http_post_sse_events(base_url, endpoint, t1_body, timeout, headers=headers)
+    t1 = _validate_anthropic_stream(t1_events, label="claude_code turn1")
 
-    # Turn 3: exercise reasoning_effort handling on the same prefix (low -> high)
-    for effort in ("low", "high"):
-        _, r3 = _http_post_json(
-            base_url,
-            "/v1/chat/completions",
-            {
-                "model": "inferssd-local",
-                "stream": False,
-                "temperature": 0,
-                "seed": 0,
-                "max_tokens": n_out,
-                "cache_prompt": True,
-                "reasoning_effort": effort,
-                "messages": [sys_msg, turn1_user],
-            },
-            timeout,
-        )
-        if not _extract_chat_text(r3).strip():
-            raise RuntimeError(f"reasoning_effort={effort!r} returned empty response")
+    minimal_tokens = _count_minimal_anthropic_tokens(
+        base_url, t1_body.get("model"), min(timeout, 60), headers=headers
+    )
+    cc_prefix_floor = _prefix_cache_floor(
+        t1["total_input_tokens"],
+        minimal_template_tokens=minimal_tokens,
+        label="claude_code turn2",
+    )
+
+    t2_body = _trace_turn(trace, "turn2_tool_result")
+    t2_body["stream"] = True
+    t2_body["temperature"] = 0
+    t2_body["max_tokens"] = n_out
+    t2_events, _ = _http_post_sse_events(base_url, endpoint, t2_body, timeout, headers=headers)
+    t2 = _validate_anthropic_stream(
+        t2_events,
+        label="claude_code turn2",
+        require_cache_hit=True,
+        min_cache_read_tokens=cc_prefix_floor,
+    )
+
+    # Exercise output_config.effort="high" on the real Turn 2 trace.
+    t2_high = json.loads(json.dumps(t2_body))
+    t2_high["output_config"] = {"effort": "high"}
+    t2_high_events, _ = _http_post_sse_events(base_url, endpoint, t2_high, timeout, headers=headers)
+    _validate_anthropic_stream(t2_high_events, label="claude_code effort=high")
 
     return {
-        "turn2_cached_tokens": cached_t2,
-        "detail": f"turn2 cached_tokens={cached_t2} (>0), reasoning_effort low/high ok",
-        "_foreground_messages": [
-            sys_msg,
-            turn1_user,
-            {"role": "assistant", "content": a1},
-        ],
+        "turn1_input_tokens": t1["total_input_tokens"],
+        "turn2_input_tokens": t2["total_input_tokens"],
+        "turn2_cache_read_tokens": t2["cache_read_input_tokens"],
+        "turn2_cache_floor": cc_prefix_floor,
+        "turn2_stop_reason": t2["stop_reason"],
+        "detail": (
+            f"/v1/messages SSE ok (t1={t1['total_input_tokens']} tok, "
+            f"t2={t2['total_input_tokens']} tok, cached={t2['cache_read_input_tokens']}, effort=high ok)"
+        ),
+        "_claude_trace": {
+            "endpoint": endpoint,
+            "headers": headers,
+            "turn1_body": t1_body,
+            "turn2_body": t2_body,
+            "turn1_input_tokens": t1["total_input_tokens"],
+            "minimal_template_tokens": minimal_tokens,
+            "turn2_total_input_tokens": t2["total_input_tokens"],
+            "turn2_cache_read_tokens": t2["cache_read_input_tokens"],
+        },
     }
 
 
-def _bind_chunk_id(chunk, stream_id, *, require_id, label):
-    """Bind completion id on the first observed chunk and reject any subsequent change or invalid id."""
+def _e2e_codex_cli_trace(cfg):
+    """Replay Trace 2: real multi-turn Codex CLI /v1/responses request (tools, prefix cache, --output-schema)."""
+    base_url = cfg["base_url"]
+    timeout = cfg["timeout"]
+    n_out = cfg["e2e_output_tokens"]
+    trace = _load_cfg_trace(cfg, "codex_cli")
+    endpoint = trace["endpoint"]
+    headers = trace.get("headers") or {}
+
+    t1_body = _trace_turn(trace, "turn1_initial")
+    t1_body["stream"] = True
+    t1_body["temperature"] = 0
+    t1_body["max_output_tokens"] = n_out
+    t1_events, _ = _http_post_sse_events(base_url, endpoint, t1_body, timeout, headers=headers)
+    t1 = _validate_responses_stream(t1_events, label="codex_cli turn1")
+
+    cx_prefix_floor = _prefix_cache_floor(t1["input_tokens"], label="codex_cli turn2")
+
+    t2_body = _trace_turn(trace, "turn2_tool_result")
+    t2_body["stream"] = True
+    t2_body["temperature"] = 0
+    t2_body["max_output_tokens"] = n_out
+    t2_events, _ = _http_post_sse_events(base_url, endpoint, t2_body, timeout, headers=headers)
+    t2 = _validate_responses_stream(
+        t2_events,
+        label="codex_cli turn2",
+        require_cache_hit=True,
+        min_cached_tokens=cx_prefix_floor,
+    )
+
+    # Turn 3: real `codex exec --output-schema` (/v1/responses text.format json_schema with \d, \s escapes).
+    t3_body = _trace_turn(trace, "turn3_output_schema")
+    t3_body["stream"] = True
+    t3_body["temperature"] = 0
+    t3_body["max_output_tokens"] = max(512, n_out * 16)
+    t3_body["reasoning"] = {"effort": "none"}
+    t3_events, _ = _http_post_sse_events(base_url, endpoint, t3_body, timeout, headers=headers)
+    t3 = _validate_responses_stream(
+        t3_events,
+        label="codex_cli output_schema",
+        require_streamed_text_match=True,
+    )
+    schema_text, schema_obj = _validate_codex_schema_response(t3)
+
+    return {
+        "turn1_input_tokens": t1["input_tokens"],
+        "turn2_input_tokens": t2["input_tokens"],
+        "turn2_cached_tokens": t2["cached_tokens"],
+        "schema_chars": len(schema_text),
+        "schema_component": schema_obj["component"],
+        "detail": (
+            f"/v1/responses SSE ok (t1={t1['input_tokens']} tok, t2={t2['input_tokens']} tok, "
+            f"cached={t2['cached_tokens']}, output_schema valid ({schema_obj['component']}))"
+        ),
+        "_codex_trace": {
+            "endpoint": endpoint,
+            "headers": headers,
+            "turn2_body": t2_body,
+            "turn2_input_tokens": t2["input_tokens"],
+        },
+    }
+
+
+def _bind_anthropic_id(event_name, chunk, stream_id, *, label):
+    """Bind Anthropic message.id on message_start and reject any subsequent change or invalid id."""
     if not isinstance(chunk, dict):
         return stream_id
-    cid = chunk.get("id")
-    if cid is not None:
-        if not isinstance(cid, str) or not cid.strip():
-            raise RuntimeError(f"{label} emitted invalid completion id: {cid!r}")
-        if stream_id is None:
-            return cid
-        if cid != stream_id:
-            raise RuntimeError(f"{label} changed completion id mid-stream: {stream_id!r} -> {cid!r}")
+    ev_type = str(chunk.get("type") or event_name or "").lower()
+    if ev_type != "message_start":
         return stream_id
-    if require_id and isinstance(chunk.get("choices"), list):
-        raise RuntimeError(f"{label} omitted completion id on chat chunk")
+    msg = chunk.get("message")
+    if not isinstance(msg, dict):
+        raise RuntimeError(f"{label} message_start omitted message object")
+    cid = msg.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        raise RuntimeError(f"{label} emitted invalid message id: {cid!r}")
+    if stream_id is None:
+        return cid
+    if cid != stream_id:
+        raise RuntimeError(f"{label} changed message id mid-stream: {stream_id!r} -> {cid!r}")
     return stream_id
+
+
+def _is_nonterminal_anthropic_delta(event_name, chunk):
+    if not isinstance(chunk, dict):
+        return False
+    ev_type = str(chunk.get("type") or event_name or "").lower()
+    if ev_type != "content_block_delta":
+        return False
+    delta = chunk.get("delta")
+    if not isinstance(delta, dict):
+        return False
+    dtype = delta.get("type")
+    if dtype == "text_delta" and delta.get("text"):
+        return True
+    if dtype == "thinking_delta" and delta.get("thinking"):
+        return True
+    if dtype == "input_json_delta" and delta.get("partial_json"):
+        return True
+    return False
+
+
+def _is_terminal_anthropic_event(event_name, chunk):
+    if not isinstance(chunk, dict):
+        return False
+    ev_type = str(chunk.get("type") or event_name or "").lower()
+    if ev_type == "message_stop":
+        return True
+    if ev_type == "message_delta":
+        delta = chunk.get("delta")
+        if isinstance(delta, dict) and delta.get("stop_reason") is not None:
+            return True
+    return False
 
 
 class _RawSSEReader:
@@ -1478,31 +1766,24 @@ class _RawSSEReader:
         return lines
 
 
-def _abort_active_chat_stream(
+def _abort_active_anthropic_stream(
     base_url,
-    messages,
+    endpoint,
+    body_dict,
     timeout,
     *,
+    headers=None,
     on_first_generation=None,
     wait_before_close=None,
     wait_timeout_s=15.0,
-    require_id=False,
 ):
-    """Open a streaming chat request, wait for a non-terminal generation event, optionally wait for
-    a peer submission barrier while draining all already-buffered bytes (0.0s wait) to verify ID
-    consistency and active non-terminal state, then drop the socket."""
+    """Open a real streaming Anthropic /v1/messages request, wait for a non-terminal content_block_delta,
+    optionally wait for a peer submission barrier while draining all already-buffered bytes (0.0s wait) to
+    verify message ID consistency and active non-terminal state, then drop the socket abruptly mid-stream."""
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    body = json.dumps({
-        "model": "inferssd-local",
-        "stream": True,
-        "temperature": 0,
-        "max_tokens": 512,
-        "ignore_eos": True,
-        "cache_prompt": False,
-        "messages": messages,
-    }).encode("utf-8")
+    body = json.dumps(body_dict).encode("utf-8")
 
     sock = socket.create_connection((host, port), timeout=timeout)
     if parsed.scheme == "https":
@@ -1512,14 +1793,18 @@ def _abort_active_chat_stream(
     stream_id = None
     event_name = ""
     try:
-        req_head = (
-            "POST /v1/chat/completions HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-        ).encode("ascii")
+        hdr_lines = [
+            f"POST {endpoint} HTTP/1.1",
+            f"Host: {host}:{port}",
+            "Content-Type: application/json",
+            f"Content-Length: {len(body)}",
+            "Connection: close",
+        ]
+        if headers:
+            for k, v in headers.items():
+                if k.lower() not in ("host", "content-length", "content-type", "connection"):
+                    hdr_lines.append(f"{k}: {v}")
+        req_head = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("iso-8859-1")
         sock.sendall(req_head + body)
 
         deadline = time.monotonic() + min(timeout, 120)
@@ -1579,22 +1864,22 @@ def _abort_active_chat_stream(
             if not line.startswith("data:"):
                 continue
             payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
             if not payload:
                 continue
             try:
                 chunk = json.loads(payload)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"cancel probe received malformed SSE JSON: {payload[:200]}") from exc
-            if event_name == "error" or (isinstance(chunk, dict) and chunk.get("error") is not None):
+            if event_name == "error" or (
+                isinstance(chunk, dict) and (chunk.get("error") is not None or chunk.get("type") == "error")
+            ):
                 raise RuntimeError(f"cancel probe received SSE error: {chunk}")
-            stream_id = _bind_chunk_id(chunk, stream_id, require_id=require_id, label="cancel probe")
-            if _is_terminal_chat_chunk(chunk):
+            stream_id = _bind_anthropic_id(event_name, chunk, stream_id, label="cancel probe")
+            if _is_terminal_anthropic_event(event_name, chunk):
                 raise RuntimeError(
-                    "cancel probe emitted finish_reason before emitting a non-terminal generation event"
+                    "cancel probe emitted terminal message event before emitting a non-terminal generation event"
                 )
-            if _is_nonterminal_generation_chunk(chunk):
+            if _is_nonterminal_anthropic_delta(event_name, chunk):
                 nonterminal_chunks += 1
                 if on_first_generation is not None:
                     on_first_generation()
@@ -1604,7 +1889,6 @@ def _abort_active_chat_stream(
                             "concurrent cancellation ordering failed: peer request was not submitted before abort timeout"
                         )
 
-                # Even without a peer, the final result can carry both a delta and finish_reason.
                 when = "before peer submission and abort completed" if wait_before_close is not None else "before abort"
                 for b_raw in reader.drain_buffered_lines():
                     received_bytes += len(b_raw)
@@ -1618,8 +1902,6 @@ def _abort_active_chat_stream(
                     if not b_line.startswith("data:"):
                         continue
                     b_payload = b_line[5:].strip()
-                    if b_payload == "[DONE]":
-                        raise RuntimeError(f"cancel probe emitted data: [DONE] {when}")
                     if not b_payload:
                         continue
                     try:
@@ -1629,19 +1911,17 @@ def _abort_active_chat_stream(
                             f"cancel probe received malformed SSE JSON: {b_payload[:200]}"
                         ) from exc
                     if event_name == "error" or (
-                        isinstance(b_chunk, dict) and b_chunk.get("error") is not None
+                        isinstance(b_chunk, dict)
+                        and (b_chunk.get("error") is not None or b_chunk.get("type") == "error")
                     ):
                         raise RuntimeError(f"cancel probe received SSE error before abort: {b_chunk}")
-                    stream_id = _bind_chunk_id(
-                        b_chunk, stream_id, require_id=require_id, label="cancel probe"
-                    )
-                    if _is_terminal_chat_chunk(b_chunk):
-                        raise RuntimeError(f"cancel probe already emitted finish_reason {when}")
+                    stream_id = _bind_anthropic_id(event_name, b_chunk, stream_id, label="cancel probe")
+                    if _is_terminal_anthropic_event(event_name, b_chunk):
+                        raise RuntimeError(f"cancel probe already emitted terminal message event {when}")
                 if reader.is_terminated():
                     raise RuntimeError(f"cancel probe reached end of stream {when}")
                 break
     finally:
-        # Abruptly drop socket mid-stream without draining further responses.
         try:
             sock.close()
         except OSError:
@@ -1652,171 +1932,95 @@ def _abort_active_chat_stream(
             "cancel probe ended before emitting a non-terminal generation event "
             f"(bytes={received_bytes}, nonterminal_chunks={nonterminal_chunks})"
         )
-    if require_id and not stream_id:
-        raise RuntimeError("cancel probe omitted completion id")
+    if not stream_id:
+        raise RuntimeError("cancel probe omitted Anthropic message id")
     return {"bytes": received_bytes, "chunks": nonterminal_chunks, "id": stream_id}
 
 
-def _e2e_cancel_and_slot_hygiene(cfg, foreground_messages=None):
-    """Abort an active streaming request mid-flight and verify recovery plus foreground prefix continuity."""
-    base_url = cfg["base_url"]
-    timeout = cfg["timeout"]
-    abort = _abort_active_chat_stream(
-        base_url,
-        [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a long detailed report."}],
-        timeout,
-    )
-
-    recovery_msgs = [{"role": "user", "content": "Reply with OK after cancellation recovery."}]
-    # Immediately issue a follow-up request on the server.
-    _, recovery = _http_post_json(
-        base_url,
-        "/v1/chat/completions",
-        {
-            "model": "inferssd-local",
-            "stream": False,
-            "temperature": 0,
-            "max_tokens": cfg["e2e_output_tokens"],
-            "cache_prompt": False,
-            "messages": recovery_msgs,
-        },
-        timeout,
-    )
-    if not _extract_chat_text(recovery).strip():
-        raise RuntimeError("post-cancel follow-up request returned empty content")
-
-    # Re-check foreground conversation continuity beyond any template prefix shared with recovery.
-    fg_cached = None
-    fg_ok = None
-    recovery_shared = None
-    fg_expected_shared = None
-    if foreground_messages:
-        fg_followup_msgs = [
-            *foreground_messages,
-            {"role": "user", "content": "Confirm the name of the telemetry store."},
-        ]
-        recovery_tokens = _apply_template_tokens(base_url, recovery_msgs, timeout)
-        fg_followup_tokens = _apply_template_tokens(base_url, fg_followup_msgs, timeout)
-        fg_prev_tokens = _apply_template_tokens(base_url, foreground_messages[:-1], timeout)
-        recovery_shared = _common_prefix_len(recovery_tokens, fg_followup_tokens)
-        fg_expected_shared = _common_prefix_len(fg_prev_tokens, fg_followup_tokens)
-        if fg_expected_shared <= recovery_shared:
-            raise RuntimeError(
-                "foreground continuity fixture cannot distinguish foreground prefix from recovery "
-                f"(fg_expected_shared={fg_expected_shared}, recovery_shared={recovery_shared})"
-            )
-
-        _, fg = _http_post_json(
-            base_url,
-            "/v1/chat/completions",
-            {
-                "model": "inferssd-local",
-                "stream": False,
-                "temperature": 0,
-                "max_tokens": cfg["e2e_output_tokens"],
-                "cache_prompt": True,
-                "messages": fg_followup_msgs,
-            },
-            timeout,
-        )
-        if not _extract_chat_text(fg).strip():
-            raise RuntimeError("foreground follow-up after cancel returned empty content")
-        fg_cached = _extract_cached_tokens(fg)
-        if fg_cached <= recovery_shared:
-            raise RuntimeError(
-                "foreground follow-up after cancel did not exceed recovery shared prefix "
-                f"(cached_tokens={fg_cached} <= recovery_shared={recovery_shared}, "
-                f"expected foreground prefix ~{fg_expected_shared})"
-            )
-        fg_ok = True
-
-    return {
-        "aborted_after_bytes": abort["bytes"],
-        "aborted_after_chunks": abort["chunks"],
-        "foreground_continuity": fg_ok,
-        "foreground_cached_tokens": fg_cached,
-        "recovery_shared_tokens": recovery_shared,
-        "foreground_expected_shared_tokens": fg_expected_shared,
-        "detail": f"socket dropped after {abort['bytes']}B ({abort['chunks']} chunk), recovery ok"
-        + (f", foreground continuity ok (cached_tokens={fg_cached} > recovery_shared={recovery_shared})" if fg_ok else ""),
-    }
+def _load_cfg_trace(cfg, key):
+    """Return trace dict from cfg['traces'] or load from cfg['trace_paths'][key] / bench/traces/."""
+    traces = cfg.get("traces")
+    if isinstance(traces, dict) and key in traces:
+        return traces[key]
+    paths = cfg.get("trace_paths")
+    if isinstance(paths, dict) and key in paths:
+        return json.loads(Path(paths[key]).read_text(encoding="utf-8"))
+    _, trace, _ = resolve_trace(key)
+    return trace
 
 
-def _e2e_concurrent_queue_and_cancel(cfg):
-    """Exercise concurrent request arrival (queuing under -np 1, parallel under -np > 1) and mid-flight cancel.
-
-    Binds every streaming response to its exact request via stable distinct completion IDs and
-    authoritative rendered prompt token counts (/apply-template == usage.prompt_tokens), and
-    synchronizes cancellation on actual peer request transmission while verifying the active stream
-    has not already terminated.
-    """
+def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
+    """Run both real traces concurrently, abort Claude Code mid-stream while Codex is queued,
+    verify Codex completes cleanly, then replay Claude Code turn 2 to confirm its prefix cache survived."""
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
     n_out = cfg["e2e_output_tokens"]
 
-    # Sub-check A: two simultaneous streaming requests with distinct rendered prompt lengths.
-    msgs_a = [{"role": "user", "content": "Reply with one concise sentence naming rail corridor ALPHA."}]
-    excerpt_b = " ".join(cfg["short_prompt_text"].split()[:120])
-    msgs_b = [{"role": "user", "content": excerpt_b + "\nReply with one concise sentence naming rail corridor BRAVO."}]
-    expected_a = len(_apply_template_tokens(base_url, msgs_a, timeout))
-    expected_b = len(_apply_template_tokens(base_url, msgs_b, timeout))
-    if expected_a == expected_b:
-        raise RuntimeError(
-            f"concurrent isolation prompts rendered to identical length ({expected_a}); cannot distinguish swapped streams"
+    if claude_trace:
+        cc_endpoint = claude_trace["endpoint"]
+        cc_headers = claude_trace.get("headers") or {}
+        cc_t1_body = json.loads(json.dumps(claude_trace["turn1_body"]))
+        cc_t2_body = json.loads(json.dumps(claude_trace["turn2_body"]))
+        cc_t1_tokens = claude_trace.get("turn1_input_tokens")
+        minimal_tokens = claude_trace.get("minimal_template_tokens")
+    else:
+        raw_cc = _load_cfg_trace(cfg, "claude_code")
+        cc_endpoint = raw_cc["endpoint"]
+        cc_headers = raw_cc.get("headers") or {}
+        cc_t1_body = _trace_turn(raw_cc, "turn1_initial")
+        cc_t2_body = _trace_turn(raw_cc, "turn2_tool_result")
+        cc_t1_tokens = _count_anthropic_input_tokens(base_url, cc_t1_body, min(timeout, 60), headers=cc_headers)
+        minimal_tokens = None
+    if minimal_tokens is None:
+        minimal_tokens = _count_minimal_anthropic_tokens(
+            base_url, cc_t1_body.get("model"), min(timeout, 60), headers=cc_headers
         )
-
-    barrier = threading.Barrier(2)
-    pair_results = {}
-    pair_errors = {}
-
-    def _run_stream(key, messages, expected_pt):
-        try:
-            barrier.wait(timeout=min(timeout, 30))
-            body = {
-                "model": "inferssd-local",
-                "stream": True,
-                "stream_options": {"include_usage": True},
-                "temperature": 0,
-                "max_tokens": n_out,
-                "cache_prompt": False,
-                "messages": messages,
-            }
-            chunks, done = _http_post_sse(base_url, "/v1/chat/completions", body, timeout)
-            pair_results[key] = _validate_oai_chat_stream(
-                chunks,
-                done,
-                label=f"concurrent stream {key}",
-                require_usage=True,
-                require_id=True,
-                expected_prompt_tokens=expected_pt,
-            )
-        except Exception as exc:
-            pair_errors[key] = exc
-
-    t_a = threading.Thread(target=_run_stream, args=("A", msgs_a, expected_a))
-    t_b = threading.Thread(target=_run_stream, args=("B", msgs_b, expected_b))
-    t_a.start()
-    t_b.start()
-    t_a.join(timeout=timeout + 15)
-    t_b.join(timeout=timeout + 15)
-    if t_a.is_alive() or t_b.is_alive():
-        raise RuntimeError("concurrent streaming pair timed out")
-    if pair_errors:
-        detail = "; ".join(f"{k}: {v}" for k, v in sorted(pair_errors.items()))
-        raise RuntimeError(f"concurrent streaming pair failed: {detail}")
-    if pair_results["A"]["id"] == pair_results["B"]["id"]:
-        raise RuntimeError(
-            f"concurrent streams shared identical completion id {pair_results['A']['id']!r}"
+    cc_t2_cached_floor = (
+        _prefix_cache_floor(
+            cc_t1_tokens,
+            minimal_template_tokens=minimal_tokens,
+            label="post-cancel claude_code turn2",
         )
+        if cc_t1_tokens is not None
+        else None
+    )
+    cc_t1_body["stream"] = True
+    cc_t1_body["temperature"] = 0
+    cc_t1_body["max_tokens"] = 512
 
-    # Sub-check B: abort request 1 mid-stream ONLY after request 2's HTTP POST is sent while request 1 is active.
-    abort_msgs = [{"role": "user", "content": cfg["short_prompt_text"] + "\nWrite a detailed multi-paragraph audit."}]
-    peer_msgs = [{"role": "user", "content": "Acknowledge concurrent peer recovery in one sentence."}]
-    expected_abort = len(_apply_template_tokens(base_url, abort_msgs, timeout))
-    expected_peer = len(_apply_template_tokens(base_url, peer_msgs, timeout))
-    if expected_abort == expected_peer:
+    if codex_trace:
+        cx_endpoint = codex_trace["endpoint"]
+        cx_headers = codex_trace.get("headers") or {}
+        cx_t2_body = json.loads(json.dumps(codex_trace["turn2_body"]))
+        cx_expected_tokens = codex_trace.get("turn2_input_tokens")
+    else:
+        raw_cx = _load_cfg_trace(cfg, "codex_cli")
+        cx_endpoint = raw_cx["endpoint"]
+        cx_headers = raw_cx.get("headers") or {}
+        cx_t2_body = _trace_turn(raw_cx, "turn2_tool_result")
+        cx_expected_tokens = None
+    cx_t2_body["stream"] = True
+    cx_t2_body["temperature"] = 0
+    cx_t2_body["max_output_tokens"] = n_out
+    if cx_expected_tokens is None:
+        # Targeted reruns that skipped codex_cli_trace measure the identical Codex turn 2 request
+        # independently before the concurrent abort so queued peer input_tokens remain strictly bound.
+        ref_events, _ = _http_post_sse_events(
+            base_url,
+            cx_endpoint,
+            cx_t2_body,
+            timeout,
+            headers=cx_headers,
+        )
+        ref_stream = _validate_responses_stream(
+            ref_events,
+            label="concurrent reference codex_cli turn2",
+        )
+        cx_expected_tokens = ref_stream["input_tokens"]
+    if cc_t1_tokens is not None and cc_t1_tokens == cx_expected_tokens:
         raise RuntimeError(
-            f"concurrent abort/peer prompts rendered to identical length ({expected_peer}); cannot distinguish misrouted peer"
+            f"concurrent abort/peer prompts rendered to identical length ({cx_expected_tokens}); "
+            "cannot distinguish misrouted peer token count"
         )
 
     started = threading.Event()
@@ -1826,113 +2030,179 @@ def _e2e_concurrent_queue_and_cancel(cfg):
     abort_result = {}
     abort_error = {}
 
-    def _run_aborted():
+    def _run_aborted_claude():
         try:
             abort_result.update(
-                _abort_active_chat_stream(
+                _abort_active_anthropic_stream(
                     base_url,
-                    abort_msgs,
+                    cc_endpoint,
+                    cc_t1_body,
                     timeout,
+                    headers=cc_headers,
                     on_first_generation=started.set,
                     wait_before_close=peer_sent,
                     wait_timeout_s=min(timeout, float(cfg.get("cancel_order_timeout_s", 15.0))),
-                    require_id=True,
                 )
             )
         except Exception as exc:
             abort_error["err"] = exc
             started.set()
 
-    def _run_peer():
+    def _run_queued_codex():
         try:
             if not started.wait(timeout=min(timeout, 120)):
-                raise RuntimeError("timed out waiting for active stream to enter generation")
+                raise RuntimeError("timed out waiting for active Claude Code stream to enter generation")
             if abort_error:
                 return
-            body = {
-                "model": "inferssd-local",
-                "stream": True,
-                "stream_options": {"include_usage": True},
-                "temperature": 0,
-                "max_tokens": n_out,
-                "cache_prompt": False,
-                "messages": peer_msgs,
-            }
-            chunks, done = _http_post_sse(
+            events, _ = _http_post_sse_events(
                 base_url,
-                "/v1/chat/completions",
-                body,
+                cx_endpoint,
+                cx_t2_body,
                 timeout,
+                headers=cx_headers,
                 on_request_sent=peer_sent.set,
             )
-            peer_result["stream"] = _validate_oai_chat_stream(
-                chunks,
-                done,
-                label="concurrent queued peer",
-                require_usage=True,
-                require_id=True,
-                expected_prompt_tokens=expected_peer,
+            peer_result["stream"] = _validate_responses_stream(
+                events,
+                label="concurrent queued codex_cli turn2",
+                expected_input_tokens=cx_expected_tokens,
             )
         except Exception as exc:
             peer_error["err"] = exc
             peer_sent.set()
 
-    t1 = threading.Thread(target=_run_aborted)
-    t2 = threading.Thread(target=_run_peer)
+    t1 = threading.Thread(target=_run_aborted_claude)
+    t2 = threading.Thread(target=_run_queued_codex)
     t1.start()
     t2.start()
     t1.join(timeout=timeout + 15)
     t2.join(timeout=timeout + 15)
     if t1.is_alive() or t2.is_alive():
-        raise RuntimeError("concurrent abort + peer check timed out")
+        raise RuntimeError("concurrent trace cancel + queued peer timed out")
     if abort_error:
-        raise RuntimeError(f"concurrent abort probe failed: {abort_error['err']}")
+        raise RuntimeError(f"concurrent Claude Code abort failed: {abort_error['err']}")
     if peer_error:
-        raise RuntimeError(f"concurrent peer failed after sibling abort: {peer_error['err']}")
+        raise RuntimeError(f"concurrent queued Codex peer failed after abort: {peer_error['err']}")
     if "stream" not in peer_result:
-        raise RuntimeError("concurrent peer did not produce a result")
+        raise RuntimeError("concurrent queued Codex peer did not produce a result")
     if peer_result["stream"]["id"] == abort_result["id"]:
         raise RuntimeError(
-            f"concurrent peer received aborted stream completion id {abort_result['id']!r}"
+            f"concurrent queued Codex peer shared aborted stream id {abort_result['id']!r}"
         )
 
+    # Replay real Claude Code turn2_tool_result to verify its prefix cache survived cancellation + Codex switch.
+    cc_t2_body["stream"] = True
+    cc_t2_body["temperature"] = 0
+    cc_t2_body["max_tokens"] = n_out
+    replay_events, _ = _http_post_sse_events(
+        base_url,
+        cc_endpoint,
+        cc_t2_body,
+        timeout,
+        headers=cc_headers,
+    )
+    replay = _validate_anthropic_stream(
+        replay_events,
+        label="post-cancel claude_code turn2 cache check",
+        require_cache_hit=True,
+        min_cache_read_tokens=cc_t2_cached_floor,
+    )
+    if cc_t2_cached_floor is None:
+        # Standalone run against a server without /v1/messages/count_tokens: turn 1 is >94% of turn 2,
+        # so requiring >50% of turn 2's total input tokens still rejects template-only cache hits.
+        cc_t2_cached_floor = _prefix_cache_floor(
+            replay["total_input_tokens"],
+            minimal_template_tokens=minimal_tokens,
+            ratio=0.5,
+            label="post-cancel claude_code turn2",
+        )
+        if replay["cache_read_input_tokens"] <= cc_t2_cached_floor:
+            raise RuntimeError(
+                f"post-cancel claude_code turn2 cache check cache_read_input_tokens "
+                f"({replay['cache_read_input_tokens']}) did not exceed floor ({cc_t2_cached_floor})"
+            )
+
+    cx_in = peer_result["stream"]["input_tokens"]
+    cx_cached = peer_result["stream"]["cached_tokens"]
     return {
-        "pair_ids": {k: pair_results[k]["id"] for k in ("A", "B")},
-        "pair_prompt_tokens": {k: pair_results[k]["usage"]["prompt_tokens"] for k in ("A", "B")},
-        "pair_chunks": {k: pair_results[k]["chunks"] for k in ("A", "B")},
         "aborted_id": abort_result["id"],
         "aborted_after_bytes": abort_result["bytes"],
+        "aborted_after_chunks": abort_result["chunks"],
         "peer_id": peer_result["stream"]["id"],
-        "peer_prompt_tokens": peer_result["stream"]["usage"]["prompt_tokens"],
-        "peer_finish_reason": peer_result["stream"]["finish_reason"],
+        "peer_input_tokens": cx_in,
+        "peer_cached_tokens": cx_cached,
+        "claude_turn2_input_tokens": replay["total_input_tokens"],
+        "claude_turn2_cached_tokens": replay["cache_read_input_tokens"],
+        "claude_turn2_cache_floor": cc_t2_cached_floor,
         "detail": (
-            f"2 simultaneous streams ok (A={expected_a} tok, B={expected_b} tok, distinct ids); "
-            f"abort ({abort_result['bytes']}B, id={abort_result['id']}) + concurrent peer ok "
-            f"({expected_peer} tok, id={peer_result['stream']['id']})"
+            f"aborted Claude turn1 ({abort_result['bytes']}B, id={abort_result['id']}) + "
+            f"queued Codex turn2 ok (in={cx_in}, cached={cx_cached}, id={peer_result['stream']['id']}); "
+            f"Claude turn2 cache ok (in={replay['total_input_tokens']}, cached={replay['cache_read_input_tokens']})"
         ),
     }
 
 
 def _e2e_long_prompt(cfg):
-    tier = cfg["long_prompt_tier"]
-    min_tokens = LONG_PROMPT_MIN_TOKENS.get(tier)
-    req = _send_request(
-        cfg["base_url"],
-        cfg["long_prompt_text"],
-        cfg["e2e_output_tokens"],
-        timeout=max(cfg["timeout"], 1200 if tier == "36864" else cfg["timeout"]),
-        min_input_tokens=min_tokens,
-        context_flag_hint="--e2e-context",
+    """Replay Claude Code turn3_long: real continuation reading large engine files,
+    asserting uncached prefill tokens (total - cached) > 32,768 and explicit actual n_ctx headroom."""
+    base_url = cfg["base_url"]
+    n_out = cfg["e2e_output_tokens"]
+    min_uncached = LONG_PROMPT_MIN_UNCACHED_TOKENS
+    req_timeout = max(cfg["timeout"], 1200)
+
+    n_ctx = _check_server_n_ctx(base_url, min_uncached, n_out, min(req_timeout, 60), flag_hint="--e2e-context")
+
+    trace = _load_cfg_trace(cfg, "claude_code")
+    headers = trace.get("headers") or {}
+    body = _trace_turn(trace, "turn3_long")
+    body["stream"] = True
+    body["temperature"] = 0
+    body["max_tokens"] = n_out
+
+    counted = _count_anthropic_input_tokens(base_url, body, min(req_timeout, 60), headers=headers)
+    if counted is not None and n_ctx < counted + n_out:
+        raise ValueError(
+            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
+            f"(needs {counted} prompt + {n_out} output = {counted + n_out} tokens); "
+            "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
+        )
+
+    t0 = time.monotonic()
+    events, _ = _http_post_sse_events(
+        base_url,
+        trace["endpoint"],
+        body,
+        req_timeout,
+        headers=headers,
     )
+    wall_s = round(time.monotonic() - t0, 2)
+    stream = _validate_anthropic_stream(
+        events,
+        label="long_prompt (claude_code turn3_long)",
+        min_uncached_input_tokens=min_uncached,
+    )
+    total_in = stream["total_input_tokens"]
+    cached = stream["cache_read_input_tokens"]
+    uncached = stream["input_tokens_uncached"]
+    if n_ctx < total_in + n_out:
+        raise ValueError(
+            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
+            f"(needs {total_in} prompt + {n_out} output = {total_in + n_out} tokens); "
+            "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
+        )
     return {
-        "tier": tier,
-        "input_tokens": req["input_tokens"],
-        "output_tokens": len(req["tokens"]),
-        "ttft_s": req["ttft_s"],
-        "prompt_ms": req["prompt_ms"],
-        "predicted_ms": req["predicted_ms"],
-        "output_sha256": req["output_sha256"],
-        "detail": f"tier={tier}, in={req['input_tokens']} tok, ttft={req['ttft_s']}s, out={len(req['tokens'])} tok",
+        "trace_id": trace.get("id"),
+        "trace_turn": "turn3_long",
+        "n_ctx": n_ctx,
+        "input_tokens": total_in,
+        "cached_tokens": cached,
+        "uncached_tokens": uncached,
+        "output_tokens": stream["output_tokens"],
+        "wall_s": wall_s,
+        "detail": (
+            f"turn3_long (/v1/messages): in={total_in} tok, cached={cached}, "
+            f"uncached={uncached} (>32768), n_ctx={n_ctx}, out={stream['output_tokens']} tok, wall={wall_s}s"
+        ),
     }
 
 
@@ -1942,8 +2212,8 @@ def _e2e_mtp_multiturn(cfg):
     n_out = max(24, cfg["e2e_output_tokens"])
     turns = []
     for idx, prompt in enumerate((
-        "List three components of a rail telemetry ingest pipeline.",
-        "Explain briefly why checksum verification matters on storage shelves.",
+        "List three stages in InferSSD's prefill and SSD expert scheduling pipeline.",
+        "Explain briefly why prompt-cache checkpoints preserve KV consistency across turns.",
     ), start=1):
         _, resp = _http_post_json(
             base_url,
@@ -2043,14 +2313,18 @@ def _e2e_vision_prefix(cfg):
 def _run_e2e_session(cfg):
     skip = set(cfg.get("skip_scenarios") or ())
     scenarios = {}
-    fg_messages = None
+    cc_trace = None
+    cx_trace = None
+    actual_n_ctx = None
+    try:
+        actual_n_ctx = _read_server_n_ctx(cfg["base_url"], min(cfg["timeout"], 60))
+    except Exception:
+        actual_n_ctx = None
 
     plan = [
-        ("stream_contract", lambda: _e2e_stream_contract(cfg)),
-        ("tool_and_grammar", lambda: _e2e_tool_and_grammar(cfg)),
-        ("prefix_cache_multiturn", lambda: _e2e_prefix_cache_multiturn(cfg)),
-        ("cancel_and_slot_hygiene", lambda: _e2e_cancel_and_slot_hygiene(cfg, fg_messages)),
-        ("concurrent_queue_and_cancel", lambda: _e2e_concurrent_queue_and_cancel(cfg)),
+        ("claude_code_trace", lambda: _e2e_claude_code_trace(cfg)),
+        ("codex_cli_trace", lambda: _e2e_codex_cli_trace(cfg)),
+        ("concurrent_cancel_and_cache", lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace)),
         ("long_prompt", lambda: _e2e_long_prompt(cfg)),
     ]
     if cfg.get("run_mtp"):
@@ -2065,8 +2339,10 @@ def _run_e2e_session(cfg):
         t0 = time.monotonic()
         try:
             res = fn()
-            if name == "prefix_cache_multiturn" and "_foreground_messages" in res:
-                fg_messages = res.pop("_foreground_messages")
+            if name == "claude_code_trace" and "_claude_trace" in res:
+                cc_trace = res.pop("_claude_trace")
+            if name == "codex_cli_trace" and "_codex_trace" in res:
+                cx_trace = res.pop("_codex_trace")
             scenarios[name] = {
                 "status": "pass",
                 "elapsed_s": round(time.monotonic() - t0, 2),
@@ -2079,8 +2355,7 @@ def _run_e2e_session(cfg):
                 "error": str(exc),
             }
     return {
-        "long_prompt_tier": cfg["long_prompt_tier"],
-        "long_prompt_reason": cfg["long_prompt_reason"],
+        "actual_n_ctx": actual_n_ctx,
         "scenarios": scenarios,
     }
 
@@ -2239,9 +2514,8 @@ def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_
     return report
 
 
-def run_e2e(*, build_dir, framework_src, model_path, machine_path, short_prompt_text,
-            long_prompt_tier, long_prompt_text, long_prompt_reason, e2e_context,
-            e2e_output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
+def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
+            e2e_context, e2e_output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
             explicit_resources=None, explicit_engine=None, skip_scenarios=(),
             run_mtp=False, draft_model=None, mmproj=None):
     out_path = Path(out_dir)
@@ -2261,9 +2535,10 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, short_prompt_
         "--resources", str(resources),
         "--machine", str(machine_path),
         "--port", str(port),
-        "--context", str(e2e_context),
         "--prompt-cache", str(cache_dir),
     ]
+    if e2e_context is not None:
+        launch_argv += ["--context", str(e2e_context)]
     if draft_model:
         launch_argv += ["--draft-model", str(draft_model)]
     for s in extra_sets or ():
@@ -2271,7 +2546,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, short_prompt_
     if mmproj:
         launch_argv += ["--", "--mmproj", str(Path(mmproj).resolve())]
 
-    overall_timeout = max(timeout * 3, 1800 if long_prompt_tier == "36864" else 900)
+    overall_timeout = max(timeout * 4, 2400)
     saved = _run_owned_launcher(
         side_name="candidate",
         build_dir=build_dir,
@@ -2280,10 +2555,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, short_prompt_
         req_cfg_dict={
             "session_kind": "e2e",
             "base_url": f"http://127.0.0.1:{port}",
-            "short_prompt_text": short_prompt_text,
-            "long_prompt_tier": long_prompt_tier,
-            "long_prompt_text": long_prompt_text,
-            "long_prompt_reason": long_prompt_reason,
+            "trace_paths": {k: str(v) for k, v in trace_paths.items()},
             "e2e_output_tokens": e2e_output_tokens,
             "timeout": timeout,
             "skip_scenarios": list(skip_scenarios or ()),
@@ -2313,14 +2585,21 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, short_prompt_
     e2e["prefill_graphs"] = counters.get("prefill_graphs") or []
     e2e["log_counters"] = parse_log_counters(run_dir / "server.log")
 
-    # Post-session anti-ubatch=1 silent-fallback check across multi-token prefills.
+    # Post-session anti-ubatch=1 silent-fallback check across all multi-token prefills.
     bad_ubatch = check_prefill_ubatch_fallback(e2e["prefill_graphs"])
-    if bad_ubatch and "long_prompt" in e2e.get("scenarios", {}):
-        lp = e2e["scenarios"]["long_prompt"]
-        if lp.get("status") == "pass":
+    if bad_ubatch:
+        lp = e2e.get("scenarios", {}).get("long_prompt")
+        if lp is not None and lp.get("status") == "pass":
             lp["status"] = "fail"
             lp["error"] = f"multi-token prefill silently fell back to ubatch<=1: {bad_ubatch[0]}"
             lp["ubatch_fallback"] = bad_ubatch
+        elif lp is None:
+            e2e.setdefault("scenarios", {})["prefill_ubatch"] = {
+                "status": "fail",
+                "elapsed_s": 0.0,
+                "error": f"multi-token prefill silently fell back to ubatch<=1: {bad_ubatch[0]}",
+                "ubatch_fallback": bad_ubatch,
+            }
 
     return e2e
 
@@ -2362,15 +2641,12 @@ def main(argv=None):
     parser.add_argument("--prompt-tier", choices=sorted(PROMPTS), default="512",
                         help="Fixed prompt tier for Phase 1 A/B comparison (default: 512)")
     parser.add_argument("--prompt", help="Optional custom prompt file for Phase 1 (overrides --prompt-tier)")
-    parser.add_argument("--long-prompt", default="auto", choices=("auto", "4k", "36k", "4096", "36864"),
-                        help="Mandatory Phase 2 long-prompt tier: auto (36k if engine/ggml or engine/src changed, else 4k), 4k, or 36k")
-    parser.add_argument("--base", help="Base git ref for --long-prompt auto diff detection (default: origin/main or main)")
     parser.add_argument("--output-tokens", type=int, default=32, help="Greedy output tokens for Phase 1 (default: 32)")
     parser.add_argument("--e2e-output-tokens", type=int, default=16, help="Output tokens per Phase 2 E2E turn (default: 16)")
     parser.add_argument("--numeric-context", type=int,
                         help="Shared --context for Phase 1 numeric mode (auto-sized if omitted)")
     parser.add_argument("--e2e-context", type=int,
-                        help="Shared --context for Phase 2 E2E server (auto-sized in 8192-token steps: 8192 for 4k, 57344 for default 36k)")
+                        help="Optional manual --context override for Phase 2 E2E server (default: use launcher's device/model default max context)")
     parser.add_argument("--configs", default="numeric,default",
                         help="Comma-separated Phase 1 configs: numeric,default (default: numeric,default)")
     parser.add_argument("--both-orders", action="store_true",
@@ -2398,14 +2674,16 @@ def main(argv=None):
     if run_phase1 and not args.base_build:
         raise SystemExit(f"--base-build is required for --mode {mode}")
 
-    short_text = long_tier = long_reason = long_text = None
+    trace_paths = {}
+    trace_sha256 = {}
     e2e_ctx = None
     if run_phase2:
         try:
-            _, short_text, _ = resolve_prompt("512")
-            long_tier, long_reason = select_long_prompt_tier(args.long_prompt, base_ref=args.base)
-            _, long_text, _ = resolve_prompt(long_tier)
-            e2e_ctx = e2e_context_for(long_tier, long_text, args.e2e_output_tokens, explicit=args.e2e_context)
+            for key in TRACES:
+                tpath, _trace_obj, tsha = resolve_trace(key)
+                trace_paths[key] = tpath
+                trace_sha256[key] = tsha
+            e2e_ctx = e2e_context_for(args.e2e_context)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -2481,16 +2759,14 @@ def main(argv=None):
 
     e2e_result = None
     if run_phase2:
-        print(f"[STEP] Phase 2: running candidate E2E suite (long_prompt={long_tier} [{long_reason}], n_ctx={e2e_ctx}) ...")
+        ctx_desc = str(e2e_ctx) if e2e_ctx is not None else "launcher-default"
+        print(f"[STEP] Phase 2: running candidate E2E suite (n_ctx={ctx_desc}) ...")
         e2e_result = run_e2e(
             build_dir=args.candidate_build,
             framework_src=args.candidate_framework,
             model_path=args.model,
             machine_path=machine_path,
-            short_prompt_text=short_text,
-            long_prompt_tier=long_tier,
-            long_prompt_text=long_text,
-            long_prompt_reason=long_reason,
+            trace_paths=trace_paths,
             e2e_context=e2e_ctx,
             e2e_output_tokens=args.e2e_output_tokens,
             port=args.port,
@@ -2506,12 +2782,41 @@ def main(argv=None):
             mmproj=args.mmproj,
         )
 
-    summary_md = format_markdown_summary(comparisons=comparisons or None, e2e=e2e_result)
+    cand_res_path = (
+        args.candidate_resources
+        or (e2e_result or {}).get("resources")
+        or next(
+            (r.get("resources") for k, r in runs.items() if "candidate" in k and isinstance(r, dict) and r.get("resources")),
+            None,
+        )
+    )
+    base_res_path = (
+        args.base_resources
+        or next(
+            (r.get("resources") for k, r in runs.items() if "base" in k and isinstance(r, dict) and r.get("resources")),
+            None,
+        )
+    )
+    metadata = collect_run_metadata(
+        candidate_build=args.candidate_build,
+        candidate_framework=args.candidate_framework,
+        candidate_engine=args.candidate_engine,
+        candidate_resources=cand_res_path,
+        base_build=args.base_build,
+        base_framework=args.base_framework if args.base_build else None,
+        base_engine=args.base_engine if args.base_build else None,
+        base_resources=base_res_path,
+        machine_path=machine_path,
+        model_path=args.model,
+    )
+    summary_md = format_markdown_summary(comparisons=comparisons or None, e2e=e2e_result, metadata=metadata)
     payload = {
         "mode": mode,
+        "metadata": metadata,
         "machine_profile": str(machine_path),
         "prompt_path": str(prompt_path) if prompt_path else None,
         "prompt_sha256": prompt_sha,
+        "trace_sha256": trace_sha256 or None,
         "output_tokens": args.output_tokens,
         "numeric_context": numeric_ctx,
         "comparisons": comparisons,

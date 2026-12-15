@@ -1127,6 +1127,12 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     set_tests_properties(test-server-response-reader PROPERTIES TIMEOUT 10)
     inferssd_ci_test(test-server-response-reader test-server-response-reader)
 
+    llama_build_and_test(ssd/test-server-anthropic-safeguards.cpp)
+    target_include_directories(test-server-anthropic-safeguards PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-anthropic-safeguards PRIVATE server-context)
+    set_tests_properties(test-server-anthropic-safeguards PROPERTIES TIMEOUT 10)
+    inferssd_ci_test(test-server-anthropic-safeguards test-server-anthropic-safeguards)
+
     llama_build_and_test(ssd/test-server-anthropic-stream.cpp ../tools/server/server-http.cpp)
     target_include_directories(test-server-anthropic-stream PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-anthropic-stream PRIVATE server-context cpp-httplib)

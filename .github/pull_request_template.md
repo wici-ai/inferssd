@@ -6,7 +6,7 @@ Validation:
 
 - [ ] `python3 scripts/dev/preflight.py --title "<PR title>"` passed locally.
 - [ ] Relevant unit, CI, and regression tests pass with no unexpected skips.
-- [ ] Applicable native builds (CPU/CUDA/ROCm/Vulkan/Metal) checked; runtime/model/server/perf changes ran `python3 scripts/dev/verify-local.py` (512 A/B + E2E & mandatory 4K/36K long prompt) and record base/candidate SHAs, OS, device class, backend, model/quantization, counters, and E2E results.
+- [ ] Applicable native builds (CPU/CUDA/ROCm/Vulkan/Metal) checked; runtime/model/server/perf changes ran `python3 scripts/dev/verify-local.py` and pasted its printed summary below.
 - [ ] Third-party license notices (`NOTICE`, chat templates) and affected documentation are updated where applicable.
 - [ ] Change follows the engineering principles and checklist in [AGENTS.md](https://github.com/wici-ai/inferssd/blob/main/AGENTS.md).
 

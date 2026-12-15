@@ -14,6 +14,7 @@
 #include "inferssd/adaptive-prefill.h"
 #include "inferssd/identifiers.h"
 #include "inferssd/prompt-cache.h"
+#include "inferssd/safeguards.h"
 #include "inferssd/usage.h"
 
 using json = nlohmann::ordered_json;
@@ -113,6 +114,9 @@ struct task_params {
     // call of one an exec call
     task_code_mode code_mode;
 
+    // Anthropic Messages API Auto Mode safeguard review context (SERVER_ANTHROPIC_SAFEGUARDS)
+    server_anthropic_safeguard_config anthropic_safeguards;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -166,9 +170,13 @@ struct task_result_state {
     // see task_params::code_mode
     const task_code_mode code_mode;
 
+    // see task_params::anthropic_safeguards
+    const server_anthropic_safeguard_config anthropic_safeguards;
+
     task_result_state(const common_chat_parser_params & chat_parser_params, server_identifier_map identifiers = {},
                       std::string turn_context = {}, std::vector<std::string> custom_tools = {},
-                      task_code_mode code_mode = {})
+                      task_code_mode code_mode = {},
+                      server_anthropic_safeguard_config anthropic_safeguards = {})
         : chat_parser_params(chat_parser_params)
         , oai_resp_id("resp_" + random_string())
         , oai_resp_reasoning_id("rs_" + random_string())
@@ -176,7 +184,8 @@ struct task_result_state {
         , identifiers(std::move(identifiers))
         , turn_context(std::move(turn_context))
         , custom_tools(std::move(custom_tools))
-        , code_mode(std::move(code_mode)) {}
+        , code_mode(std::move(code_mode))
+        , anthropic_safeguards(std::move(anthropic_safeguards)) {}
 
     // parse partial tool calls and update the internal state
     common_chat_msg update_chat_msg(
@@ -349,7 +358,7 @@ struct server_task {
     // however, the state must be kept by caller (e.g., HTTP thread)
     task_result_state create_state() const {
         return task_result_state(params.chat_parser_params, params.identifiers, params.turn_context,
-                                 params.custom_tools, params.code_mode);
+                                 params.custom_tools, params.code_mode, params.anthropic_safeguards);
     }
 
     bool is_parent() const {
@@ -478,6 +487,9 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<std::string> oai_resp_custom_tools; // see task_params::custom_tools
     task_code_mode           oai_resp_code_mode;    // see task_params::code_mode
 
+    // for Anthropic Messages API Auto Mode safeguards
+    server_anthropic_safeguard_config anthropic_safeguards;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
@@ -496,6 +508,7 @@ struct server_task_result_cmpl_final : server_task_result {
         oai_resp_message_id = state.oai_resp_message_id;
         oai_resp_custom_tools = state.custom_tools;
         oai_resp_code_mode = state.code_mode;
+        anthropic_safeguards = state.anthropic_safeguards;
     }
 
     json to_json_non_oaicompat();

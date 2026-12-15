@@ -38,7 +38,7 @@
 
 - [Benchmark methodology & historical archives](benchmarks/methodology.md): measurement definitions, reproduction protocol, and archived Oct 2026 4K snapshots.
 - [Historical 4K comparison data (Oct 2026)](benchmarks/current-comparison.json): machine-readable table matching the README snapshot.
-- [Benchmark tools](../bench/README.md) & [fixed prompts](../bench/prompts/README.md): measurement drivers, `512` and `4K` prompts, and result contracts.
+- [Benchmark tools](../bench/README.md), [fixed prompts](../bench/prompts/README.md), & [real-client traces](../bench/traces/README.md): measurement drivers, `512`/`4K` prompts, sanitized E2E traces, and result contracts.
 
 ## Development & contributing
 

@@ -150,6 +150,33 @@ struct temp_dir {
     }
 };
 
+static void test_partial_eviction() {
+    const temp_dir dir;
+    constexpr auto partial = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    server_prompt_cache cache(0, 0, partial);
+    const llama_tokens prefix(128, 1);
+    const auto branch = [&](llama_token token) {
+        auto ids = prefix;
+        ids.insert(ids.end(), 256, token);
+        return ids;
+    };
+    const auto add = [&](const llama_tokens & ids, const char * name, int64_t opening) {
+        require(server_prompt_cache_testing::add_file_metadata(cache, make_prompt(ids, opening), dir.file(name),
+                                                               8 * ids.size(), partial) != nullptr, "seed partial cache");
+    };
+    add(prefix, "prefix.prompt", 0);
+    add(branch(2), "a.prompt", 160);
+    add(branch(3), "b.prompt", 160);
+    cache.limit_size = 2 * 384 * 8;
+    cache.update();
+    for (llama_token id : {2, 3, 4}) {
+        auto ids = branch(id);
+        ids.push_back(5);
+        const auto reused = server_prompt_cache_testing::best_available(cache, server_tokens(ids, false), {}, partial);
+        require(reused == (id == 4 ? 128 : 384), "partial removal preserves both conversations and the shared prefix");
+    }
+}
+
 static void test_disk_cache() {
     const temp_dir dir;
     server_prompt_cache cache(0, 0);
@@ -227,6 +254,30 @@ static void test_disk_cache() {
     require(add(make_prompt({ 1, 2, 3, 4, 7, 8, 60, 61, 62, 63 }, 6), f_b2), "the second conversation is cached again");
     require(cache.states.size() == 3 && !exists(f_b1) && exists(f_b2) && exists(f_a5) && exists(f_prefix),
             "each conversation keeps its newest state");
+
+    cache.limit_size = 10;
+    cache.update();
+    require(exists(f_prefix) && !exists(f_a5) && exists(f_b2) && cache.size() == 10,
+            "under disk pressure keep the shared prefix and the latest conversation");
+
+    cache.limit_size = 5;
+    cache.update();
+    require(!exists(f_prefix) && exists(f_b2) && cache.size() == 5,
+            "the prefix must yield when only the newest state fits");
+
+    const auto expect_lru = [&](auto adjust, const char * message) {
+        cache.states.clear();
+        require(add(make_prompt({ 1, 2, 3, 4 }, 0), dir.file("prefix.prompt")) &&
+                add(make_prompt({ 1, 2, 3, 4, 5, 6, 7 }, 6), dir.file("a1.prompt")) &&
+                add(make_prompt({ 1, 2, 3, 4, 8, 9, 10 }, 6), dir.file("b1.prompt")), "seed eviction test");
+        adjust(cache.states.back());
+        cache.limit_size = cache.size() - 1;
+        cache.update();
+        require(!exists(f_prefix) && exists(f_a1) && exists(f_b1), message);
+    };
+    expect_lru([&](server_prompt & p) { p.checkpoints.push_back(checkpoint); }, "a checkpoint already covers the prefix");
+    expect_lru([](server_prompt & p) { p.adapter_key = "other"; }, "another adapter does not share the prefix");
+    expect_lru([](server_prompt & p) { p.read_only = true; }, "published states do not count as writable descendants");
 }
 
 // The chat request step reports where the shared prefix and the conversation's opening end in the prompt.
@@ -1484,6 +1535,7 @@ int main() {
         test_original_prefill_wins();
         test_memory_cache();
         test_disk_cache();
+        test_partial_eviction();
         test_chat_request_reports_the_opening();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();

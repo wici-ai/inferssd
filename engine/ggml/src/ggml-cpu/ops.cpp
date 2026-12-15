@@ -12162,6 +12162,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 for (int64_t j = 0; j < S_v; ++j) {
                     const float * row_in  = s_src + j * S_v;
                     float       * row_out = s_out + j * S_v;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+                    // Fuse both dot products into the state passes. The scalar gate leaves
+                    // the KDA scratch free for one decayed row, avoiding partial output stores.
+                    if (!params->use_ref && planes && S_v % GGML_F32_STEP == 0) {
+                        const __m256 factor = _mm256_set1_ps(decay);
+                        __m256 sk[GGML_F32_ARR] = {}, sq[GGML_F32_ARR] = {};
+                        // Match ggml_vec_dot_f32's accumulators and reduction order.
+                        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+                            for (int l = 0; l < GGML_F32_ARR; ++l) {
+                                const int64_t idx = i + l * GGML_F32_EPR;
+                                const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(row_in + idx), factor);
+                                _mm256_storeu_ps(delta + idx, x);
+                                sk[l] = _mm256_fmadd_ps(x, _mm256_loadu_ps(k_d + idx), sk[l]);
+                            }
+                        }
+                        float sum_k, sum_q;
+                        GGML_F32_VEC_REDUCE(sum_k, sk);
+                        const __m256 d = _mm256_set1_ps((v_d[j] - sum_k) * beta_val);
+                        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+                            for (int l = 0; l < GGML_F32_ARR; ++l) {
+                                const int64_t idx = i + l * GGML_F32_EPR;
+                                const __m256 x = _mm256_fmadd_ps(_mm256_loadu_ps(k_d + idx), d, _mm256_loadu_ps(delta + idx));
+                                _mm256_storeu_ps(row_out + idx, x);
+                                sq[l] = _mm256_fmadd_ps(x, _mm256_loadu_ps(q_d + idx), sq[l]);
+                            }
+                        }
+                        GGML_F32_VEC_REDUCE(sum_q, sq);
+                        attn_data[j] = sum_q * scale;
+                        continue;
+                    }
+#endif
                     if (row_out != row_in) {
                         for (int64_t i = 0; i < S_v; ++i) {
                             row_out[i] = row_in[i] * decay;

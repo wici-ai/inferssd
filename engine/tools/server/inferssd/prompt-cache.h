@@ -523,7 +523,9 @@ inline const server_prompt_checkpoint * server_prompt_find_checkpoint_before_pos
 }
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens,
+                        common_context_seq_rm_type removal = COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+        : cache_seq_rm_type(removal) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
         this->prefill_pause_max_pending_bytes = this->limit_size > 0
@@ -657,6 +659,8 @@ struct server_prompt_cache {
     void set_idle(bool idle);
 
 private:
+    // Eviction runs during disk indexing and on the writer thread, without a live slot.
+    const common_context_seq_rm_type cache_seq_rm_type;
     struct kept_file {
         server_prompt      entry;           // the file as the cache saved it
         ssd::platform::file_identity version; // and which file that is (server_prompt_same_file)

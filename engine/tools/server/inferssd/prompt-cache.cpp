@@ -2285,8 +2285,31 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
 void server_prompt_cache::update() {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     // the cache's own states, least recently used first; the prefix caches are not the cache's to drop
-    const auto oldest_own = [this]() {
-        return std::find_if(states.begin(), states.end(), [](const server_prompt & s) { return !s.read_only; });
+    const auto eviction_candidate = [this]() {
+        auto oldest = std::find_if(states.begin(), states.end(), [](const server_prompt & s) { return !s.read_only; });
+        if (oldest->file.empty() || oldest->n_conversation || !oldest->adapter_key || oldest->tokens.empty()) {
+            return oldest;
+        }
+        // Only prefer the prefix when losing a child still leaves another conversation
+        // that depends on it. An independent checkpoint makes the prefix redundant.
+        auto child = states.end();
+        size_t children = 0;
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it == oldest || it->adapter_key != oldest->adapter_key ||
+                    it->tokens.get_common_prefix(oldest->tokens) != oldest->tokens.size()) {
+                continue;
+            }
+            if (server_prompt_can_restore_prefix(*it, oldest->n_tokens(), cache_seq_rm_type)) {
+                return oldest;
+            }
+            if (!it->read_only) {
+                if (children == 0) {
+                    child = it;
+                }
+                ++children;
+            }
+        }
+        return children >= 2 ? child : oldest;
     };
     const auto n_own = [this]() {
         return (size_t) std::count_if(states.begin(), states.end(), [](const server_prompt & s) { return !s.read_only; });
@@ -2295,9 +2318,9 @@ void server_prompt_cache::update() {
     if (limit_size > 0) {
         // always keep at least one state, regardless of the limits
         while (n_own() > 1 && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", oldest_own()->size() / (1024.0 * 1024.0));
-
-            remove(oldest_own());
+            const auto it = eviction_candidate();
+            SRV_WRN(" - cache size limit reached, removing entry (size = %.3f MiB)\n", it->size() / (1024.0 * 1024.0));
+            remove(it);
         }
     }
 
@@ -2309,10 +2332,10 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (n_own() > 1 && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, oldest_own()->size() / (1024.0 * 1024.0));
-
-            remove(oldest_own());
+            const auto it = eviction_candidate();
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing entry (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, it->size() / (1024.0 * 1024.0));
+            remove(it);
         }
     }
 

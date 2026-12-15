@@ -27,6 +27,8 @@ add_library(${TARGET} STATIC
     inferssd/image-gen.cpp
     inferssd/image-gen.h
     inferssd/runtime.h
+    inferssd/safeguards.cpp
+    inferssd/safeguards.h
     inferssd/usage.cpp
     inferssd/usage.h
     server-queue.cpp

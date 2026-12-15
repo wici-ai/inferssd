@@ -2,10 +2,13 @@
 """Unit tests for scripts/dev/verify-local.py."""
 
 import base64
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import io
 import json
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -73,97 +76,85 @@ def _make_fake_repo(root: Path, revision_marker: str, template_text: str):
 
 
 class VerifyLocalTests(unittest.TestCase):
-    def test_fixed_prompts_verify_sha256_and_context_sizing(self):
-        for tier in ("512", "4096", "36864"):
+    def test_fixed_prompts_and_traces_verify_sha256_and_context_sizing(self):
+        for tier in ("512", "4096"):
             path, text, digest = verify_local.resolve_prompt(tier)
             self.assertTrue(path.is_file())
             self.assertTrue(len(text) > 100)
             self.assertEqual(digest, verify_local.PROMPTS[tier][1])
+        self.assertEqual(set(verify_local.TRACES), {"claude_code", "codex_cli"})
+        for key in ("claude_code", "codex_cli"):
+            tpath, trace, tdigest = verify_local.resolve_trace(key)
+            self.assertTrue(tpath.is_file())
+            self.assertEqual(tdigest, verify_local.TRACES[key][1])
+            self.assertEqual(trace["schema"], "inferssd-trace/1")
+            self.assertTrue(trace["headers"].get("user-agent"))
+            self.assertGreaterEqual(len(trace["turns"]), 3)
+        _, cc_trace, _ = verify_local.resolve_trace("claude_code")
+        self.assertEqual(cc_trace["endpoint"], "/v1/messages")
+        self.assertGreaterEqual(len(verify_local._trace_turn(cc_trace, "turn1_initial")["tools"]), 10)
+        cc_long = verify_local._trace_turn(cc_trace, "turn3_long")
+        self.assertGreaterEqual(len(cc_long["messages"]), 6)
+        _, cx_trace, _ = verify_local.resolve_trace("codex_cli")
+        self.assertEqual(cx_trace["endpoint"], "/v1/responses")
+        self.assertIn("format", verify_local._trace_turn(cx_trace, "turn3_output_schema").get("text") or {})
+
         _, text512, _ = verify_local.resolve_prompt("512")
         _, text4096, _ = verify_local.resolve_prompt("4096")
-        _, text36k, _ = verify_local.resolve_prompt("36864")
         self.assertEqual(verify_local.numeric_context_for("512", text512, 32), 4096)
         self.assertGreaterEqual(verify_local.numeric_context_for("4096", text4096, 256), 8192)
         self.assertEqual(verify_local.numeric_context_for("4096", text4096, 256, explicit=16384), 16384)
-        self.assertGreaterEqual(verify_local.e2e_context_for("4096", text4096, 16), 8192)
-        self.assertEqual(verify_local.e2e_context_for("36864", text36k, 16), 57344)
-        self.assertEqual(verify_local.e2e_context_for("36864", text36k, 16, explicit=65536), 65536)
-
-    def test_select_long_prompt_tier_auto_and_explicit(self):
-        t_ggml, _ = verify_local.select_long_prompt_tier("auto", changed_files=["engine/ggml/src/ggml-cuda/fattn.cu"])
-        self.assertEqual(t_ggml, "36864")
-        t_src, _ = verify_local.select_long_prompt_tier("auto", changed_files=["engine/src/llama-kv-cache.cpp"])
-        self.assertEqual(t_src, "36864")
-        t_srv, _ = verify_local.select_long_prompt_tier("auto", changed_files=["engine/tools/server/server-chat.cpp"])
-        self.assertEqual(t_srv, "4096")
-        t_fw, _ = verify_local.select_long_prompt_tier("auto", changed_files=["framework/src/inferssd/cli.py"])
-        self.assertEqual(t_fw, "4096")
-        self.assertEqual(verify_local.select_long_prompt_tier("4k")[0], "4096")
-        self.assertEqual(verify_local.select_long_prompt_tier("36k")[0], "36864")
+        self.assertIsNone(verify_local.e2e_context_for())
+        self.assertEqual(verify_local.e2e_context_for(90112), 90112)
         with self.assertRaises(ValueError):
-            verify_local.select_long_prompt_tier("24k")
-
-    def test_select_long_prompt_tier_auto_with_real_git_repo(self):
-        git_env = {
-            "GIT_AUTHOR_NAME": "test",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "test",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
-        }
-
-        def git(repo, *args):
-            subprocess.run(["git", "-C", str(repo), *args], check=True, env=git_env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            verify_local.e2e_context_for(0)
+        for removed_flag in (["--long-prompt", "36k"], ["--base", "main"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                verify_local.main(["--candidate-build", "/tmp/b", "--model", "/tmp/m", *removed_flag])
+            self.assertEqual(cm.exception.code, 2)
 
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            git(repo, "init", "-b", "main")
-            (repo / "engine" / "src").mkdir(parents=True)
-            (repo / "docs").mkdir(parents=True)
-            (repo / "engine" / "src" / "keep.cpp").write_text("int a = 1;\n", encoding="utf-8")
-            (repo / "docs" / "note.md").write_text("hello\n", encoding="utf-8")
-            git(repo, "add", ".")
-            git(repo, "commit", "-m", "init")
+            tampered_dir = Path(td) / "bench" / "traces"
+            tampered_dir.mkdir(parents=True, exist_ok=True)
+            (tampered_dir / "claude-code-multiturn.json").write_text('{"schema":"inferssd-trace/1"}\n', encoding="utf-8")
+            orig_root = verify_local.ROOT
+            verify_local.ROOT = Path(td)
+            try:
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    verify_local.resolve_trace("claude_code")
+            finally:
+                verify_local.ROOT = orig_root
 
-            # Docs-only branch selects 4K.
-            git(repo, "checkout", "-b", "docs-only")
-            (repo / "docs" / "note.md").write_text("updated\n", encoding="utf-8")
-            git(repo, "add", "docs/note.md")
-            git(repo, "commit", "-m", "docs")
-            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "4096")
+    def test_traces_are_sanitized_consistently(self):
+        uuid_re = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        for key in verify_local.TRACES:
+            tpath, trace, _ = verify_local.resolve_trace(key)
+            raw = tpath.read_text(encoding="utf-8")
+            uuids = set(uuid_re.findall(raw))
+            self.assertTrue(uuids, f"{key} should contain placeholder UUIDs")
+            for u in uuids:
+                self.assertTrue(
+                    u.startswith("00000000-0000-4000-8000-00000000"),
+                    f"{key} contains non-placeholder UUID {u!r}",
+                )
+            for forbidden in ("Co-Authored-By", "Generated with", "noreply@anthropic.com"):
+                self.assertNotIn(forbidden, raw, f"{key} contains forbidden attribution text {forbidden!r}")
+            self.assertIsNone(re.search(r"(?<![<])/root\b", raw), f"{key} contains capture host /root path")
+            self.assertNotIn("179724", raw, f"{key} contains capture unix timestamp")
 
-            # Committed engine/src edit selects 36K.
-            git(repo, "checkout", "-b", "eng-edit", "main")
-            (repo / "engine" / "src" / "keep.cpp").write_text("int a = 2;\n", encoding="utf-8")
-            git(repo, "add", "engine/src/keep.cpp")
-            git(repo, "commit", "-m", "engine edit")
-            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "36864")
-
-            # Committed rename OUT of engine/src/ still selects 36K (checks both old and new path).
-            git(repo, "checkout", "-b", "eng-rename", "main")
-            git(repo, "mv", "engine/src/keep.cpp", "docs/moved.cpp")
-            git(repo, "commit", "-m", "move out of engine/src")
-            self.assertEqual(verify_local.select_long_prompt_tier("auto", repo_root=repo)[0], "36864")
-
-            # Unresolved --base fails explicitly with actionable guidance instead of falling back to 4K.
-            with self.assertRaises(ValueError) as ctx:
-                verify_local.select_long_prompt_tier("auto", base_ref="no-such-ref", repo_root=repo)
-            self.assertIn("--base", str(ctx.exception))
-            self.assertIn("--long-prompt", str(ctx.exception))
-
-            # Repo with neither main nor origin/main fails explicitly instead of falling back to 4K.
-            repo_nomain = Path(td) / "nomain"
-            repo_nomain.mkdir()
-            git(repo_nomain, "init", "-b", "feature-only")
-            (repo_nomain / "readme.txt").write_text("hi\n", encoding="utf-8")
-            git(repo_nomain, "add", ".")
-            git(repo_nomain, "commit", "-m", "init")
-            with self.assertRaises(ValueError) as ctx2:
-                verify_local.select_long_prompt_tier("auto", repo_root=repo_nomain)
-            self.assertIn("--base", str(ctx2.exception))
-            self.assertIn("--long-prompt", str(ctx2.exception))
+            if key == "codex_cli":
+                for turn in trace["turns"]:
+                    body = turn["body"]
+                    cm = body["client_metadata"]
+                    nested = json.loads(cm["x-codex-turn-metadata"])
+                    self.assertEqual(body["prompt_cache_key"], cm["session_id"])
+                    self.assertEqual(nested["session_id"], cm["session_id"])
+                    self.assertEqual(nested["thread_id"], cm["thread_id"])
+                    self.assertEqual(nested["turn_id"], cm["turn_id"])
+                    self.assertEqual(nested["root_turn_id"], cm["root_turn_id"])
+                    self.assertEqual(nested["installation_id"], cm["x-codex-installation-id"])
+                    self.assertEqual(nested["window_id"], cm["x-codex-window-id"])
+                    self.assertEqual(nested["agent_name"], "/Users/infer")
 
     def test_check_prefill_ubatch_fallback_catches_single_token_degradation(self):
         ok_events = [
@@ -393,46 +384,183 @@ class VerifyLocalTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_collect_run_metadata_and_markdown_summary_header(self):
+        mac_machine = verify_local.ROOT / "framework" / "tests" / "fixtures" / "machine" / "macos-m5.json"
+        win_machine = verify_local.ROOT / "framework" / "tests" / "fixtures" / "machine" / "windows-x64-igpu.json"
+        lin_machine = verify_local.ROOT / "framework" / "tests" / "fixtures" / "machine" / "linux-arm-gb10.json"
+        with tempfile.TemporaryDirectory() as td:
+            b = Path(td)
+            (b / "CMakeCache.txt").write_text("GGML_METAL:BOOL=ON\n", encoding="utf-8")
+            meta = verify_local.collect_run_metadata(
+                candidate_build=b,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_engine=verify_local.ROOT / "engine",
+                machine_path=mac_machine,
+                model_path="/tmp/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+            )
+            self.assertEqual(meta["backend"], "Metal")
+            self.assertIn("macOS arm64", meta["device"])
+            self.assertIn("Apple M5", meta["device"])
+            self.assertEqual(meta["model"], "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf")
+            self.assertNotIn("/tmp/", meta["model"])
+            self.assertTrue(meta["head_commit"] and meta["head_commit"] != "unknown")
+            md = verify_local.format_markdown_summary(
+                e2e={"actual_n_ctx": 131072, "e2e_context": None, "wall_s": 12.3, "scenarios": {}},
+                metadata=meta,
+            )
+            self.assertIn("### Verification Summary", md)
+            self.assertIn(f"**Head commit:** `{meta['head_commit']}`", md)
+            self.assertIn("**Backend:** `Metal`", md)
+            self.assertIn("**Model:** `Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf`", md)
+            self.assertIn("n_ctx=131072", md)
+            self.assertNotIn("tier=", md)
+
+            (b / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=ON\n", encoding="utf-8")
+            meta_lin = verify_local.collect_run_metadata(
+                candidate_build=b,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_engine=verify_local.ROOT / "engine",
+                machine_path=lin_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_lin["backend"], "CUDA")
+            self.assertIn("NVIDIA GB10", meta_lin["device"])
+
+            (b / "CMakeCache.txt").write_text("GGML_VULKAN:BOOL=ON\n", encoding="utf-8")
+            meta_win = verify_local.collect_run_metadata(
+                candidate_build=b,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_engine=verify_local.ROOT / "engine",
+                machine_path=win_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_win["backend"], "Vulkan")
+            self.assertIn("Windows AMD64", meta_win["device"])
+
+            # Explicit resource descriptors override checkout HEAD and machine-profile fallback backend (F5).
+            no_cmake_build = b / "no-cmake"
+            no_cmake_build.mkdir()
+            cand_res = b / "cand-resources.json"
+            cand_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "revision": "1234567890abcdef1234567890abcdef12345678",
+                "capabilities": {"gpu_backends": []},
+            }), encoding="utf-8")
+            base_res = b / "base-resources.json"
+            base_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "revision": "fedcba9876543210fedcba9876543210fedcba98",
+                "capabilities": {"gpu_backends": ["ROCm", "Vulkan"]},
+            }), encoding="utf-8")
+            meta_res = verify_local.collect_run_metadata(
+                candidate_build=no_cmake_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=cand_res,
+                base_build=no_cmake_build,
+                base_resources=base_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_res["head_commit"], "1234567890ab")
+            self.assertEqual(meta_res["base_commit"], "fedcba987654")
+            self.assertEqual(meta_res["backend"], "CPU")
+
+            # Descriptor with unknown revision and multi-backend capabilities reports them faithfully.
+            cand_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "revision": "unknown",
+                "capabilities": {"gpu_backends": ["ROCm", "Vulkan"]},
+            }), encoding="utf-8")
+            meta_multi = verify_local.collect_run_metadata(
+                candidate_build=no_cmake_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=cand_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_multi["head_commit"], "unknown")
+            self.assertEqual(meta_multi["backend"], "ROCm+Vulkan")
+
+            # Older descriptor omitting optional gpu_backends resolves its own binary's build CMakeCache.txt,
+            # NOT the CLI --candidate-build directory (F5).
+            cpu_build = b / "cpu-build"
+            (cpu_build / "bin").mkdir(parents=True)
+            (cpu_build / "bin" / "inferssd-server").write_text("", encoding="utf-8")
+            (cpu_build / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+            metal_build = b / "metal-build"
+            metal_build.mkdir()
+            (metal_build / "CMakeCache.txt").write_text("GGML_METAL:BOOL=ON\n", encoding="utf-8")
+            desc_dir = b / "desc"
+            desc_dir.mkdir()
+            older_cpu_res = desc_dir / "engine-resources.json"
+            older_cpu_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "binary": "../cpu-build/bin/inferssd-server",
+                "revision": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+            }), encoding="utf-8")
+            meta_older_cpu = verify_local.collect_run_metadata(
+                candidate_build=metal_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=older_cpu_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_older_cpu["head_commit"], "aaaa1111bbbb")
+            self.assertEqual(meta_older_cpu["backend"], "CPU")
+
+            # Same check in reverse: older descriptor pointing to a CUDA build wins over a Metal --candidate-build.
+            cuda_build = b / "cuda-build"
+            (cuda_build / "bin").mkdir(parents=True)
+            (cuda_build / "bin" / "inferssd-server").write_text("", encoding="utf-8")
+            (cuda_build / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=ON\n", encoding="utf-8")
+            older_cuda_res = desc_dir / "cuda-resources.json"
+            older_cuda_res.write_text(json.dumps({
+                "schema": "inferssd-engine 1",
+                "binary": "../cuda-build/bin/inferssd-server",
+                "revision": "9999888877776666555544443333222211110000",
+                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+            }), encoding="utf-8")
+            meta_older_cuda = verify_local.collect_run_metadata(
+                candidate_build=metal_build,
+                candidate_framework=verify_local.ROOT / "framework" / "src",
+                candidate_resources=older_cuda_res,
+                machine_path=mac_machine,
+                model_path="model.gguf",
+            )
+            self.assertEqual(meta_older_cuda["head_commit"], "999988887777")
+            self.assertEqual(meta_older_cuda["backend"], "CUDA")
+
     def test_run_e2e_session_full_matrix_and_negative_assertions(self):
         state = {
-            "n_ctx": 57344,
-            "cached_tokens_turn2": 420,
-            "fg_cached_tokens": 380,
-            "long_token_count": 35000,
-            "stream_mode": "ok",
+            "n_ctx": 131072,
+            "cc_turn2_cached": 15200,
+            "cx_turn2_cached": 14100,
+            "post_cancel_cc_cached": 16150,
+            "long_cached_tokens": 16150,
+            "long_uncached_tokens": 44000,
+            "count_tokens_enabled": True,
+            "cc_stream_mode": "ok",
+            "cx_stream_mode": "ok",
             "cancel_mode": "ok",
             "schema_mode": "ok",
             "draft_mode": "ok",
-            "seen_responses": False,
+            "seen_anthropic_ua": False,
+            "seen_codex_ua": False,
             "seen_vision": False,
-            "seen_tool": False,
-            "concurrent_streams": 0,
+            "seen_long_turn3": False,
             "isolation_mode": "ok",
             "req_seq": 0,
+            "cc_turn2_calls": 0,
             "last_abort_id": None,
-            "last_abort_tokens": None,
             "track_cancel_close": False,
         }
         state_lock = threading.Lock()
         cancel_release = threading.Event()
         first_cancel_closed = threading.Event()
 
-        def _mock_tokenize(msgs):
-            """Deterministic mock chat tokenizer: shared BOS [1], distinct role tokens, per-word token IDs."""
-            if msgs and len(str(msgs[0].get("content", ""))) > 50000:
-                return list(range(1, state["long_token_count"] + 1))
-            role_id = {"system": 2, "user": 3, "assistant": 4}
-            toks = [1]  # shared template start token (<|im_start|>)
-            for m in msgs or []:
-                toks.append(role_id.get(m.get("role"), 5))
-                content = m.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(str(p.get("text", "img")) for p in content if isinstance(p, dict))
-                for word in str(content).split():
-                    toks.append(100 + (sum(ord(ch) for ch in word) % 9000))
-                toks.append(9)  # turn end marker
-            toks.append(10)  # generation prompt marker
-            return toks
+        def _sse_event(name, obj):
+            return f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode("utf-8")
 
         class MockE2EHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -448,6 +576,13 @@ class VerifyLocalTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _send_sse_payload(self, payload):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_GET(self):
                 if self.path == "/props":
                     self._send_json(200, {"default_generation_settings": {"n_ctx": state["n_ctx"]}})
@@ -460,86 +595,41 @@ class VerifyLocalTests(unittest.TestCase):
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)
                 req = json.loads(raw.decode("utf-8"))
-                if self.path == "/apply-template":
+                ua = self.headers.get("User-Agent", "")
+
+                if self.path == "/v1/messages/count_tokens":
+                    if not state["count_tokens_enabled"]:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     msgs = req.get("messages") or []
-                    self._send_json(200, {"tokens": _mock_tokenize(msgs)})
+                    if len(msgs) >= 6:
+                        n_tok = state["long_cached_tokens"] + state["long_uncached_tokens"]
+                    elif 4 <= len(msgs) < 6:
+                        n_tok = 16180
+                    elif req.get("tools") or req.get("system"):
+                        n_tok = 15300
+                    else:
+                        n_tok = 12
+                    self._send_json(200, {"input_tokens": n_tok})
                     return
-                if self.path == "/completion":
-                    n_out = int(req.get("n_predict", 1))
-                    n_in = len(req.get("prompt") or [])
-                    parts = []
-                    for i in range(n_out):
-                        ev = {
-                            "tokens": [40 + i],
-                            "tokens_predicted": i + 1,
-                            "completion_probabilities": [_sample_probs(40 + i)],
-                        }
-                        parts.append(f"data: {json.dumps(ev)}\n\n".encode())
-                    final = {
-                        "stop": True,
-                        "stop_type": "limit",
-                        "truncated": False,
-                        "tokens_predicted": n_out,
-                        "tokens_evaluated": n_in,
-                        "timings": {"prompt_n": n_in, "predicted_n": n_out, "prompt_ms": 25.0, "predicted_ms": 10.0},
-                    }
-                    parts.append(f"data: {json.dumps(final)}\n\n".encode())
-                    payload = b"".join(parts)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                if self.path == "/v1/responses":
-                    state["seen_responses"] = True
-                    self._send_json(200, {"id": "resp_1", "output": [{"type": "message", "content": "AB123"}]})
-                    return
-                if self.path == "/v1/chat/completions":
-                    if req.get("tools"):
-                        state["seen_tool"] = True
+
+                if self.path.startswith("/v1/messages"):
+                    if "claude-cli/" in ua:
+                        state["seen_anthropic_ua"] = True
+                    with state_lock:
+                        state["req_seq"] += 1
+                        mid = f"msg-{state['req_seq']}"
                     msgs = req.get("messages") or []
-                    for m in msgs:
-                        if isinstance(m.get("content"), list):
-                            if any(part.get("type") == "image_url" for part in m["content"]):
-                                state["seen_vision"] = True
-                    if req.get("stream"):
-                        is_cancel_probe = bool(req.get("ignore_eos"))
-                        track_close = bool(state["track_cancel_close"])
+                    is_cancel_probe = len(msgs) <= 2 and req.get("max_tokens") == 512
+                    is_long_turn3 = len(msgs) >= 6
+                    is_turn2 = 4 <= len(msgs) < 6
+
+                    if is_cancel_probe:
                         with state_lock:
-                            state["req_seq"] += 1
-                            cid = f"cmpl-{state['req_seq']}"
-                        pt = len(_mock_tokenize(msgs))
-                        last_content = str(msgs[-1].get("content", "")) if msgs else ""
-                        is_alpha = "ALPHA" in last_content
-                        is_bravo = "BRAVO" in last_content
-                        is_peer = "concurrent peer recovery" in last_content
-                        if not req.get("tools") and not is_cancel_probe:
-                            with state_lock:
-                                state["concurrent_streams"] += 1
-                        if is_cancel_probe:
-                            with state_lock:
-                                state["last_abort_id"] = cid
-                                state["last_abort_tokens"] = pt
-
-                        # Inject F7 isolation faults when requested by negative subtests.
-                        imode = state["isolation_mode"]
-                        if imode == "duplicate_alpha" and (is_alpha or is_bravo):
-                            cid = "cmpl-shared-alpha"
-                            pt = len(_mock_tokenize([{"role": "user", "content": "Reply with one concise sentence naming rail corridor ALPHA."}]))
-                        elif imode == "swapped_ab" and (is_alpha or is_bravo):
-                            if is_alpha:
-                                pt = pt + 100
-                            else:
-                                pt = max(1, pt - 100)
-                        elif imode == "peer_gets_abort_both" and is_peer:
-                            cid = state["last_abort_id"] or cid
-                            pt = state["last_abort_tokens"] or pt
-                        elif imode == "peer_gets_abort_id" and is_peer:
-                            cid = state["last_abort_id"] or cid
-                        elif imode == "peer_gets_abort_tokens" and is_peer:
-                            pt = state["last_abort_tokens"] or pt
-
+                            state["last_abort_id"] = mid
+                        track_close = bool(state["track_cancel_close"])
                         self.close_connection = True
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -550,89 +640,232 @@ class VerifyLocalTests(unittest.TestCase):
                             self.wfile.write(f"{len(raw_bytes):x}\r\n".encode() + raw_bytes + b"\r\n")
                             self.wfile.flush()
 
+                        ev_start = _sse_event("message_start", {
+                            "type": "message_start",
+                            "message": {
+                                "id": mid, "type": "message", "role": "assistant", "content": [],
+                                "model": req.get("model", "inferssd"), "stop_reason": None,
+                                "usage": {"input_tokens": 100, "cache_read_input_tokens": 15200, "output_tokens": 0},
+                            },
+                        })
+                        ev_delta = _sse_event("content_block_delta", {
+                            "type": "content_block_delta", "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": "step"},
+                        })
+                        ev_end = _sse_event("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                            "usage": {"output_tokens": 4},
+                        }) + _sse_event("message_stop", {"type": "message_stop"})
                         try:
-                            if is_cancel_probe and state["cancel_mode"] == "eof":
+                            cm = state["cancel_mode"]
+                            if cm == "eof":
                                 self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                                 return
-                            mode = state["stream_mode"]
-                            chunk1 = {"id": cid, "choices": [{"delta": {"content": "hello"}, "finish_reason": None}]}
-                            chunk2 = {"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]}
-                            if is_cancel_probe and state["cancel_mode"] == "coalesced_finish":
-                                # The final chat result can flush a pending delta and finish_reason together.
-                                send_sse(f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\n".encode())
-                                send_sse(b"data: [DONE]\n\n")
-                                self.wfile.write(b"0\r\n\r\n")
-                                return
-                            send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
-                            if mode == "sse_error":
-                                send_sse(b'data: {"error":{"message":"stream failure"}}\n\n')
+                            if cm == "coalesced_finish":
+                                send_sse(ev_start + ev_delta + ev_end)
                                 self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                                 return
-                            if mode == "eof":
-                                self.wfile.write(b"0\r\n\r\n")
-                                self.wfile.flush()
-                                return
-                            if is_cancel_probe and state["cancel_mode"] == "ok":
-                                # Hold active generation open until client disconnects (or test cleanup).
+                            send_sse(ev_start)
+                            send_sse(ev_delta)
+                            if cm == "ok":
                                 while not cancel_release.wait(0.02):
-                                    send_sse(f"data: {json.dumps(chunk1)}\n\n".encode())
+                                    send_sse(ev_delta)
                                 return
-                            send_sse(f"data: {json.dumps(chunk2)}\n\n".encode())
-                            if (req.get("stream_options") or {}).get("include_usage") and mode != "no_usage":
-                                usage_chunk = {
-                                    "id": cid,
-                                    "choices": [],
-                                    "usage": {"prompt_tokens": pt, "completion_tokens": 4, "total_tokens": pt + 4},
-                                }
-                                send_sse(f"data: {json.dumps(usage_chunk)}\n\n".encode())
-                            send_sse(b"data: [DONE]\n\n")
+                            send_sse(ev_end)
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError, OSError):
-                            if is_cancel_probe and track_close:
+                            if track_close:
                                 first_cancel_closed.set()
                         return
 
-                    # Non-streaming /v1/chat/completions
-                    if req.get("response_format"):
+                    if is_long_turn3:
+                        state["seen_long_turn3"] = True
+                        cached = state["long_cached_tokens"]
+                        uncached = state["long_uncached_tokens"]
+                    elif is_turn2:
+                        with state_lock:
+                            state["cc_turn2_calls"] += 1
+                            is_replay = state["cc_turn2_calls"] >= 3 and (req.get("output_config") or {}).get("effort") != "high"
+                        cached = state["post_cancel_cc_cached"] if is_replay else state["cc_turn2_cached"]
+                        total_in = 16180
+                        uncached = max(0, total_in - cached)
+                    else:
+                        cached = 0
+                        uncached = 15300
+
+                    mode = state["cc_stream_mode"]
+                    if mode == "sse_error":
+                        self._send_sse_payload(_sse_event("error", {"type": "error", "error": {"message": "anthropic failure"}}))
+                        return
+                    parts = [
+                        _sse_event("message_start", {
+                            "type": "message_start",
+                            "message": {
+                                "id": mid, "type": "message", "role": "assistant", "content": [],
+                                "model": req.get("model", "inferssd"), "stop_reason": None,
+                                "usage": {"input_tokens": uncached, "cache_read_input_tokens": cached, "output_tokens": 0},
+                            },
+                        }),
+                        _sse_event("content_block_start", {
+                            "type": "content_block_start", "index": 0,
+                            "content_block": {"type": "text", "text": ""},
+                        }),
+                        _sse_event("content_block_delta", {
+                            "type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": "OK"},
+                        }),
+                        _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                        _sse_event("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                            "usage": {"output_tokens": 4},
+                        }),
+                    ]
+                    if mode != "eof":
+                        parts.append(_sse_event("message_stop", {"type": "message_stop"}))
+                    self._send_sse_payload(b"".join(parts))
+                    return
+
+                if self.path == "/v1/responses":
+                    if "codex" in ua.lower():
+                        state["seen_codex_ua"] = True
+                    with state_lock:
+                        state["req_seq"] += 1
+                        rid = f"resp-{state['req_seq']}"
+                    inp = req.get("input") or []
+                    has_func_out = any(isinstance(it, dict) and it.get("type") == "function_call_output" for it in inp)
+                    has_schema = isinstance(req.get("text"), dict) and isinstance(req["text"].get("format"), dict)
+                    imode = state["isolation_mode"]
+                    if has_func_out and state["last_abort_id"] is not None:
+                        if imode == "duplicate_concurrent_id":
+                            rid = state["last_abort_id"]
+
+                    mode = state["cx_stream_mode"]
+                    if mode == "sse_error":
+                        self._send_sse_payload(_sse_event("error", {"type": "error", "error": {"message": "responses failure"}}))
+                        return
+
+                    if has_func_out:
+                        if imode == "short_peer_tokens" and state["last_abort_id"] is not None:
+                            in_tok = 100
+                            cached = 0
+                        elif imode == "peer_gets_abort_tokens" and state["last_abort_id"] is not None:
+                            in_tok = 15300
+                            cached = 0
+                        elif imode == "cached_exceeds_input" and state["last_abort_id"] is not None:
+                            in_tok = 15040
+                            cached = 16180
+                        else:
+                            in_tok = 15040
+                            cached = state["cx_turn2_cached"]
+                    elif has_schema:
+                        in_tok = 14250
+                        cached = 0
+                    else:
+                        in_tok = 14280
+                        cached = 0
+
+                    status = "completed"
+                    msg_item_id = f"msg_{rid}"
+                    out_text = "OK"
+                    stream_chunks = ["OK"]
+                    out_items = [{
+                        "type": "message", "status": "completed", "id": msg_item_id, "role": "assistant",
+                        "content": [{"type": "output_text", "text": out_text, "annotations": []}],
+                    }]
+                    if has_schema:
                         smode = state["schema_mode"]
                         if smode == "bad_values":
-                            msg = {"role": "assistant", "content": '{"station":"bad","ok":42}'}
-                            fr = "stop"
+                            out_text = '{"component":"bad","passed":42,"summary":"x"}'
+                            stream_chunks = [out_text]
                         elif smode == "reasoning_only":
-                            msg = {"role": "assistant", "content": None, "reasoning_content": "thinking..."}
-                            fr = "stop"
+                            out_items = [{"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "thinking..."}]}]
+                            stream_chunks = []
                         elif smode == "extra_key":
-                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true,"extra":1}'}
-                            fr = "stop"
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok","extra":1}'
+                            stream_chunks = [out_text]
                         elif smode == "truncated":
-                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true}'}
-                            fr = "length"
+                            status = "incomplete"
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
+                            stream_chunks = [out_text]
+                        elif smode == "stream_mismatch":
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
+                            stream_chunks = ["OK"]
+                        elif smode == "late_delta":
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
+                            stream_chunks = ['{"component":"KV001","passed":true,"summary":"layout ok"']
                         else:
-                            msg = {"role": "assistant", "content": '{"station":"AB123","ok":true}'}
-                            fr = "stop"
-                        resp = {"choices": [{"message": msg, "finish_reason": fr}]}
-                    else:
-                        last_user = str(msgs[-1].get("content", "")) if msgs else ""
-                        if "telemetry store" in last_user:
-                            cached = state["fg_cached_tokens"]
-                        elif len(msgs) >= 4:
-                            cached = state["cached_tokens_turn2"]
-                        else:
-                            cached = 0
-                        timings = {"cache_n": cached, "predicted_n": 8}
-                        if state["draft_mode"] == "ok":
-                            timings["draft_n"] = 6
-                            timings["draft_n_accepted"] = 4
-                        resp = {
-                            "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
-                            "usage": {"prompt_tokens_details": {"cached_tokens": cached}},
-                            "timings": timings,
-                        }
+                            out_text = '{"component":"KV001","passed":true,"summary":"layout ok"}'
+                            stream_chunks = ['{"component":"KV001",', '"passed":true,"summary":"layout ok"}']
+                        if smode != "reasoning_only":
+                            out_items[0]["content"][0]["text"] = out_text
+
+                    usage = None if mode == "no_usage" else {
+                        "input_tokens": in_tok, "output_tokens": 8, "total_tokens": in_tok + 8,
+                        "input_tokens_details": {"cached_tokens": cached},
+                    }
+                    parts = []
+                    if mode != "completed_only":
+                        parts.extend([
+                            _sse_event("response.created", {
+                                "type": "response.created",
+                                "response": {"id": rid, "object": "response", "status": "in_progress", "output": []},
+                            }),
+                            _sse_event("response.in_progress", {
+                                "type": "response.in_progress",
+                                "response": {"id": rid, "object": "response", "status": "in_progress", "output": []},
+                            }),
+                        ])
+                        if stream_chunks:
+                            parts.append(_sse_event("response.output_item.added", {
+                                "type": "response.output_item.added",
+                                "item": {"type": "message", "id": msg_item_id, "role": "assistant", "status": "in_progress", "content": []},
+                            }))
+                            for delta_txt in stream_chunks:
+                                parts.append(_sse_event("response.output_text.delta", {
+                                    "type": "response.output_text.delta",
+                                    "item_id": msg_item_id,
+                                    "delta": delta_txt,
+                                }))
+                    if mode != "eof":
+                        comp_id = f"{rid}-other" if mode == "mixed_id" else rid
+                        completed_resp = {"id": comp_id, "object": "response", "status": status, "output": out_items}
+                        if usage is not None:
+                            completed_resp["usage"] = usage
+                        parts.append(_sse_event("response.completed", {
+                            "type": "response.completed", "response": completed_resp,
+                        }))
+                        if has_schema and state["schema_mode"] == "late_delta":
+                            parts.append(_sse_event("response.output_text.delta", {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "delta": "}",
+                            }))
+                    self._send_sse_payload(b"".join(parts))
+                    return
+
+                if self.path == "/v1/chat/completions":
+                    msgs = req.get("messages") or []
+                    for m in msgs:
+                        if isinstance(m.get("content"), list):
+                            if any(part.get("type") == "image_url" for part in m["content"]):
+                                state["seen_vision"] = True
+                    timings = {"cache_n": 0, "predicted_n": 8}
+                    if state["draft_mode"] == "ok":
+                        timings["draft_n"] = 6
+                        timings["draft_n_accepted"] = 4
+                    resp = {
+                        "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+                        "timings": timings,
+                    }
                     self._send_json(200, resp)
                     return
+
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -642,14 +875,10 @@ class VerifyLocalTests(unittest.TestCase):
         t.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
-            _, short_text, _ = verify_local.resolve_prompt("512")
-            _, long_text, _ = verify_local.resolve_prompt("36864")
+            traces = {k: verify_local.resolve_trace(k)[1] for k in verify_local.TRACES}
             cfg = {
                 "base_url": url,
-                "short_prompt_text": short_text,
-                "long_prompt_tier": "36864",
-                "long_prompt_text": long_text,
-                "long_prompt_reason": "unit test",
+                "traces": traces,
                 "e2e_output_tokens": 2,
                 "timeout": 15,
                 "cancel_order_timeout_s": 0.4,
@@ -658,160 +887,254 @@ class VerifyLocalTests(unittest.TestCase):
                 "run_vision": True,
             }
             res = verify_local._run_e2e_session(cfg)
+            self.assertNotIn("long_prompt_tier", res)
+            self.assertNotIn("long_prompt_reason", res)
             scenarios = res["scenarios"]
             self.assertEqual(
                 set(scenarios),
                 {
-                    "stream_contract", "tool_and_grammar", "prefix_cache_multiturn",
-                    "cancel_and_slot_hygiene", "concurrent_queue_and_cancel",
-                    "long_prompt", "mtp_multiturn", "vision_prefix",
+                    "claude_code_trace", "codex_cli_trace",
+                    "concurrent_cancel_and_cache", "long_prompt",
+                    "mtp_multiturn", "vision_prefix",
                 },
             )
             for name, info in scenarios.items():
                 self.assertEqual(info["status"], "pass", f"{name} failed: {info}")
-            self.assertTrue(state["seen_tool"])
-            self.assertTrue(state["seen_responses"])
+            self.assertTrue(state["seen_anthropic_ua"])
+            self.assertTrue(state["seen_codex_ua"])
+            self.assertTrue(state["seen_long_turn3"])
             self.assertTrue(state["seen_vision"])
-            self.assertGreaterEqual(state["concurrent_streams"], 3)
-            self.assertEqual(scenarios["cancel_and_slot_hygiene"]["recovery_shared_tokens"], 1)
+            self.assertEqual(scenarios["claude_code_trace"]["turn2_cache_read_tokens"], 15200)
+            self.assertEqual(scenarios["codex_cli_trace"]["turn2_cached_tokens"], 14100)
+            self.assertEqual(scenarios["codex_cli_trace"]["schema_component"], "KV001")
+            self.assertEqual(scenarios["concurrent_cancel_and_cache"]["claude_turn2_cached_tokens"], 16150)
+            self.assertEqual(res["actual_n_ctx"], 131072)
+            self.assertNotIn("tier", scenarios["long_prompt"])
+            self.assertEqual(scenarios["long_prompt"]["trace_turn"], "turn3_long")
+            self.assertEqual(scenarios["long_prompt"]["n_ctx"], 131072)
+            self.assertEqual(scenarios["long_prompt"]["input_tokens"], 60150)
+            self.assertEqual(scenarios["long_prompt"]["cached_tokens"], 16150)
+            self.assertEqual(scenarios["long_prompt"]["uncached_tokens"], 44000)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
-            self.assertIn("Phase 2: Candidate E2E", md)
+            self.assertIn("Phase 2: Candidate E2E Real-Trace Checks", md)
+            self.assertNotIn("tier=", md)
+            self.assertIn("`claude_code_trace` | PASS", md)
+            self.assertIn("`codex_cli_trace` | PASS", md)
+            self.assertIn("`concurrent_cancel_and_cache` | PASS", md)
             self.assertIn("`long_prompt` | PASS", md)
-            self.assertIn("`concurrent_queue_and_cancel` | PASS", md)
 
-            # F2 negatives: SSE error, premature EOF, and omitted usage must fail tool_and_grammar.
-            for sm in ("sse_error", "eof", "no_usage"):
-                with self.subTest(stream_mode=sm):
-                    state["stream_mode"] = sm
+            # Default E2E session (no optional flags) always runs all 4 core scenarios including long_prompt.
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            res_default = verify_local._run_e2e_session(
+                dict(cfg, run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(
+                set(res_default["scenarios"]),
+                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"},
+            )
+            for name, info in res_default["scenarios"].items():
+                self.assertEqual(info["status"], "pass", f"default {name} failed: {info}")
+
+            # F2 negatives (Anthropic /v1/messages): SSE error, premature EOF, and zero cache_read_input_tokens.
+            for sm in ("sse_error", "eof"):
+                with self.subTest(cc_stream_mode=sm):
+                    state["cc_stream_mode"] = sm
                     neg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["stream_contract", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
-                    self.assertEqual(neg["scenarios"]["tool_and_grammar"]["status"], "fail")
-            state["stream_mode"] = "ok"
+                    self.assertEqual(neg["scenarios"]["claude_code_trace"]["status"], "fail")
+            state["cc_stream_mode"] = "ok"
 
-            # F3 negatives: invalid schema values, reasoning-only null content, extra keys, and length truncation.
-            for scm in ("bad_values", "reasoning_only", "extra_key", "truncated"):
+            # Anthropic /v1/messages negatives: zero or template-only (1 tok) cache_read_input_tokens.
+            for bad_cc in (0, 1):
+                with self.subTest(cc_turn2_cached=bad_cc):
+                    state["cc_turn2_cached"] = bad_cc
+                    state["cc_turn2_calls"] = 0
+                    neg_cc_cache = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_cc_cache["scenarios"]["claude_code_trace"]["status"], "fail")
+            state["cc_turn2_cached"] = 15200
+
+            # OpenAI /v1/responses negatives: SSE error, premature EOF, missing usage, completed-only, mixed ID.
+            for sm in ("sse_error", "eof", "no_usage", "completed_only", "mixed_id"):
+                with self.subTest(cx_stream_mode=sm):
+                    state["cx_stream_mode"] = sm
+                    neg = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg["scenarios"]["codex_cli_trace"]["status"], "fail")
+            state["cx_stream_mode"] = "ok"
+
+            # Zero, template-only (1 tok), or >input_tokens cached_tokens must fail codex_cli_trace.
+            for bad_cx in (0, 1, 16180):
+                with self.subTest(cx_turn2_cached=bad_cx):
+                    state["cx_turn2_cached"] = bad_cx
+                    neg_cx_cache = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_cx_cache["scenarios"]["codex_cli_trace"]["status"], "fail")
+            state["cx_turn2_cached"] = 14100
+
+            # Schema negatives: bad values, reasoning-only, extra key, incomplete status, mismatch, and late delta after completed.
+            for scm in ("bad_values", "reasoning_only", "extra_key", "truncated", "stream_mismatch", "late_delta"):
                 with self.subTest(schema_mode=scm):
                     state["schema_mode"] = scm
                     neg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["stream_contract", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
-                    self.assertEqual(neg["scenarios"]["tool_and_grammar"]["status"], "fail")
+                    self.assertEqual(neg["scenarios"]["codex_cli_trace"]["status"], "fail")
             state["schema_mode"] = "ok"
 
-            # F4 negatives: immediate EOF (0 bytes), zero cached tokens, AND recovery-only template prefix (cached=1).
+            # F4 & F9 negatives on concurrent_cancel_and_cache: EOF, coalesced terminal, and lost/template-only cache.
             state["cancel_mode"] = "eof"
             neg_eof = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
-            self.assertEqual(neg_eof["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
-            self.assertIn("non-terminal generation event", neg_eof["scenarios"]["cancel_and_slot_hygiene"]["error"])
+            self.assertEqual(neg_eof["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            self.assertIn("non-terminal generation event", neg_eof["scenarios"]["concurrent_cancel_and_cache"]["error"])
 
             state["cancel_mode"] = "coalesced_finish"
-            with self.assertRaisesRegex(RuntimeError, "finish_reason"):
-                verify_local._e2e_cancel_and_slot_hygiene(cfg)
+            neg_cf = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_cf["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            self.assertIn("terminal message event", neg_cf["scenarios"]["concurrent_cancel_and_cache"]["error"])
             state["cancel_mode"] = "ok"
 
-            for bad_fg_cached in (0, 1):
-                with self.subTest(bad_fg_cached=bad_fg_cached):
-                    state["fg_cached_tokens"] = bad_fg_cached
+            for bad_cached in (0, 1, 500):
+                with self.subTest(post_cancel_cc_cached=bad_cached):
+                    state["cc_turn2_calls"] = 0
+                    state["last_abort_id"] = None
+                    state["post_cancel_cc_cached"] = bad_cached
                     neg_fg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
                     )
-                    self.assertEqual(neg_fg["scenarios"]["cancel_and_slot_hygiene"]["status"], "fail")
-                    self.assertIn("recovery shared prefix", neg_fg["scenarios"]["cancel_and_slot_hygiene"]["error"])
-            state["fg_cached_tokens"] = 380
+                    self.assertEqual(neg_fg["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+                    self.assertIn("cache_read_input_tokens", neg_fg["scenarios"]["concurrent_cancel_and_cache"]["error"])
+
+            # F3 regression: both initial turn2 and post-cancel hits confined to 1 template token must fail BOTH scenarios,
+            # and standalone post-cancel with cached=1 must fail whether count_tokens is enabled or 404.
+            state["cc_turn2_cached"] = 1
+            state["post_cancel_cc_cached"] = 1
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            neg_both_small = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(neg_both_small["scenarios"]["claude_code_trace"]["status"], "fail")
+            self.assertEqual(neg_both_small["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            for ct_on in (True, False):
+                with self.subTest(standalone_small_cache_count_tokens=ct_on):
+                    state["count_tokens_enabled"] = ct_on
+                    state["cc_turn2_calls"] = 2
+                    state["last_abort_id"] = None
+                    neg_sa = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_sa["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            state["count_tokens_enabled"] = True
+            state["cc_turn2_cached"] = 15200
+            state["post_cancel_cc_cached"] = 16150
 
             # F5 negative: unavailable/disabled drafter (missing timings.draft_n) must fail mtp_multiturn.
             state["draft_mode"] = "none"
             neg_mtp = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "concurrent_queue_and_cancel", "long_prompt"], run_mtp=True, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=True, run_vision=False)
             )
             self.assertEqual(neg_mtp["scenarios"]["mtp_multiturn"]["status"], "fail")
             self.assertIn("timings.draft_n", neg_mtp["scenarios"]["mtp_multiturn"]["error"])
             state["draft_mode"] = "ok"
 
-            # F7 negatives: duplicate ALPHA id/payload, swapped A/B, and misrouted peer (abort id / abort tokens / both).
-            for im in ("duplicate_alpha", "swapped_ab", "peer_gets_abort_both", "peer_gets_abort_id", "peer_gets_abort_tokens"):
-                with self.subTest(isolation_mode=im):
-                    state["isolation_mode"] = im
-                    neg_iso = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
-                    )
-                    self.assertEqual(neg_iso["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
+            # F2 positive targeted rerun: skipping codex_cli_trace still measures peer reference cleanly and passes.
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            state["isolation_mode"] = "ok"
+            res_targeted = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
+            )
+            self.assertEqual(res_targeted["scenarios"]["claude_code_trace"]["status"], "pass")
+            self.assertEqual(res_targeted["scenarios"]["concurrent_cancel_and_cache"]["status"], "pass")
+            self.assertEqual(res_targeted["scenarios"]["concurrent_cancel_and_cache"]["peer_input_tokens"], 15040)
+
+            # F2/F7 negatives: duplicate stream ID, short peer tokens, cancelled-request tokens on peer, and cached > input —
+            # both in full runs AND in targeted reruns skipping codex_cli_trace.
+            for skip_list in (["long_prompt"], ["codex_cli_trace", "long_prompt"]):
+                for im in ("duplicate_concurrent_id", "short_peer_tokens", "peer_gets_abort_tokens", "cached_exceeds_input"):
+                    with self.subTest(skip_scenarios=skip_list, isolation_mode=im):
+                        state["cc_turn2_calls"] = 0
+                        state["last_abort_id"] = None
+                        state["isolation_mode"] = im
+                        neg_iso = verify_local._run_e2e_session(
+                            dict(cfg, skip_scenarios=skip_list, run_mtp=False, run_vision=False)
+                        )
+                        self.assertEqual(neg_iso["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             state["isolation_mode"] = "ok"
 
-            # F8 negative 1: active stream finishes with finish_reason + [DONE] before peer arrives.
+            # F8 negative 1: active Claude stream finishes before peer arrives.
             state["cancel_mode"] = "finish_early"
             neg_fin = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
-            self.assertEqual(neg_fin["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
-            self.assertIn("before peer submission", neg_fin["scenarios"]["concurrent_queue_and_cancel"]["error"])
+            self.assertEqual(neg_fin["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            self.assertIn("before peer submission", neg_fin["scenarios"]["concurrent_cancel_and_cache"]["error"])
             state["cancel_mode"] = "ok"
 
-            # F8 negative 2: peer POST is held until after the active stream closes its socket -> must fail ordering.
+            # F8 negative 2: peer POST held until after the active stream closes -> must fail ordering.
             first_cancel_closed.clear()
             state["track_cancel_close"] = True
-            orig_sse = verify_local._http_post_sse
+            orig_sse_ev = verify_local._http_post_sse_events
 
-            def delayed_peer_sse(base_url, path, body, timeout, *, on_request_sent=None):
+            def delayed_peer_sse(base_url, path, body, timeout, *, headers=None, on_request_sent=None):
                 if on_request_sent is not None:
                     first_cancel_closed.wait(timeout=2.0)
-                return orig_sse(base_url, path, body, timeout, on_request_sent=on_request_sent)
+                return orig_sse_ev(base_url, path, body, timeout, headers=headers, on_request_sent=on_request_sent)
 
-            verify_local._http_post_sse = delayed_peer_sse
+            verify_local._http_post_sse_events = delayed_peer_sse
             try:
                 neg_ord = verify_local._run_e2e_session(
-                    dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+                    dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
                 )
             finally:
-                verify_local._http_post_sse = orig_sse
+                verify_local._http_post_sse_events = orig_sse_ev
                 state["track_cancel_close"] = False
-            self.assertEqual(neg_ord["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
-            self.assertIn("ordering failed", neg_ord["scenarios"]["concurrent_queue_and_cancel"]["error"])
+            self.assertEqual(neg_ord["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
+            self.assertIn("ordering failed", neg_ord["scenarios"]["concurrent_cancel_and_cache"]["error"])
 
-            # Concurrency negative: SSE error on concurrent stream fails concurrent_queue_and_cancel.
-            state["stream_mode"] = "sse_error"
-            neg_conc = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["stream_contract", "tool_and_grammar", "prefix_cache_multiturn", "cancel_and_slot_hygiene", "long_prompt"], run_mtp=False, run_vision=False)
+            # Long-turn negative 1: total > 32768 but uncached (total - cached) <= 32768 MUST FAIL!
+            state["long_cached_tokens"] = 16150
+            state["long_uncached_tokens"] = 30000
+            neg_uncached = verify_local._run_e2e_session(
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache"], run_mtp=False, run_vision=False)
             )
-            self.assertEqual(neg_conc["scenarios"]["concurrent_queue_and_cancel"]["status"], "fail")
-            state["stream_mode"] = "ok"
+            self.assertEqual(neg_uncached["scenarios"]["long_prompt"]["status"], "fail")
+            self.assertIn("uncached tokens", neg_uncached["scenarios"]["long_prompt"]["error"])
 
-            # Negative check: zero cached_tokens on turn 2 must fail prefix_cache_multiturn.
-            state["cached_tokens_turn2"] = 0
-            neg1 = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["long_prompt", "concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
-            )
-            self.assertEqual(neg1["scenarios"]["prefix_cache_multiturn"]["status"], "fail")
-            state["cached_tokens_turn2"] = 420
-
-            # Negative check: 36K tier rendering below 32769 tokens must fail long_prompt.
-            state["long_token_count"] = 24000
-            neg2 = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
-            )
-            self.assertEqual(neg2["scenarios"]["long_prompt"]["status"], "fail")
-            self.assertIn("below required floor 32769", neg2["scenarios"]["long_prompt"]["error"])
-
-            # Negative check: n_ctx smaller than rendered prompt must fail explicitly.
-            state["long_token_count"] = 35000
-            state["n_ctx"] = 32768
-            neg3 = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["concurrent_queue_and_cancel"], run_mtp=False, run_vision=False)
-            )
-            self.assertEqual(neg3["scenarios"]["long_prompt"]["status"], "fail")
-            self.assertIn("cannot hold", neg3["scenarios"]["long_prompt"]["error"])
+            # Long-turn negative 2: actual n_ctx smaller than total (cached + uncached + out) MUST FAIL
+            # explicitly with actual n_ctx and required token count (both via count_tokens pre-check and post-check).
+            state["long_uncached_tokens"] = 44000
+            state["n_ctx"] = 57344
+            for ct_on in (True, False):
+                with self.subTest(count_tokens_enabled=ct_on):
+                    state["count_tokens_enabled"] = ct_on
+                    neg_ctx = verify_local._run_e2e_session(
+                        dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache"], run_mtp=False, run_vision=False)
+                    )
+                    self.assertEqual(neg_ctx["scenarios"]["long_prompt"]["status"], "fail")
+                    err = neg_ctx["scenarios"]["long_prompt"]["error"]
+                    self.assertIn("actual n_ctx=57344", err)
+                    self.assertIn("60152 tokens", err)
+            state["count_tokens_enabled"] = True
         finally:
             cancel_release.set()
             srv.shutdown()
             srv.server_close()
 
     def test_concurrent_cancel_id_consistency_and_buffered_completion_regressions(self):
-        """Regression tests for F7 (ID transitions before/after peer) and F8 (buffered vs. fast live streams)."""
+        """Regression tests for F7 (Anthropic ID transitions before/after peer) and F8 (buffered vs. fast live streams)."""
         state = {
             "mode": "fast_live_3ms",
             "n_events": 512,
@@ -819,19 +1142,15 @@ class VerifyLocalTests(unittest.TestCase):
             "aborted_emitted": 0,
         }
         lock = threading.Lock()
+        abort_started = threading.Event()
         peer_arrived = threading.Event()
         abort_disconnected = threading.Event()
         post_peer_leaked = threading.Event()
         precomplete_done = threading.Event()
         stop_all = threading.Event()
 
-        def _tok(msgs):
-            toks = [1]
-            for m in msgs or []:
-                for w in str(m.get("content", "")).split():
-                    toks.append(100 + (sum(ord(ch) for ch in w) % 9000))
-                toks.append(9)
-            return toks
+        def _ev(name, obj):
+            return f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode("utf-8")
 
         class ChunkedHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -839,35 +1158,64 @@ class VerifyLocalTests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
-            def _json(self, obj):
-                body = json.dumps(obj).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
-                msgs = req.get("messages") or []
-                if self.path == "/apply-template":
-                    self._json({"tokens": _tok(msgs)})
+                with lock:
+                    state["req_seq"] += 1
+                    seq = state["req_seq"]
+
+                if self.path == "/v1/responses":
+                    rid = f"resp-r-{seq}"
+                    if abort_started.is_set():
+                        peer_arrived.set()
+                        if state["mode"] == "fast_live_3ms":
+                            abort_disconnected.wait(2.0)
+                        elif state["mode"] == "post_peer_id_leak":
+                            rid = "msg-leaked-peer"
+                    payload = (
+                        _ev("response.created", {"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+                        + _ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": "ok"})
+                        + _ev("response.completed", {
+                            "type": "response.completed",
+                            "response": {
+                                "id": rid, "status": "completed",
+                                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                                "usage": {"input_tokens": 15000, "output_tokens": 2, "total_tokens": 15002, "input_tokens_details": {"cached_tokens": 14000}},
+                            },
+                        })
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                     return
-                if self.path != "/v1/chat/completions":
+
+                if self.path == "/v1/messages/count_tokens" or not self.path.startswith("/v1/messages"):
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
 
-                with lock:
-                    state["req_seq"] += 1
-                    cid = f"cmpl-r-{state['req_seq']}"
-                pt = len(_tok(msgs))
-                last_text = str(msgs[-1].get("content", "")) if msgs else ""
-                is_cancel = bool(req.get("ignore_eos"))
-                is_peer = "concurrent peer recovery" in last_text
+                mid = f"msg-r-{seq}"
+                msgs = req.get("messages") or []
+                is_cancel = len(msgs) <= 2 and req.get("max_tokens") == 512
+                if not is_cancel:
+                    payload = (
+                        _ev("message_start", {"type": "message_start", "message": {"id": mid, "usage": {"input_tokens": 100, "cache_read_input_tokens": 16000, "output_tokens": 0}}})
+                        + _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}})
+                        + _ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})
+                        + _ev("message_stop", {"type": "message_stop"})
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
 
+                abort_started.set()
                 self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -875,8 +1223,7 @@ class VerifyLocalTests(unittest.TestCase):
                 self.end_headers()
 
                 def send_sse(raw):
-                    b = raw if isinstance(raw, bytes) else f"data: {json.dumps(raw)}\n\n".encode("utf-8")
-                    self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                    self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
                     self.wfile.flush()
 
                 def end_chunked():
@@ -885,87 +1232,78 @@ class VerifyLocalTests(unittest.TestCase):
 
                 mode = state["mode"]
                 try:
-                    if is_cancel:
-                        if mode == "role_id_change":
-                            send_sse({"id": "cmpl-role-a", "choices": [{"delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
-                            send_sse({"id": "cmpl-content-b", "choices": [{"delta": {"content": "hi"}, "finish_reason": None}]})
-                            stop_all.wait(0.5)
-                            return
-                        if mode == "post_peer_id_leak":
-                            send_sse({"id": cid, "choices": [{"delta": {"content": "hi"}, "finish_reason": None}]})
-                            peer_arrived.wait(2.0)
-                            send_sse({"id": "cmpl-leaked-peer", "choices": [{"delta": {"content": "peer-leak"}, "finish_reason": None}]})
-                            post_peer_leaked.set()
-                            stop_all.wait(0.5)
-                            return
-                        if mode == "precompleted":
-                            for i in range(state["n_events"]):
-                                send_sse({"id": cid, "choices": [{"delta": {"content": f"t{i}"}, "finish_reason": None}]})
-                            send_sse({"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]})
-                            send_sse(b"data: [DONE]\n\n")
-                            end_chunked()
-                            precomplete_done.set()
-                            return
-                        if mode == "fast_live_3ms":
-                            # Fast live stream emitting every 3 ms; stops as soon as client disconnects.
-                            for i in range(512):
-                                send_sse({"id": cid, "choices": [{"delta": {"content": f"t{i}"}, "finish_reason": None}]})
-                                state["aborted_emitted"] = i + 1
-                                if stop_all.wait(0.003):
-                                    break
-                            return
-                    if is_peer:
-                        peer_arrived.set()
-                        if mode == "fast_live_3ms":
-                            # Single-slot behavior: queued peer waits until the canceled stream disconnects.
-                            abort_disconnected.wait(2.0)
-                        elif mode == "post_peer_id_leak":
-                            cid = "cmpl-leaked-peer"
-                    send_sse({"id": cid, "choices": [{"delta": {"content": "ok"}, "finish_reason": None}]})
-                    send_sse({"id": cid, "choices": [{"delta": {}, "finish_reason": "stop"}]})
-                    if (req.get("stream_options") or {}).get("include_usage"):
-                        send_sse({"id": cid, "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": 2, "total_tokens": pt + 2}})
-                    send_sse(b"data: [DONE]\n\n")
-                    end_chunked()
+                    if mode == "id_change":
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": "msg-a"}}))
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": "msg-b"}}))
+                        send_sse(_ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}))
+                        stop_all.wait(0.5)
+                        return
+                    if mode == "post_peer_id_leak":
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": mid}}))
+                        send_sse(_ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}))
+                        peer_arrived.wait(2.0)
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": "msg-leaked-peer"}}))
+                        post_peer_leaked.set()
+                        stop_all.wait(0.5)
+                        return
+                    if mode == "precompleted":
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": mid}}))
+                        for i in range(state["n_events"]):
+                            send_sse(_ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"t{i}"}}))
+                        send_sse(_ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": state["n_events"]}}))
+                        send_sse(_ev("message_stop", {"type": "message_stop"}))
+                        end_chunked()
+                        precomplete_done.set()
+                        return
+                    if mode == "fast_live_3ms":
+                        send_sse(_ev("message_start", {"type": "message_start", "message": {"id": mid}}))
+                        for i in range(512):
+                            send_sse(_ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": f"t{i}"}}))
+                            state["aborted_emitted"] = i + 1
+                            if stop_all.wait(0.003):
+                                break
+                        return
                 except (BrokenPipeError, ConnectionResetError, OSError):
-                    if is_cancel:
-                        abort_disconnected.set()
+                    abort_disconnected.set()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
-            _, short_text, _ = verify_local.resolve_prompt("512")
+            traces = {k: verify_local.resolve_trace(k)[1] for k in verify_local.TRACES}
             base_cfg = {
                 "base_url": url,
-                "short_prompt_text": short_text,
+                "traces": traces,
                 "e2e_output_tokens": 2,
                 "timeout": 10,
                 "cancel_order_timeout_s": 2.0,
             }
 
-            # 1. Fast live stream (3 ms/tok, 512 tokens) + single-slot queued peer MUST PASS and abort early.
+            # 1. Fast live stream (3 ms/tok, 512 tokens) + single-slot queued Codex peer MUST PASS and abort early.
             state["mode"] = "fast_live_3ms"
             state["aborted_emitted"] = 0
+            abort_started.clear()
             peer_arrived.clear()
             abort_disconnected.clear()
-            res_fast = verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+            res_fast = verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
             self.assertNotEqual(res_fast["aborted_id"], res_fast["peer_id"])
             self.assertLess(state["aborted_emitted"], 100)
 
-            # 2. F7 regression A: ID changes between initial role chunk and first content chunk -> FAIL.
-            state["mode"] = "role_id_change"
-            with self.assertRaises(RuntimeError) as ctx_role:
-                verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
-            self.assertIn("changed completion id mid-stream", str(ctx_role.exception))
+            # 2. F7 regression A: Anthropic message id changes mid-stream -> FAIL.
+            state["mode"] = "id_change"
+            abort_started.clear()
+            with self.assertRaises(RuntimeError) as ctx_id:
+                verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
+            self.assertIn("changed message id mid-stream", str(ctx_id.exception))
 
-            # 3. F7 regression B: canceled stream receives a delta with peer's ID after peer submission -> FAIL.
+            # 3. F7 regression B: canceled stream receives a different message id after peer submission -> FAIL.
             state["mode"] = "post_peer_id_leak"
+            abort_started.clear()
             peer_arrived.clear()
             post_peer_leaked.clear()
-            orig_sse = verify_local._http_post_sse
+            orig_sse = verify_local._http_post_sse_events
 
-            def peer_wait_leak(base_url, path, body, timeout, *, on_request_sent=None):
+            def peer_wait_leak(base_url, path, body, timeout, *, headers=None, on_request_sent=None):
                 def _signal_after_leak():
                     post_peer_leaked.wait(2.0)
                     time.sleep(0.01)
@@ -973,37 +1311,39 @@ class VerifyLocalTests(unittest.TestCase):
                         on_request_sent()
                 return orig_sse(
                     base_url, path, body, timeout,
+                    headers=headers,
                     on_request_sent=_signal_after_leak if on_request_sent is not None else None,
                 )
 
-            verify_local._http_post_sse = peer_wait_leak
+            verify_local._http_post_sse_events = peer_wait_leak
             try:
                 with self.assertRaises(RuntimeError) as ctx_leak:
-                    verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
-                self.assertIn("changed completion id mid-stream", str(ctx_leak.exception))
+                    verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
+                self.assertIn("changed message id mid-stream", str(ctx_leak.exception))
             finally:
-                verify_local._http_post_sse = orig_sse
+                verify_local._http_post_sse_events = orig_sse
 
-            # 4. F8 regression: stream pre-completes with 9, 16, or 512 events + [DONE] before peer POST -> FAIL.
+            # 4. F8 regression: stream pre-completes with 9, 16, or 512 deltas + message_stop before peer POST -> FAIL.
             state["mode"] = "precompleted"
             for n_ev in (9, 16, 512):
                 with self.subTest(precompleted_events=n_ev):
                     state["n_events"] = n_ev
+                    abort_started.clear()
                     precomplete_done.clear()
 
-                    def peer_after_precomplete(base_url, path, body, timeout, *, on_request_sent=None):
+                    def peer_after_precomplete(base_url, path, body, timeout, *, headers=None, on_request_sent=None):
                         if on_request_sent is not None:
                             precomplete_done.wait(2.0)
                             time.sleep(0.02)
-                        return orig_sse(base_url, path, body, timeout, on_request_sent=on_request_sent)
+                        return orig_sse(base_url, path, body, timeout, headers=headers, on_request_sent=on_request_sent)
 
-                    verify_local._http_post_sse = peer_after_precomplete
+                    verify_local._http_post_sse_events = peer_after_precomplete
                     try:
                         with self.assertRaises(RuntimeError) as ctx_pre:
-                            verify_local._e2e_concurrent_queue_and_cancel(base_cfg)
+                            verify_local._e2e_concurrent_cancel_and_cache(base_cfg)
                         self.assertIn("before peer submission", str(ctx_pre.exception))
                     finally:
-                        verify_local._http_post_sse = orig_sse
+                        verify_local._http_post_sse_events = orig_sse
         finally:
             stop_all.set()
             srv.shutdown()
