@@ -2360,9 +2360,7 @@ static void ggml_compute_forward_concat_f32(
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = src0->ne[dim];
 
-    // Partition a transposed append by output row too, even for a single sequence.
-    const bool transposed_tail = dim == 0 && nb11 == sizeof(float);
-    if (nb00 == sizeof(float) && (nb10 == sizeof(float) || transposed_tail) && nb0 == sizeof(float)) {
+    if (nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
         const int64_t nr = ne3 * ne2 * ne1;
         int64_t ir0, ir1;
         const int64_t q = nr / nth;
@@ -2382,11 +2380,7 @@ static void ggml_compute_forward_concat_f32(
                 if (ne00 > 0) {
                     memcpy(y, x0, (size_t) ne00 * sizeof(float));
                 }
-                if (nb10 != sizeof(float)) {
-                    for (int64_t i = 0; i < ne10; ++i) {
-                        memcpy(y + (ne00 + i) * sizeof(float), x1 + i * nb10, sizeof(float));
-                    }
-                } else if (ne0 > ne00) {
+                if (ne0 > ne00) {
                     memcpy(y + (size_t) ne00 * sizeof(float), x1, (size_t) (ne0 - ne00) * sizeof(float));
                 }
             } else if (i1 < ne01 && i2 < ne02 && i3 < ne03) {

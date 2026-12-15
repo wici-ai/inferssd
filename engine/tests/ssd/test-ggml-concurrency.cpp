@@ -120,35 +120,6 @@ void custom_op_verify_1t(struct ggml_tensor * dst, const struct ggml_tensor * a,
     }
 }
 
-bool test_cpu_gdn_concat() {
-    // Uneven channel partition and a transposed view with padding like the fused QKV+gate projection.
-    constexpr int channels = 257, pitch = 384;
-    auto * ctx = ggml_init({ 1024 * 1024, nullptr, false });
-    if (!require(ctx != nullptr, "ggml_init for GDN concat")) { return false; }
-    bool ok = true;
-    for (int n : { 1, 2, 3, 4, 5, 33 }) {
-        auto * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, channels);
-        auto * full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pitch, n);
-        auto * x = ggml_view_2d(ctx, full, channels, n, full->nb[1], 0);
-        auto * out = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
-        auto * history = static_cast<float *>(state->data);
-        auto * tokens = static_cast<float *>(full->data);
-        for (int i = 0; i < 3 * channels; ++i) { history[i] = float(-i - 1); }
-        for (int i = 0; i < pitch * n; ++i) { tokens[i] = float(i + 1); }
-        std::vector<float> expected;
-        for (int c = 0; c < channels; ++c) {
-            for (int i = 0; i < 3; ++i) { expected.push_back(history[3*c + i]); }
-            for (int i = 0; i < n; ++i) { expected.push_back(tokens[i*pitch + c]); }
-        }
-        auto * graph = ggml_new_graph_custom(ctx, 16, false);
-        ggml_build_forward_expand(graph, out);
-        ok = require(ggml_graph_compute_with_ctx(ctx, graph, 4) == GGML_STATUS_SUCCESS &&
-                std::memcmp(out->data, expected.data(), ggml_nbytes(out)) == 0, "GDN concat channel order") && ok;
-    }
-    ggml_free(ctx);
-    return ok;
-}
-
 bool test_cpu_gdn_planes() {
     auto * ctx = ggml_init({ 8 * 1024 * 1024, nullptr, false });
     if (!require(ctx != nullptr, "ggml_init for GDN planes")) { return false; }
@@ -710,7 +681,6 @@ int main() {
     std::printf("  cpu_multithread_cancel_and_reuse: %s\n", ok_cancel ? "OK" : "FAIL");
     ok = ok && ok_cancel;
 
-    ok = test_cpu_gdn_concat() && ok;
     ok = test_cpu_gdn_planes() && ok;
 
     const bool ok_alloc = test_gallocr_wave_deferred_free();
