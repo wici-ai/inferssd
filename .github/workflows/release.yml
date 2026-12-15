@@ -1,6 +1,7 @@
 name: Release
 
-# Releases a commit of main, its head unless revision names an earlier one, as its version,
+# Releases a commit of main that passed the release check (its commit status `release-check` is
+# success), its head unless revision names an earlier one, as its version,
 # <yymmdd>.<build> (261119.300): the checked macOS and Windows (Vulkan and CUDA) packages of one
 # commit, signed. Each reaches the CDN and the installers' package
 # list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
@@ -70,6 +71,9 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
     outputs:
       revision: ${{ steps.version.outputs.revision }}
       tag: ${{ steps.version.outputs.tag }}
@@ -120,6 +124,23 @@ jobs:
           fi
           echo "Releasing $revision as $tag (build $build), after $previous."
           { echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
+      - name: Require the release check
+        # Before any package is built: only a commit that passed the release check on the
+        # verification devices is released. The maintainers' check sets the commit status
+        # `release-check`; its newest state on the commit decides, and no status is a refusal.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.version.outputs.revision }}
+        run: |
+          set -euo pipefail
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REVISION/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "release-check")][0].state // "none"')
+          if [ "$state" != success ]; then
+            echo "::error::$REVISION has not passed the release check (status release-check: $state)."
+            exit 1
+          fi
+          echo "$REVISION passed the release check."
 
   macos:
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
