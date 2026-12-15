@@ -60,8 +60,10 @@ modalities, runtime policies, or broad interface changes.
 ### Blocking categories (the only reasons a PR is blocked)
 
 1. **`contributing`:** Failing Hosted CI on head, invalid PR title, missing third-party license/`NOTICE` or
-   chat-template attribution, public-content hygiene violation, forbidden AI instruction files, or an upstream
-   `llama.cpp` fix that does not demonstrate InferSSD impact.
+   chat-template attribution, public-content hygiene violation, forbidden AI instruction files, an upstream
+   `llama.cpp` fix that does not demonstrate InferSSD impact, or a runtime, model, server, placement, or
+   performance change whose description lacks the `verify-local.py` summary that
+   [Pre-PR self-check](#pre-pr-self-check) requires.
 2. **`correctness`:** Reproducible defect on a supported path (wrong output, crash, deadlock, UB, OOB, broken
    contract) or unapproved numerical approximation (models must run as published GGUF defines them unless the model
    architecture or official recipe defines the approximation).
@@ -73,14 +75,15 @@ modalities, runtime policies, or broad interface changes.
 
 ### What does not block merge
 
-Leave a brief note or file a follow-up issue — never bounce a PR back to the author for these:
+Never bounce a PR back to the author for these. Leave a brief note or file a follow-up issue for the first two; the
+third is the automated reviewer's to fix (see
+[division of responsibilities](#review-workflow-and-responsibility-boundaries)):
 - **Pre-existing `main` limitations:** Gaps that already exist on `main` (always verify `main` first). Do not make
   an unrelated PR pay for pre-existing debt.
 - **Unrealistic or unsupported scenarios:** Failures that only occur under artificial fault injection or unsupported
   topologies (e.g., MIG subdevices), or theoretical worst-case margin concerns when real hardware and tests pass.
-- **Style preferences and minor local polish:** Naming preferences, optional refactors outside scope, minor local
-  repetition inside the PR's own mechanism, or small typos/formatting/doc blemishes. Where a small blemish has a
-  single unambiguous fix, the automated reviewer may clean it up directly rather than bouncing the PR.
+- **Style preferences and minor local polish:** Naming preferences, minor local repetition inside the PR's own
+  mechanism, or small typos/formatting/doc blemishes. Optional refactors outside the PR's scope stay out of the PR.
 
 ## Numerical and performance attribution
 
@@ -126,18 +129,14 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 
 Open PRs as **Draft** while iterating. Drafts run the lint, Python, and title checks. Mark the PR **Ready for review**
 once the local checks below pass. This starts full Hosted CI and, for collaborators with write access, automated
-review. The reviewer waits for Hosted CI before verifying on devices. Fixed verification prompts live in
-[bench/prompts/](bench/prompts/README.md): Phase 1 A/B comparisons use [prompt-512.txt](bench/prompts/prompt-512.txt)
-by default, and Phase 2 E2E runs a mandatory long prompt — [prompt-36864.txt](bench/prompts/prompt-36864.txt)
-(`> 32,768` tokens) whenever `engine/ggml/` or `engine/src/` changed, and [prompt-4096.txt](bench/prompts/prompt-4096.txt)
-otherwise. The filenames give approximate lengths; actual token counts depend on the tokenizer and chat template.
+review. The reviewer waits for Hosted CI before verifying on devices.
 
 | Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
 | Every PR | Run one-command preflight (PR title, layout, layering, public scan on committed + uncommitted edits, diff whitespace, fast script unit tests, scope summary) | [scripts/dev/preflight.py](scripts/dev/preflight.py) |
 | Python framework / bench | Run full Python CI suite (`ruff`, `ruff format --check`, `mypy`, `pytest`) via `preflight.py --python`; compare frozen cross-platform launches offline first | [scripts/dev/preflight.py](scripts/dev/preflight.py) (`--python`) · [framework/README.md](framework/README.md#development-checks) · [docs/reference/machine-profile.md](docs/reference/machine-profile.md) |
 | Native C++/CUDA/HIP/Vulkan/Metal | Configure/build affected preset (`ggml-cuda` also builds HIP/ROCm) and run `ctest -L ci` under an 8 GiB cgroup scope on Linux with no unexpected skips; register model-free tests via `inferssd_ci_test` | [scripts/dev/check-native.py](scripts/dev/check-native.py) · [docs/development/testing.md](docs/development/testing.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) |
-| Runtime, model, server, placement, or perf | Run unified same-device verification: Phase 1 base vs. candidate `512`-token A/B (`numeric` + `default`, optional `--both-orders`) plus Phase 2 single-server candidate E2E (streaming contract, tool/JSON-schema regex/`/v1/responses`, multi-turn prefix cache + reasoning, mid-stream cancel recovery + foreground prefix continuity, concurrent request queuing/cancel isolation, and mandatory long prompt — auto-selected `4K` generally or `36K` crossing `32,768` tokens whenever `engine/ggml/` or `engine/src/` changes, asserting no `ubatch=1` fallback; add `--mtp` or `--mmproj` when touching those paths). Record exact SHAs, hardware class, backend, model/quant, counters, and E2E results | [scripts/dev/verify-local.py](scripts/dev/verify-local.py) · [bench/prompts/](bench/prompts/README.md) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
+| Runtime, model, server, placement, or perf | Run unified same-device verification via `scripts/dev/verify-local.py` (add `--mtp` or `--mmproj` when touching speculative or vision paths) and paste the Markdown summary it prints into the PR description (see [pr-verification.md](docs/development/pr-verification.md)) | [scripts/dev/verify-local.py](scripts/dev/verify-local.py) · [docs/development/pr-verification.md](docs/development/pr-verification.md) · [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) |
 
 ## Review workflow and responsibility boundaries
 
@@ -152,9 +151,9 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
   - **Automated reviewer owns:** verifying code, CI, and hardware behavior, and — when the approach is approved and
-    the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests, or
-    mechanical hygiene/doc blemishes directly in one verified commit instead of bouncing the PR back (never altering
-    design/API choices and never introducing workarounds).
+    the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests,
+    mechanical hygiene, doc blemishes, and minor local polish directly in one verified commit instead of bouncing the
+    PR back or leaving them as notes (never altering design/API choices and never introducing workarounds).
   - **Maintainer owns:** merging clean maintainer-only paths (`.github/workflows/**`, `.github/actions/**`,
     `.github/CODEOWNERS`, root `AGENTS.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md`, CI gate scripts,
     `scripts/release/**`, and the installers `scripts/install.sh` and `scripts/install.ps1`), resolving explicit
@@ -175,6 +174,9 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
 - **Repository cleanliness:** Do not add tool-specific or nested AI instruction files or directories (`CLAUDE.md`,
   `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely
   in this root `AGENTS.md` and `docs/`. Enforced by [scripts/ci/check-layout.py](scripts/ci/check-layout.py).
+- **Documentation updates:** Every fact has one home. An update rewrites the sentence, table row, or step that
+  owns the fact; it does not append a note beside the old wording or state the fact again in a second place.
+  Each document reads as written for the current state.
 - **Licensing & attribution:**
   - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) declare licensing for InferSSD source at the repository root.
     Do **not** add per-file `SPDX-License-Identifier` headers to InferSSD files.

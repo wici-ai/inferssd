@@ -79,6 +79,13 @@ static void test_memory_cache() {
     require(add({ 1, 2, 3, 4, 7, 8, 30, 31, 32 }, 6), "the second conversation is cached");
     require(cache.states.size() == 3, "two conversations behind one shared prefix do not replace each other");
 
+    // A projector-enabled slot can still have a text-only history.
+    const llama_tokens text = { 1, 2, 3, 4, 7, 8, 30, 31, 32 };
+    cache.states.back().tokens = server_tokens(text, true);
+    const server_tokens continuation({ 1, 2, 3, 4, 7, 8, 33, 32, 34 }, true);
+    require(cache.conversation_tokens(continuation, 6, "").get_tokens() == text, "projector with text-only history");
+    cache.states.back().tokens = server_tokens(text, false);
+
     // the first conversation again, its history rendered differently after the opening
     require(add({ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23 }, 6), "the newer state is cached");
     require(cache.states.size() == 3, "the newer state replaces the earlier one");
@@ -89,6 +96,37 @@ static void test_memory_cache() {
     // a state without a known opening (a raw completion) that runs along a conversation removes nothing
     require(add({ 1, 2, 3, 4, 7, 8, 40, 41, 42, 43 }, 0), "a prompt with no known opening is cached");
     require(cache.states.size() == 4, "a prompt with no known opening replaces nothing");
+}
+
+static void test_original_prefill_wins() {
+    server_prompt_cache cache(0, 0);
+    const server_tokens next({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 18 }, false);
+    const auto slot = make_prompt({}, 0);
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17 }, 6));
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 10, 11, 12 }, 6));
+    const auto saved = cache.conversation_tokens(next, 6, "");
+    llama_tokens rewritten = next.get_tokens();
+    const auto used = server_tokens_reuse_text(saved.get_tokens(), rewritten, [](llama_token id) -> std::string {
+        return id == 10 ? "a" : id == 11 ? "b" : id == 13 ? "ab" : "";
+    });
+    require(used == 9 && rewritten.size() == 14, "split reply reconciles with five tokens left");
+    const auto improves = [&](int64_t slot_reuse = 0) {
+        return cache.reduces_prefill(slot, next, slot_reuse, rewritten.size() - used, nullptr);
+    };
+    require(!improves(), "the older exact state leaves just one token");
+
+    auto & longer = cache.states.front();
+    longer.tokens = server_tokens({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 19 }, false);
+    require(improves(), "a partial match alone cannot restore the longer state");
+    require(!improves(8), "keep the live slot when the remaining work ties");
+    auto & cp = longer.checkpoints.emplace_back();
+    cp.n_tokens = 10;
+    cp.data = { 1 };
+    require(!improves(), "a restorable checkpoint leaves only three tokens");
+    cp.n_tokens = 8;
+    require(!improves(), "preserve original IDs on a checkpoint tie");
+    cp.n_tokens = 7;
+    require(improves(), "a shorter checkpoint loses to the reconciled state");
 }
 
 struct temp_dir {
@@ -111,6 +149,33 @@ struct temp_dir {
         return res;
     }
 };
+
+static void test_partial_eviction() {
+    const temp_dir dir;
+    constexpr auto partial = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    server_prompt_cache cache(0, 0, partial);
+    const llama_tokens prefix(128, 1);
+    const auto branch = [&](llama_token token) {
+        auto ids = prefix;
+        ids.insert(ids.end(), 256, token);
+        return ids;
+    };
+    const auto add = [&](const llama_tokens & ids, const char * name, int64_t opening) {
+        require(server_prompt_cache_testing::add_file_metadata(cache, make_prompt(ids, opening), dir.file(name),
+                                                               8 * ids.size(), partial) != nullptr, "seed partial cache");
+    };
+    add(prefix, "prefix.prompt", 0);
+    add(branch(2), "a.prompt", 160);
+    add(branch(3), "b.prompt", 160);
+    cache.limit_size = 2 * 384 * 8;
+    cache.update();
+    for (llama_token id : {2, 3, 4}) {
+        auto ids = branch(id);
+        ids.push_back(5);
+        const auto reused = server_prompt_cache_testing::best_available(cache, server_tokens(ids, false), {}, partial);
+        require(reused == (id == 4 ? 128 : 384), "partial removal preserves both conversations and the shared prefix");
+    }
+}
 
 static void test_disk_cache() {
     const temp_dir dir;
@@ -147,6 +212,22 @@ static void test_disk_cache() {
     require(cache.states.size() == 3 && exists(f_a1) && exists(f_b1) && exists(f_prefix),
             "two conversations behind one shared prefix do not replace each other");
 
+    // After an intervening tool request, the same reply 'ab' comes back as one token.
+    const server_tokens next({ 1, 2, 3, 4, 5, 6, 13, 12, 14 }, false);
+    const auto saved = cache.conversation_tokens(next, 6, "");
+    require(saved.get_tokens() == a1.tokens.get_tokens(), "recover the displaced conversation's tokenization");
+    const auto piece = [](llama_token id) -> std::string {
+        return id == 10 ? "a" : id == 11 ? "b" : id == 13 ? "ab" : "";
+    };
+    llama_tokens merged = next.get_tokens();
+    require(server_tokens_reuse_text(saved.get_tokens(), merged, piece) == 9 &&
+            merged == llama_tokens({ 1, 2, 3, 4, 5, 6, 10, 11, 12, 14 }), "same text continues the full state");
+    require(cache.conversation_tokens(next, 6, "other").empty() &&
+            cache.conversation_tokens(next, 0, "").empty() &&
+            cache.conversation_tokens(server_tokens({ 1, 2, 3, 4, 5, 8, 13, 12, 14 }, false), 6, "").empty(),
+            "do not borrow another adapter or conversation");
+    require(cache.conversation_tokens(a1.tokens, 6, "").empty(), "exact token hits need no reconciliation");
+
     // the first conversation again, parting from its earlier state after the opening
     require(add(make_prompt({ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23 }, 6), f_a2), "the newer state is cached");
     require(cache.states.size() == 3, "the newer state replaces the earlier one");
@@ -173,6 +254,30 @@ static void test_disk_cache() {
     require(add(make_prompt({ 1, 2, 3, 4, 7, 8, 60, 61, 62, 63 }, 6), f_b2), "the second conversation is cached again");
     require(cache.states.size() == 3 && !exists(f_b1) && exists(f_b2) && exists(f_a5) && exists(f_prefix),
             "each conversation keeps its newest state");
+
+    cache.limit_size = 10;
+    cache.update();
+    require(exists(f_prefix) && !exists(f_a5) && exists(f_b2) && cache.size() == 10,
+            "under disk pressure keep the shared prefix and the latest conversation");
+
+    cache.limit_size = 5;
+    cache.update();
+    require(!exists(f_prefix) && exists(f_b2) && cache.size() == 5,
+            "the prefix must yield when only the newest state fits");
+
+    const auto expect_lru = [&](auto adjust, const char * message) {
+        cache.states.clear();
+        require(add(make_prompt({ 1, 2, 3, 4 }, 0), dir.file("prefix.prompt")) &&
+                add(make_prompt({ 1, 2, 3, 4, 5, 6, 7 }, 6), dir.file("a1.prompt")) &&
+                add(make_prompt({ 1, 2, 3, 4, 8, 9, 10 }, 6), dir.file("b1.prompt")), "seed eviction test");
+        adjust(cache.states.back());
+        cache.limit_size = cache.size() - 1;
+        cache.update();
+        require(!exists(f_prefix) && exists(f_a1) && exists(f_b1), message);
+    };
+    expect_lru([&](server_prompt & p) { p.checkpoints.push_back(checkpoint); }, "a checkpoint already covers the prefix");
+    expect_lru([](server_prompt & p) { p.adapter_key = "other"; }, "another adapter does not share the prefix");
+    expect_lru([](server_prompt & p) { p.read_only = true; }, "published states do not count as writable descendants");
 }
 
 // The chat request step reports where the shared prefix and the conversation's opening end in the prompt.
@@ -203,6 +308,26 @@ static void test_chat_request_reports_the_opening() {
     require(prefix(one_turn, "shared_prefix_chars") == system, "the shared prefix ends after the system message");
     require(prefix(one_turn, "conversation_prefix_chars") == system + first,
             "the opening ends after the first user message");
+
+    const auto fetched = [&](const std::string & text) {
+        const json messages = json::array({ { {"role", "system"}, {"content", "Be brief."} },
+                                             { {"role", "user"}, {"content", text} } });
+        return parse(messages.dump().c_str());
+    };
+    const std::string header = "\nWeb page content:\n---\n";
+    for (size_t end : { 32, 4095, 4096, 4097, 8192 }) {
+        const std::string page = header + std::string(end - header.size(), 'a') + "\n---\n\n";
+        const auto summary = fetched(page + "Summarize.");
+        const std::string page_prefix = system + "<|im_start|>user\n" + page;
+        require(prefix(summary, "page_prefix_chars") == page_prefix &&
+                prefix(fetched(page + "Find the price."), "page_prefix_chars") == page_prefix,
+                "the fetched page can be reused with a different question");
+        require(summary.at("prompt") == page_prefix + "Summarize.<|im_end|>\n<|im_start|>assistant\n",
+                "the page checkpoint leaves the prompt unchanged");
+        require(!fetched("Notes:\n---\n" + page).contains("page_prefix_chars"), "ordinary pasted text is unchanged");
+        require(!fetched(page).contains("page_prefix_chars"), "a missing question has no boundary");
+    }
+    require(!fetched("Web page content:\n---\n---\nAsk").contains("page_prefix_chars"), "missing page");
 
     const json later = parse(R"([{"role": "system", "content": "Be brief."},
                                  {"role": "user", "content": "What is two plus two?"},
@@ -1427,8 +1552,10 @@ static void test_responses_recommended_plugins_move() {
 int main() {
     try {
         test_supersedes();
+        test_original_prefill_wins();
         test_memory_cache();
         test_disk_cache();
+        test_partial_eviction();
         test_chat_request_reports_the_opening();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();

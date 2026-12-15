@@ -22,9 +22,14 @@ permissions:
   contents: read
 
 # One run per pull request at a time; a newer event waits for the current run instead of killing its device jobs.
+# Waiting runs are kept, up to 100 (queue: max), and start one at a time, normally in arrival order. By default
+# GitHub keeps only the newest one: an edit of the title or description, which the job skips, would then replace
+# the waiting run of a new commit, and that commit would never be reviewed. The order does not matter: a waiting
+# run whose head is no longer the newest ends at once.
 concurrency:
   group: pr-agent-${{ github.event.pull_request.number || inputs.number }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   pr-agent:

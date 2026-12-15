@@ -120,6 +120,10 @@ server_prefix_tail tokenize_slice(const llama_vocab * vocab,
             }
             return n > 0 && n < body.size() ? int64_t(n) : 0;
         };
+        const int64_t page = prefix_tokens_at(json_value(data, "page_prefix_chars", size_t(0)));
+        if (page > 0) {
+            result.page_tail = int64_t(body.size()) - page;
+        }
         const int64_t branch_toks = prefix_tokens_at(context_branch_chars);
         const int64_t end_toks    = prefix_tokens_at(context_end_chars);
         if (end_toks > branch_toks) {
@@ -367,6 +371,7 @@ bool server_adaptive_prefill::build_prompt(const server_prompt_cache::published_
     }
     out_tokens              = std::move(prefix);
     out_points              = {};
+    out_points.n_page       = tail->page_tail > 0 ? int64_t(out_tokens.size()) - tail->page_tail : 0;
     out_points.n_shared     = int64_t(cut);
     ctx_prefix = std::max(ctx_prefix, int64_t(head.size())); // save the recomputed context for later turns
     out_points.n_context    = ctx_prefix > int64_t(cut) ? ctx_prefix : 0;

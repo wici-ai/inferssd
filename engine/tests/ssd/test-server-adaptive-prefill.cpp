@@ -1,4 +1,5 @@
 #include "inferssd/adaptive-prefill.h"
+#include "inferssd/identifiers.h"
 #include "server-chat.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -63,6 +64,23 @@ int main(int argc, char ** argv) {
     const std::string digest_a(64, 'a');
     const std::string digest_b(64, 'b');
 
+    // A literal stand-in in a follow-up makes the prefix revert to the original path.
+    const auto env = server_identifier_env::current();
+    if (env.home.size() >= 4 && !env.home_stand_in.empty() && env.home != env.home_stand_in) {
+        json body = {{"messages", json::array({
+            {{"role", "system"}, {"content", std::string(1024, 'x') + " Directory: " + env.home}},
+            {{"role", "user"}, {"content", "hello"}},
+        })}};
+        const auto first = parse_pinned(body, chat, false);
+        body["messages"][1]["content"] = env.home_stand_in;
+        const auto a = first.at("prompt").get<std::string>();
+        const auto b = parse_pinned(body, chat, false).at("prompt").get<std::string>();
+        const size_t common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
+        require(common < first.at("shared_prefix_chars").get<size_t>() &&
+                first.value("context_branch_points_chars", json::array()) == json::array({common}),
+                "checkpoint at the first changed identifier inside the shared prefix");
+    }
+
     // 1. Generic system_only request: header validation, literal <|im_end|> safety, and prefix splice.
     {
         json body = {
@@ -103,6 +121,37 @@ int main(int argc, char ** argv) {
         const auto special_end = common_tokenize(vocab, "<|im_end|>", false, true).front();
         const auto end_count = std::count(out.get_tokens().begin(), out.get_tokens().end(), special_end);
         require(end_count == 2, "literal <|im_end|> in user text stays ordinary text (no extra special token)");
+    }
+
+    // A pinned user opener is not a replacement for a fetched page.
+    {
+        const std::string page = "Web page content:\n---\n" + std::string(512, 'p') +
+                                 "\nThe ticket costs 12345 credits.\n---\n";
+        const auto data = parse_pinned({{"messages", json::array({
+                {{"role", "system"}, {"content", "Read the page."}},
+                {{"role", "user"}, {"content", page + "What does it cost?"}},
+        })}}, chat);
+        req.headers["X-WiCi-Prefill-Prefix"] = digest_a;
+        const auto plan = server_client_prefix(req, data, vocab, sessions);
+        const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
+        const std::string system = "<|im_start|>system\n" + std::string(640, 's') + "<|im_end|>\n";
+        const int64_t shared = tokens(system).size();
+        server_prompt_cache::published_entry pub{server_tokens(tokens(system + "<|im_start|>user\nstock"), false), {shared}};
+        server_tokens out;
+        server_prompt_points pts;
+        int64_t opening = 0;
+        require(plan.build_prompt(pub, false, 4096, out, pts, opening), "build pinned WebFetch");
+        const auto text = common_detokenize(vocab, out.get_tokens(), true);
+        require(text.find(page + "What does it cost?") != std::string::npos &&
+                text.find("stock") == std::string::npos, "retain page and question in the final pinned input");
+        require(plan.mode == server_adaptive_prefill::splice_mode::system_only && pts.n_context == 0,
+                "a page checkpoint is independent of the context splice");
+        const auto size = int64_t(out.size());
+        require(pts.n_page > shared && pts.n_page < size - 4, "keep the page inside the final batch");
+        require(pts.keep_position(shared, size - 4, true) == pts.n_page &&
+                pts.keep_position(shared, size - 4, false) == size - 4, "only use a page checkpoint for caching");
+        require(server_prompt_batch_end(shared, size, size, pts, size, false, false, false) == size,
+                "the page does not force a second weight pass");
     }
 
     // 2. Responses (Codex-style) system_context: pin at </collaboration_mode> checkpoint, keep extras in full,

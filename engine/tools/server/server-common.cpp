@@ -2000,6 +2000,26 @@ json oaicompat_chat_params_parse(
                 }
             }
             if (n_chars > 0) {
+                // WebFetch puts its question after the page. Keep a checkpoint before
+                // that question without modifying the prompt or reusing an answer.
+                const auto & first = inputs.messages[n_system];
+                if (!n_context_chars && inputs.tools.empty() && inputs.messages.size() == n_system + 1 &&
+                        first.role == "user" && first.content_parts.size() <= 1) {
+                    const auto & text = first.content_parts.empty() ? first.content : first.content_parts.front().text;
+                    constexpr std::string_view header = "Web page content:\n---\n";
+                    const size_t start = !text.empty() && text.front() == '\n' ? 1 : 0;
+                    if (text.compare(start, header.size(), header) == 0) {
+                        const size_t end = text.rfind("\n---\n");
+                        const size_t question = end == std::string::npos ? end : text.find_first_not_of(" \t\r\n", end + 5);
+                        if (question != std::string::npos && end > start + header.size()) {
+                            // A page is request content. It must never move the published-prefix splice.
+                            const size_t boundary = words_start_chars(n_system, question);
+                            if (boundary > n_chars) {
+                                llama_params["page_prefix_chars"] = boundary;
+                            }
+                        }
+                    }
+                }
                 llama_params["shared_prefix_chars"] = n_chars;
                 if (n_context_chars > n_chars) {
                     llama_params["context_prefix_chars"] = n_context_chars;
@@ -2067,6 +2087,16 @@ json oaicompat_chat_params_parse(
                         }
                     }
                     branch.push_back(part_end(render(n_lead, part, nullptr), more));
+                }
+                // A tool result containing a literal stand-in can disable identifier replacement
+                // for the next request. Keep the identical part of the shared prompt in that case.
+                if (!identifiers.empty()) {
+                    const auto shared = chat_params.prompt.substr(0, n_chars);
+                    const auto cut = part_end(shared, identifiers.to_identifiers(shared, false));
+                    if (cut > 0 && cut < n_chars) {
+                        branch.push_back(cut);
+                        context_branch.push_back(cut);
+                    }
                 }
                 if (user_context_system && n_context_chars > n_chars && inputs.messages[1].content_parts.empty() &&
                         user_context_data_chars <= inputs.messages[1].content.size()) {

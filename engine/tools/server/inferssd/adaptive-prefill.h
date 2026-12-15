@@ -27,6 +27,8 @@ struct server_prefix_tail {
     int64_t      context_end    = 0; // optional suffix checkpoint at the end of the reusable context prefix
     int64_t      context_branch = 0; // optional branch point inside context_end (after user system context, before env)
 
+    int64_t      page_tail      = 0; // tokens after the fetched page, independent of the spliced prefix
+
     bool empty() const { return suffix.empty(); }
 };
 

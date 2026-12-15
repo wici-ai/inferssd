@@ -74,7 +74,21 @@ struct llama_prefill_ubatch_hint {
     uint32_t initial_probe         = 0;     // direct first probe from failure telemetry (0 = none)
     uint32_t min_step              = 256;   // search alignment granularity floor
     bool     target_already_failed = false; // skip redundant reserve(target) call
+    bool     repeated_refit        = false; // the real graph refused a successful stand-in
 };
+
+// A trim allows one same-size retry per request. A successful stand-in matters only
+// until the real graph is admitted, even when another batch has the same shape.
+struct llama_prefill_refit_state {
+    bool trimmed = false;
+    uint32_t probed_ubatch = 0;
+
+    bool repeated(uint32_t failed) const { return probed_ubatch != 0 && probed_ubatch == failed; }
+    void admitted() { probed_ubatch = 0; }
+};
+
+// Release the failed pass and keep its measured working set out of subsequent graph-only estimates.
+void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release);
 
 // One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
 // granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
@@ -490,7 +504,7 @@ private:
     bool in_reserve_compute_graph = false;
     bool in_refittable_prefill_reserve = false;
     bool in_prefill_refit_probe = false;
-    bool cpu_prefill_trimmed_this_request = false;
+    llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
     bool last_reserve_refused_cpu_fallback = false;
     struct prefill_refit_failure {

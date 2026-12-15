@@ -216,6 +216,7 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     }
     const int64_t n_context = server_prompt_prefix_tokens(vocab, data, tokens, "context_prefix_chars");
     points.n_context = n_context > points.n_shared ? n_context : 0;
+    points.n_page = server_prompt_prefix_tokens(vocab, data, tokens, "page_prefix_chars");
     const int64_t n_kept = std::max(points.n_shared, points.n_context);
     const json context_chars = json_value(data, "context_branch_points_chars", json::array());
     int64_t n_tool_point = 0; // the last point among the tools
@@ -1656,6 +1657,9 @@ private:
         slots.clear();
 
         const auto ctx_seq_rm_type = common_context_can_seq_rm(ctx);
+        // Sliding windows and draft-only rollback cannot trim an arbitrary cached tail.
+        const auto cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
+            ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
         // the load's passes are done: the SSD expert caches take their experts before any request
         server_ssd_preload(ctx);
         llama_set_abort_callback(ctx, server_decode_cancel::abort_callback, &decode_cancel);
@@ -1680,9 +1684,7 @@ private:
             slot.n_ctx = n_ctx_slot;
 
             slot.ctx_seq_rm_type   = ctx_seq_rm_type;
-            // a state that rolls back only a draft's rows caches prompts as one that removes no tail does
-            slot.cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
-                ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
+            slot.cache_seq_rm_type = cache_seq_rm_type;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -1774,7 +1776,7 @@ private:
         } else if (!params_base.cache_disk.empty()) {
             SRV_WRN("prompt cache is on disk in %s, size limit: %d MiB\n", params_base.cache_disk.c_str(), params_base.cache_disk_mib);
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0, cache_seq_rm_type);
             try {
                 prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
             } catch (const std::exception & e) {
@@ -1789,7 +1791,7 @@ private:
             }
             SRV_WRN("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, cache_seq_rm_type);
         } else {
             SRV_WRN("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1951,17 +1953,19 @@ private:
     // The prompt takes the slot's cached token ids where its text continues them (server_tokens_reuse_text): a
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
     // instead of parting from it inside the reply and prefilling the reply again.
-    void reuse_cached_text(const server_slot & slot, server_task & task) {
+    bool reuse_cached_text(server_slot & slot, server_task & task, const server_tokens * saved = nullptr,
+                           bool prefer_longest = false) {
+        const auto & cached = saved ? *saved : slot.prompt.tokens;
         const llama_tokens * task_tokens = task.tokens.get_tokens_if_text_only();
-        const llama_tokens * slot_tokens = slot.prompt.tokens.get_tokens_if_text_only();
+        const llama_tokens * slot_tokens = cached.get_tokens_if_text_only();
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || !task_tokens ||
                 !slot_tokens || slot_tokens->empty() || !llama_get_causal_attn(ctx) ||
-                !slot.prompt.rows_in_place()) {
-            return;
+                (!saved && !slot.prompt.rows_in_place())) {
+            return false;
         }
-        const size_t n_before = slot.prompt.tokens.get_common_prefix(task.tokens);
-        if (n_before == slot.prompt.tokens.size()) {
-            return;
+        const size_t n_before = cached.get_common_prefix(task.tokens);
+        if (n_before == cached.size()) {
+            return false;
         }
         llama_tokens tokens = *task_tokens;
         // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
@@ -1972,8 +1976,19 @@ private:
                           LLAMA_TOKEN_ATTR_UNUSED));
             return text ? common_token_to_piece(ctx, t, false) : std::string();
         });
-        if (n_after == n_before) {
-            return;
+        if (n_after == n_before || tokens.size() >= size_t(slot.n_ctx)) {
+            return false;
+        }
+        server_tokens candidate(tokens, false);
+        if (saved) {
+            // A stale file or a refused restore must not change the incoming tokenization.
+            if (n_after != cached.size() || n_after >= tokens.size() ||
+                    !prompt_cache->reduces_prefill(slot.prompt, task.tokens, slot.prompt_reuse(task.tokens),
+                                                   tokens.size() - n_after, ctx) ||
+                    !slot.prompt_load(*prompt_cache, candidate, false, prefer_longest) ||
+                    slot.prompt_reuse(candidate) < int64_t(n_after)) {
+                return false;
+            }
         }
         // the prompt's tokens [n_before, end of the replaced text) became the cached [n_before, n_after)
         const int64_t delta = int64_t(tokens.size()) - int64_t(task.tokens.size());
@@ -1985,8 +2000,9 @@ private:
             task.n_conversation_prefix = 0; // ends inside the replaced text: unknown
         }
         SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
-                n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
-        task.tokens = server_tokens(tokens, false);
+                n_before, n_after, cached.size(), task.tokens.size(), tokens.size());
+        task.tokens = std::move(candidate);
+        return true;
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
@@ -2134,7 +2150,14 @@ private:
                     ret->prompt.checkpoints.clear();
                     ret->prompt.adapter_key = task_lora.key;
                 }
-                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm, adaptive)) {
+                bool restored = false;
+                if (task_lora.key && task_lora.reuse_text && !task.prewarm && task.n_conversation_prefix > 0 &&
+                        ret->cache_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                        int64_t(ret->prompt.tokens.get_common_prefix(task.tokens)) < task.n_conversation_prefix) {
+                    const auto saved = prompt_cache->conversation_tokens(task.tokens, task.n_conversation_prefix, *task_lora.key);
+                    restored = !saved.empty() && reuse_cached_text(*ret, task, &saved, adaptive);
+                }
+                if (!restored && task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm, adaptive)) {
                     ret->prompt_clear(false);
                 }
 
@@ -2906,7 +2929,7 @@ private:
             want(n);
         }
         if (n1 == slot.task->n_tokens()) {
-            want(n1 - 4);
+            want(points.keep_position(n0, n1 - 4, slot.task->params.cache_prompt));
         }
         if (params_base.checkpoint_every_nt > 0) {
             const int64_t every = params_base.checkpoint_every_nt;
@@ -4686,8 +4709,10 @@ private:
                         if (prompt_cache) { prompt_cache->fill_kept(ctx, -1); }
                         materialize_all_end_checkpoints();
                         // The buffer was reserved before admission and remains owned by this memory.
-                        GGML_ASSERT(llama_state_seq_keep_at(ctx, slot.id, n_end));
-                        slot.prompt_batch.n_kept                   = n_end;
+                        // Reuse the final in-batch checkpoint for another question about this page.
+                        const auto keep = slot.task->points.keep_position(n_slot_start, n_end, slot.task->params.cache_prompt);
+                        GGML_ASSERT(llama_state_seq_keep_at(ctx, slot.id, keep));
+                        slot.prompt_batch.n_kept                   = keep;
                         slot.prompt_batch.kept_row_end             = batch.n_tokens;
                         slot.prompt_batch.kept_materialize_on_save = true;
                         force_single_slot_batch                    = true;
@@ -4702,7 +4727,8 @@ private:
                             if (llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
                                 slot.prompt_batch.n_kept                   = n_kept;
                                 slot.prompt_batch.kept_row_end             = batch.n_tokens;
-                                slot.prompt_batch.kept_materialize_on_save = false;
+                                // Preserve a branch inside the shared prefix before the final batch reuses the keep buffer.
+                                slot.prompt_batch.kept_materialize_on_save = n_kept < slot.task->points.n_shared;
                                 if (n_tokens_prev == 0) {
                                     force_single_slot_batch = true;
                                 }
@@ -5035,11 +5061,12 @@ private:
             i_next = i + n_tokens;
 
             for (auto & slot : slots) {
-                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
-                    checkpoint_decoded_prompt(slot);
-                }
+                // Attach the in-batch checkpoint before saving the shared prefix that contains it.
                 if (slot.prompt_batch.n_kept > 0 && slot.prompt_batch.kept_row_end <= i_next && slot.task) {
                     checkpoint_kept_state(slot);
+                }
+                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
+                    checkpoint_decoded_prompt(slot);
                 }
             }
 
@@ -6498,6 +6525,10 @@ void server_routes::init_routes() {
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
             body[SERVER_PINNED_PREFIX] = true;
+        }
+        const server_anthropic_safeguard_config safeguards = server_anthropic_safeguard_parse(raw_body);
+        if (safeguards.enabled) {
+            body[SERVER_ANTHROPIC_SAFEGUARDS] = safeguards.to_json();
         }
         json body_parsed = oaicompat_chat_params_parse(
             body,

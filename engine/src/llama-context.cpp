@@ -3432,7 +3432,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 cparams.causal_attn,
                 unheld_routed_layers);
             last_prefill_refit_failure = {};
-            cpu_prefill_trimmed_this_request = false;
+            cpu_prefill_refit = {};
             cpu_prefill_used_memo = false;
             const uint32_t cur_mem_gen = memory ? memory->get_generation() : 0;
             const uint64_t cur_homes_gen = expert_homes_generation();
@@ -3760,7 +3760,7 @@ bool llama_context::prefill_refit() {
     if (cpu_sink_runtime && cpu_sink_runtime->has_active_sink()) {
         cpu_sink_runtime->release_host_imports();
     }
-    const bool can_retry_failed_after_trim = !cpu_prefill_trimmed_this_request;
+    const bool can_retry_failed_after_trim = !cpu_prefill_refit.trimmed;
     size_t free_before_trim = 0, free_after_trim = 0, total_lim = 0;
     if (initial_fail.valid && initial_fail.limiting_dev) {
         ggml_backend_dev_memory(initial_fail.limiting_dev, &free_before_trim, &total_lim);
@@ -3768,7 +3768,7 @@ bool llama_context::prefill_refit() {
     }
     // Evict and trim idle retained decode graphs ONLY after a prefill reserve has actually failed.
     const size_t trimmed_instances = trim_backend_graph_caches();
-    cpu_prefill_trimmed_this_request = true;
+    cpu_prefill_refit.trimmed = true;
 
     struct refit_probe_guard {
         bool & flag;
@@ -3815,6 +3815,7 @@ bool llama_context::prefill_refit() {
         hint.requested_tokens      = cpu_prefill_requested_tokens;
         hint.min_step              = 128;
         hint.target_already_failed = true;
+        hint.repeated_refit        = cpu_prefill_refit.repeated(failed);
         const prefill_refit_failure & tel =
             (last_prefill_refit_failure.valid && last_prefill_refit_failure.failed_ubatch == failed)
                 ? last_prefill_refit_failure
@@ -3847,6 +3848,7 @@ bool llama_context::prefill_refit() {
     }
     cparams.n_ubatch = fallback;
     cpu_prefill_selected_ubatch = fallback;
+    cpu_prefill_refit.probed_ubatch = fallback;
     if (ssd_runtime && !ssd_runtime->diagnostics.prefill_graph(cpu_prefill_requested_tokens, 0, fallback)) { return false; }
     LLAMA_LOG_WARN("[ssd_cpu_prefill_graph] event=fallback requested_tokens=%u target_ubatch=%u selected_ubatch=%u "
         "transition_ms=%.3f trimmed_graphs=%zu\n", cpu_prefill_requested_tokens, failed, fallback,
@@ -4719,6 +4721,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // the prompt pass's graph has its memory (reserved above, or the previous graph's): the VRAM tier's prefill
         // phase completes, and its reclaimer is disarmed
         cpu_prefill_reserve_pending = false;
+        cpu_prefill_refit.admitted();
         if (cpu_sink_runtime && !cpu_sink_runtime->phase_complete(false)) {
             LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after the prefill graph's reserve\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -6397,13 +6400,15 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     const bool want_workspace = prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
     bool pass_reserved = false;
     bool workspace_reserved = false;
+    ggml_backend_dev_t failed_pass_dev = nullptr;
     auto rollback_pass = [&]() {
         if (workspace_reserved) {
             cpu_sink_runtime->release_workspace();
             workspace_reserved = false;
         }
         if (pass_reserved) {
-            cpu_sink_runtime->release_pass();
+            llama_prefill_rollback_pass(failed_pass_dev, last_prefill_refit_failure.limiting_keep,
+                    [&]() { cpu_sink_runtime->release_pass(); });
             pass_reserved = false;
         }
     };
@@ -6447,30 +6452,44 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     const uint64_t pages = prefill ? llama_host_gather_bytes(graph, llama_host_page_size(),
         [&](const ggml_tensor * tensor) { return model.file_mapped(tensor); }) : UINT64_MAX;
     ssd::host::allocation_ticket room_ticket;
-    if (host_bytes > 0 || device_bytes > 0 || pages != UINT64_MAX) {
-        auto room = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes, pages);
-        if (!room) {
-            const auto & observed = room.value.observation();
-            LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
-                    "of the limits, %.1f MiB left in the envelope): %s\n", __func__, host_bytes/1048576.0,
-                    device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
-                    room.error.c_str());
+    // A Vulkan iGPU without a resident tier has no tier blocks to reclaim. Account for
+    // its pass buffers and check the heap before evicting RAM experts for a graph that
+    // may need a smaller batch. Other tiers need the host reclaim before reserve_pass.
+    bool check_heap_first = false;
+    if (want_workspace && refit_before_evict && shared_bytes.size() == 1 && device_growth.size() == 1) {
+        const auto dev = shared_bytes.begin()->first;
+        const char * name = ggml_backend_dev_name(dev);
+        check_heap_first = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+            name && std::strncmp(name, "Vulkan", 6) == 0 && cpu_sink_runtime->has_active_sink() &&
+            cpu_sink_runtime->tier_device_bytes_for(nullptr) == 0;
+    }
+    const auto take_graph_room = [&](const char * caller) {
+        if (host_bytes > 0 || device_bytes > 0 || pages != UINT64_MAX) {
+            auto room = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes, pages);
+            if (!room) {
+                const auto & observed = room.value.observation();
+                LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
+                        "of the limits, %.1f MiB left in the envelope): %s\n", caller, host_bytes/1048576.0,
+                        device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
+                        room.error.c_str());
+                rollback_pass();
+                ggml_backend_sched_reset(sched.get());
+                return false;
+            }
+            room_ticket = std::move(room.value);
+        }
+        if (expert_homes_generation() != homes_gen_before) {
+            // Rebuild so evicted layers route via cpu_sink.
+            room_ticket.cancel();
             rollback_pass();
             ggml_backend_sched_reset(sched.get());
             return false;
         }
-        room_ticket = std::move(room.value);
-    }
-    if (expert_homes_generation() != homes_gen_before) {
-        // The host reclaimer evicted held expert layers; rebuild the graph so evicted layers route via cpu_sink.
-        room_ticket.cancel();
-        rollback_pass();
-        ggml_backend_sched_reset(sched.get());
+        return true;
+    };
+    if (!check_heap_first && !take_graph_room(__func__)) {
         return false;
     }
-    // Reserve the GPU tier's prompt-pass working memory after take_room() has reclaimed caches for the graph
-    // and while room_ticket is still pending, so the arbiter prices graph and pass buffers together and
-    // ubatch > 1 is not rejected ahead of cache reclaim (falling back straight to ubatch = 1).
     if (want_pass) {
         if (backend_cpu) {
             sync_cpu_sink_layer_priority();
@@ -6491,9 +6510,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     }
     // A device that shares the host's memory has a limit of its own beside the host's: Metal keeps at most its
     // recommended working set resident, and past it a command buffer fails when it runs, though the allocation went
-    // through. So the graph's growth on such a device fits what the device reports free, once the host's room is taken
-    // (where the GPU tier is on unified memory, it has given back its blocks by then); if homed expert layers occupy
-    // the working set, give back tail layers and have the caller rebuild. A discrete device's allocation fails below.
+    // through. Check what the device reports free after the GPU tier has given back any reclaimable blocks.
+    // If homed layers occupy the working set, give back tail layers and rebuild. Discrete allocations can fail below.
     const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
     auto record_device_failure = [&](const std::map<ggml_backend_dev_t, uint64_t> & demands) {
         if (!prefill || pass_tokens <= 1 || demands.empty()) {
@@ -6534,6 +6552,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         }
         if (fail.valid) {
             last_prefill_refit_failure = fail;
+            failed_pass_dev = fail.limiting_dev;
             if (pass_tokens >= 256 && fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
                 prefill_memo.valid         = true;
                 prefill_memo.bytes_per_tok = double(fail.needed_bytes) / double(pass_tokens);
@@ -6585,6 +6604,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             ggml_backend_sched_reset(sched.get());
             return false;
         }
+    }
+    if (check_heap_first && !take_graph_room(__func__)) {
+        return false;
     }
     // Reserve the pass's CPU workspace while room_ticket is still pending and before ggml_backend_sched_reserve_prepared
     // allocates/faults compute buffers: the host arbiter then prices the graph compute buffers and CPU workspace
@@ -6876,6 +6898,19 @@ bool llama_context::ssd_homes_status(llama_ssd_homes_status & out) const {
     return true;
 }
 
+void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release) {
+    // The failed graph was priced with the pass held. Measure just its release so
+    // the next probe still benefits from scheduler and cache reclamation.
+    size_t before = 0, after = 0, total = 0;
+    if (dev) { ggml_backend_dev_memory(dev, &before, &total); }
+    release();
+    if (total == 0 || before > total) { return; }
+    ggml_backend_dev_memory(dev, &after, &total);
+    if (after > before && after <= total) {
+        keep += std::min<uint64_t>(after - before, UINT64_MAX - keep);
+    }
+}
+
 uint32_t llama_prefill_estimate_ubatch(
         uint32_t failed_ubatch,
         uint32_t requested_tokens,
@@ -6945,6 +6980,16 @@ uint32_t llama_prefill_ubatch_search(
     uint32_t lo = 0, found = 0, failed = target;
     // whether the last reserve was the one of found: a refused probe after it left no graph
     bool holds_found = false;
+    // If the real graph keeps refusing successful stand-ins, free bytes measured
+    // before or after releasing one can be wildly misleading. Halve and recheck.
+    if (hint.repeated_refit && target / 2 >= step && step % std::max(1u, granularity) == 0) {
+        const uint32_t half = (target / 2 / step) * step;
+        if (reserve(half)) {
+            return half;
+        }
+        failed = half;
+    }
+    // A smaller measured estimate can still fit, even below the binary search step.
     if (hint.initial_probe > 0 && hint.initial_probe < failed) {
         const uint32_t p = hint.initial_probe;
         if (reserve(p)) {
