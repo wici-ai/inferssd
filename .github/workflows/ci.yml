@@ -79,6 +79,7 @@ jobs:
           python3 scripts/tests/test-public-scan.py
           python3 scripts/tests/test-check-pr-title.py
           python3 scripts/tests/test-triage.py
+          python3 scripts/tests/test-require-release-check.py
           python3 scripts/tests/test-preflight.py
           python3 scripts/tests/test-check-native.py
           python3 scripts/tests/test-verify-local.py

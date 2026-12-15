@@ -22,6 +22,7 @@ SCRIPT_TESTS = (
     "scripts/tests/test-public-scan.py",
     "scripts/tests/test-check-pr-title.py",
     "scripts/tests/test-triage.py",
+    "scripts/tests/test-require-release-check.py",
 )
 
 
