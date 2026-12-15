@@ -22,6 +22,14 @@
 
 #define UNUSED GGML_UNUSED
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GGML_ALWAYS_INLINE static __forceinline
+#define GGML_NOINLINE static __declspec(noinline)
+#else
+#define GGML_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define GGML_NOINLINE static __attribute__((noinline))
+#endif
+
 // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
 #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
 
@@ -3659,10 +3667,15 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+// PDEP is in microcode on AMD before Zen 3, where the index arithmetic without it is far faster. The body of
+// each IQ1 kernel takes the index path as a constant and is compiled into one function per path, chosen once
+// per call: a test inside the block loop, or both loops in one function, changes how clang compiles the loop
+// that runs.
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq1_s_q8_K_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc, const bool use_pdep) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
+    UNUSED(use_pdep);
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
@@ -3685,19 +3698,23 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         __m256i sumi = _mm256_setzero_si256();
         int sumi1 = 0;
         for (int ib = 0; ib < QK_K/32; ib += 2) {
+            __m256i q1b_1, q1b_2;
 #ifdef __BMI2__
-            const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib], 0x700070007000700ULL);
-            const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib + 1], 0x700070007000700ULL);
-            const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
-            const uint16_t *idx2 = (const uint16_t *)(&packed_idx2);
-            const __m256i q1b_1 = _mm256_set_epi64x(iq1s_grid[idx1[3]], iq1s_grid[idx1[2]], iq1s_grid[idx1[1]], iq1s_grid[idx1[0]]);
-            const __m256i q1b_2 = _mm256_set_epi64x(iq1s_grid[idx2[3]], iq1s_grid[idx2[2]], iq1s_grid[idx2[1]], iq1s_grid[idx2[0]]);
-#else
-            const __m256i q1b_1 = _mm256_set_epi64x(iq1s_grid[qs[3] | ((qh[ib+0] >> 1) & 0x700)], iq1s_grid[qs[2] | ((qh[ib+0] << 2) & 0x700)],
-                                                    iq1s_grid[qs[1] | ((qh[ib+0] << 5) & 0x700)], iq1s_grid[qs[0] | ((qh[ib+0] << 8) & 0x700)]);
-            const __m256i q1b_2 = _mm256_set_epi64x(iq1s_grid[qs[7] | ((qh[ib+1] >> 1) & 0x700)], iq1s_grid[qs[6] | ((qh[ib+1] << 2) & 0x700)],
-                                                    iq1s_grid[qs[5] | ((qh[ib+1] << 5) & 0x700)], iq1s_grid[qs[4] | ((qh[ib+1] << 8) & 0x700)]);
+            if (use_pdep) {
+                const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib], 0x700070007000700ULL);
+                const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib + 1], 0x700070007000700ULL);
+                const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
+                const uint16_t *idx2 = (const uint16_t *)(&packed_idx2);
+                q1b_1 = _mm256_set_epi64x(iq1s_grid[idx1[3]], iq1s_grid[idx1[2]], iq1s_grid[idx1[1]], iq1s_grid[idx1[0]]);
+                q1b_2 = _mm256_set_epi64x(iq1s_grid[idx2[3]], iq1s_grid[idx2[2]], iq1s_grid[idx2[1]], iq1s_grid[idx2[0]]);
+            } else
 #endif
+            {
+                q1b_1 = _mm256_set_epi64x(iq1s_grid[qs[3] | ((qh[ib+0] >> 1) & 0x700)], iq1s_grid[qs[2] | ((qh[ib+0] << 2) & 0x700)],
+                                          iq1s_grid[qs[1] | ((qh[ib+0] << 5) & 0x700)], iq1s_grid[qs[0] | ((qh[ib+0] << 8) & 0x700)]);
+                q1b_2 = _mm256_set_epi64x(iq1s_grid[qs[7] | ((qh[ib+1] >> 1) & 0x700)], iq1s_grid[qs[6] | ((qh[ib+1] << 2) & 0x700)],
+                                          iq1s_grid[qs[5] | ((qh[ib+1] << 5) & 0x700)], iq1s_grid[qs[4] | ((qh[ib+1] << 8) & 0x700)]);
+            }
             qs += 8;
             const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
             const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
@@ -3778,10 +3795,27 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+GGML_NOINLINE void ggml_vec_dot_iq1_s_q8_K_pdep(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_iq1_s_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, true);
+}
+#endif
+
+void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+    if (ggml_cpu_has_fast_pdep()) {
+        ggml_vec_dot_iq1_s_q8_K_pdep(n, s, bs, vx, bx, vy, by, nrc);
+        return;
+    }
+#endif
+    ggml_vec_dot_iq1_s_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, false);
+}
+
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq1_m_q8_K_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc, const bool use_pdep) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
+    UNUSED(use_pdep);
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
@@ -3824,39 +3858,43 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
         for (int ib = 0; ib < QK_K/32; ib += 2) {
+            __m256i q1b_1, q1b_2, delta1, delta2;
 #ifdef __BMI2__
-            const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL)
-                                       | _pdep_u64(*(const uint16_t*)(qh) & 0x7777, 0xf000f000f000f00ULL);
-            const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL)
-                                       | _pdep_u64(*(const uint16_t*)(qh + 2) & 0x7777, 0xf000f000f000f00ULL);
-            const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
-            const uint16_t *idx2 = (const uint16_t *)(&packed_idx2);
-            const __m256i q1b_1 = _mm256_set_epi64x(iq1s_grid[idx1[3]], iq1s_grid[idx1[2]], iq1s_grid[idx1[1]], iq1s_grid[idx1[0]]);
-            const __m256i q1b_2 = _mm256_set_epi64x(iq1s_grid[idx2[3]], iq1s_grid[idx2[2]], iq1s_grid[idx2[1]], iq1s_grid[idx2[0]]);
+            if (use_pdep) {
+                const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL)
+                                           | _pdep_u64(*(const uint16_t*)(qh) & 0x7777, 0xf000f000f000f00ULL);
+                const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL)
+                                           | _pdep_u64(*(const uint16_t*)(qh + 2) & 0x7777, 0xf000f000f000f00ULL);
+                const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
+                const uint16_t *idx2 = (const uint16_t *)(&packed_idx2);
+                q1b_1 = _mm256_set_epi64x(iq1s_grid[idx1[3]], iq1s_grid[idx1[2]], iq1s_grid[idx1[1]], iq1s_grid[idx1[0]]);
+                q1b_2 = _mm256_set_epi64x(iq1s_grid[idx2[3]], iq1s_grid[idx2[2]], iq1s_grid[idx2[1]], iq1s_grid[idx2[0]]);
 
-            // Convert signs to bytes 0x81 (negative) or 0x01 (positive)
-            const uint64_t delta_sign = _pdep_u64(*(const uint32_t*)(qh) & 0x88888888, 0xf0f0f0f0f0f0f0f0ULL);
-            const __m256i delta1 = _mm256_or_si256(mone8, _mm256_cvtepi8_epi64(_mm_set1_epi32(delta_sign)));
-            const __m256i delta2 = _mm256_or_si256(mone8, _mm256_cvtepi8_epi64(_mm_set1_epi32(delta_sign >> 32)));
-#else
-            const __m256i q1b_1 = _mm256_set_epi64x(
-                    iq1s_grid[qs[3] | (((uint16_t)qh[1] << 4) & 0x700)], iq1s_grid[qs[2] | (((uint16_t)qh[1] << 8) & 0x700)],
-                    iq1s_grid[qs[1] | (((uint16_t)qh[0] << 4) & 0x700)], iq1s_grid[qs[0] | (((uint16_t)qh[0] << 8) & 0x700)]
-            );
-            const __m256i q1b_2 = _mm256_set_epi64x(
-                    iq1s_grid[qs[7] | (((uint16_t)qh[3] << 4) & 0x700)], iq1s_grid[qs[6] | (((uint16_t)qh[3] << 8) & 0x700)],
-                    iq1s_grid[qs[5] | (((uint16_t)qh[2] << 4) & 0x700)], iq1s_grid[qs[4] | (((uint16_t)qh[2] << 8) & 0x700)]
-            );
-
-            const __m256i delta1 = _mm256_set_epi64x(qh[1] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[1] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[0] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[0] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
-            const __m256i delta2 = _mm256_set_epi64x(qh[3] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[3] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[2] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[2] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
+                // Convert signs to bytes 0x81 (negative) or 0x01 (positive)
+                const uint64_t delta_sign = _pdep_u64(*(const uint32_t*)(qh) & 0x88888888, 0xf0f0f0f0f0f0f0f0ULL);
+                delta1 = _mm256_or_si256(mone8, _mm256_cvtepi8_epi64(_mm_set1_epi32(delta_sign)));
+                delta2 = _mm256_or_si256(mone8, _mm256_cvtepi8_epi64(_mm_set1_epi32(delta_sign >> 32)));
+            } else
 #endif
+            {
+                q1b_1 = _mm256_set_epi64x(
+                        iq1s_grid[qs[3] | (((uint16_t)qh[1] << 4) & 0x700)], iq1s_grid[qs[2] | (((uint16_t)qh[1] << 8) & 0x700)],
+                        iq1s_grid[qs[1] | (((uint16_t)qh[0] << 4) & 0x700)], iq1s_grid[qs[0] | (((uint16_t)qh[0] << 8) & 0x700)]
+                );
+                q1b_2 = _mm256_set_epi64x(
+                        iq1s_grid[qs[7] | (((uint16_t)qh[3] << 4) & 0x700)], iq1s_grid[qs[6] | (((uint16_t)qh[3] << 8) & 0x700)],
+                        iq1s_grid[qs[5] | (((uint16_t)qh[2] << 4) & 0x700)], iq1s_grid[qs[4] | (((uint16_t)qh[2] << 8) & 0x700)]
+                );
+
+                delta1 = _mm256_set_epi64x(qh[1] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[1] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[0] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[0] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
+                delta2 = _mm256_set_epi64x(qh[3] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[3] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[2] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
+                                           qh[2] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
+            }
             const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
             const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
 
@@ -3983,6 +4021,22 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     UNUSED(scale);
     ggml_vec_dot_iq1_m_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
+}
+
+#if defined(__AVX2__) && defined(__BMI2__)
+GGML_NOINLINE void ggml_vec_dot_iq1_m_q8_K_pdep(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_iq1_m_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, true);
+}
+#endif
+
+void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && defined(__BMI2__)
+    if (ggml_cpu_has_fast_pdep()) {
+        ggml_vec_dot_iq1_m_q8_K_pdep(n, s, bs, vx, bx, vy, by, nrc);
+        return;
+    }
+#endif
+    ggml_vec_dot_iq1_m_q8_K_impl(n, s, bs, vx, bx, vy, by, nrc, false);
 }
 
 void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -4179,13 +4233,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define GGML_ROWS_ALWAYS_INLINE static __forceinline
-#else
-#define GGML_ROWS_ALWAYS_INLINE static inline __attribute__((always_inline))
-#endif
-
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK8_0;
@@ -4215,12 +4263,12 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q8_0_q8_0_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE __m128i ggml_q8_K_hadd_bsums(const block_q8_K * b) {
+GGML_ALWAYS_INLINE __m128i ggml_q8_K_hadd_bsums(const block_q8_K * b) {
     const __m256i q8sums = _mm256_loadu_si256((const __m256i *)b->bsums);
     return _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4302,7 +4350,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q4_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4397,7 +4445,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q5_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
@@ -4465,7 +4513,7 @@ GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_q6_K_q8_K_rows_avx2_n(
     }
 }
 
-GGML_ROWS_ALWAYS_INLINE void ggml_vec_dot_iq4_xs_q8_K_rows_avx2_n(
+GGML_ALWAYS_INLINE void ggml_vec_dot_iq4_xs_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;

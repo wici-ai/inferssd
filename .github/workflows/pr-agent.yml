@@ -4,8 +4,9 @@ name: pr-agent
 
 on:
   pull_request_target:
-    # edited: also when the base changes, so a pull request stacked on another one is reviewed once GitHub
-    # retargets it to main after the one below merges. A head already reviewed is not reviewed again.
+    # edited: when the base changes, so a pull request stacked on another one is reviewed once GitHub retargets
+    # it to main after the one below merges, and when the description changes, which is how an author answers a
+    # change request about the description itself. The reviewer decides whether the head needs another review.
     types: [opened, synchronize, reopened, ready_for_review, edited]
   # A maintainer starts the reviewer by hand, for example on a pull request from an author without write
   # access after reading its head commit.
@@ -23,9 +24,9 @@ permissions:
 
 # One run per pull request at a time; a newer event waits for the current run instead of killing its device jobs.
 # Waiting runs are kept, up to 100 (queue: max), and start one at a time, normally in arrival order. By default
-# GitHub keeps only the newest one: an edit of the title or description, which the job skips, would then replace
-# the waiting run of a new commit, and that commit would never be reviewed. The order does not matter: a waiting
-# run whose head is no longer the newest ends at once.
+# GitHub keeps only the newest one: a later event that the job or the reviewer skips, such as an edit of the
+# title, would then replace the waiting run of a new commit, and that commit would never be reviewed. The order
+# does not matter: a waiting run whose head is no longer the newest ends at once.
 concurrency:
   group: pr-agent-${{ github.event.pull_request.number || inputs.number }}
   cancel-in-progress: false
@@ -33,8 +34,8 @@ concurrency:
 
 jobs:
   pr-agent:
-    # For edited events, run only when the base branch changed (a stacked PR retargeted to main).
-    if: (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) && (github.event.action != 'edited' || github.event.changes.base != null)
+    # For edited events, run only when the base branch or the description changed, not for a title edit.
+    if: (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) && (github.event.action != 'edited' || github.event.changes.base != null || github.event.changes.body != null)
     runs-on: [self-hosted, pr-agent]
     timeout-minutes: 330
     steps:

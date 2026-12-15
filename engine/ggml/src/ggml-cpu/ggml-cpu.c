@@ -92,6 +92,12 @@ struct ggml_riscv_arch_features_type {
 } ggml_riscv_arch_features = { 0 };
 #endif
 
+#if defined(__BMI2__)
+struct ggml_x86_arch_features_type {
+    int fast_pdep;
+} ggml_x86_arch_features = { 0 };
+#endif
+
 #if defined(_WIN32)
 
 #define WIN32_LEAN_AND_MEAN
@@ -819,6 +825,34 @@ static void ggml_init_riscv_arch_features(void) {
 }
 #else
 static void ggml_init_riscv_arch_features(void) {}
+#endif
+
+#if defined(__BMI2__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+// PDEP runs in microcode on AMD cores before Zen 3 (family 19h) and on Hygon's: one call takes hundreds of
+// cycles there, against three on cores that implement it in hardware.
+static void ggml_init_x86_arch_features(void) {
+    unsigned int vendor[4] = { 0, 0, 0, 0 }; // eax, ebx, ecx, edx of leaf 0
+    unsigned int ident[4]  = { 0, 0, 0, 0 }; // eax, ebx, ecx, edx of leaf 1
+#if defined(_MSC_VER)
+    __cpuid((int *)vendor, 0);
+    __cpuid((int *)ident, 1);
+#else
+    __get_cpuid(0, &vendor[0], &vendor[1], &vendor[2], &vendor[3]);
+    __get_cpuid(1, &ident[0], &ident[1], &ident[2], &ident[3]);
+#endif
+    const bool amd   = vendor[1] == 0x68747541 && vendor[3] == 0x69746e65 && vendor[2] == 0x444d4163; // AuthenticAMD
+    const bool hygon = vendor[1] == 0x6f677948 && vendor[3] == 0x6e65476e && vendor[2] == 0x656e6975; // HygonGenuine
+    unsigned int family = (ident[0] >> 8) & 0xf;
+    if (family == 0xf) {
+        family += (ident[0] >> 20) & 0xff;
+    }
+    ggml_x86_arch_features.fast_pdep = !(hygon || (amd && family < 0x19));
+}
 #endif
 
 struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value) {
@@ -3947,6 +3981,14 @@ int ggml_cpu_has_bmi2(void) {
 #endif
 }
 
+int ggml_cpu_has_fast_pdep(void) {
+#if defined(__BMI2__)
+    return ggml_x86_arch_features.fast_pdep;
+#else
+    return 0;
+#endif
+}
+
 int ggml_cpu_has_fma(void) {
 #if defined(__FMA__)
     return 1;
@@ -4152,6 +4194,10 @@ void ggml_cpu_init(void) {
 
 #if defined(__riscv)
         ggml_init_riscv_arch_features();
+#endif
+
+#if defined(__BMI2__)
+        ggml_init_x86_arch_features();
 #endif
 
         is_first_call = false;
