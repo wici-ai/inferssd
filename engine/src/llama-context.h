@@ -87,6 +87,9 @@ struct llama_prefill_refit_state {
     void admitted() { probed_ubatch = 0; }
 };
 
+// Release the failed pass and keep its measured working set out of subsequent graph-only estimates.
+void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release);
+
 // One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
 // granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
 uint32_t llama_prefill_estimate_ubatch(

@@ -6398,13 +6398,15 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     const bool want_workspace = prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
     bool pass_reserved = false;
     bool workspace_reserved = false;
+    ggml_backend_dev_t failed_pass_dev = nullptr;
     auto rollback_pass = [&]() {
         if (workspace_reserved) {
             cpu_sink_runtime->release_workspace();
             workspace_reserved = false;
         }
         if (pass_reserved) {
-            cpu_sink_runtime->release_pass();
+            llama_prefill_rollback_pass(failed_pass_dev, last_prefill_refit_failure.limiting_keep,
+                    [&]() { cpu_sink_runtime->release_pass(); });
             pass_reserved = false;
         }
     };
@@ -6548,6 +6550,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         }
         if (fail.valid) {
             last_prefill_refit_failure = fail;
+            failed_pass_dev = fail.limiting_dev;
             if (pass_tokens >= 256 && fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
                 prefill_memo.valid         = true;
                 prefill_memo.bytes_per_tok = double(fail.needed_bytes) / double(pass_tokens);
@@ -6891,6 +6894,19 @@ bool llama_context::ssd_homes_status(llama_ssd_homes_status & out) const {
     out.total             = uint32_t(homes->total_layers());
     out.plain_target_fits = expert_homes_plain_target_fits && held_target < target;
     return true;
+}
+
+void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release) {
+    // The failed graph was priced with the pass held. Measure just its release so
+    // the next probe still benefits from scheduler and cache reclamation.
+    size_t before = 0, after = 0, total = 0;
+    if (dev) { ggml_backend_dev_memory(dev, &before, &total); }
+    release();
+    if (total == 0 || before > total) { return; }
+    ggml_backend_dev_memory(dev, &after, &total);
+    if (after > before && after <= total) {
+        keep += std::min<uint64_t>(after - before, UINT64_MAX - keep);
+    }
 }
 
 uint32_t llama_prefill_estimate_ubatch(
