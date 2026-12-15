@@ -83,19 +83,20 @@ void run_cpu_fa_sparse_idx_case(
         for (int64_t r = 0; r < nb; ++r) {
             int32_t * row = idx_data.data() + (s * nb + r) * n_idx;
             ggml_fp16_t * drow = dense_data.data() + (s * nb + r) * kv;
-            if (nb >= 4 && r == 0) {
+            if (nb >= 4 && r == 0 && schedule != sparse_schedule::split_kv) {
                 continue; // empty row (all -1)
             }
             const int64_t max_valid = std::min<int64_t>(kv, cap);
             int64_t keep = max_valid;
-            if (max_valid > 1 && r > 1) {
+            if (max_valid > 1 && r > 1 && schedule != sparse_schedule::split_kv) {
                 keep = 1 + ((r * 23 + s * 11) % max_valid);
             }
             for (int64_t k = 0; k < keep; ++k) {
                 std::uniform_int_distribution<int64_t> d(k, kv - 1);
                 std::swap(perm[size_t(k)], perm[size_t(d(gen))]);
             }
-            const int64_t stride = std::max<int64_t>(1, n_idx / std::max<int64_t>(keep, 1));
+            const int64_t stride = schedule == sparse_schedule::rows ? 1 :
+                std::max<int64_t>(1, n_idx / std::max<int64_t>(keep, 1));
             int64_t placed = 0;
             for (int64_t j = 0; j < n_idx && placed < keep; ++j) {
                 if ((j % stride) == 0 || (n_idx - j) <= (keep - placed)) {
@@ -187,6 +188,7 @@ void run_cpu_fa_sparse_idx_case(
         require(got == eval_graph(true), "sparse row scheduling must agree with the reference path");
     } else if (schedule == sparse_schedule::split_kv) {
         for (int64_t row = 0; row < nb; ++row) {
+            ggml_backend_cpu_set_n_threads(cpu, int((n_threads - 1 - row) / nb + 1));
             const auto single = eval_graph(true, row);
             require(std::equal(single.begin(), single.end(), got.begin() + row * single.size()),
                     "sparse verification must agree with single-token decode");
@@ -216,7 +218,42 @@ void run_cpu_fa_sparse_idx_case(
     ggml_backend_free(cpu);
 }
 
+void test_sparse_head_independence(int entries) {
+    // Low but nonzero weights in head zero must not disappear when head one also has low weights.
+    constexpr int width = 256, rows = 2, heads = 2;
+    ggml_context_ptr ctx(ggml_init({ 8 * 1024 * 1024, nullptr, false }));
+    auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, rows, heads);
+    auto * k = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, width, entries);
+    auto * v = ggml_dup_tensor(ctx.get(), k);
+    auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, entries, rows);
+    ggml_set_f32(q, 1.0f);
+    for (int i = 0; i < entries; ++i) {
+        const float value = i % 32 < 16 ? 0.0f : 1.0f;
+        std::fill_n((ggml_fp16_t *) k->data + i * width, width, ggml_fp32_to_fp16(-value));
+        std::fill_n((ggml_fp16_t *) v->data + i * width, width, ggml_fp32_to_fp16(value));
+        for (int row = 0; row < rows; ++row) {
+            ((int32_t *) mask->data)[row * entries + i] = i;
+        }
+    }
+    auto * out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f / 16, 0, 0);
+    ggml_flash_attn_ext_set_mask_mode(out, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+    ggml_build_forward_expand(graph, out);
+    require(ggml_graph_compute_with_ctx(ctx.get(), graph, 8) == GGML_STATUS_SUCCESS, "first sparse graph");
+    const auto * data = (const float *) out->data;
+    const std::vector<float> before(data, data + ggml_nelements(out));
+    std::fill_n((float *) q->data + width * rows, width * rows, 0.0f);
+    require(ggml_graph_compute_with_ctx(ctx.get(), graph, 8) == GGML_STATUS_SUCCESS, "second sparse graph");
+    for (int row = 0; row < rows; ++row) {
+        const int offset = row * heads * width;
+        require(before[offset] > 0 && std::equal(data + offset, data + offset + width, before.begin() + offset),
+                "changing another query head must preserve each nonzero contribution");
+    }
+}
+
 void test_cpu_fa_sparse_idx_vs_dense() {
+    test_sparse_head_independence(256);
+    test_sparse_head_independence(2048);
     // Explicit n_idx == 2 disambiguation from RANGE
     run_cpu_fa_sparse_idx_case( 64,  64, 2, 1, 1,   13,  1, 1,    2,   0, GGML_TYPE_F16,  false,  0.0f, 2);
     run_cpu_fa_sparse_idx_case( 64,  64, 2, 2, 1,   77,  7, 1,    2,   0, GGML_TYPE_F16,  true,   0.0f, 2);
@@ -228,12 +265,16 @@ void test_cpu_fa_sparse_idx_vs_dense() {
     run_cpu_fa_sparse_idx_case(128, 128, 2, 2, 1,  128,  6, 1,   48,   0, GGML_TYPE_Q4_0, false,  0.0f, 2);
     run_cpu_fa_sparse_idx_case(128, 128, 2, 1, 1,   96, 12, 1,   40,   0, GGML_TYPE_F32,  false,  0.0f, 2);
 
-    // Sparse GQA verification, including an empty row and non-uniform selections.
+    // Full sparse GQA rows use independent groups, including an uneven worker split.
     run_cpu_fa_sparse_idx_case(128,  64, 1, 2, 1, 1024, 4, 1, 512, 0, GGML_TYPE_F16, true,  0.0f, 16, sparse_schedule::split_kv);
     run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::split_kv);
+    run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1, 2048, 2, 1, 1024, 0, GGML_TYPE_F16, true,  0.0f,  9, sparse_schedule::split_kv);
+    // 64 valid indices and 448 trailing -1 slots must stay on the row scheduler.
+    run_cpu_fa_sparse_idx_case(128, 128, 1, 2, 1,   64, 2, 1, 512, 0, GGML_TYPE_F16, false, 0.0f, 8, sparse_schedule::rows);
     // One fewer KV entry or one fewer worker leaves too little parallelism to justify a split.
     run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 255, 0, GGML_TYPE_F16, false, 0.0f,  8, sparse_schedule::rows);
     run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  7, sparse_schedule::rows);
+    run_cpu_fa_sparse_idx_case(256, 256, 1, 2, 1, 1024, 2, 1, 256, 0, GGML_TYPE_F16, false, 0.0f,  1, sparse_schedule::rows);
     run_cpu_fa_sparse_idx_case(256, 256, 2, 8, 1,  512, 2, 1, 128, 0, GGML_TYPE_F16, false, 0.0f, 12, sparse_schedule::rows);
 
     // Decode split-KV path (neq1 == 1, n_idx >= 512, nth = 4) and MLA 576/512
