@@ -73,14 +73,17 @@ modalities, runtime policies, or broad interface changes.
 
 ### What does not block merge
 
-Leave a brief note or file a follow-up issue — never bounce a PR back to the author for these:
+Never bounce a PR back to the author for these. Leave a brief note or file a follow-up issue for the first two; the
+automated reviewer polishes the third itself:
 - **Pre-existing `main` limitations:** Gaps that already exist on `main` (always verify `main` first). Do not make
   an unrelated PR pay for pre-existing debt.
 - **Unrealistic or unsupported scenarios:** Failures that only occur under artificial fault injection or unsupported
   topologies (e.g., MIG subdevices), or theoretical worst-case margin concerns when real hardware and tests pass.
-- **Style preferences and minor local polish:** Naming preferences, optional refactors outside scope, minor local
-  repetition inside the PR's own mechanism, or small typos/formatting/doc blemishes. Where a small blemish has a
-  single unambiguous fix, the automated reviewer may clean it up directly rather than bouncing the PR.
+- **Style preferences and minor local polish:** Naming preferences, minor local repetition inside the PR's own
+  mechanism, or small typos/formatting/doc blemishes. The automated reviewer fixes these in its one verified commit
+  instead of leaving them to the author (see
+  [division of responsibilities](#review-workflow-and-responsibility-boundaries)). Optional refactors outside the
+  PR's scope stay out of the PR.
 
 ## Numerical and performance attribution
 
@@ -152,9 +155,9 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
   - **Automated reviewer owns:** verifying code, CI, and hardware behavior, and — when the approach is approved and
-    the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests, or
-    mechanical hygiene/doc blemishes directly in one verified commit instead of bouncing the PR back (never altering
-    design/API choices and never introducing workarounds).
+    the PR branch is writable — closing unambiguous, single-root-cause local defects, missing regression tests,
+    mechanical hygiene, doc blemishes, and minor local polish directly in one verified commit instead of bouncing the
+    PR back or leaving them as notes (never altering design/API choices and never introducing workarounds).
   - **Maintainer owns:** merging clean maintainer-only paths (`.github/workflows/**`, `.github/actions/**`,
     `.github/CODEOWNERS`, root `AGENTS.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md`, CI gate scripts,
     `scripts/release/**`, and the installers `scripts/install.sh` and `scripts/install.ps1`), resolving explicit
