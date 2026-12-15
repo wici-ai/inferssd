@@ -1069,7 +1069,7 @@
       }
     },
     {
-      "name": "turn3_long_36k",
+      "name": "turn3_long",
       "body": {
         "model": "inferssd",
         "messages": [

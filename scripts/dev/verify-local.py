@@ -20,7 +20,7 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      traces — aborts the active Claude Code stream mid-generation while Codex is queued/in-flight, verifies clean
      slot recovery and distinct stream IDs/token counts for Codex, then replays Claude Code turn 2 to confirm
      its ~15K–16K prefix cache survived cancellation and protocol switching.
-  4. `long_prompt`: replays Claude Code `turn3_long_36k` (real subsequent turn of the same conversation reading
+  4. `long_prompt`: replays Claude Code `turn3_long` (real subsequent turn of the same conversation reading
      large engine sources, ~60K–66K total tokens reusing ~16K cached prefix) using the launcher's default max
      context (unless `--e2e-context` is explicitly passed), reports actual server `n_ctx` from `/props` (failing
      explicitly with actual `n_ctx` and required token count if a small-memory device cannot fit the turn),
@@ -61,7 +61,7 @@ PROMPTS = {
 TRACES = {
     "claude_code": (
         "claude-code-multiturn.json",
-        "14204097e5937a74229f01723e79b573ea9982050a90f0033a16967cae8e796a",
+        "884a6a58e649c750c333db1ae94998f042a02e9bd46ff21f3d707097e89b9fe2",
     ),
     "codex_cli": (
         "codex-cli-multiturn.json",
@@ -2143,7 +2143,7 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
 
 
 def _e2e_long_prompt(cfg):
-    """Replay Claude Code turn3_long_36k: real continuation reading large engine files,
+    """Replay Claude Code turn3_long: real continuation reading large engine files,
     asserting uncached prefill tokens (total - cached) > 32,768 and explicit actual n_ctx headroom."""
     base_url = cfg["base_url"]
     n_out = cfg["e2e_output_tokens"]
@@ -2154,7 +2154,7 @@ def _e2e_long_prompt(cfg):
 
     trace = _load_cfg_trace(cfg, "claude_code")
     headers = trace.get("headers") or {}
-    body = _trace_turn(trace, "turn3_long_36k")
+    body = _trace_turn(trace, "turn3_long")
     body["stream"] = True
     body["temperature"] = 0
     body["max_tokens"] = n_out
@@ -2162,7 +2162,7 @@ def _e2e_long_prompt(cfg):
     counted = _count_anthropic_input_tokens(base_url, body, min(req_timeout, 60), headers=headers)
     if counted is not None and n_ctx < counted + n_out:
         raise ValueError(
-            f"server actual n_ctx={n_ctx} cannot hold turn3_long_36k "
+            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
             f"(needs {counted} prompt + {n_out} output = {counted + n_out} tokens); "
             "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
         )
@@ -2178,7 +2178,7 @@ def _e2e_long_prompt(cfg):
     wall_s = round(time.monotonic() - t0, 2)
     stream = _validate_anthropic_stream(
         events,
-        label="long_prompt (claude_code turn3_long_36k)",
+        label="long_prompt (claude_code turn3_long)",
         min_uncached_input_tokens=min_uncached,
     )
     total_in = stream["total_input_tokens"]
@@ -2186,13 +2186,13 @@ def _e2e_long_prompt(cfg):
     uncached = stream["input_tokens_uncached"]
     if n_ctx < total_in + n_out:
         raise ValueError(
-            f"server actual n_ctx={n_ctx} cannot hold turn3_long_36k "
+            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
             f"(needs {total_in} prompt + {n_out} output = {total_in + n_out} tokens); "
             "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
         )
     return {
         "trace_id": trace.get("id"),
-        "trace_turn": "turn3_long_36k",
+        "trace_turn": "turn3_long",
         "n_ctx": n_ctx,
         "input_tokens": total_in,
         "cached_tokens": cached,
@@ -2200,7 +2200,7 @@ def _e2e_long_prompt(cfg):
         "output_tokens": stream["output_tokens"],
         "wall_s": wall_s,
         "detail": (
-            f"turn3_long_36k (/v1/messages): in={total_in} tok, cached={cached}, "
+            f"turn3_long (/v1/messages): in={total_in} tok, cached={cached}, "
             f"uncached={uncached} (>32768), n_ctx={n_ctx}, out={stream['output_tokens']} tok, wall={wall_s}s"
         ),
     }
