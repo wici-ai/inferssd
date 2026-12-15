@@ -72,11 +72,11 @@ class InputTests(unittest.TestCase):
         self.assertEqual(gate.parse("  \n"), [])
 
     def run_main(self, statuses, publisher=CHECK):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as stream:
-            stream.write("\n".join(json.dumps(s) for s in statuses))
-            stream.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "statuses.json"
+            path.write_text("\n".join(json.dumps(s) for s in statuses), encoding="utf-8")
             return gate.main(["--repository", "o/r", "--revision", "abc", "--publisher-id", str(publisher),
-                              "--statuses", stream.name])
+                              "--statuses", str(path)])
 
     def test_exit_status(self):
         self.assertEqual(self.run_main([status("success")]), 0)
