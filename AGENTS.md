@@ -74,16 +74,14 @@ modalities, runtime policies, or broad interface changes.
 ### What does not block merge
 
 Never bounce a PR back to the author for these. Leave a brief note or file a follow-up issue for the first two; the
-automated reviewer polishes the third itself:
+third is the automated reviewer's to fix (see
+[division of responsibilities](#review-workflow-and-responsibility-boundaries)):
 - **Pre-existing `main` limitations:** Gaps that already exist on `main` (always verify `main` first). Do not make
   an unrelated PR pay for pre-existing debt.
 - **Unrealistic or unsupported scenarios:** Failures that only occur under artificial fault injection or unsupported
   topologies (e.g., MIG subdevices), or theoretical worst-case margin concerns when real hardware and tests pass.
 - **Style preferences and minor local polish:** Naming preferences, minor local repetition inside the PR's own
-  mechanism, or small typos/formatting/doc blemishes. The automated reviewer fixes these in its one verified commit
-  instead of leaving them to the author (see
-  [division of responsibilities](#review-workflow-and-responsibility-boundaries)). Optional refactors outside the
-  PR's scope stay out of the PR.
+  mechanism, or small typos/formatting/doc blemishes. Optional refactors outside the PR's scope stay out of the PR.
 
 ## Numerical and performance attribution
 
