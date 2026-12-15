@@ -175,6 +175,9 @@ otherwise. The filenames give approximate lengths; actual token counts depend on
 - **Repository cleanliness:** Do not add tool-specific or nested AI instruction files or directories (`CLAUDE.md`,
   `.claude/`, `.codex/`, `.cursor/`, `.agents/`, nested `**/AGENTS.md`, etc.); contributor and agent rules live solely
   in this root `AGENTS.md` and `docs/`. Enforced by [scripts/ci/check-layout.py](scripts/ci/check-layout.py).
+- **Documentation updates:** Every fact has one home. An update rewrites the sentence, table row, or step that
+  owns the fact; it does not append a note beside the old wording or state the fact again in a second place.
+  Each document reads as written for the current state.
 - **Licensing & attribution:**
   - [LICENSE](LICENSE) (Apache-2.0) and [NOTICE](NOTICE) declare licensing for InferSSD source at the repository root.
     Do **not** add per-file `SPDX-License-Identifier` headers to InferSSD files.
