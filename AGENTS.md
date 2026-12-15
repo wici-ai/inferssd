@@ -60,8 +60,10 @@ modalities, runtime policies, or broad interface changes.
 ### Blocking categories (the only reasons a PR is blocked)
 
 1. **`contributing`:** Failing Hosted CI on head, invalid PR title, missing third-party license/`NOTICE` or
-   chat-template attribution, public-content hygiene violation, forbidden AI instruction files, or an upstream
-   `llama.cpp` fix that does not demonstrate InferSSD impact.
+   chat-template attribution, public-content hygiene violation, forbidden AI instruction files, an upstream
+   `llama.cpp` fix that does not demonstrate InferSSD impact, or a runtime, model, server, placement, or
+   performance change whose description lacks the `verify-local.py` summary that
+   [Pre-PR self-check](#pre-pr-self-check) requires.
 2. **`correctness`:** Reproducible defect on a supported path (wrong output, crash, deadlock, UB, OOB, broken
    contract) or unapproved numerical approximation (models must run as published GGUF defines them unless the model
    architecture or official recipe defines the approximation).
