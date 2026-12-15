@@ -295,6 +295,10 @@ static void test_permission_rules() {
     check(true, "Write", {{"file_path", "/project/i/docs/a.md"}}, "literal root cannot authorize a sibling");
     check(true, "Write", {{"file_path", "/fixture/m/shared/a.md"}}, "literal home cannot authorize a sibling");
     check(false, "Write", {{"file_path", "~/shared/a.md"}}, "literal home grant");
+    cfg.deny_rules = {"Read(./**)"};
+    check(true, "Grep", {{"pattern", "example"}}, "recursive rule covers the working directory itself");
+    check(true, "Glob", {{"pattern", "*"}, {"path", "."}}, "recursive rule covers an explicit root");
+    check(false, "Grep", {{"pattern", "example"}, {"path", "/project/i"}}, "recursive rule excludes a sibling");
     cfg.deny_rules = {"Read(../private/**)"};
     check(true, "Read", {{"file_path", "/project/private/a.txt"}}, "parent-relative deny");
     check(false, "Read", {{"file_path", "./public/a.txt"}}, "parent-relative deny must stay scoped");
@@ -358,15 +362,16 @@ static void test_permission_rules() {
     for (const auto cmd : {"lsof", "catalog", "git status", "git log && echo status"}) {
         check(false, "Bash", {{"command", cmd}}, "shell word boundaries");
     }
-    cfg.allow_rules = {"Bash(time *)", "Bash(LC_ALL=C *)", "Bash(echo *)"};
+    cfg.allow_rules = {"Bash(time *)", "Bash(timeout *)", "Bash(LC_ALL=C *)", "Bash(echo *)"};
     for (const auto cmd : {"echo ok && (ls docs)", "time ls docs", "LC_ALL=C ls docs", "A=1 B=2 time command ls",
+                           "timeout .5s ls docs", "timeout .5 cat a", "timeout $duration pwd",
                            "time -p ls", "timeout 5 ls docs", "nice -n 10 ls", "stdbuf -oL ls", "xargs ls", "noglob ls", "A+=x ls",
                            "env LC_ALL=C ls", "echo ok | nohup cat a", "A='a b' cat a", "{ ls docs; }", "if ls; then :; fi",
                            "for x in a; do cat $x; done", "echo ok && (cat a)", "builtin ls", "echo ok &&"}) {
         check(true, "Bash", {{"command", cmd}}, "check grouped and wrapped subcommands before allow");
     }
     for (const auto cmd : {"echo '(ls docs)'", "echo \"(cat a)\"", "time lsof", "LC_ALL=C echo ok",
-                           "command -v ls", "echo 'time ls' && echo cat", "echo ls docs", "timeout 5 pwd"}) {
+                           "command -v ls", "echo 'time ls' && echo cat", "echo ls docs", "timeout 5 pwd", "timeout .5s pwd"}) {
         check(false, "Bash", {{"command", cmd}}, "do not treat literal text or lookups as invocations");
     }
     for (const auto name : {"WebSearch", "__wici_web_search", "ToolSearch", "__wici_tool_search"}) {

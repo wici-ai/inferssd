@@ -293,7 +293,11 @@ bool matches_path(const std::string & pattern, const std::string & path) {
         std::vector<std::string> parts;
         std::istringstream stream(s);
         for (std::string part; std::getline(stream, part, '/');) {
-            parts.push_back(part);
+            // The separator after a literal root is not a component. A suffix
+            // of /** must still match the root itself (zero components).
+            if (!part.empty()) {
+                parts.push_back(part);
+            }
         }
         return parts;
     };
@@ -537,7 +541,8 @@ std::string check_shell_command(const server_anthropic_safeguard_config & cfg, c
                 return denied;
             }
             const auto word = part.substr(0, part.find_first_of(" \t"));
-            if (word.find_first_of("'\"\\$<>") != std::string::npos ||
+            constexpr auto complex_chars = "'\"\\$<>";
+            if (word.find_first_of(complex_chars) != std::string::npos ||
                 word == "{" || word == "if" || word == "for" || word == "while" || word == "until" ||
                 word == "case" || word == "eval" || word == "function") {
                 return "Complex shell commands require user approval";
@@ -553,10 +558,13 @@ std::string check_shell_command(const server_anthropic_safeguard_config & cfg, c
             if (word == "command" && (arg == "-v" || arg == "-V")) {
                 break; // query only
             }
-            if (word == "timeout" && !arg.empty() && std::isdigit(static_cast<unsigned char>(arg.front()))) {
-                part = trim_ws(std::string_view(part).substr(arg.size()));
-            } else if (!arg.empty() && arg.front() == '-') {
+            if (!arg.empty() && arg.front() == '-') {
                 return "Shell wrapper options require user approval";
+            }
+            // With no options, timeout takes one duration before the command,
+            // including fractions such as .5s. Leave complex words for review.
+            if (word == "timeout" && arg.find_first_of(complex_chars) == std::string::npos) {
+                part = trim_ws(std::string_view(part).substr(arg.size()));
             }
         }
         return {};
@@ -790,7 +798,7 @@ std::string evaluate_tool_call(const server_anthropic_safeguard_config & cfg, co
         return {};
     };
 
-    // WiCi hosted tools must honor both explicit relay rules and the original
+    // Hosted tools must honor both explicit relay rules and the original
     // Claude tool permissions, including domain and MCP server restrictions.
     std::string name = call.name;
     if (name == "WebFetch" || name == "__wici_web_fetch") {
