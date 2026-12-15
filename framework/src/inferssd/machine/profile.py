@@ -40,6 +40,7 @@ from inferssd.machine.characteristics import (
     Characteristics,
     Cluster,
     Compute,
+    ComputeRow,
     Identity,
     LogicalCPU,
     Memory,
@@ -374,6 +375,81 @@ def models_drive(drives: dict[str, ModelDrive]) -> Optional[str]:
     return next((key for key, place in drives.items() if place.directories), None)
 
 
+def pinned_rows(
+    cpu: CPU, probes: Probes, progress: Progress, formats: Sequence[str] = ()
+) -> tuple[list[ComputeRow], list[str]]:
+    """One token with a thread pinned to each CPU of each cluster and of every CPU: the rows, and
+    what failed. FORMATS limits the probe to those weight types; its own set otherwise."""
+    rows: list[ComputeRow] = []
+    failed: list[str] = []
+    performance = next(
+        (sorted(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), None
+    )
+    for group in pinned_sets(cpu):
+        listed = ",".join(map(str, group))
+        # Decode may run on the performance cluster alone: its curve, the first CPUs first.
+        counts = curve_threads(len(group)) if group == performance else [len(group)]
+        progress(f"CPU probe: one token with a thread pinned to each of CPUs {listed}")
+        arguments = ["--cpus", listed, "--threads", ",".join(map(str, counts)), "--tokens", "1"]
+        if formats:
+            arguments += ["--formats", ",".join(formats)]
+        try:
+            rows += compute_rows(probes.run("cpu", arguments))
+        except ProbeError as error:
+            failed.append(f"pinned to CPUs {listed}: {error}")
+    return rows, failed
+
+
+def measured_formats(compute: Compute) -> set[str]:
+    """The weight formats COMPUTE has CPU rows of, with threads the scheduler places."""
+    return {row["format"].upper() for row in compute["cpu"] if not row.get("cpus")}
+
+
+def lacking_formats(saved: Optional[Characteristics], formats: Sequence[str]) -> tuple[str, ...]:
+    """Those of FORMATS (ggml weight types) the saved profile has no CPU compute measurement of.
+
+    A profile measures the probe's own set of formats. A model whose weights use another one
+    needs that format's rows too: without them the strategy cannot price its CPU experts.
+    """
+    if saved is None or not saved["compute"]["cpu"]:
+        return ()  # nothing measured yet, or the CPU probe failed: the whole section is the matter
+    return tuple(sorted({name.upper() for name in formats} - measured_formats(saved["compute"])))
+
+
+def process_threads(host: Host, system: str, cpu: CPU) -> list[int]:
+    """The thread counts the CPU probe measures on this machine."""
+    if system == "windows" and not cpu["affinity_supported"]:
+        # An older Windows release or a restricted process may only use part of the machine.
+        available = host.windows().process_cpus()
+        if not available:
+            raise ValueError("no available CPUs for profiling")
+        return probe_threads(cpu, len(available))
+    return probe_threads(cpu)
+
+
+def measure_formats(
+    host: Host,
+    identity: Identity,
+    cpu: CPU,
+    probes: Probes,
+    formats: Sequence[str],
+    progress: Progress,
+) -> list[ComputeRow]:
+    """The CPU compute rows of FORMATS alone, measured as measure_cpu measures its own formats."""
+    threads = process_threads(host, identity["hard"]["platform"], cpu)
+    names = ",".join(formats)
+    progress(f"CPU probe: ggml compute of {names} with {','.join(map(str, threads))} threads")
+    try:
+        report = probes.run("cpu", ["--threads", ",".join(map(str, threads)), "--formats", names])
+    except ProbeError as error:
+        progress(f"warning: the CPU probe failed for {names}: {error}")
+        return []
+    pinned, failed = pinned_rows(cpu, probes, progress, formats)
+    for line in failed:
+        progress(f"warning: {names} {line}")
+    return compute_rows(report) + pinned
+
+
 def measure_cpu(
     host: Host, identity: Identity, probes: Probes, clock: Clock, progress: Progress
 ) -> tuple[CPU, Memory, Compute, dict[str, Section]]:
@@ -411,14 +487,7 @@ def measure_cpu(
         "dram_read_Bps": [],
     }
     read_end = clock()
-    if system == "windows" and not cpu["affinity_supported"]:
-        # An older Windows release or a restricted process may only use part of the machine.
-        available = host.windows().process_cpus()
-        if not available:
-            raise ValueError("no available CPUs for profiling")
-        threads = probe_threads(cpu, len(available))
-    else:
-        threads = probe_threads(cpu)
+    threads = process_threads(host, system, cpu)
     method = f"{PROBE_SCHEMAS['cpu']} ggml_mul_mat, threads {','.join(map(str, threads))}"
     progress(f"CPU probe: ggml compute and DRAM read with {','.join(map(str, threads))} threads")
     probe_error = ""
@@ -433,21 +502,8 @@ def measure_cpu(
         cpu["isa"] = [name for name in report["ggml_features"] if name not in BUILD_OPTIONS]
         memory["dram_read_Bps"] = dram_rates(report)
         compute["cpu"] = compute_rows(report)
-        performance = next(
-            (sorted(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), None
-        )
-        for group in pinned_sets(cpu):
-            listed = ",".join(map(str, group))
-            # Decode may run on the performance cluster alone: its curve, the first CPUs first.
-            counts = curve_threads(len(group)) if group == performance else [len(group)]
-            progress(f"CPU probe: one token with a thread pinned to each of CPUs {listed}")
-            arguments = ["--cpus", listed, "--threads", ",".join(map(str, counts)), "--tokens", "1"]
-            try:
-                pinned = probes.run("cpu", arguments)
-            except ProbeError as error:
-                unpinned.append(f"pinned to CPUs {listed}: {error}")
-                continue
-            compute["cpu"] += compute_rows(pinned)
+        rows, unpinned = pinned_rows(cpu, probes, progress)
+        compute["cpu"] += rows
         if pinned_sets(cpu):
             method += (
                 "; one token pinned to each cluster and to every CPU, to the performance "
@@ -657,11 +713,13 @@ class Survey:
     saved_unified: bool  # the saved file's unified memory, kept while the GPUs are unknown
     drives: dict[str, ModelDrive]
     refresh: Refresh
+    formats: tuple[str, ...] = ()  # the weight formats the models' routed experts use
+    lacking: tuple[str, ...] = ()  # those of them the saved profile has no CPU measurement of
 
     @property
     def current(self) -> bool:
         """Nothing needs measuring: a saved profile can be used as it is."""
-        return not self.refresh.sections and not self.refresh.stale_storage
+        return not self.refresh.sections and not self.refresh.stale_storage and not self.lacking
 
 
 def survey(
@@ -670,8 +728,12 @@ def survey(
     previous: Optional[Characteristics] = None,
     reprofile: bool = False,
     progress: Progress = stderr_progress,
+    formats: Sequence[str] = (),
 ) -> Survey:
-    """Read the live identity and the model drives, and plan what to measure. Runs no probe."""
+    """Read the live identity and the model drives, and plan what to measure. Runs no probe.
+
+    FORMATS are the ggml weight types of the models' routed experts.
+    """
     gpu_failure, saved_unified = "", False
     try:
         identity = live_identity(host)
@@ -687,7 +749,12 @@ def survey(
     refresh = plan_refresh(previous, identity, list(drives), reprofile)
     if gpu_failure:
         refresh = refresh.including("gpus", "nvidia-smi failed")
-    return Survey(identity, gpu_failure, saved_unified, drives, refresh)
+    wanted = tuple(sorted({name.upper() for name in formats}))
+    # A section that is measured again anyway gets the formats with it.
+    lacking = (
+        () if any(name in refresh for name in CPU_GROUP) else lacking_formats(previous, wanted)
+    )
+    return Survey(identity, gpu_failure, saved_unified, drives, refresh, wanted, lacking)
 
 
 def profile(
@@ -725,6 +792,12 @@ def profile(
         sections.update(measured)
     else:
         cpu, memory, compute = base["cpu"], base["memory"].copy(), base["compute"]
+    # The formats the models' experts use that the probe's own set did not cover.
+    wanted = sorted(set(surveyed.formats) - measured_formats(compute)) if compute["cpu"] else []
+    if wanted:
+        added = measure_formats(host, identity, cpu, probes, wanted, progress)
+        if added:
+            compute = {**compute, "cpu": compute["cpu"] + added}
     if base is None or "gpus" in refresh:
         gpus, sections["gpus"] = measure_gpus(identity, probes, clock, progress, gpu_failure)
         if (

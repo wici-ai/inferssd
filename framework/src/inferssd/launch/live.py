@@ -63,6 +63,19 @@ def model_facts(
     return strategy_inputs.model_facts_json(replace(facts, dense_read_bytes=read))
 
 
+def expert_formats(
+    binary: str, path: str, run: engine_model.Run, shards: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """The ggml weight types of the routed experts of the model PATH as the server BINARY loads
+    it: none without routed experts, or when the engine cannot read the model (the launch then
+    says why when it resolves)."""
+    try:
+        facts = strategy_inputs.facts_from_engine(engine_model.query(binary, path, run, shards))
+    except ValueError:
+        return ()
+    return tuple(name for name, _ in facts.experts.format_bytes) if facts.experts else ()
+
+
 @dataclass(frozen=True)
 class Command:
     returncode: int

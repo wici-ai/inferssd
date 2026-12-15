@@ -8,7 +8,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
@@ -159,6 +159,30 @@ def _rate(value: float) -> str:
 
 def _size(value: int) -> str:
     return f"{value >> 20} MiB" if value >= 1 << 20 and value % (1 << 20) == 0 else f"{value} B"
+
+
+def model_formats(
+    args: argparse.Namespace,
+    binary: Optional[Path],
+    target: Optional[catalog.Model],
+    run: engine_model.Run,
+) -> tuple[str, ...]:
+    """The ggml weight types of the routed experts of the models the command was given: the
+    profile measures the CPU on them too. A --model that is a directory, or that the engine
+    cannot read, adds none."""
+    names: set[str] = set()
+    if target is not None and target.facts.experts is not None:
+        names.update(name for name, _ in target.facts.experts.format_bytes)
+    for model in args.model if binary is not None else ():
+        if not Path(model).is_file():
+            continue
+        try:
+            experts = facts_from_engine(engine_model.query(str(binary), str(model), run)).experts
+        except ValueError:
+            continue
+        if experts is not None:
+            names.update(name for name, _ in experts.format_bytes)
+    return tuple(sorted(names))
 
 
 def _facts(value: Characteristics, name: str) -> str:
@@ -509,13 +533,17 @@ def run(
     target_refusal = None
     weights = None
     binary, backends = estimate_engine(resources, args.build, host.platform())
+
+    def run(argv: Sequence[str]) -> engine_model.Completed:
+        return (runner or run_process)(argv, engine_model.TIMEOUT_S, environ)
+
     if args.estimate_gguf is not None or args.estimate_facts is not None:
         if args.estimate_gguf is not None:
             assert binary is not None
             raw = engine_model.query(
                 str(binary),
                 str(args.estimate_gguf),
-                lambda argv: (runner or run_process)(argv, engine_model.TIMEOUT_S, environ),
+                run,
                 args.shards,
             )
             if not paths:
@@ -619,7 +647,14 @@ def run(
             progress(f"ignoring the unreadable saved profile {path}: {error}")
             previous = None
         progress("reading machine identity")
-        surveyed = survey(host, paths, previous, args.reprofile, progress)
+        surveyed = survey(
+            host,
+            paths,
+            previous,
+            args.reprofile,
+            progress,
+            model_formats(args, binary, target, run),
+        )
         value = profile(
             host,
             probes,

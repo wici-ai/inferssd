@@ -11,9 +11,10 @@ from functools import partial
 from typing import Optional
 
 from inferssd.configuration.settings import Snapshot
+from inferssd.engine import model as engine_model
 from inferssd.engine.core import Engine, NativeEffects
 from inferssd.engine.owned import OwnedProcess
-from inferssd.launch.live import Host, LiveArtifacts
+from inferssd.launch.live import Host, LiveArtifacts, expert_formats
 from inferssd.launch.machine import MachineSource
 from inferssd.launch.machine import characteristics as machine_characteristics
 from inferssd.launch.prepare import prepare
@@ -59,7 +60,21 @@ class Runtime:
             binary = server_binary(platform, specification.binary, resources, repo, os.path.isfile)
             binary = os.path.realpath(binary) if binary else None
             probes = probe_paths(platform, binary, resources, repo, os.path.isfile)
-            text = machine_characteristics(self.machine, platform, specification.model, probes)
+            # A file named with --machine is used as it is: nothing is measured, so no formats
+            # to ask the engine for.
+            formats = (
+                expert_formats(
+                    binary,
+                    specification.model,
+                    lambda argv: self.host.command(argv, timeout=engine_model.TIMEOUT_S),
+                    specification.shards,
+                )
+                if binary and self.machine.path is None
+                else ()
+            )
+            text = machine_characteristics(
+                self.machine, platform, specification.model, probes, formats=formats
+            )
             self.characteristics_text = (text,)
         return self.characteristics_text[0]
 

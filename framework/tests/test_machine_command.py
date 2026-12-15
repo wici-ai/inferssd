@@ -105,9 +105,15 @@ def test_profile_uses_the_installed_wrappers_resources(tmp_path):
         environ={"INFERSSD_RESOURCES": str(descriptor)},
     )
     assert code == 0
+    # The server is asked for the model's expert formats, then the probes measure.
     assert {argv[0] for argv, _ in runner.calls} == {
         str(build / "bin" / name)
-        for name in ("inferssd-cpuprobe", "inferssd-memprobe", "inferssd-ssdprobe")
+        for name in (
+            "inferssd-server",
+            "inferssd-cpuprobe",
+            "inferssd-memprobe",
+            "inferssd-ssdprobe",
+        )
     }
     saved = json.loads((tmp_path / "state/inferssd/machine.json").read_text())
     assert all(section["status"] == "ok" for section in saved["sections"].values())
@@ -219,7 +225,10 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     )
     saved = tmp_path / "state/inferssd/machine.json"
     assert code == 0 and saved.exists()
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert [argv[0] for argv, _ in runner.calls[:2]] == [
+        str(build / "bin/inferssd-server"),  # the model's expert formats
+        str(build / "bin/inferssd-cpuprobe"),
+    ]
     assert out[0].startswith(f"machine profile {saved} (written ")
     assert out[1] == (
         "identity: linux x86_64, Example CPU 9000, 4 logical CPUs, 31.2 GiB RAM, "
@@ -251,11 +260,13 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     )
     assert progress[0] == "reading machine identity"
 
-    # A second run finds nothing to measure and leaves the file alone.
+    # A second run asks the server for the model's expert formats, finds nothing to measure and
+    # leaves the file alone.
     before = saved.read_bytes()
-    runner = FakeRunner({})
+    runner = FakeRunner({"inferssd-server": replies()["inferssd-server"]})
     code, again, _ = execute(["--model", files[0], "--build", str(build)], host, runner, tmp_path)
-    assert code == 0 and runner.calls == [] and saved.read_bytes() == before and again == out
+    assert code == 0 and saved.read_bytes() == before and again == out
+    assert [argv[0] for argv, _ in runner.calls] == [str(build / "bin/inferssd-server")]
 
     code, shown, _ = execute(["--show", "--model", files[0]], host, FakeRunner({}), tmp_path)
     assert code == 0 and shown == out
@@ -946,7 +957,10 @@ def test_cli_entry_uses_installer_environment(tmp_path, monkeypatch):
     assert all(
         section["status"] == "ok" for section in json.loads(output.read_text())["sections"].values()
     )
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert [argv[0] for argv, _ in runner.calls[:2]] == [
+        str(build / "bin/inferssd-server"),  # the model's expert formats
+        str(build / "bin/inferssd-cpuprobe"),
+    ]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="flock")

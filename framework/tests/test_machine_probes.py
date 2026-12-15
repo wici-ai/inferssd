@@ -126,6 +126,8 @@ def replies(**overrides):
         "inferssd-" + name + "probe": Completed(0, json.dumps(report))
         for name, report in {"ssd": SSD_REPORT, "cpu": CPU_REPORT, "mem": MEMORY_REPORT}.items()
     }
+    # The test models are not GGUF files: the engine, asked for their expert formats, says so.
+    value["inferssd-server"] = Completed(1, "", "error: not a GGUF file\n")
     value.update(overrides)
     return value
 

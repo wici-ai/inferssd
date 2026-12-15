@@ -1,9 +1,10 @@
 """The machine characteristics an executed launch derives its strategy from.
 
 Before it resolves, an executed launch makes sure the per-user characteristics
-file describes this machine and the drive holding the model. What is missing
-or out of date is measured first and saved, so the first launch on a machine
-takes a few minutes and later launches reuse the file. A file named with
+file describes this machine, the drive holding the model, and the CPU on the
+weight formats of the model's routed experts. What is missing or out of date
+is measured first and saved, so the first launch on a machine takes a few
+minutes and later launches reuse the file. A file named with
 ``--machine`` is used as it is and never measured.
 
 Profiling never stops a launch: a probe that is missing or fails is reported
@@ -16,7 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -68,6 +69,8 @@ def _probe(section: str) -> str:
 def needed(found: Survey) -> set[str]:
     """The probes the run FOUND plans will start."""
     names = {_probe(name) for name, _ in found.refresh.sections}
+    if found.lacking:
+        names.add("cpu")
     if "memory" not in found.identity["soft"]["probe_versions"] or found.gpu_failure:
         names.discard("memory")  # no NVIDIA GPU to measure, or nvidia-smi failed
     return names
@@ -95,11 +98,13 @@ def characteristics(
     home: Optional[Path] = None,
     clock: Clock = time.time,
     progress: Progress = launch_progress,
+    formats: Sequence[str] = (),
 ) -> Optional[str]:
     """The characteristics text for a launch of MODEL on PLATFORM, or None without any.
 
-    PROBES are the probe executables by name ("ssd", "cpu", "memory"). An
-    explicit file must be valid; everything else only warns.
+    PROBES are the probe executables by name ("ssd", "cpu", "memory"). FORMATS
+    are the ggml weight types of MODEL's routed experts. An explicit file must
+    be valid; everything else only warns.
     """
     if source.path is not None:
         return dumps(load(source.path))
@@ -111,7 +116,7 @@ def characteristics(
     try:
         with exclusive(path):
             previous = _saved(path, progress)
-            found = survey(live, [model], previous, source.reprofile, progress)
+            found = survey(live, [model], previous, source.reprofile, progress, formats)
             if previous is not None and found.current:
                 return dumps(previous)
             if previous is not None and futile(found, probes):
@@ -125,8 +130,13 @@ def characteristics(
                 progress("measuring this machine again")
             elif previous is None:
                 progress("measuring this machine before its first launch")
-            else:
+            elif found.refresh.sections or found.refresh.stale_storage:
                 progress("measuring what changed on this machine")
+            else:
+                progress(
+                    "measuring this machine's CPU on the model's weight formats "
+                    + ", ".join(found.lacking)
+                )
             progress(f"later launches reuse {path}")
             for name, program in EXECUTABLES.items():
                 if name in needed(found) and name not in probes:
