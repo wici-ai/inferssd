@@ -723,7 +723,7 @@ static void test_claude_environment_of_two_users() {
     const json pa = parse(a), pb = parse(b);
     const std::string prompt_a = pa.at("prompt").get<std::string>(), prompt_b = pb.at("prompt").get<std::string>();
     const server_identifier_env & env = server_identifier_env::current();
-    const std::string project = env.home_stand_in + (env.windows ? "\\" : "/") + "project";
+    const std::string project = (std::filesystem::path(env.home_stand_in) / "project").generic_string();
     const size_t at = json_value(pa, "context_prefix_chars", (size_t) 0);
     require(prompt_a.find(" - Primary working directory: " + project + "\n") != std::string::npos,
             "the working directory's stand-in: " + prompt_a);
