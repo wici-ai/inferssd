@@ -1983,7 +1983,11 @@ json oaicompat_chat_params_parse(
                         const size_t end = text.rfind("\n---\n");
                         const size_t question = end == std::string::npos ? end : text.find_first_not_of(" \t\r\n", end + 5);
                         if (question != std::string::npos && end > start + header.size()) {
-                            n_context_chars = words_start_chars(n_system, question);
+                            // A page is request content. It must never move the published-prefix splice.
+                            const size_t boundary = words_start_chars(n_system, question);
+                            if (boundary > n_chars) {
+                                llama_params["page_prefix_chars"] = boundary;
+                            }
                         }
                     }
                 }

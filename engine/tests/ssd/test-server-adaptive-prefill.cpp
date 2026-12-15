@@ -123,6 +123,37 @@ int main(int argc, char ** argv) {
         require(end_count == 2, "literal <|im_end|> in user text stays ordinary text (no extra special token)");
     }
 
+    // A pinned user opener is not a replacement for a fetched page.
+    {
+        const std::string page = "Web page content:\n---\n" + std::string(512, 'p') +
+                                 "\nThe ticket costs 12345 credits.\n---\n";
+        const auto data = parse_pinned({{"messages", json::array({
+                {{"role", "system"}, {"content", "Read the page."}},
+                {{"role", "user"}, {"content", page + "What does it cost?"}},
+        })}}, chat);
+        req.headers["X-WiCi-Prefill-Prefix"] = digest_a;
+        const auto plan = server_client_prefix(req, data, vocab, sessions);
+        const auto tokens = [&](const std::string & s) { return common_tokenize(vocab, s, false, true); };
+        const std::string system = "<|im_start|>system\n" + std::string(640, 's') + "<|im_end|>\n";
+        const int64_t shared = tokens(system).size();
+        server_prompt_cache::published_entry pub{server_tokens(tokens(system + "<|im_start|>user\nstock"), false), {shared}};
+        server_tokens out;
+        server_prompt_points pts;
+        int64_t opening = 0;
+        require(plan.build_prompt(pub, false, 4096, out, pts, opening), "build pinned WebFetch");
+        const auto text = common_detokenize(vocab, out.get_tokens(), true);
+        require(text.find(page + "What does it cost?") != std::string::npos &&
+                text.find("stock") == std::string::npos, "retain page and question in the final pinned input");
+        require(plan.mode == server_adaptive_prefill::splice_mode::system_only && pts.n_context == 0,
+                "a page checkpoint is independent of the context splice");
+        const auto size = int64_t(out.size());
+        require(pts.n_page > shared && pts.n_page < size - 4, "keep the page inside the final batch");
+        require(pts.keep_position(shared, size - 4, true) == pts.n_page &&
+                pts.keep_position(shared, size - 4, false) == size - 4, "only use a page checkpoint for caching");
+        require(server_prompt_batch_end(shared, size, size, pts, size, false, false, false) == size,
+                "the page does not force a second weight pass");
+    }
+
     // 2. Responses (Codex-style) system_context: pin at </collaboration_mode> checkpoint, keep extras in full,
     //    drop user skills/approved commands/MCP in trimmed when >= 40s, keep <cwd>/<current_date> & full history.
     {

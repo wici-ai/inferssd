@@ -359,6 +359,13 @@ struct server_prompt_points {
     std::vector<int64_t> branch;         // sorted, each inside the shared or the context prefix
     std::vector<int64_t> context_branch; // those of branch in the user's context (where its data, and the user's own data, starts), sorted
 
+    // Optional in-batch checkpoint. Unlike a context prefix this never stops a batch.
+    int64_t n_page = 0;
+
+    int64_t keep_position(int64_t start, int64_t end, bool cache_prompt) const {
+        return cache_prompt && n_page >= 64 && n_page > start && n_page < end ? n_page : end;
+    }
+
     // every point, sorted
     std::vector<int64_t> all() const {
         std::vector<int64_t> out = branch;
@@ -410,6 +417,7 @@ struct server_prompt_points {
         };
         move(n_shared);
         move(n_context);
+        move(n_page);
         for (auto * points : { &branch, &context_branch }) {
             for (int64_t & n : *points) {
                 move(n);
