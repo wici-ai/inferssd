@@ -80,6 +80,10 @@ public:
         mem_attn->set_commit(commit);
         mem_recr->set_commit(commit);
     }
+    void set_sync(const sync_cb & cb) override {
+        mem_attn->set_sync(cb);
+        mem_recr->set_sync(cb);
+    }
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
         return mem_attn->set_kv_spill(std::move(budget));
     }

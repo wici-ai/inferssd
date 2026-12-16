@@ -1405,6 +1405,13 @@ void llama_kv_cache_dsv4::set_commit(const commit_cb & commit) {
     kv_lid->set_commit(commit);
 }
 
+void llama_kv_cache_dsv4::set_sync(const sync_cb & cb) {
+    kv_raw->set_sync(cb);
+    kv_csa->set_sync(cb);
+    kv_hca->set_sync(cb);
+    kv_lid->set_sync(cb);
+}
+
 bool llama_kv_cache_dsv4::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
     if (!budget) {
         return true;

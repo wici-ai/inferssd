@@ -81,6 +81,13 @@ void llama_memory_hybrid_idx::set_commit(const commit_cb & commit) {
     }
 }
 
+void llama_memory_hybrid_idx::set_sync(const sync_cb & cb) {
+    llama_memory_hybrid::set_sync(cb);
+    if (mem_idx) {
+        mem_idx->set_sync(cb);
+    }
+}
+
 bool llama_memory_hybrid_idx::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
     return llama_memory_hybrid::set_kv_spill(budget) &&
            (!mem_idx || mem_idx->set_kv_spill(std::move(budget)));

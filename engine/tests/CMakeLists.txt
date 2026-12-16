@@ -607,6 +607,13 @@ if (TARGET ggml-cpu)
         target_link_libraries(test-ssd-kv-tensor-limit PRIVATE llama)
         add_test(NAME ssd_kv_tensor_limit COMMAND test-ssd-kv-tensor-limit)
         inferssd_ci_test(test-ssd-kv-tensor-limit ssd_kv_tensor_limit)
+
+        add_executable(test-ssd-kv-realloc-grow ssd/test-kv-realloc-grow.cpp)
+        target_compile_features(test-ssd-kv-realloc-grow PRIVATE cxx_std_17)
+        target_include_directories(test-ssd-kv-realloc-grow PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-ssd-kv-realloc-grow PRIVATE llama)
+        add_test(NAME ssd_kv_realloc_grow COMMAND test-ssd-kv-realloc-grow)
+        inferssd_ci_test(test-ssd-kv-realloc-grow ssd_kv_realloc_grow)
     endif()
 
     add_executable(test-ssd-cpu-growable ssd/test-cpu-growable.cpp)

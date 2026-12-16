@@ -450,6 +450,11 @@ struct llama_memory_i {
     using commit_cb = std::function<bool(size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate)>;
     virtual void set_commit(const commit_cb & commit) { (void) commit; }
 
+    // Called before replacing a layer's backing buffer pointers (e.g. reallocation-based KV growth/shrink
+    // on devices without VMM growable buffers) so active graphs synchronize and drop stale tensor references.
+    using sync_cb = std::function<void()>;
+    virtual void set_sync(const sync_cb & cb) { (void) cb; }
+
     // Attach shared per-device and host spill budgets computed during context fitting.
     // Synchronize is invoked before rebinding any layer's storage.
     virtual bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {

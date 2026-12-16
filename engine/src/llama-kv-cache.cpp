@@ -391,11 +391,12 @@ llama_kv_cache::llama_kv_cache(
 
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
 
-    // The cells are allocated n_grow at a time as they are used, in place (grow_cells): each tensor holds every cell,
-    // and its buffer holds memory for a prefix of them, which grows at its end. That takes one stream (a stream of a
-    // tensor of several would not be a prefix), V not transposed (a transposed V's cells are not either), and a device
-    // whose buffers can do it for every layer (ggml_backend_dev_buffer_type_growable); without, the cache allocates
-    // every cell at once. A model that only sizes its memory (no_alloc) gets all of them, the size of the full cache.
+    // The cells are allocated n_grow at a time as they are used (grow_cells). Devices with growable VMM buffers
+    // (ggml_backend_dev_buffer_type_growable) map a growing prefix in place; devices without VMM (e.g. ROCm/HIP
+    // with GGML_HIP_NO_VMM) hold regular fixed buffers sized to the active cell count and resize by reallocation
+    // and copy. Growing requires one stream (a stream of a multi-stream tensor would not be a prefix) and V not
+    // transposed (a transposed V's cells are not a prefix either); without those, the cache allocates every cell
+    // at once. A model that only sizes its memory (no_alloc) gets all of them, the size of the full cache.
     bool grows = n_grow > 0 && kv_size > n_grow && n_grow % n_pad == 0 &&
         n_stream == 1 && (!v_trans || hparams.is_mla());
 
@@ -476,7 +477,6 @@ llama_kv_cache::llama_kv_cache(
         }
 
         growable.push_back(grows ? llama_kv_growable_buft(dev) : nullptr);
-        grows = grows && growable.back();
         layer_rot_buft.push_back(buft);
 
         map_layer_ids[il] = layers.size();
@@ -495,21 +495,34 @@ llama_kv_cache::llama_kv_cache(
         v_cells[s].resize(n_cells);
     }
 
+    bool any_realloc = false;
     for (size_t i = 0; i < layers.size(); ++i) {
         kv_layer & layer = layers[i];
+        const bool use_realloc = grows && growable[i] == nullptr;
+        layer.home_realloc = use_realloc;
+        any_realloc = any_realloc || use_realloc;
         for (kv_store * store : { &layer.k_store, &layer.v_store }) {
             if (store->name.empty()) {
                 continue; // a layer without V
             }
-            if (grows) {
+            if (grows && !use_realloc) {
                 store->buft = growable[i];
             }
-            if (!alloc_tensor(*store) || (grows && !commit_cells(*store, 0, n_cells))) {
-                throw std::runtime_error("failed to allocate buffer for kv cache");
-            }
-            if (!grows && !hparams.no_alloc) {
+            if (use_realloc) {
+                if (!alloc_tensor(*store, nullptr, n_cells)) {
+                    throw std::runtime_error("failed to allocate buffer for kv cache");
+                }
+                store->realloc_backed = true;
                 // zeroed, which avoids NaNs in the cells graphs read before they are written
                 ggml_backend_buffer_clear(store->buf.get(), 0);
+            } else {
+                if (!alloc_tensor(*store) || (grows && !commit_cells(*store, 0, n_cells))) {
+                    throw std::runtime_error("failed to allocate buffer for kv cache");
+                }
+                if (!grows && !hparams.no_alloc) {
+                    // zeroed, which avoids NaNs in the cells graphs read before they are written
+                    ggml_backend_buffer_clear(store->buf.get(), 0);
+                }
             }
         }
         layer.k        = layer.k_store.t;
@@ -567,7 +580,8 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
         if (grows) {
-            LLAMA_LOG_INFO("%s: cells allocated as used, %u at a time, up to %u\n", __func__, n_grow, kv_size);
+            LLAMA_LOG_INFO("%s: cells allocated as used%s, %u at a time, up to %u\n",
+                    __func__, any_realloc ? " (reallocated)" : "", n_grow, kv_size);
         }
     }
 
@@ -891,7 +905,9 @@ void llama_kv_cache::clear(bool data) {
                 continue;
             }
             for (kv_store * store : { &layer.k_store, &layer.v_store }) {
-                if (store->buf && n_grow > 0) {
+                if (store->buf && (store->driver_pinned || store->realloc_backed)) {
+                    ggml_backend_buffer_clear(store->buf.get(), 0);
+                } else if (store->buf && n_grow > 0) {
                     // the cells allocated, the only ones that hold memory
                     ggml_backend_tensor_memset(store->t, 0, 0, ggml_row_size(store->type, store->ne0)*get_size());
                 } else if (store->buf) {
@@ -946,7 +962,7 @@ size_t llama_kv_cache::store_bytes(const kv_layer & layer, const kv_store & stor
     if (hparams.no_alloc) {
         return ggml_nbytes(store.t);
     }
-    if (store.driver_pinned) {
+    if (store.driver_pinned || store.realloc_backed) {
         return ggml_backend_buffer_get_size(store.buf.get());
     }
     return n_grow > 0 ? llama_kv_committed(store.buf.get()) : ggml_backend_buffer_get_size(store.buf.get());
@@ -1067,6 +1083,96 @@ bool llama_kv_cache::build_resized_driver_host_store(
     return true;
 }
 
+bool llama_kv_cache::alloc_resident_store(
+        kv_store & dst, const kv_layer & layer, ggml_backend_buffer_type_t home_buft,
+        ggml_type type, int64_t ne0, const std::string & name, uint32_t cells,
+        bool zero_init) const {
+    dst = {};
+    dst.buft = home_buft;
+    dst.type = type;
+    dst.ne0  = ne0;
+    dst.name = name;
+    if (layer.home_realloc) {
+        const uint32_t n_alloc = std::max<uint32_t>(cells, 1u);
+        if (!alloc_tensor(dst, home_buft, n_alloc)) {
+            dst = {};
+            return false;
+        }
+        dst.realloc_backed = true;
+        if (zero_init || cells == 0) {
+            ggml_backend_buffer_clear(dst.buf.get(), 0);
+        }
+        return true;
+    }
+    if (!alloc_tensor(dst, nullptr)) {
+        dst = {};
+        return false;
+    }
+    if (zero_init) {
+        if (!commit_cells(dst, 0, cells, false)) {
+            dst = {};
+            return false;
+        }
+    } else {
+        const size_t bytes = ggml_row_size(type, ne0) * size_t(cells);
+        if (!llama_kv_set_committed(dst.buf.get(), bytes)) {
+            dst = {};
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::build_resized_device_store(
+        const kv_store & src, uint32_t n, uint32_t copy_rows, kv_store & dst) const {
+    dst = {};
+    dst.buft = src.buft;
+    dst.type = src.type;
+    dst.ne0  = src.ne0;
+    dst.name = src.name;
+
+    const uint32_t n_alloc = std::max<uint32_t>(n, 1u);
+    if (!alloc_tensor(dst, src.buft, n_alloc)) {
+        dst = {};
+        return false;
+    }
+    dst.realloc_backed = true;
+
+    const size_t   row  = ggml_row_size(src.type, src.ne0);
+    const uint32_t keep = std::min(copy_rows, std::min(src.alloc_cells, n));
+    if (keep > 0) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr vctx { ggml_init(params) };
+        if (!vctx) {
+            dst = {};
+            throw std::runtime_error("failed to create ggml view context for kv resize");
+        }
+        ggml_tensor * sv = ggml_view_2d(vctx.get(), src.t, src.ne0, keep, src.t->nb[1], 0);
+        ggml_tensor * dv = ggml_view_2d(vctx.get(), dst.t, dst.ne0, keep, dst.t->nb[1], 0);
+        GGML_ASSERT(ggml_backend_view_init(sv) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_view_init(dv) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_copy(sv, dv);
+    }
+    if (n > keep) {
+        ggml_backend_tensor_memset(dst.t, 0, row * size_t(keep), row * size_t(n - keep));
+    } else if (n == 0) {
+        ggml_backend_buffer_clear(dst.buf.get(), 0);
+    }
+    return true;
+}
+
+void llama_kv_cache::sync_before_rebind() const {
+    if (spill_budget && spill_budget->synchronize) {
+        spill_budget->synchronize(0);
+    } else if (sync) {
+        sync();
+    }
+}
+
 bool llama_kv_cache::alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft, uint32_t tensor_cells) const {
     ggml_backend_buffer_type_t target_buft = alloc_buft ? alloc_buft : store.buft;
     const uint32_t n_alloc = tensor_cells > 0 ? tensor_cells : size_max;
@@ -1102,18 +1208,23 @@ bool llama_kv_cache::alloc_tensor(kv_store & store, ggml_backend_buffer_type_t a
         return false;
     }
 
-    store.ctx           = std::move(ctx);
-    store.buf           = ggml_backend_buffer_ptr(buf);
-    store.driver_pinned = false;
-    store.alloc_cells   = n_alloc;
-    store.t             = t;
-    store.streams       = std::move(streams);
+    store.ctx            = std::move(ctx);
+    store.buf            = ggml_backend_buffer_ptr(buf);
+    store.driver_pinned  = false;
+    store.realloc_backed = false;
+    store.alloc_cells    = n_alloc;
+    store.t              = t;
+    store.streams        = std::move(streams);
 
     return true;
 }
 
 void llama_kv_cache::set_commit(const commit_cb & cb) {
     commit = cb;
+}
+
+void llama_kv_cache::set_sync(const sync_cb & cb) {
+    sync = cb;
 }
 
 bool llama_kv_cache::layer_is_shared(const kv_layer & layer) const {
@@ -1273,8 +1384,9 @@ void llama_kv_cache::rebuild_store_ssd(kv_store & store, ggml_type new_type, voi
     }
 
     store.pin.clear();
-    store.driver_pinned = false;
-    store.alloc_cells   = size_max;
+    store.driver_pinned  = false;
+    store.realloc_backed = false;
+    store.alloc_cells    = size_max;
     store.type          = new_type;
     store.buf           = std::move(ssd_buf);
     store.ctx           = std::move(ctx);
@@ -2239,7 +2351,7 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
     size_t total = 0;
     for (auto & layer : layers) {
         if (layer.k_store.buf) {
-            const size_t bytes = ggml_nbytes(layer.k_store.t);
+            const size_t bytes = ggml_row_size(layer.k_store.type, layer.k_store.ne0) * size_t(size_max) * size_t(n_stream);
             if (bytes > SIZE_MAX - alignment - total) {
                 return false;
             }
@@ -2250,7 +2362,7 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
             total += slot;
         }
         if (layer.v_store.buf) {
-            const size_t bytes = ggml_nbytes(layer.v_store.t);
+            const size_t bytes = ggml_row_size(layer.v_store.type, layer.v_store.ne0) * size_t(size_max) * size_t(n_stream);
             if (bytes > SIZE_MAX - alignment - total) {
                 return false;
             }
@@ -2288,7 +2400,8 @@ std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
         const auto * v = layer.v_store.t;
         auto * dev = ggml_backend_buft_get_device(layer.k_store.buft);
         if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-            const size_t bytes = ggml_nbytes(k) + (v ? ggml_nbytes(v) : 0);
+            const size_t bytes = ggml_row_size(k->type, k->ne[0]) * size_t(size_max) * size_t(n_stream) +
+                (v ? ggml_row_size(v->type, v->ne[0]) * size_t(size_max) * size_t(n_stream) : 0);
             result[dev] = std::max(result[dev], bytes);
         }
     }
@@ -2400,20 +2513,14 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
                                  ggml_backend_buffer_type_t alloc_buft,
                                  int64_t ne0, const std::string & name,
                                  size_t row_q8, bool is_host_tier) -> bool {
+            (void) alloc_buft;
+            (void) row_q8;
             if (is_host_tier) {
                 return alloc_host_store(dst, layer, home_buft, GGML_TYPE_Q8_0, ne0, name,
                                         layer_cells, /*zero_init=*/false);
             }
-            dst = {};
-            dst.buft = home_buft;
-            dst.type = GGML_TYPE_Q8_0;
-            dst.ne0  = ne0;
-            dst.name = name;
-            if (!alloc_tensor(dst, alloc_buft) || !llama_kv_set_committed(dst.buf.get(), row_q8 * layer_cells)) {
-                dst = {};
-                return false;
-            }
-            return true;
+            return alloc_resident_store(dst, layer, home_buft, GGML_TYPE_Q8_0, ne0, name,
+                                        layer_cells, /*zero_init=*/false);
         };
 
         kv_store next_k;
@@ -2582,20 +2689,13 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                                 ggml_backend_buffer_type_t alloc_buft,
                                 ggml_type type, int64_t ne0, const std::string & name,
                                 const kv_layer & layer, uint32_t cells, bool is_host_tier) -> bool {
+        (void) alloc_buft;
         if (is_host_tier) {
             return alloc_host_store(dst, layer, home_buft, type, ne0, name,
                                     cells, /*zero_init=*/true);
         }
-        dst = {};
-        dst.buft = home_buft;
-        dst.type = type;
-        dst.ne0  = ne0;
-        dst.name = name;
-        if (!alloc_tensor(dst, alloc_buft) || !commit_cells(dst, 0, cells, false)) {
-            dst = {};
-            return false;
-        }
-        return true;
+        return alloc_resident_store(dst, layer, home_buft, type, ne0, name,
+                                    cells, /*zero_init=*/true);
     };
     auto make_f16_store = [&](kv_store & dst, ggml_backend_buffer_type_t home_buft,
                               ggml_backend_buffer_type_t alloc_buft,
@@ -3059,16 +3159,8 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                         return alloc_host_store(dst, layer, src.buft, dst_type, src.ne0, src.name,
                                                 n_target, /*zero_init=*/false, /*defer_pin=*/true);
                     }
-                    dst = {};
-                    dst.buft = src.buft; // always preserve home growable buft
-                    dst.type = dst_type;
-                    dst.ne0  = src.ne0;
-                    dst.name = src.name;
-                    const size_t bytes = ggml_row_size(dst.type, dst.ne0) * n_target;
-                    if (!alloc_tensor(dst, alloc_buft) || !llama_kv_set_committed(dst.buf.get(), bytes)) {
-                        return false;
-                    }
-                    return true;
+                    return alloc_resident_store(dst, layer, src.buft, dst_type, src.ne0, src.name,
+                                                n_target, /*zero_init=*/false);
                 };
 
                 const auto allocate = [&] {
@@ -3183,7 +3275,7 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     return;
                 }
                 write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/false, 0);
-                if (store.driver_pinned || store.t->ne[1] != size_max) {
+                if (store.driver_pinned || store.realloc_backed || store.t->ne[1] != size_max) {
                     rebuild_store_ssd(store, store.type, base + offset, ssd_buf);
                     rebuilt_ssd = true;
                     return;
@@ -4004,6 +4096,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     size_t final_host   = 0;
     size_t final_device = 0;
+    bool any_rebound    = false;
     for (;;) {
         size_t host   = 0;
         size_t device = 0;
@@ -4022,17 +4115,17 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             break;
         }
 
-        bool has_driver_host_grow = false;
+        bool has_realloc_grow = false;
         for (const auto & layer : layers) {
-            if (layer.tier == kv_tier::HOST && layer.n_committed < n &&
-                    ((layer.k_store.buf && layer.k_store.driver_pinned) ||
-                     (layer.v_store.buf && layer.v_store.driver_pinned))) {
-                has_driver_host_grow = true;
+            if (layer.tier != kv_tier::SSD && layer.n_committed < n &&
+                    ((layer.k_store.buf && (layer.k_store.driver_pinned || layer.k_store.realloc_backed)) ||
+                     (layer.v_store.buf && (layer.v_store.driver_pinned || layer.v_store.realloc_backed)))) {
+                has_realloc_grow = true;
                 break;
             }
         }
-        if (has_driver_host_grow && spill_budget && spill_budget->synchronize) {
-            spill_budget->synchronize(0);
+        if (has_realloc_grow) {
+            sync_before_rebind();
         }
 
         // Track layers grown during this allocate() attempt so a mid-loop failure cleanly
@@ -4051,17 +4144,23 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                 const uint32_t copy_rows = (cells_emptied && max_stream_used() == 0) ? 0 : old_c;
                 const bool k_drv = layer.k_store.buf && layer.k_store.driver_pinned;
                 const bool v_drv = layer.v_store.buf && layer.v_store.driver_pinned;
+                const bool k_rel = layer.k_store.buf && layer.k_store.realloc_backed;
+                const bool v_rel = layer.v_store.buf && layer.v_store.realloc_backed;
+                const bool k_re  = k_drv || k_rel;
+                const bool v_re  = v_drv || v_rel;
                 bool ok = true;
-                if (k_drv || v_drv) {
+                if (k_re || v_re) {
                     kv_store next_k;
                     kv_store next_v;
                     bool replace_k = false;
                     bool replace_v = false;
                     if (layer.k_store.buf) {
-                        if (k_drv) {
+                        if (k_re) {
                             if (n > layer.k_store.alloc_cells) {
-                                ok = build_resized_driver_host_store(
-                                    layer.k_store, layer, n, copy_rows, /*allow_growable_fallback=*/true, next_k);
+                                ok = k_drv
+                                    ? build_resized_driver_host_store(
+                                        layer.k_store, layer, n, copy_rows, /*allow_growable_fallback=*/true, next_k)
+                                    : build_resized_device_store(layer.k_store, n, copy_rows, next_k);
                                 replace_k = ok;
                             }
                         } else {
@@ -4069,34 +4168,37 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                         }
                     }
                     if (ok && layer.v_store.buf) {
-                        if (v_drv) {
+                        if (v_re) {
                             if (n > layer.v_store.alloc_cells) {
-                                ok = build_resized_driver_host_store(
-                                    layer.v_store, layer, n, copy_rows, /*allow_growable_fallback=*/true, next_v);
+                                ok = v_drv
+                                    ? build_resized_driver_host_store(
+                                        layer.v_store, layer, n, copy_rows, /*allow_growable_fallback=*/true, next_v)
+                                    : build_resized_device_store(layer.v_store, n, copy_rows, next_v);
                                 replace_v = ok;
                             }
                         } else {
                             ok = commit_cells(layer.v_store, old_c, n, false);
                         }
-                        if (!ok && layer.k_store.buf && !k_drv) {
+                        if (!ok && layer.k_store.buf && !k_re) {
                             (void) commit_cells(layer.k_store, old_c, old_c, false);
                         }
                     }
                     if (ok) {
                         if (replace_k) {
                             layer.k_store = std::move(next_k);
-                        } else if (k_drv && n > old_c) {
+                        } else if (k_re && n > old_c) {
                             const size_t row = ggml_row_size(layer.k_store.type, layer.k_store.ne0);
                             ggml_backend_tensor_memset(layer.k_store.t, 0, row * size_t(old_c), row * size_t(n - old_c));
                         }
                         if (replace_v) {
                             layer.v_store = std::move(next_v);
-                        } else if (v_drv && n > old_c) {
+                        } else if (v_re && n > old_c) {
                             const size_t row = ggml_row_size(layer.v_store.type, layer.v_store.ne0);
                             ggml_backend_tensor_memset(layer.v_store.t, 0, row * size_t(old_c), row * size_t(n - old_c));
                         }
                         if (replace_k || replace_v) {
                             rebind_layer_views(layer);
+                            any_rebound = true;
                         }
                     }
                 } else {
@@ -4114,33 +4216,42 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                         kv_layer & gl = layers[gi];
                         const bool gk_drv = gl.k_store.buf && gl.k_store.driver_pinned;
                         const bool gv_drv = gl.v_store.buf && gl.v_store.driver_pinned;
+                        const bool gk_rel = gl.k_store.buf && gl.k_store.realloc_backed;
+                        const bool gv_rel = gl.v_store.buf && gl.v_store.realloc_backed;
+                        const bool gk_re  = gk_drv || gk_rel;
+                        const bool gv_re  = gv_drv || gv_rel;
                         bool reverted = true;
-                        if (gk_drv || gv_drv) {
+                        if (gk_re || gv_re) {
                             kv_store rev_k;
                             kv_store rev_v;
-                            const bool need_k = gk_drv && std::max<uint32_t>(prev_c, 1u) < gl.k_store.alloc_cells;
-                            const bool need_v = gv_drv && std::max<uint32_t>(prev_c, 1u) < gl.v_store.alloc_cells;
+                            const bool need_k = gk_re && std::max<uint32_t>(prev_c, 1u) < gl.k_store.alloc_cells;
+                            const bool need_v = gv_re && std::max<uint32_t>(prev_c, 1u) < gl.v_store.alloc_cells;
                             if (need_k) {
-                                reverted = build_resized_driver_host_store(
-                                    gl.k_store, gl, prev_c, prev_c, /*allow_growable_fallback=*/true, rev_k);
+                                reverted = gk_drv
+                                    ? build_resized_driver_host_store(
+                                        gl.k_store, gl, prev_c, prev_c, /*allow_growable_fallback=*/true, rev_k)
+                                    : build_resized_device_store(gl.k_store, prev_c, prev_c, rev_k);
                             }
                             if (reverted && need_v) {
-                                reverted = build_resized_driver_host_store(
-                                    gl.v_store, gl, prev_c, prev_c, /*allow_growable_fallback=*/true, rev_v);
+                                reverted = gv_drv
+                                    ? build_resized_driver_host_store(
+                                        gl.v_store, gl, prev_c, prev_c, /*allow_growable_fallback=*/true, rev_v)
+                                    : build_resized_device_store(gl.v_store, prev_c, prev_c, rev_v);
                             }
                             if (reverted) {
                                 if (need_k) {
                                     gl.k_store = std::move(rev_k);
-                                } else if (gl.k_store.buf && !gk_drv) {
+                                } else if (gl.k_store.buf && !gk_re) {
                                     reverted = commit_cells(gl.k_store, prev_c, prev_c, false) && reverted;
                                 }
                                 if (need_v) {
                                     gl.v_store = std::move(rev_v);
-                                } else if (gl.v_store.buf && !gv_drv) {
+                                } else if (gl.v_store.buf && !gv_re) {
                                     reverted = commit_cells(gl.v_store, prev_c, prev_c, false) && reverted;
                                 }
                                 if (need_k || need_v) {
                                     rebind_layer_views(gl);
+                                    any_rebound = true;
                                 }
                             }
                         } else {
@@ -4192,6 +4303,9 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             continue;
         }
 
+        if (any_rebound) {
+            ++generation;
+        }
         LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
                 n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
         return false;
@@ -4318,7 +4432,7 @@ void llama_kv_cache::trim_cells(uint32_t n) {
 
     size_t host   = 0;
     size_t device = 0;
-    bool synced_driver_host = false;
+    bool synced_realloc = false;
     const uint32_t trim_copy_rows = (cells_emptied && max_stream_used() == 0) ? 0 : n;
     for (auto & layer : layers) {
         if (layer.tier == kv_tier::SSD) {
@@ -4342,36 +4456,47 @@ void llama_kv_cache::trim_cells(uint32_t n) {
         bool shrunk = true;
         const bool k_drv = layer.k_store.buf && layer.k_store.driver_pinned;
         const bool v_drv = layer.v_store.buf && layer.v_store.driver_pinned;
-        if (k_drv || v_drv) {
+        const bool k_rel = layer.k_store.buf && layer.k_store.realloc_backed;
+        const bool v_rel = layer.v_store.buf && layer.v_store.realloc_backed;
+        const bool k_re  = k_drv || k_rel;
+        const bool v_re  = v_drv || v_rel;
+        if (k_re || v_re) {
             const uint32_t want_alloc = std::max<uint32_t>(n, 1u);
-            const bool need_k = k_drv && want_alloc < layer.k_store.alloc_cells;
-            const bool need_v = v_drv && want_alloc < layer.v_store.alloc_cells;
-            if ((need_k || need_v) && !synced_driver_host && spill_budget && spill_budget->synchronize) {
-                spill_budget->synchronize(0);
-                synced_driver_host = true;
+            const bool need_k = k_re && want_alloc < layer.k_store.alloc_cells;
+            const bool need_v = v_re && want_alloc < layer.v_store.alloc_cells;
+            if ((need_k || need_v) && !synced_realloc) {
+                sync_before_rebind();
+                synced_realloc = true;
             }
             kv_store next_k;
             kv_store next_v;
-            // Keep existing pinned buffers intact if shrinking a driver-pinned allocation fails.
+            // Keep existing buffers intact if shrinking a reallocated buffer fails.
             if (need_k) {
-                shrunk = build_resized_driver_host_store(
-                    layer.k_store, layer, n, trim_copy_rows, /*allow_growable_fallback=*/false, next_k);
+                shrunk = k_drv
+                    ? build_resized_driver_host_store(
+                        layer.k_store, layer, n, trim_copy_rows, /*allow_growable_fallback=*/false, next_k)
+                    : build_resized_device_store(layer.k_store, n, trim_copy_rows, next_k);
             }
             if (shrunk && need_v) {
-                shrunk = build_resized_driver_host_store(
-                    layer.v_store, layer, n, trim_copy_rows, /*allow_growable_fallback=*/false, next_v);
+                shrunk = v_drv
+                    ? build_resized_driver_host_store(
+                        layer.v_store, layer, n, trim_copy_rows, /*allow_growable_fallback=*/false, next_v)
+                    : build_resized_device_store(layer.v_store, n, trim_copy_rows, next_v);
             }
             if (shrunk) {
+                auto account_freed = [&](const kv_store & store, size_t before, size_t after) {
+                    const size_t freed = before > after ? (before - after) : 0;
+                    const bool is_host = ggml_backend_buft_is_host(ggml_backend_buffer_get_type(store.buf.get()));
+                    (is_host ? host : device) += freed;
+                };
                 if (need_k) {
                     const size_t before = store_bytes(layer, layer.k_store);
                     layer.k_store = std::move(next_k);
-                    const size_t after = store_bytes(layer, layer.k_store);
-                    host += before > after ? (before - after) : 0;
-                } else if (layer.k_store.buf && !k_drv) {
+                    account_freed(layer.k_store, before, store_bytes(layer, layer.k_store));
+                } else if (layer.k_store.buf && !k_re) {
                     const size_t before = store_bytes(layer, layer.k_store);
                     if (commit_cells(layer.k_store, n, n, false)) {
-                        const size_t after = store_bytes(layer, layer.k_store);
-                        host += before > after ? (before - after) : 0;
+                        account_freed(layer.k_store, before, store_bytes(layer, layer.k_store));
                     } else {
                         shrunk = false;
                     }
@@ -4379,13 +4504,11 @@ void llama_kv_cache::trim_cells(uint32_t n) {
                 if (need_v) {
                     const size_t before = store_bytes(layer, layer.v_store);
                     layer.v_store = std::move(next_v);
-                    const size_t after = store_bytes(layer, layer.v_store);
-                    host += before > after ? (before - after) : 0;
-                } else if (layer.v_store.buf && !v_drv) {
+                    account_freed(layer.v_store, before, store_bytes(layer, layer.v_store));
+                } else if (layer.v_store.buf && !v_re) {
                     const size_t before = store_bytes(layer, layer.v_store);
                     if (commit_cells(layer.v_store, n, n, false)) {
-                        const size_t after = store_bytes(layer, layer.v_store);
-                        host += before > after ? (before - after) : 0;
+                        account_freed(layer.v_store, before, store_bytes(layer, layer.v_store));
                     } else {
                         shrunk = false;
                     }
@@ -5411,7 +5534,7 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
 ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    return layers[ikv].k;
+    return layers[ikv].v;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {

@@ -87,6 +87,10 @@ public:
         kv_base->set_commit(commit);
         kv_swa ->set_commit(commit);
     }
+    void set_sync(const sync_cb & cb) override {
+        kv_base->set_sync(cb);
+        kv_swa ->set_sync(cb);
+    }
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
         return kv_base->set_kv_spill(budget) &&
                kv_swa->set_kv_spill(budget);

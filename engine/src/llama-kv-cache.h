@@ -193,6 +193,7 @@ public:
     };
 
     void set_commit(const commit_cb & commit) override;
+    void set_sync(const sync_cb & cb) override;
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
     uint32_t max_context_cells() const override;
@@ -471,6 +472,9 @@ private:
         // True when buf was allocated directly from a driver-owned pinned host buffer type
         // (e.g. Windows CUDA_Host via cudaMallocHost), sized to alloc_cells instead of size_max.
         bool     driver_pinned = false;
+        // True when buf is a regular fixed-size device/host allocation sized to alloc_cells instead of
+        // a VMM growable buffer (e.g. ROCm/HIP without VMM), grown and trimmed by reallocation + copy.
+        bool     realloc_backed = false;
         uint32_t alloc_cells   = 0;
 
         ggml_tensor * t = nullptr;
@@ -489,32 +493,36 @@ private:
               buf(std::move(other.buf)),
               pin(std::move(other.pin)),
               driver_pinned(other.driver_pinned),
+              realloc_backed(other.realloc_backed),
               alloc_cells(other.alloc_cells),
               t(other.t),
               streams(std::move(other.streams)) {
-            other.driver_pinned = false;
-            other.alloc_cells   = 0;
-            other.t             = nullptr;
+            other.driver_pinned  = false;
+            other.realloc_backed = false;
+            other.alloc_cells    = 0;
+            other.t              = nullptr;
         }
 
         kv_store & operator=(kv_store && other) noexcept {
             if (this != &other) {
                 // Unpin the current buffer before replacing buf (which frees/unmaps it).
                 pin.clear();
-                buft          = other.buft;
-                type          = other.type;
-                ne0           = other.ne0;
-                name          = std::move(other.name);
-                ctx           = std::move(other.ctx);
-                buf           = std::move(other.buf);
-                pin           = std::move(other.pin);
-                driver_pinned = other.driver_pinned;
-                alloc_cells   = other.alloc_cells;
-                t             = other.t;
-                streams       = std::move(other.streams);
-                other.driver_pinned = false;
-                other.alloc_cells   = 0;
-                other.t             = nullptr;
+                buft           = other.buft;
+                type           = other.type;
+                ne0            = other.ne0;
+                name           = std::move(other.name);
+                ctx            = std::move(other.ctx);
+                buf            = std::move(other.buf);
+                pin            = std::move(other.pin);
+                driver_pinned  = other.driver_pinned;
+                realloc_backed = other.realloc_backed;
+                alloc_cells    = other.alloc_cells;
+                t              = other.t;
+                streams        = std::move(other.streams);
+                other.driver_pinned  = false;
+                other.realloc_backed = false;
+                other.alloc_cells    = 0;
+                other.t              = nullptr;
             }
             return *this;
         }
@@ -542,6 +550,8 @@ private:
         uint32_t reuse_count = 1; // model layers referencing this storage (1 = unshared)
         ggml_backend_dev_t home_dev = nullptr;
         bool home_is_host = false;
+        // True when this growing layer's home device lacks a VMM growable buffer type and grows/trims by reallocation.
+        bool home_realloc = false;
         size_t row_bytes = 0;
         size_t ssd_k_offset = 0;
         size_t ssd_k_size = 0;
@@ -622,6 +632,7 @@ private:
     std::unordered_map<int32_t, int32_t> shared_layer_map;
 
     commit_cb commit;
+    sync_cb sync;
     std::shared_ptr<llama_kv_spill_budget> spill_budget;
     std::shared_ptr<ssd::kv_backing> spill;
     size_t ssd_total_bytes = 0;
@@ -694,6 +705,15 @@ private:
     // Build a resized copy of a driver-pinned HOST store without mutating `src`.
     bool build_resized_driver_host_store(const kv_store & src, const kv_layer & layer, uint32_t n,
                                          uint32_t copy_rows, bool allow_growable_fallback, kv_store & dst) const;
+    // Allocate a RESIDENT store on `home_buft` sized for `cells` (reallocation-backed when layer.home_realloc,
+    // otherwise VMM growable with `cells` committed).
+    bool alloc_resident_store(kv_store & dst, const kv_layer & layer, ggml_backend_buffer_type_t home_buft,
+                              ggml_type type, int64_t ne0, const std::string & name, uint32_t cells,
+                              bool zero_init) const;
+    // Build a resized copy of a reallocation-backed store without mutating `src`.
+    bool build_resized_device_store(const kv_store & src, uint32_t n, uint32_t copy_rows, kv_store & dst) const;
+    // Synchronize active backend work and drop cached graphs before replacing backing tensor buffers.
+    void sync_before_rebind() const;
     // the tensor of `store`, of every cell (or `tensor_cells` when > 0), in a buffer of its own; false on OOM
     bool alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft = nullptr, uint32_t tensor_cells = 0) const;
     // a growing cache's store holds memory for its first n cells, the ones past n_old zeroed; false when the device

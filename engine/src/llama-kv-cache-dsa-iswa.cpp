@@ -134,6 +134,11 @@ void llama_kv_cache_dsa_iswa::set_commit(const commit_cb & commit) {
     kv_swa->set_commit(commit);
 }
 
+void llama_kv_cache_dsa_iswa::set_sync(const sync_cb & cb) {
+    kv_dsa->set_sync(cb);
+    kv_swa->set_sync(cb);
+}
+
 bool llama_kv_cache_dsa_iswa::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
     return kv_dsa->set_kv_spill(budget) &&
            kv_swa->set_kv_spill(std::move(budget));

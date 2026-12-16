@@ -62,6 +62,7 @@ public:
 
     // fork: forward dynamic KV growth and spill hooks to both child caches
     void set_commit(const commit_cb & commit) override;
+    void set_sync(const sync_cb & cb) override;
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
     uint32_t max_context_cells() const override;

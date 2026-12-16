@@ -108,6 +108,11 @@ void llama_kv_cache_msa::set_commit(const commit_cb & commit) {
     kv_idx ->set_commit(commit);
 }
 
+void llama_kv_cache_msa::set_sync(const sync_cb & cb) {
+    kv_base->set_sync(cb);
+    kv_idx ->set_sync(cb);
+}
+
 bool llama_kv_cache_msa::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
     return kv_base->set_kv_spill(budget) &&
            kv_idx ->set_kv_spill(std::move(budget));

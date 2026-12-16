@@ -72,6 +72,7 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     void set_commit(const commit_cb & commit) override { mem_attn->set_commit(commit); }
+    void set_sync(const sync_cb & cb) override { mem_attn->set_sync(cb); }
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
         return mem_attn->set_kv_spill(std::move(budget));
     }

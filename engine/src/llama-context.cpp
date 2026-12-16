@@ -665,27 +665,33 @@ llama_context::llama_context(
         }
 
         memory.reset(model.create_memory(params_mem, cparams));
+        const auto sync_memory_rebind = [this]() {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+                kv_pass_in_flight.store(false, std::memory_order_release);
+                finish_ssd_kv_pass(/*allow_defer=*/false);
+                ggml_backend_sched_reset(sched.get());
+            }
+            kv_pinned_probe_armed = false;
+            if (!kv_pinned_tuner_reserving_alt) {
+                if (kv_pinned_tuner.invalidate_if_probing()) {
+                    kv_pinned_tuner_flip_pending = false;
+                }
+            }
+            if (gf_res_prev) { gf_res_prev->reset(); }
+            clear_gf_cache();
+            sched_need_reserve = true;
+            // Where decode runs each node was recorded for the cache's old storage: a spilled layer is written on
+            // the CPU and read through staging, a restored one on its device again. A prompt graph is compared with
+            // the decode graph of the same storage, recorded again when the decode graph is next reserved.
+            clear_decode_gpu_nodes();
+        };
+        if (memory) {
+            memory->set_sync(sync_memory_rebind);
+        }
         if (spill_budget) {
-            spill_budget->synchronize = [this](int32_t spilled_delta) {
-                if (sched) {
-                    ggml_backend_sched_synchronize(sched.get());
-                    kv_pass_in_flight.store(false, std::memory_order_release);
-                    finish_ssd_kv_pass(/*allow_defer=*/false);
-                    ggml_backend_sched_reset(sched.get());
-                }
-                kv_pinned_probe_armed = false;
-                if (!kv_pinned_tuner_reserving_alt) {
-                    if (kv_pinned_tuner.invalidate_if_probing()) {
-                        kv_pinned_tuner_flip_pending = false;
-                    }
-                }
-                if (gf_res_prev) { gf_res_prev->reset(); }
-                clear_gf_cache();
-                sched_need_reserve = true;
-                // Where decode runs each node was recorded for the cache's old storage: a spilled layer is written on
-                // the CPU and read through staging, a restored one on its device again. A prompt graph is compared with
-                // the decode graph of the same storage, recorded again when the decode graph is next reserved.
-                clear_decode_gpu_nodes();
+            spill_budget->synchronize = [this, sync_memory_rebind](int32_t spilled_delta) {
+                sync_memory_rebind();
                 GGML_ASSERT(spilled_delta >= 0 || kv_spilled_layers >= uint32_t(-spilled_delta));
                 kv_spilled_layers = uint32_t(int64_t(kv_spilled_layers) + spilled_delta);
                 cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
