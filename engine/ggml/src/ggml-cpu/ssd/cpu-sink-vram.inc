@@ -404,6 +404,7 @@ struct sink_vram {
             activation.kind, activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit,
             activation.up_bias, activation.gate_bias, activation.down_bias,
             activation.weight_before_ffn ? 1 : 0,
+            activation.up_scale, activation.gate_scale, activation.down_scale,
         };
     }
     // The tier's engines take the f32 input row.

@@ -2542,36 +2542,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
+        descriptor->activation = {};
         switch (execution.activation) {
             case llama_ssd::expert_activation::swiglu_clamp:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, execution.clamp };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP;
+                descriptor->activation.swiglu_limit = execution.clamp;
                 break;
             case llama_ssd::expert_activation::swiglu_post_clamp:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP, 0.0f, 0.0f, execution.clamp, nullptr, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP;
+                descriptor->activation.swiglu_limit = execution.clamp;
                 break;
             case llama_ssd::expert_activation::swiglu_oai_moe:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE, 0.0f, 0.0f, execution.clamp, nullptr, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE;
+                descriptor->activation.swiglu_limit = execution.clamp;
                 break;
             case llama_ssd::expert_activation::swiglu:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU;
                 break;
             case llama_ssd::expert_activation::geglu:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_GEGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_GEGLU;
                 break;
             case llama_ssd::expert_activation::reglu:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_REGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_REGLU;
                 break;
             case llama_ssd::expert_activation::relu_sqr:
                 descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
                 break;
             case llama_ssd::expert_activation::situ:
-                descriptor->activation = { SSD_CPU_SINK_ACTIVATION_SITU, hparams.situ_beta, hparams.situ_linear_beta, 0.0f };
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+                descriptor->activation.situ_beta = hparams.situ_beta;
+                descriptor->activation.situ_linear_beta = hparams.situ_linear_beta;
                 break;
             case llama_ssd::expert_activation::unsupported:
                 GGML_ABORT("invalid accepted SSD expert activation");
@@ -2582,6 +2582,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->up_bias = up_exps_b != nullptr;
         descriptor->gate_bias = gate_exps_b != nullptr;
         descriptor->down_bias = down_exps_b != nullptr;
+        descriptor->up_scale = up_exps_s != nullptr;
+        descriptor->gate_scale = (gate_up_exps ? up_exps_s : gate_exps_s) != nullptr;
+        descriptor->down_scale = down_exps_s != nullptr;
+        descriptor->merged_gate_up_scale = gate_up_exps != nullptr && up_exps_s != nullptr;
         descriptor->layer = physical_layer;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
@@ -2597,6 +2601,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (down_exps_b && down_exps_b->type != GGML_TYPE_F32) {
             down_exps_b = ggml_cast(ctx0, down_exps_b, GGML_TYPE_F32);
         }
+        ggml_tensor * scales_arg = nullptr;
+        auto append_scale = [&](ggml_tensor * t) {
+            if (!t) {
+                return;
+            }
+            if (t->type != GGML_TYPE_F32) {
+                t = ggml_cast(ctx0, t, GGML_TYPE_F32);
+            }
+            t = ggml_reshape_2d(ctx0, t, t->ne[0], 1);
+            scales_arg = scales_arg ? ggml_concat(ctx0, scales_arg, t, 1) : t;
+        };
+        append_scale(up_exps_s);
+        if (!gate_up_exps) {
+            append_scale(gate_exps_s);
+        }
+        append_scale(down_exps_s);
         ggml_tensor * hint = cpu_sink_prefetch_hint;
         auto sink_arg = [&](ggml_tensor * t, const char * cont_name) -> ggml_tensor * {
             if (!t) {
@@ -2611,7 +2631,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
             return cont;
         };
-        // slots: input, ids, weights, post-expert norm, hint, then optional per-expert up/gate/down biases
+        // slots: input, ids, weights, post-expert norm, hint, optional per-expert up/gate/down biases,
+        // and optional packed per-expert scales [experts, count]
         ggml_tensor * args[] = {
             sink_arg(cur,              "ffn_moe_cpu_sink_in"),
             sink_arg(selected_experts, "ffn_moe_cpu_sink_ids"),
@@ -2621,8 +2642,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             sink_arg(up_exps_b,        nullptr),
             sink_arg(gate_exps_b,      nullptr),
             sink_arg(down_exps_b,      nullptr),
+            sink_arg(scales_arg,       nullptr),
         };
-        const int n_args = down_exps_b ? 8 : gate_exps_b ? 7 : up_exps_b ? 6 : hint ? 5 : post_exp_norm ? 4 : 3;
+        const int n_args = scales_arg ? 9 : down_exps_b ? 8 : gate_exps_b ? 7 : up_exps_b ? 6 : hint ? 5 : post_exp_norm ? 4 : 3;
         // every CPU thread of the graph is a compute participant of the node's call
         ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
             args, n_args, llama_ssd_cpu_sink_compute,

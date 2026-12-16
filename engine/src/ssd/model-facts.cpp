@@ -169,6 +169,14 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
         }
+        auto valid_optional_scale = [&](const std::string & scale_name, int64_t experts) -> bool {
+            const auto * scale_w = ml.get_weight(scale_name.c_str());
+            if (!scale_w) { return true; }
+            const ggml_tensor * scale = scale_w->tensor;
+            const bool float_scale = scale && (scale->type == GGML_TYPE_F32 ||
+                scale->type == GGML_TYPE_F16 || scale->type == GGML_TYPE_BF16);
+            return float_scale && ggml_n_dims(scale) == 1 && scale->ne[0] == experts;
+        };
         bool is_routed = false;
         if (layer.gate_up) {
             ssd_expert_role up_role = {}, gate_role = {};
@@ -177,7 +185,9 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
                     ssd::store::expert_layout::describe_merged_gate_up(layer.gate_up, up_role, gate_role) != nullptr ||
                     layer.role[SSD_EXPERT_DOWN]->ne[0] != up_role.rows ||
                     layer.role[SSD_EXPERT_DOWN]->ne[1] != up_role.columns ||
-                    layer.role[SSD_EXPERT_DOWN]->ne[2] != layer.gate_up->ne[2]) {
+                    layer.role[SSD_EXPERT_DOWN]->ne[2] != layer.gate_up->ne[2] ||
+                    !valid_optional_scale("blk." + std::to_string(il) + ".ffn_gate_up_exps.scale", layer.gate_up->ne[2]) ||
+                    !valid_optional_scale("blk." + std::to_string(il) + ".ffn_down_exps.scale", layer.role[SSD_EXPERT_DOWN]->ne[2])) {
                 out += "null";
                 return;
             }
@@ -186,17 +196,23 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         } else {
             layer.ungated = arch_ungated && !layer.role[SSD_EXPERT_GATE];
             if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
+                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                    if (!layer.role[r]) { continue; }
+                    if (!valid_optional_scale("blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.scale",
+                            layer.role[r]->ne[2])) {
+                        out += "null";
+                        return;
+                    }
+                }
                 if (arch_require_bias) {
                     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                         const std::string bias_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.bias";
-                        const std::string scale_name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.scale";
                         const auto * bias_w = ml.get_weight(bias_name.c_str());
                         const ggml_tensor * bias = bias_w ? bias_w->tensor : nullptr;
                         const bool float_bias = bias && (bias->type == GGML_TYPE_F32 ||
                             bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_BF16);
                         if (!float_bias || !ggml_is_matrix(bias) ||
-                                bias->ne[0] != layer.role[r]->ne[1] || bias->ne[1] != layer.role[r]->ne[2] ||
-                                ml.get_weight(scale_name.c_str()) != nullptr) {
+                                bias->ne[0] != layer.role[r]->ne[1] || bias->ne[1] != layer.role[r]->ne[2]) {
                             out += "null";
                             return;
                         }

@@ -62,7 +62,8 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
                 const float * x, int act_kind, float limit, float beta, float linear_beta,
                 const std::vector<float> * post_norm, float post_norm_eps, std::vector<float> & d,
                 bool quantize_x = false, const float * up_bias = nullptr, const float * gate_bias = nullptr,
-                const float * down_bias = nullptr, float pre_weight = 1.0f, bool weight_before_ffn = false) {
+                const float * down_bias = nullptr, float pre_weight = 1.0f, bool weight_before_ffn = false,
+                float up_scale = 1.0f, float gate_scale = 1.0f, float down_scale = 1.0f) {
     std::vector<float> u, g, h(hidden);
     matvec(up.data(), hidden, latent, x, u, quantize_x);
     matvec(gate.data(), hidden, latent, x, g, quantize_x);
@@ -75,6 +76,8 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
         if (up_bias) { for (int i = 0; i < hidden; ++i) { u[i] += up_bias[i]; } }
         if (gate_bias) { for (int i = 0; i < hidden; ++i) { g[i] += gate_bias[i]; } }
     }
+    if (up_scale != 1.0f) { for (int i = 0; i < hidden; ++i) { u[i] *= up_scale; } }
+    if (gate_scale != 1.0f) { for (int i = 0; i < hidden; ++i) { g[i] *= gate_scale; } }
     const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
     const auto gelu = [](float v) {
         return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
@@ -101,6 +104,7 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
     }
     matvec(down.data(), latent, hidden, h.data(), d, quantize_x);
     if (down_bias) { for (int i = 0; i < latent; ++i) { d[i] += down_bias[i]; } }
+    if (down_scale != 1.0f) { for (int i = 0; i < latent; ++i) { d[i] *= down_scale; } }
     if (post_norm && !post_norm->empty()) {
         double sum = 0.0;
         for (int i = 0; i < latent; ++i) {
@@ -471,8 +475,49 @@ int main() {
         }
     }
 
+    // Token 10b: Verify SITU with per-expert up/gate/down scales on dec_w.
+    {
+        std::vector<float> up_s(size_t(experts)), gate_s(size_t(experts)), down_s(size_t(experts));
+        for (int i = 0; i < experts; ++i) {
+            up_s[size_t(i)]   = 0.30f + 0.13f * float(i);
+            gate_s[size_t(i)] = 0.45f + 0.09f * float(i);
+            down_s[size_t(i)] = 0.35f + 0.11f * float(i);
+        }
+        if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i] < 0) { fail("expected resident hit on scaled decode"); }
+        }
+        const ssd_vram_activation act_scale = {
+            SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f,
+            nullptr, nullptr, nullptr, 0,
+            up_s.data(), gate_s.data(), down_s.data(),
+        };
+        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_scale, err, sizeof(err))) {
+            fail(err);
+        }
+        contrib.assign(4 * size_t(latent), 0.0f);
+        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> ref_scaled, ref_unscaled;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SITU,
+                0.0f, beta, linear_beta, nullptr, 0.0f, ref_scaled, false, nullptr, nullptr, nullptr,
+                1.0f, false, up_s[size_t(i)], gate_s[size_t(i)], down_s[size_t(i)]);
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SITU,
+                0.0f, beta, linear_beta, nullptr, 0.0f, ref_unscaled, false);
+            for (auto & v : ref_scaled) { v *= dec_w[i]; }
+            for (auto & v : ref_unscaled) { v *= dec_w[i]; }
+            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref_scaled.data(), size_t(latent));
+            const double sep = rel_l2(contrib.data() + size_t(i) * latent, ref_unscaled.data(), size_t(latent));
+            if (e > 5e-3 || sep <= 0.1) {
+                std::fprintf(stderr, "scaled decode expert=%d rel_l2=%g sep=%g\n", i, e, sep);
+                fail("scaled decode numerical mismatch");
+            }
+        }
+    }
+
     // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
-    if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 12, 1, err, sizeof(err))) { fail(err); }
     ssd_vram_request l1_reqs[2] = {
         make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
         make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
@@ -489,7 +534,7 @@ int main() {
     }
     if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
 
-    if (provider->api->begin(tier, 1, 12, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 13, 1, err, sizeof(err))) { fail(err); }
     if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
     if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
     if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
@@ -509,7 +554,7 @@ int main() {
     }
 
     // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
-    if (provider->api->begin(tier, 1, 13, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 14, 1, err, sizeof(err))) { fail(err); }
     int row_slots[4] = {};
     if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
     const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };
