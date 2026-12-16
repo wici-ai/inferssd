@@ -7,12 +7,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 spec = importlib.util.spec_from_file_location("bench_run", Path(__file__).resolve().parents[1] / "bench" / "run.py")
@@ -69,6 +72,32 @@ def _make_fake_repo(root: Path, revision_marker: str, template_text: str):
         srv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         srv.chmod(srv.stat().st_mode | stat.S_IEXEC)
     return build, root / "framework" / "src"
+
+
+def _fake_engine(root: Path):
+    """A descriptor the framework accepts, whose engine never starts (a model the loader refuses), a model file
+    and the frozen machine profile of this OS."""
+    plat = "darwin" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux")
+    fixture_name = {"darwin": "macos-m5.json", "windows": "windows-x64-igpu.json",
+                    "linux": "linux-x86-rtx5090.json"}[plat]
+    templates = bench.ROOT / "engine" / "models" / "templates"
+    resources = root / "engine-resources.json"
+    resources.write_text(json.dumps({
+        "schema": "inferssd-engine 1", "binary": sys.executable, "revision": "deadbeef",
+        "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1, "platform": plat, "gpu_backends": []},
+        "templates": {"dsv": str(templates / "deepseek-ai-DeepSeek-V4.1.jinja"),
+                      "muse": str(templates / "muse-spark.jinja")},
+        "probes": {},
+    }), encoding="utf-8")
+    model = root / "dummy.gguf"
+    model.write_bytes(b"GGUF")
+    return resources, model, bench.ROOT / "framework" / "tests" / "fixtures" / "machine" / fixture_name
+
+
+def _serve(handler):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
 class ChatTests(unittest.TestCase):
@@ -210,6 +239,7 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(res["tokens"], [42, 43])
             self.assertEqual(len(res["probs"]), 2)
             self.assertEqual((res["prompt_ms"], res["n_ctx"], res["input_tokens"]), (12.5, 4096, 3))
+            self.assertEqual(res["prompt_ids"], [10, 11, 12])
             self.assertEqual(len(res["token_s"]), 2)
             self.assertLessEqual(res["token_s"][0], res["token_s"][1])
             for bad in ("no_final", "truncated", "no_probs"):
@@ -217,6 +247,59 @@ class ChatTests(unittest.TestCase):
                     mode["kind"] = bad
                     with self.assertRaises(ValueError):
                         chat.complete(url, "hello", 2, timeout=10)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_one_deadline_covers_heartbeats_and_the_end_of_the_stream(self):
+        mode = {"kind": "pings"}
+        final = {"stop": True, "stop_type": "limit", "truncated": False, "tokens_predicted": 1, "tokens_evaluated": 3,
+                 "timings": {"prompt_n": 3, "predicted_n": 1, "prompt_ms": 12.5, "predicted_ms": 8.0}}
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def reply(self, value):
+                body = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply({"default_generation_settings": {"n_ctx": 4096}})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/apply-template":
+                    return self.reply({"tokens": [10, 11, 12]})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    if mode["kind"] == "pings":  # an idle server's heartbeats, past the deadline
+                        for _ in range(15):
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            time.sleep(0.2)
+                    else:  # a complete reply whose stream ends late
+                        token = {"tokens": [42], "tokens_predicted": 1, "completion_probabilities": [_probs(42)]}
+                        self.wfile.write(f"data: {json.dumps(token)}\n\ndata: {json.dumps(final)}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(3)
+                except OSError:
+                    pass  # the client gave up
+
+        srv, url = _serve(SlowHandler)
+        try:
+            for kind in ("pings", "late_end"):
+                with self.subTest(kind=kind):
+                    mode["kind"] = kind
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(TimeoutError, "deadline"):
+                        chat.complete(url, "hello", 1, timeout=1)
+                    self.assertLess(time.monotonic() - start, 2.5)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -336,6 +419,87 @@ class RunTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("no engine descriptor", err.getvalue())
 
+    def test_each_tier_is_measured_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            resources = Path(td) / "engine-resources.json"
+            resources.write_text("{}", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as cm:
+                bench.main(["--model", "m.gguf", "--build", td, "--resources", str(resources),
+                            "--tier", "512", "--tier", "512", "--out", str(Path(td) / "out")])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("give each --tier once", err.getvalue())
+            self.assertFalse((Path(td) / "out" / "512").exists())
+
+    def test_more_memory_than_the_machine_has_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            resources, model, machine = _fake_engine(root)
+            report = bench.measure(model=model, out_dir=root / "run", prompt_text="hello", output_tokens=1,
+                                   framework=bench.ROOT / "framework" / "src", resources=resources, machine=machine,
+                                   memory_budget=1 << 60, timeout=15, drop_cache=False)
+            self.assertIn("is more than this machine's", report["error"])
+            self.assertFalse((root / "run" / "policy.json").exists())
+
+    @unittest.skipIf(os.name == "nt", "sends POSIX signals")
+    def test_an_interrupted_run_stops_its_launcher_before_it_ends(self):
+        """Ctrl+C (SIGINT to the tool) or a stop request (SIGTERM) reaches a launcher that is starting the server
+        or waiting for the reply; the tool asks it to stop, waits, and only then passes the interruption on. A
+        launcher that does not stop in time is killed."""
+        driver = """
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("bench_run", sys.argv[1])
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+bench.STOP_GRACE = 2
+bench.LAUNCH_SNIPPET = sys.argv[3]
+out = Path(sys.argv[2])
+try:
+    bench.launch(python=sys.executable, framework_src=None, launch_argv=[], session=(sys.argv[1], "session"),
+                 config={}, out_dir=out, timeout=600, drop_cache=False)
+except KeyboardInterrupt:
+    (out / "driver-interrupted").write_text("")
+    sys.exit(130)
+"""
+        # The launcher's stand-in: its stop handler records the request and, unless told to hang, exits.
+        launcher = """
+import os, signal, sys, time
+from pathlib import Path
+out = Path(sys.argv[4])
+def stop(number, _frame):
+    (out / "launcher-stopped").write_text(str(number))
+    if not (out / "hang").exists():
+        sys.exit(130)
+signal.signal(signal.SIGINT, stop)
+(out / "launcher.pid").write_text(str(os.getpid()))
+time.sleep(60)
+"""
+        for name, sig, hang in (("ctrl-c", signal.SIGINT, False), ("stop request", signal.SIGTERM, False),
+                                ("hung launcher", signal.SIGINT, True)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                out = Path(td)
+                if hang:
+                    (out / "hang").write_text("")
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import signal\nsignal.signal(signal.SIGTERM, "
+                     "lambda n, f: (_ for _ in ()).throw(KeyboardInterrupt()))\nexec(open(0).read())",
+                     str(Path(bench.__file__)), str(out), launcher], stdin=subprocess.PIPE, start_new_session=True)
+                proc.stdin.write(driver.encode())
+                proc.stdin.close()
+                for _ in range(100):
+                    if (out / "launcher.pid").exists():
+                        break
+                    time.sleep(0.1)
+                pid = int((out / "launcher.pid").read_text())
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=30), 130)
+                self.assertTrue((out / "driver-interrupted").exists())
+                self.assertEqual((out / "launcher-stopped").read_text(), str(int(signal.SIGINT)))
+                with self.assertRaises(ProcessLookupError):  # gone, also when it hung
+                    for _ in range(50):
+                        os.kill(pid, 0)
+                        time.sleep(0.1)
+
     def test_markdown_reports_each_tier_and_its_failure(self):
         summary = {"model": "m.gguf", "config": "default", "output_tokens": 256, "memory_budget_bytes": None,
                    "engine": {"version": "261215.665", "revision": "7da63328abcdef", "platform": "windows",
@@ -348,6 +512,7 @@ class RunTests(unittest.TestCase):
         self.assertIn("InferSSD 261215.665 (7da63328abcd), windows, GPU backends: vulkan", text)
         self.assertIn("| 512 | 523 | 0.305 | 0.375 | 1712.900 | 2346.200 | 4.100 |", text)
         self.assertIn("| 4096 | failed: owned server run exceeded timeout (5400s)", text)
+        self.assertIn("Interrupted", bench.markdown(dict(summary, interrupted=True)))
 
     def test_occupied_port_refuses_launch_with_zero_completions_sent_to_fixture(self):
         hits = []
@@ -377,22 +542,7 @@ class RunTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                plat = "darwin" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux")
-                fixture_name = {"darwin": "macos-m5.json", "windows": "windows-x64-igpu.json",
-                                "linux": "linux-x86-rtx5090.json"}[plat]
-                machine = bench.ROOT / "framework" / "tests" / "fixtures" / "machine" / fixture_name
-                templates = bench.ROOT / "engine" / "models" / "templates"
-                fake_res = root / "engine-resources.json"
-                fake_res.write_text(json.dumps({
-                    "schema": "inferssd-engine 1", "binary": sys.executable, "revision": "deadbeef",
-                    "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1, "platform": plat,
-                                     "gpu_backends": []},
-                    "templates": {"dsv": str(templates / "deepseek-ai-DeepSeek-V4.1.jinja"),
-                                  "muse": str(templates / "muse-spark.jinja")},
-                    "probes": {},
-                }), encoding="utf-8")
-                model = root / "dummy.gguf"
-                model.write_bytes(b"GGUF")
+                fake_res, model, machine = _fake_engine(root)
                 report = bench.measure(model=model, out_dir=root / "numeric", prompt_text="hello", output_tokens=1,
                                        config="numeric", framework=bench.ROOT / "framework" / "src",
                                        resources=fake_res, machine=machine, port=port, timeout=15, drop_cache=False)

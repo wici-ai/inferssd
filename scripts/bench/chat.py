@@ -4,9 +4,12 @@
 Standard library only: it runs inside the launcher's process, with whatever Python the framework uses.
 """
 import hashlib
+import http.client
 import json
 import math
+import socket
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -61,6 +64,28 @@ def chat_request(content, props):
         return chat
     chat.update({"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"})
     return chat
+
+
+class Deadline:
+    """A stream's lines, each read given only what is left of one deadline for the whole stream, so that
+    heartbeats and a late end of the stream count against it too."""
+
+    def __init__(self, response, sock, deadline, timeout):
+        self.response, self.sock, self.deadline, self.timeout = response, sock, deadline, timeout
+
+    def __iter__(self):
+        while True:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"request exceeded its {self.timeout}s deadline")
+            self.sock.settimeout(left)
+            try:
+                line = self.response.readline(1024 * 1024 + 1)
+            except socket.timeout as error:
+                raise TimeoutError(f"request exceeded its {self.timeout}s deadline") from error
+            if not line:
+                return
+            yield line
 
 
 def events(response):
@@ -191,7 +216,8 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
              *, min_input_tokens=None, context_flag_hint="--context"):
     """One greedy completion of PROMPT_TEXT as a one-message chat: the server renders the chat and returns its
     authoritative token IDs, which are sent unchanged to /completion with EOS ignored and no prompt cache.
-    FIELDS are added to the completion request. Every token's arrival is timed from the request's start."""
+    FIELDS are added to the completion request. Every token's arrival is timed from the request's start, and
+    TIMEOUT bounds the whole request, through the end of the stream."""
     deadline = time.monotonic() + timeout
 
     def remaining():
@@ -211,13 +237,22 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     }
     body.update(fields or {})
     records = []
+    url = urllib.parse.urlsplit(base_url)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=remaining())
     # perf_counter_ns: on Windows time.monotonic_ns advances in 15.6 ms ticks, too coarse for token times
     start_ns = time.perf_counter_ns()
-    with urllib.request.urlopen(request(base_url + "/completion", body), timeout=remaining()) as response:
-        for event in events(response):
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"request exceeded {timeout}s deadline")
+    try:
+        connection.connect()
+        sock = connection.sock
+        connection.request("POST", "/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        sock.settimeout(remaining())
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"/completion returned HTTP {response.status}: {response.read(500)!r}")
+        for event in events(Deadline(response, sock, deadline, timeout)):
             records.append({"event": event, "monotonic_ns": time.perf_counter_ns()})
+    finally:
+        connection.close()
     end_ns = time.perf_counter_ns()
     summary = summarize(records, start_ns, end_ns, ids, output_tokens)
     probs = [
@@ -230,6 +265,7 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     return {
         "input_tokens": len(ids),
         "n_ctx": n_ctx,
+        "prompt_ids": ids,
         "prompt_ids_sha256": digest(json.dumps(ids).encode()),
         "tokens": tokens,
         "probs": probs,

@@ -36,6 +36,7 @@ PROMPTS = {
 OUTPUT_TOKENS = 256
 WINDOW = 128  # the decode window: output tokens 129-256
 PORT = 18180
+STOP_GRACE = 60  # seconds an orderly stop may take: the policy's 30 s cleanup, and the server's own shutdown
 
 # The reproducible configuration: every routed expert on the CPU sink (the elastic VRAM tier places experts by
 # live timing), no read-ahead of any kind, pinned context and batch sizes, and drafts of a fixed length where the
@@ -73,7 +74,10 @@ from inferssd.launch import typed_command
 out = Path(out_dir)
 limits = default_policy(out)
 if int(budget):  # less memory than the machine has: the launch plans with it and is held to it
-    limits["memory_budget_bytes"] = min(limits["memory_budget_bytes"], int(budget))
+    if int(budget) > limits["memory_budget_bytes"]:
+        sys.exit(f"inferssd bench: the memory asked for, {int(budget) / 2**30:.1f} GiB, is more than this machine's "
+                 f"{limits['memory_budget_bytes'] / 2**30:.1f} GiB")
+    limits["memory_budget_bytes"] = int(budget)
 policy = out / "policy.json"
 policy.write_text(json.dumps(limits), encoding="utf-8")
 
@@ -264,6 +268,31 @@ def _kill_tree(proc, run_dir):
         pass
 
 
+def _interrupt(proc):
+    """Ask the launcher to stop as Ctrl+C asks `inferssd serve`: its stop handler stops the server it owns and
+    waits for the cleanup. Whether the request could be sent."""
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)  # to the launcher's own console process group
+        else:
+            os.killpg(proc.pid, signal.SIGINT)  # to the launcher's own session, as a terminal sends Ctrl+C
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _stop(proc, run_dir):
+    """Stop the launcher and what it started: an orderly stop first, then the whole tree if that takes longer
+    than STOP_GRACE seconds or is interrupted again."""
+    if _interrupt(proc):
+        try:
+            proc.wait(timeout=STOP_GRACE)
+            return
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            pass
+    _kill_tree(proc, run_dir)
+
+
 def _tail(path, chars=3000):
     try:
         with _open_maybe_gz(path) or open(os.devnull, encoding="utf-8") as f:
@@ -277,7 +306,8 @@ def launch(*, python, framework_src, launch_argv, session, config, out_dir, time
     """Run SESSION, a (module path, function name) pair, on one owned server launched with LAUNCH_ARGV.
 
     The function gets CONFIG and its return value is the result. Returns the result with the time the server
-    took to load and whether the OS page cache was dropped first, or an error and the launcher's last words."""
+    took to load and whether the OS page cache was dropped first, or an error and the launcher's last words.
+    Interrupted (KeyboardInterrupt), it stops the launcher and its server before it passes the interruption on."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / "session-config.json"
@@ -294,17 +324,20 @@ def launch(*, python, framework_src, launch_argv, session, config, out_dir, time
     with launcher_log.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(argv, stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 env=dict(os.environ, **(env or {})), **flags)
+        end = time.monotonic() + max(timeout + 960, 1200)  # the session's own limit, and loading and stopping
         try:
-            proc.wait(timeout=max(timeout + 960, 1200))  # the session's own limit, and loading and stopping
-        except subprocess.TimeoutExpired:
-            if run_dir.is_dir():
+            while True:
                 try:
-                    (run_dir / "STOP").touch()  # the framework's own stop request
-                    proc.wait(timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            if proc.poll() is None:
-                _kill_tree(proc, run_dir)
+                    proc.wait(timeout=1)  # in short waits: on Windows a long one holds off Ctrl+C until it ends
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= end:
+                        raise
+        except KeyboardInterrupt:
+            _stop(proc, run_dir)
+            raise
+        except subprocess.TimeoutExpired:
+            _stop(proc, run_dir)
             return {"cold_page_cache": cold, "wall_s": round(time.time() - t0, 1),
                     "error": f"owned server run exceeded timeout ({timeout}s)", "launcher_tail": _tail(launcher_log)}
     report = {"cold_page_cache": cold, "wall_s": round(time.time() - t0, 1)}
@@ -556,6 +589,8 @@ def markdown(summary):
 
         lines.append(f"| {row['tier']} | {cell('input_tokens')} | {cell('prefill_tokens_per_s')} | "
                      f"{cell('decode_129_256_tokens_per_s')} | {cell('ttft_s')} | {cell('total_s')} | {cell('load_s')} |")
+    if summary.get("interrupted"):
+        lines += ["", "Interrupted: the tiers missing above did not run."]
     return "\n".join(lines)
 
 
@@ -574,6 +609,8 @@ def main(argv=None):
     parser.add_argument("--output-tokens", type=int, default=OUTPUT_TOKENS)
     parser.add_argument("--config", choices=("default", "numeric"), default="default",
                         help="default: what a user gets; numeric: the reproducible configuration")
+    parser.add_argument("--context", type=int, help="the server's context in tokens (default: the launcher's "
+                        "choice for the model and machine)")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="a typed key=value setting")
     parser.add_argument("--memory-gib", type=float, help="plan with this much memory, less than the machine has")
     parser.add_argument("--port", type=int, default=PORT)
@@ -603,6 +640,8 @@ def main(argv=None):
             python = installed_python(resources)
             if python is None:
                 parser.error(f"no installed InferSSD beside {resources}: pass --framework or --build")
+    if args.tier and len(set(args.tier)) != len(args.tier):
+        parser.error("give each --tier once: a tier's results go to its own directory")
     if args.prompt:
         tiers = [("custom", resolve_prompt(explicit_path=args.prompt))]
     else:
@@ -611,10 +650,31 @@ def main(argv=None):
 
     summary = {"model": Path(args.model).name, "config": args.config, "output_tokens": args.output_tokens,
                "memory_budget_bytes": memory_budget or None, "tiers": []}
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):  # a stop request ends the run as Ctrl+C does
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _interrupted)
+    try:
+        _run_tiers(args, tiers, summary, out_root, python, framework, resources, memory_budget)
+    except KeyboardInterrupt:
+        summary["interrupted"] = True
+        print("\nInterrupted: the server was stopped, and no further tier runs.", file=sys.stderr)
+    (out_root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print("\n" + markdown(summary) + "\n")
+    print(f"Results written to {out_root}")
+    if summary.get("interrupted"):
+        return 130
+    return 1 if any(row.get("error") for row in summary["tiers"]) else 0
+
+
+def _interrupted(number, _frame):
+    raise KeyboardInterrupt(f"signal {number}")
+
+
+def _run_tiers(args, tiers, summary, out_root, python, framework, resources, memory_budget):
     for tier, (prompt_path, prompt_text, prompt_sha) in tiers:
         print(f"[STEP] {tier}: a fresh server and one request ...", flush=True)
-        context = (numeric_context_for(None if tier == "custom" else tier, prompt_text, args.output_tokens)
-                   if args.config == "numeric" else None)
+        context = args.context or (numeric_context_for(None if tier == "custom" else tier, prompt_text,
+                                                       args.output_tokens) if args.config == "numeric" else None)
         report = measure(model=Path(args.model).resolve(), out_dir=out_root / tier, prompt_text=prompt_text,
                          output_tokens=args.output_tokens, config=args.config, python=python, framework=framework,
                          build=args.build, resources=resources, venv=out_root / ".venv", machine=args.machine,
@@ -632,10 +692,6 @@ def main(argv=None):
         if report.get("error"):
             row["error"] = report["error"]
         summary["tiers"].append(row)
-    (out_root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print("\n" + markdown(summary) + "\n")
-    print(f"Results written to {out_root}")
-    return 1 if any(row.get("error") for row in summary["tiers"]) else 0
 
 
 if __name__ == "__main__":

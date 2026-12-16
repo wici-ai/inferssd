@@ -32,7 +32,8 @@ python3 scripts/bench/run.py --model /path/to/model.gguf --build build-linux-cud
 | Option | Effect |
 | --- | --- |
 | `--tier 4096` | Run only this tier; repeat it for several (default: `512`, then `4096`) |
-| `--memory-gib N` | Plan and hold the launch to N GiB, less than the machine has |
+| `--memory-gib N` | Plan and hold the launch to N GiB, less than the machine has (more is refused) |
+| `--context N` | Give the server N tokens of context instead of the launcher's choice |
 | `--config numeric` | The reproducible configuration (all experts on the CPU, no read-ahead, fixed batch sizes) instead of the defaults |
 | `--machine machine.json` | Launch with this machine profile as it is, instead of the one the launcher measured |
 | `--set key=value` | Pass one typed setting to the launch |
@@ -51,10 +52,14 @@ The request is the prompt as one user message, rendered by the server's chat tem
 (`/apply-template`) with the least thinking the template offers. Its token IDs go to
 `/completion` unchanged: greedy (top-k 1, seed 0), 256 tokens with EOS ignored, prompt
 cache off, and the top five probabilities of every token. The context must hold the
-rendered prompt and 256 tokens; the run fails if it does not. A truncated reply, a
-missing token or probability record, a stop other than the length limit, or counts that
-disagree with the request fail the run too. A failed tier is reported as failed and is
-not retried.
+rendered prompt and 256 tokens (`--context` sets it); the run fails if it does not. A
+truncated reply, a missing token or probability record, a stop other than the length
+limit, or counts that disagree with the request fail the run too, and so does a request
+that takes longer than `--timeout` seconds through the end of its stream. A failed tier
+is reported as failed and is not retried.
+
+Ctrl+C, or a stop request to the tool, stops the server as Ctrl+C stops `inferssd serve`:
+the launcher stops it and waits for its cleanup. The tiers that did not run are left out.
 
 On Linux the tool drops the OS page cache before each launch when it may (as root, or
 through `sudo -n`). Elsewhere the cache is left as it is. `cold_page_cache` in the
@@ -73,12 +78,14 @@ The tool prints a Markdown table:
 | Total (s) | From sending the completion request to the end of the stream |
 | Load (s) | From starting the launcher to a healthy server |
 
-Each tier's directory holds `result.json`: the request (prompt token digest, every output
-token, its probabilities and arrival time, the server's timings), the rates, the launch
-the launcher chose (`strategy.json` digest and `settings.ssd`) and the server's shutdown
-counters. With `--layer-events` it also holds the engine's per-layer counters: bytes
-demanded and read, cache and VRAM hits, and wall, I/O-wait and compute time by phase. The server's own logs and events are under
-`run/`. `summary.json` collects each tier's figures and the engine's version.
+Each tier's directory holds `result.json`: the request (the prompt's token IDs, every
+output token with its probabilities and arrival time, the server's timings), the rates,
+the launch the launcher chose (`strategy.json` digest and `settings.ssd`) and the
+server's shutdown counters. With `--layer-events` it also holds the engine's per-layer
+counters: bytes demanded and read, cache and VRAM hits, and wall, I/O-wait and compute
+time by phase. The server's own logs and events are under `run/`; the server compresses
+its log to `server.log.gz` when it stops. `summary.json` collects each tier's figures and
+the engine's version.
 
 The results contain local paths, and `run/` contains the generated text. Read them before
 you share them.
@@ -87,7 +94,7 @@ you share them.
 
 Paste the printed table and say which machine it ran on: CPU, GPU, memory, the drive the
 model is on, the OS and the GPU driver. Name the model file and its quantization. Attach
-`summary.json` and the failed tier's `result.json` and `run/server.log` if a tier failed.
+`summary.json` and the failed tier's `result.json` and `run/server.log.gz` if a tier failed.
 To compare two builds on the same machine, use
 [`scripts/dev/verify-local.py`](../../docs/development/pr-verification.md), which runs
 this measurement for each side.
