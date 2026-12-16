@@ -16,6 +16,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -308,20 +309,21 @@ int check_states(llama_swa_type swa_type) {
 }
 
 // Regression test: growable compact SWA with one-pass n_ubatch == kv_size must recycle masked cells instead of
-// growing linearly with context, and state_write() must serialize only the live sliding window (~n_swa rows)
-// while swa_full preserves all past SWA rows.
+// growing linearly with context past n_grow_default, and state_write() must serialize only the live sliding window
+// (~n_swa rows) while swa_full preserves all past SWA rows.
 void check_growable_swa_bound() {
-    constexpr uint32_t kv_size = 4096;
-    constexpr uint32_t n_swa   = 256;
-    constexpr uint32_t step    = 256;
-    constexpr llama_pos total  = 2560;
+    constexpr uint32_t kv_size = 3 * llama_kv_cache::n_grow_default;
+    constexpr uint32_t n_swa   = 512;
+    constexpr uint32_t step    = 2048;
+    constexpr llama_pos total  = 2 * llama_kv_cache::n_grow_default;
 
-    // 1. Compact growable SWA with n_ubatch == kv_size (one-pass launch ceiling): multi-pass decode stays O(n_swa + step).
+    // 1. Compact growable SWA with n_ubatch == kv_size (one-pass launch ceiling): multi-pass decode past
+    //    n_grow_default stays bounded at one growth step instead of growing linearly with context.
     fixture compact(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, false);
     require(compact.kv->get_swa()->get_can_grow(), "compact SWA cache must be growable");
     compact.decode(0, total, step, /*fit_each_pass=*/true);
-    require(compact.kv->get_swa()->get_size() <= n_swa + step,
-        "compact growable SWA grew past n_swa + ubatch (" + std::to_string(compact.kv->get_swa()->get_size()) + ")");
+    require(compact.kv->get_swa()->get_size() == llama_kv_cache::n_grow_default,
+        "compact growable SWA grew past one growth step (" + std::to_string(compact.kv->get_swa()->get_size()) + ")");
     require(!compact.kv->get_swa()->cells_short(step),
         "compact SWA must report enough reusable cells once stabilized");
 
@@ -360,13 +362,189 @@ void check_growable_swa_bound() {
 
     // 3. --swa-full must still retain every SWA cell across passes and state_write().
     fixture full_swa(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, true);
-    full_swa.decode(0, 1024, step, /*fit_each_pass=*/true);
-    require(full_swa.kv->get_swa()->get_size() >= 1024, "swa_full must grow to retain all SWA cells");
+    full_swa.decode(0, total, step, /*fit_each_pass=*/true);
+    require(full_swa.kv->get_swa()->get_size() >= uint32_t(total), "swa_full must grow to retain all SWA cells");
     require(full_swa.kv->seq_pos_min(0) == 0, "swa_full overwrote earlier SWA cells");
     io_vector full_state;
     full_swa.kv->state_write(full_state, 0, 0);
-    require(parse(full_state.data, false).swa.size() == 1024, "swa_full dropped SWA rows on state_write()");
-    require(full_swa.kv->state_pos_min_at(0, 1024) == 0, "swa_full state_pos_min_at must remain 0");
+    require(parse(full_state.data, false).swa.size() == size_t(total), "swa_full dropped SWA rows on state_write()");
+    require(full_swa.kv->state_pos_min_at(0, total) == 0, "swa_full state_pos_min_at must remain 0");
+}
+
+// Regression test: an already-bounded SWA cache (size_swa <= n_grow_default, e.g. n_ctx=4096, n_swa=256,
+// n_ubatch=512 -> size_swa=768 as in DSV4 raw cache) must allocate all size_swa cells upfront without
+// early wraparound across the 512-row boundary, preserving the physical row layout and exact attention logits.
+void check_bounded_swa_layout_512_boundary() {
+    constexpr uint32_t kv_size  = 4096;
+    constexpr uint32_t n_swa    = 256;
+    constexpr uint32_t n_ubatch = 512;
+    constexpr uint32_t size_swa = 768;
+    constexpr uint32_t n_batch1 = 512;
+    constexpr uint32_t n_batch2 = 11;
+    constexpr uint32_t n_vocab  = 16;
+
+    llama_model model(llama_model_default_params());
+    llama_vocab vocab;
+    auto & hp = model.hparams;
+    hp.n_layer = 2;
+    hp.n_embd = N_EMBD;
+    hp.n_ctx_train = kv_size;
+    hp.n_head_arr.fill(1);
+    hp.n_head_kv_arr.fill(1);
+    hp.n_embd_head_k_full = hp.n_embd_head_v_full = N_EMBD;
+    hp.n_embd_head_k_swa  = hp.n_embd_head_v_swa  = N_EMBD;
+    hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hp.n_swa = n_swa;
+    hp.swa_layers.fill(0);
+    hp.swa_layers[L_SWA] = 1;
+
+    ggml_backend_ptr cpu_backend(ggml_backend_cpu_init());
+    require(cpu_backend != nullptr, "ggml_backend_cpu_init failed");
+
+    struct layout_result {
+        uint32_t cache_size = 0;
+        uint32_t n_kv_batch2 = 0;
+        std::vector<int64_t> batch2_cells;
+        std::vector<float> logits;
+    };
+
+    auto eval_cache = [&](llama_memory_i & mem, bool is_iswa) -> layout_result {
+        layout_result out;
+        auto run_batch = [&](uint32_t p0, uint32_t n, bool eval_logits) {
+            require(mem.fit_cells(n), "512-boundary fit_cells failed");
+            std::vector<float> embd(size_t(n) * N_EMBD, 0.0f);
+            std::vector<llama_pos> pos(n);
+            std::vector<int32_t> n_seq_id(n, 1);
+            llama_seq_id seq0 = 0;
+            std::vector<llama_seq_id *> seq_id(n + 1, &seq0);
+            seq_id[n] = nullptr;
+            std::vector<int8_t> output(n, 0);
+            for (uint32_t i = 0; i < n; ++i) {
+                pos[i] = llama_pos(p0 + i);
+            }
+            llama_batch batch = { int32_t(n), nullptr, embd.data(), pos.data(), n_seq_id.data(), seq_id.data(), output.data() };
+            llama_batch_allocr balloc(1);
+            require(balloc.init(batch, vocab, &mem, N_EMBD, 1, false), "512-boundary batch rejected");
+            auto mctx = mem.init_batch(balloc, n_ubatch, false);
+            require(mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "512-boundary init_batch failed");
+            require(mctx->apply(), "512-boundary apply failed");
+
+            const llama_kv_cache_context * swa_ctx = is_iswa
+                ? static_cast<const llama_kv_cache_iswa_context *>(mctx.get())->get_swa()
+                : static_cast<const llama_kv_cache_context *>(mctx.get());
+            const llama_ubatch & ub = mctx->get_ubatch();
+
+            // Write deterministic non-trivial K/V rows into the physical cells assigned by the cache.
+            ggml_init_params idx_params = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr idx_ctx(ggml_init(idx_params));
+            ggml_tensor * idxs = swa_ctx->build_input_k_idxs(idx_ctx.get(), ub);
+            ggml_backend_buffer_ptr idx_buf(ggml_backend_alloc_ctx_tensors_from_buft(idx_ctx.get(), ggml_backend_cpu_buffer_type()));
+            swa_ctx->set_input_k_idxs(idxs, &ub);
+            ggml_tensor * k_base = swa_ctx->get_k(idx_ctx.get(), L_SWA)->view_src;
+            ggml_tensor * v_base = swa_ctx->get_v(idx_ctx.get(), L_SWA)->view_src;
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                const int64_t cell = static_cast<const int64_t *>(idxs->data)[i];
+                const float p = float(ub.pos[i] + 1);
+                float k_row[N_EMBD];
+                float v_row[N_EMBD];
+                for (uint32_t d = 0; d < N_EMBD; ++d) {
+                    k_row[d] = std::sin(p * 0.137f + float(d) * 0.71f);
+                    v_row[d] = std::cos(p * 0.083f + float(d) * 1.13f);
+                }
+                ggml_backend_tensor_set(k_base, k_row, size_t(cell) * k_base->nb[1], sizeof(k_row));
+                ggml_backend_tensor_set(v_base, v_row, size_t(cell) * v_base->nb[1], sizeof(v_row));
+                if (eval_logits) {
+                    out.batch2_cells.push_back(cell);
+                }
+            }
+
+            if (eval_logits) {
+                const uint32_t n_kv = swa_ctx->get_n_kv();
+                out.n_kv_batch2 = n_kv;
+
+                ggml_init_params gparams = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context_ptr gctx(ggml_init(gparams));
+                ggml_tensor * q       = ggml_new_tensor_4d(gctx.get(), GGML_TYPE_F32, N_EMBD, ub.n_tokens, 1, 1);
+                ggml_tensor * kq_mask = ggml_new_tensor_4d(gctx.get(), GGML_TYPE_F32, n_kv, ub.n_tokens, 1, 1);
+                ggml_tensor * lm_head = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, N_EMBD, n_vocab);
+                ggml_tensor * k_perm  = ggml_permute(gctx.get(), swa_ctx->get_k(gctx.get(), L_SWA), 0, 2, 1, 3);
+                ggml_tensor * v_perm  = ggml_permute(gctx.get(), swa_ctx->get_v(gctx.get(), L_SWA), 0, 2, 1, 3);
+                ggml_tensor * kq      = ggml_mul_mat(gctx.get(), k_perm, q);
+                kq                    = ggml_soft_max_ext(gctx.get(), kq, kq_mask, 1.0f / std::sqrt(float(N_EMBD)), 0.0f);
+                ggml_tensor * v_t     = ggml_cont(gctx.get(), ggml_transpose(gctx.get(), v_perm));
+                ggml_tensor * kqv     = ggml_mul_mat(gctx.get(), v_t, kq);
+                ggml_tensor * logits  = ggml_mul_mat(gctx.get(), lm_head, ggml_reshape_2d(gctx.get(), kqv, N_EMBD, ub.n_tokens));
+
+                ggml_cgraph * gf = ggml_new_graph(gctx.get());
+                ggml_build_forward_expand(gf, logits);
+
+                ggml_backend_buffer_ptr gbuf(ggml_backend_alloc_ctx_tensors_from_buft(gctx.get(), ggml_backend_cpu_buffer_type()));
+                std::vector<float> q_data(size_t(N_EMBD) * ub.n_tokens);
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    const float p = float(ub.pos[i] + 1);
+                    for (uint32_t d = 0; d < N_EMBD; ++d) {
+                        q_data[size_t(i) * N_EMBD + d] = std::sin(p * 0.193f + float(d) * 0.53f);
+                    }
+                }
+                ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size() * sizeof(float));
+                swa_ctx->set_input_kq_mask(kq_mask, &ub, /*causal_attn=*/true);
+
+                std::vector<float> lm_data(size_t(N_EMBD) * n_vocab);
+                for (uint32_t v = 0; v < n_vocab; ++v) {
+                    for (uint32_t d = 0; d < N_EMBD; ++d) {
+                        lm_data[size_t(v) * N_EMBD + d] = std::cos(float(v + 1) * 0.37f + float(d) * 0.91f);
+                    }
+                }
+                ggml_backend_tensor_set(lm_head, lm_data.data(), 0, lm_data.size() * sizeof(float));
+
+                require(ggml_backend_graph_compute(cpu_backend.get(), gf) == GGML_STATUS_SUCCESS,
+                    "512-boundary attention graph compute failed");
+                out.logits.resize(size_t(n_vocab) * ub.n_tokens);
+                ggml_backend_tensor_get(logits, out.logits.data(), 0, out.logits.size() * sizeof(float));
+            }
+            require(!mctx->next(), "512-boundary unexpected second ubatch");
+        };
+
+        run_batch(0, n_batch1, /*eval_logits=*/false);
+        run_batch(n_batch1, n_batch2, /*eval_logits=*/true);
+        return out;
+    };
+
+    const auto filter_swa = [](int32_t il) { return il == L_SWA; };
+
+    llama_kv_cache_iswa iswa(model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false,
+        /*offload=*/false, /*swa_full=*/false, /*unified=*/false, kv_size, /*n_seq_max=*/1, n_ubatch, /*n_pad=*/1,
+        nullptr, nullptr);
+    layout_result got = eval_cache(iswa, /*is_iswa=*/true);
+    got.cache_size = iswa.get_swa()->get_size();
+
+    llama_kv_cache ref_fixed(model, model.hparams, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false,
+        /*offload=*/false, /*unified=*/false, size_swa, /*n_seq_max=*/1, /*n_pad=*/1,
+        n_swa, LLAMA_SWA_TYPE_STANDARD, filter_swa, nullptr, "", /*n_grow=*/0, nullptr, 1, /*keep_masked_swa=*/false);
+    layout_result ref = eval_cache(ref_fixed, /*is_iswa=*/false);
+    ref.cache_size = ref_fixed.get_size();
+
+    require(got.cache_size == size_swa && ref.cache_size == size_swa,
+        "bounded SWA cache did not allocate all size_swa=768 cells upfront");
+    require(got.n_kv_batch2 == 768 && ref.n_kv_batch2 == 768,
+        "bounded SWA n_kv after 523 tokens did not match previous padded extent 768");
+    require(got.batch2_cells == ref.batch2_cells && got.batch2_cells.size() == n_batch2 &&
+            got.batch2_cells.front() == 512 && got.batch2_cells.back() == 522,
+        "bounded SWA batch 2 wrapped early instead of using cells 512..522");
+    require(got.logits.size() == ref.logits.size() &&
+            std::memcmp(got.logits.data(), ref.logits.data(), got.logits.size() * sizeof(float)) == 0,
+        "bounded SWA logits differed from previous fixed-size layout across 512-row boundary");
+
+    // Negative control: shrinking n_grow to n_swa (256) grows to 512 on batch 1, then wraps batch 2
+    // onto cells 0..10 with n_kv=512, perturbing the physical attention layout across the 512-row boundary.
+    llama_kv_cache wrapped_small(model, model.hparams, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false,
+        /*offload=*/false, /*unified=*/false, size_swa, /*n_seq_max=*/1, /*n_pad=*/1,
+        n_swa, LLAMA_SWA_TYPE_STANDARD, filter_swa, nullptr, "", /*n_grow=*/n_swa, nullptr, 1, /*keep_masked_swa=*/false);
+    layout_result wrapped = eval_cache(wrapped_small, /*is_iswa=*/false);
+    wrapped.cache_size = wrapped_small.get_size();
+    require(wrapped.cache_size == 512 && wrapped.n_kv_batch2 == 512 &&
+            wrapped.batch2_cells.front() == 0 && wrapped.batch2_cells.back() == 10,
+        "negative control n_grow=n_swa did not trigger expected 512-row wraparound");
 }
 
 // Regression test: DSA-iSWA has state_write_at_align() == 0, yet state_write() still trims dead SWA
@@ -489,10 +667,11 @@ void run() {
     const int standard = check_states(LLAMA_SWA_TYPE_STANDARD);
     const int chunked = check_states(LLAMA_SWA_TYPE_CHUNKED);
     check_growable_swa_bound();
+    check_bounded_swa_layout_512_boundary();
     check_dsa_iswa_state_pos_min();
 
     std::printf("KV_CACHE_ISWA_STATE_AT_OK align=PASS can_write_at=PASS earlier_states=%d chunked=%d pos_min_at=PASS "
-        "restore_decode=PASS current=PASS growable_bound=PASS dsa_iswa_pos_min=PASS\n", standard, chunked);
+        "restore_decode=PASS current=PASS growable_bound=PASS layout_512=PASS dsa_iswa_pos_min=PASS\n", standard, chunked);
 }
 
 } // namespace

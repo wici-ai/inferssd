@@ -72,15 +72,11 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
 
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 
-    const uint32_t n_grow_swa = swa_full ? llama_kv_cache::n_grow_default :
-        std::min<uint32_t>(llama_kv_cache::n_grow_default,
-            GGML_PAD(std::max<uint32_t>(256u, hparams.n_swa), std::max<uint32_t>(256u, n_pad)));
-
     kv_swa = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, filter_swa, reuse,
-            "", n_grow_swa, nullptr, 1, swa_full);
+            "", llama_kv_cache::n_grow_default, nullptr, 1, swa_full);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {

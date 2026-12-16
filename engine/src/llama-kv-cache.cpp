@@ -2212,7 +2212,7 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
     if (!budget || layers.empty()) {
         return true;
     }
-    if (n_grow == 0 || (swa_type != LLAMA_SWA_TYPE_NONE && !keep_masked_swa && size_max <= n_grow_default)) {
+    if (n_grow == 0) {
         // A fixed-size sub-cache (e.g. a small SWA window no larger than one growth step) stays resident.
         return size_max <= n_grow_default;
     }
