@@ -5,12 +5,12 @@ Standard library only: it runs inside the launcher's process, with whatever Pyth
 """
 import hashlib
 import http.client
+import io
 import json
 import math
 import socket
 import time
 import urllib.parse
-import urllib.request
 
 
 def decode_json(data):
@@ -39,18 +39,120 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def request(url, body):
-    return urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+class Budget:
+    """One deadline for a whole request: each connect, send and socket read is given only what is left of it,
+    so neither slow setup calls, nor a reply that arrives a byte at a time, nor heartbeats can stretch it."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.end = time.monotonic() + timeout
+
+    def expired(self):
+        return TimeoutError(f"request exceeded its {self.timeout}s deadline")
+
+    def left(self):
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise self.expired()
+        return left
 
 
-def post(base, endpoint, body, timeout):
-    with urllib.request.urlopen(request(base + endpoint, body), timeout=timeout) as response:
-        return decode_json(response.read())
+class _BoundedReader(io.RawIOBase):
+    """A socket's reads, each one bounded by what is left of the budget: an HTTP response reads its status
+    line, headers, chunk framing and body through this."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        sock, budget = self.owner.sock, self.owner.budget
+        sock.settimeout(budget.left())
+        try:
+            return sock.recv_into(buffer)
+        except socket.timeout as error:
+            raise budget.expired() from error
+
+    def close(self):
+        if not self.closed:
+            self.owner.release()
+        super().close()
 
 
-def get(base, endpoint, timeout):
-    with urllib.request.urlopen(base + endpoint, timeout=timeout) as response:
-        return decode_json(response.read())
+class _BoundedSocket:
+    """The socket http.client sees: sends and the reads of its responses stay within the budget. As with
+    socket.makefile, a response still reading keeps the socket open after the connection lets it go."""
+
+    def __init__(self, sock, budget):
+        self.sock, self.budget = sock, budget
+        self.readers, self.closed = 0, False
+
+    def sendall(self, data):
+        self.sock.settimeout(self.budget.left())
+        try:
+            self.sock.sendall(data)
+        except socket.timeout as error:
+            raise self.budget.expired() from error
+
+    def makefile(self, mode="rb", *_args, **_kwargs):
+        if mode != "rb":
+            raise ValueError("only binary reads are bounded")
+        self.readers += 1
+        return io.BufferedReader(_BoundedReader(self))
+
+    def release(self):
+        self.readers -= 1
+        if self.closed and not self.readers:
+            self.sock.close()
+
+    def close(self):
+        self.closed = True
+        if not self.readers:
+            self.sock.close()
+
+
+class _Connection(http.client.HTTPConnection):
+    def __init__(self, base_url, budget):
+        url = urllib.parse.urlsplit(base_url)
+        super().__init__(url.hostname, url.port)
+        self.budget = budget
+
+    def connect(self):
+        try:
+            sock = socket.create_connection((self.host, self.port), self.budget.left())
+        except socket.timeout as error:
+            raise self.budget.expired() from error
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = _BoundedSocket(sock, self.budget)
+
+
+def _send(connection, method, endpoint, body):
+    if body is None:
+        connection.request(method, endpoint)
+    else:
+        connection.request(method, endpoint, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    response = connection.getresponse()
+    if response.status != 200:
+        detail = response.read(500)
+        response.close()
+        raise ValueError(f"{endpoint} returned HTTP {response.status}: {detail!r}")
+    return response
+
+
+def fetch(base_url, method, endpoint, body, budget):
+    """One JSON call, connect to the last byte of the reply, within BUDGET."""
+    connection = _Connection(base_url, budget)
+    try:
+        response = _send(connection, method, endpoint, body)
+        try:
+            return decode_json(response.read())
+        finally:
+            response.close()
+    finally:
+        connection.close()
 
 
 def chat_request(content, props):
@@ -66,26 +168,15 @@ def chat_request(content, props):
     return chat
 
 
-class Deadline:
-    """A stream's lines, each read given only what is left of one deadline for the whole stream, so that
-    heartbeats and a late end of the stream count against it too."""
-
-    def __init__(self, response, sock, deadline, timeout):
-        self.response, self.sock, self.deadline, self.timeout = response, sock, deadline, timeout
-
-    def __iter__(self):
-        while True:
-            left = self.deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError(f"request exceeded its {self.timeout}s deadline")
-            self.sock.settimeout(left)
-            try:
-                line = self.response.readline(1024 * 1024 + 1)
-            except socket.timeout as error:
-                raise TimeoutError(f"request exceeded its {self.timeout}s deadline") from error
-            if not line:
-                return
-            yield line
+def lines(response, budget):
+    """A streamed response's lines. Its reads are bounded already; the end of the stream counts only if it came
+    within the budget."""
+    while True:
+        line = response.readline(1024 * 1024 + 1)
+        if not line:
+            budget.left()
+            return
+        yield line
 
 
 def events(response):
@@ -218,13 +309,9 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     authoritative token IDs, which are sent unchanged to /completion with EOS ignored and no prompt cache.
     FIELDS are added to the completion request. Every token's arrival is timed from the request's start, and
     TIMEOUT bounds the whole request, through the end of the stream."""
-    deadline = time.monotonic() + timeout
-
-    def remaining():
-        return max(1.0, deadline - time.monotonic())
-
-    props = get(base_url, "/props", remaining())
-    templated = post(base_url, "/apply-template", chat_request(prompt_text, props), remaining())
+    budget = Budget(timeout)
+    props = fetch(base_url, "GET", "/props", None, budget)
+    templated = fetch(base_url, "POST", "/apply-template", chat_request(prompt_text, props), budget)
     ids = templated.get("tokens")
     n_ctx = validate_context(ids, props, output_tokens, flag_hint=context_flag_hint)
     if min_input_tokens is not None and len(ids) < min_input_tokens:
@@ -237,21 +324,17 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     }
     body.update(fields or {})
     records = []
-    url = urllib.parse.urlsplit(base_url)
-    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=remaining())
+    connection = _Connection(base_url, budget)
     # perf_counter_ns: on Windows time.monotonic_ns advances in 15.6 ms ticks, too coarse for token times
     start_ns = time.perf_counter_ns()
+    response = None
     try:
-        connection.connect()
-        sock = connection.sock
-        connection.request("POST", "/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
-        sock.settimeout(remaining())
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(f"/completion returned HTTP {response.status}: {response.read(500)!r}")
-        for event in events(Deadline(response, sock, deadline, timeout)):
+        response = _send(connection, "POST", "/completion", body)
+        for event in events(lines(response, budget)):
             records.append({"event": event, "monotonic_ns": time.perf_counter_ns()})
     finally:
+        if response is not None:
+            response.close()
         connection.close()
     end_ns = time.perf_counter_ns()
     summary = summarize(records, start_ns, end_ns, ids, output_tokens)

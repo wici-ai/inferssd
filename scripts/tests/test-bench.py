@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -98,6 +99,59 @@ def _serve(handler):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+class _ScriptedServer:
+    """A loopback HTTP/1.1 server that answers each path with a script: byte strings it sends as they are and
+    pauses (seconds) between them, so a reply can arrive in pieces, as chunks or a byte at a time."""
+
+    def __init__(self, scripts):
+        self.scripts = scripts
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
+
+    def _answer(self, conn):
+        with conn:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                piece = conn.recv(65536)
+                if not piece:
+                    return
+                data += piece
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                           if line.lower().startswith(b"content-length:")), 0)
+            while len(body) < length:
+                body += conn.recv(65536)
+            try:
+                for step in self.scripts[head.split()[1].decode()]:
+                    if isinstance(step, float):
+                        time.sleep(step)
+                    else:
+                        conn.sendall(step)
+            except OSError:
+                pass  # the client gave up
+
+    def close(self):
+        self.sock.close()
+
+
+def _json_reply(value):
+    body = json.dumps(value).encode()
+    return b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+
+
+def _chunk(data):
+    return b"%x\r\n%s\r\n" % (len(data), data)
 
 
 class ChatTests(unittest.TestCase):
@@ -299,10 +353,55 @@ class ChatTests(unittest.TestCase):
                     start = time.monotonic()
                     with self.assertRaisesRegex(TimeoutError, "deadline"):
                         chat.complete(url, "hello", 1, timeout=1)
-                    self.assertLess(time.monotonic() - start, 2.5)
+                    self.assertLess(time.monotonic() - start, 1.25)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_the_deadline_bounds_every_read_of_a_chunked_reply_and_the_calls_before_it(self):
+        """The native server streams with chunked transfer. A reply that arrives in pieces, its headers, a line
+        or the stream's last chunk, and slow calls before the completion all count against one deadline: the
+        request fails when it runs out, not when the reply is finished."""
+        final = {"stop": True, "stop_type": "limit", "truncated": False, "tokens_predicted": 1, "tokens_evaluated": 3,
+                 "timings": {"prompt_n": 3, "predicted_n": 1, "prompt_ms": 12.5, "predicted_ms": 8.0}}
+        token = {"tokens": [42], "tokens_predicted": 1, "completion_probabilities": [_probs(42)]}
+        reply = f"data: {json.dumps(token)}\n\ndata: {json.dumps(final)}\n\n".encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        props = _json_reply({"default_generation_settings": {"n_ctx": 4096}})
+        template = _json_reply({"tokens": [10, 11, 12]})
+
+        def pieces(data, size, pause):
+            steps = []
+            for at in range(0, len(data), size):
+                steps += [data[at:at + size], pause]
+            return steps
+
+        cases = {
+            "whole": ({}, [head, _chunk(reply), b"0\r\n\r\n"]),
+            # a valid reply, then its terminating chunk split in two, late
+            "split last chunk": ({}, [head, _chunk(reply), 0.65, b"0\r\n", 0.65, b"\r\n"]),
+            # a heartbeat comment, one byte to a chunk
+            "line in pieces": ({}, [head] + pieces(b"".join(_chunk(bytes([b])) for b in b": ping\n"), 4, 0.36)),
+            "headers in pieces": ({}, pieces(head, 10, 0.3)),
+            "slow calls before": ({"/props": [0.7, props], "/apply-template": [0.7, template]},
+                                  [head, _chunk(reply), b"0\r\n\r\n"]),
+        }
+        for name, (before, stream) in cases.items():
+            with self.subTest(name):
+                srv = _ScriptedServer(dict({"/props": [props], "/apply-template": [template]}, **before,
+                                           **{"/completion": stream}))
+                try:
+                    start = time.monotonic()
+                    if name == "whole":
+                        self.assertEqual(chat.complete(srv.url, "hello", 1, timeout=1)["tokens"], [42])
+                        continue
+                    with self.assertRaisesRegex(TimeoutError, "deadline"):
+                        chat.complete(srv.url, "hello", 1, timeout=1)
+                    elapsed = time.monotonic() - start
+                    self.assertGreaterEqual(elapsed, 0.95)
+                    self.assertLess(elapsed, 1.25)
+                finally:
+                    srv.close()
 
 
 class RunTests(unittest.TestCase):
@@ -481,8 +580,11 @@ time.sleep(60)
                 if hang:
                     (out / "hang").write_text("")
                 proc = subprocess.Popen(
-                    [sys.executable, "-c", "import signal\nsignal.signal(signal.SIGTERM, "
-                     "lambda n, f: (_ for _ in ()).throw(KeyboardInterrupt()))\nexec(open(0).read())",
+                    # Ctrl+C raises KeyboardInterrupt even if the shell that ran the tests ignores SIGINT, as a
+                    # shell does for a background job; SIGTERM raises it as the tool's handler does.
+                    [sys.executable, "-c", "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                     "signal.signal(signal.SIGTERM, lambda n, f: (_ for _ in ()).throw(KeyboardInterrupt()))\n"
+                     "exec(open(0).read())",
                      str(Path(bench.__file__)), str(out), launcher], stdin=subprocess.PIPE, start_new_session=True)
                 proc.stdin.write(driver.encode())
                 proc.stdin.close()
