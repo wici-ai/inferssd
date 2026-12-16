@@ -443,8 +443,8 @@ class RunTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "sends POSIX signals")
     def test_an_interrupted_run_stops_its_launcher_before_it_ends(self):
         """Ctrl+C (SIGINT to the tool) or a stop request (SIGTERM) reaches a launcher that is starting the server
-        or waiting for the reply; the tool asks it to stop, waits, and only then passes the interruption on. A
-        launcher that does not stop in time is killed."""
+        or waiting for the reply: the tool asks it to stop (SIGTERM, which it handles as Ctrl+C), waits, and only
+        then passes the interruption on. A launcher that does not stop in time is killed."""
         driver = """
 import importlib.util, sys
 from pathlib import Path
@@ -470,7 +470,7 @@ def stop(number, _frame):
     (out / "launcher-stopped").write_text(str(number))
     if not (out / "hang").exists():
         sys.exit(130)
-signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
 (out / "launcher.pid").write_text(str(os.getpid()))
 time.sleep(60)
 """
@@ -494,7 +494,7 @@ time.sleep(60)
                 proc.send_signal(sig)
                 self.assertEqual(proc.wait(timeout=30), 130)
                 self.assertTrue((out / "driver-interrupted").exists())
-                self.assertEqual((out / "launcher-stopped").read_text(), str(int(signal.SIGINT)))
+                self.assertEqual((out / "launcher-stopped").read_text(), str(int(signal.SIGTERM)))
                 with self.assertRaises(ProcessLookupError):  # gone, also when it hung
                     for _ in range(50):
                         os.kill(pid, 0)

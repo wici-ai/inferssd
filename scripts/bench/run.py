@@ -269,13 +269,14 @@ def _kill_tree(proc, run_dir):
 
 
 def _interrupt(proc):
-    """Ask the launcher to stop as Ctrl+C asks `inferssd serve`: its stop handler stops the server it owns and
-    waits for the cleanup. Whether the request could be sent."""
+    """Ask the launcher to stop: its stop handler, the one Ctrl+C reaches in `inferssd serve`, stops the server it
+    owns and waits for the cleanup. Whether the request could be sent."""
     try:
         if os.name == "nt":
             proc.send_signal(signal.CTRL_BREAK_EVENT)  # to the launcher's own console process group
         else:
-            os.killpg(proc.pid, signal.SIGINT)  # to the launcher's own session, as a terminal sends Ctrl+C
+            # SIGTERM to the launcher's own session; not SIGINT, which a shell's background job starts out ignoring
+            os.killpg(proc.pid, signal.SIGTERM)
         return True
     except (OSError, ValueError):
         return False
