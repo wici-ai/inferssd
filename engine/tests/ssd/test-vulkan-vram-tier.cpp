@@ -477,7 +477,9 @@ int main() {
 
     // Token 10b: Verify SITU with per-expert up/gate/down scales on dec_w.
     {
-        std::vector<float> up_s(size_t(experts)), gate_s(size_t(experts)), down_s(size_t(experts));
+        std::vector<float> up_s(static_cast<size_t>(experts));
+        std::vector<float> gate_s(static_cast<size_t>(experts));
+        std::vector<float> down_s(static_cast<size_t>(experts));
         for (int i = 0; i < experts; ++i) {
             up_s[size_t(i)]   = 0.30f + 0.13f * float(i);
             gate_s[size_t(i)] = 0.45f + 0.09f * float(i);
