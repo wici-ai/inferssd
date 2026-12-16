@@ -4547,6 +4547,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set, n_seqs, so the distinct sequences decide)
     const bool prompt_pass = ubatch.n_tokens > ubatch.n_seqs_unq && !cpu_sink_decode_active;
 
+    // For host-mapped Vulkan buffers, keep short routed verification on the host.
+    // Four rows is the largest short-batch CPU kernel width, subject to the reserved rollback rows.
+    const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
+    bool cpu_uma = false;
+#if defined(_WIN32)
+    if (model.hparams.n_mtp > 0 && cpu_sink_runtime && cpu_sink_decode_active &&
+            !all_experts_homed && !kv_spilled_layers && !cparams.pipeline_parallel &&
+            ubatch.n_seqs_unq == 1 && ubatch.n_tokens >= 1 && ubatch.n_tokens <= std::min(4u, cpu_sink_decode_rows) &&
+            (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
+            backend_ptrs.size() == 2 && backend_ptrs.back() == backend_cpu) {
+        const auto dev = ggml_backend_get_device(backend_ptrs.front());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const char * name = ggml_backend_dev_name(dev);
+            cpu_uma = name && std::strncmp(name, "Vulkan", 6) == 0 &&
+                      ggml_backend_buft_is_host_accessible(backend_buft.front());
+        }
+    }
+#endif
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams_check = graph_params(res, ubatch, mctx, gtype);
@@ -4570,7 +4589,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // Multi-shape graph plan cache: allow uniformly on bare/draft small graphs, on
         // deferred-expert decode graphs, and on small GPU-homed prefill tail batches (all experts
         // natively homed -> 0 CPU-sink nodes, no prefill workspace / host-page admission needed).
-        const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
         const bool can_use_gf_cache =
             !graph_reuse_disable && !cparams.pipeline_parallel && !cparams.warmup &&
             !(cpu_sink_runtime && prompt_pass && !all_experts_homed) && ubatch.n_tokens <= GF_CACHE_MAX_TOKENS;
@@ -4631,7 +4649,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             bool inputs_prefetched = false;
             for (;;) {
                 const uint64_t homes_gen = expert_homes_generation();
-                if (prompt_pass && cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft && memory) {
+                if ((prompt_pass || cpu_uma) && cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft && memory) {
                     if (auto reserve_mctx = memory_init_reserve()) {
                         refresh_decode_gpu_nodes(cparams.n_seq_max, reserve_mctx.get());
                         ggml_backend_sched_ssd_set_dense_decode(
@@ -4640,7 +4658,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                                 (!dense_gpu_prefill_phase_active && ubatch.n_seq_tokens == 1));
                     }
                 }
-                const auto gparams = graph_params(res, ubatch, mctx, gtype);
+                auto gparams = graph_params(res, ubatch, mctx, gtype);
+                if (cpu_uma) {
+                    // Suppress the automatic norm hint only. Keep explicit placements.
+                    gparams.cb = graph_get_cb(false);
+                }
 
                 res->reset();
                 gf_res_prev_n_tokens = 0;
@@ -4658,6 +4680,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
                     ret = GGML_STATUS_FAILED;
                     return nullptr;
+                }
+
+                if (cpu_uma) {
+                    if ((res->cpu_sink_nodes.empty() && gtype != LLM_GRAPH_TYPE_DECODER_MTP) ||
+                            !ggml_backend_sched_try_cpu_graph(sched.get(), gf)) {
+                        // Rebuild once with normal placement, including the norm hint.
+                        cpu_uma = false;
+                        continue;
+                    }
+                    for (auto & node : res->cpu_sink_nodes) {
+                        node->activation.keep_host_experts = true;
+                    }
+                    LLAMA_LOG_DEBUG("%s: UMA CPU decode, %u rows\n", __func__, unsigned(ubatch.n_tokens));
                 }
 
                 // The managed scheduler cannot grow implicitly. Reserve the real graph
@@ -7437,8 +7472,8 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(bool pin_norm) const {
+    return [this, pin_norm](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -7482,7 +7517,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer;
-        if (ubatch.n_tokens < 32 || full_offload) {
+        if (pin_norm && (ubatch.n_tokens < 32 || full_offload)) {
             if (il != -1 && strcmp(name, "norm") == 0) {
                 const auto & dev_layer = model.dev_layer(il);
                 for (const auto & backend : backends) {

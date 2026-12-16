@@ -15979,6 +15979,11 @@ static void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
     return vk_ptr_base;
 }
 
+static bool ggml_backend_vk_buffer_is_host_mapped(ggml_backend_buffer_t buffer) {
+    // A sparse allocation can fall back to device-only even on a UMA-capable device.
+    return buffer && buffer->iface.get_base == ggml_backend_vk_buffer_get_base && ggml_backend_vk_buffer_get_base(buffer) != vk_ptr_base;
+}
+
 static enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_init_tensor(" << buffer << " (" << buffer->context << "), " << tensor << ")");
     if (tensor->view_src != nullptr) {
@@ -20104,6 +20109,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return (void *) ggml_backend_vk_buft_is_host_accessible;
+    }
+    if (strcmp(name, "ggml_backend_buffer_is_host_mapped") == 0) {
+        return (void *) ggml_backend_vk_buffer_is_host_mapped;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
         return (void *) ggml_backend_vk_ssd_dev_provider_v1;

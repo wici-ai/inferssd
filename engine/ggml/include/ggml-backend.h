@@ -368,6 +368,10 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // Before preparing a graph, assign the whole graph to the CPU only if all
+    // existing buffers can be used in place and no explicit placement conflicts.
+    GGML_API bool ggml_backend_sched_try_cpu_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 

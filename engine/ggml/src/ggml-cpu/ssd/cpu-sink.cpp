@@ -2523,11 +2523,11 @@ struct ssd_cpu_sink {
     // the tier's free scratch slots). A RAM hit the plan would have moved had its slot been page-locked goes to the
     // front of the registrar's queue. A run of several rows moves host experts only on an in-place-only graph lane
     // (which serves multi-row launch_rows); residency tiers keep non-resident multi-row experts on the CPU.
-    void plan_decode_layer() {
+    void plan_decode_layer(bool keep_host_experts) {
         plan.valid = false;
         plan.gpu.assign(requests.size(), 0);
         slot_imports.decode_layer_regs = 0;
-        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready()) { return; }
+        if (keep_host_experts || !host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready()) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         const bool in_place = c.in_place != 0;
@@ -6020,7 +6020,7 @@ static bool sink_run_decode(
         if (sink->timeline_active) { sink->timeline_call[2] = ggml_time_us(); }
         sink->prefetch_schedule(index, !sink->io_requests.empty());
         // The plan reads nothing the reads change (its landing times start at plan.start): planned once they run.
-        sink->plan_decode_layer();
+        sink->plan_decode_layer(activation->keep_host_experts);
         if (sink->nonblocking_down_sched) {
             sink->run_nonblocking_down_schedule();
         }

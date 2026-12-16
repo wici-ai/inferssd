@@ -33,6 +33,7 @@ struct mock_gpu_state {
     ggml_backend_buffer_type buft{};
     ggml_backend_t           cpu = nullptr;
     bool                     uma = false;
+    bool                     mapped = true;
     ggml_op                  reject_op = GGML_OP_NONE;
 };
 
@@ -50,10 +51,17 @@ bool mock_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
     return st != nullptr && st->uma && buft == &st->buft;
 }
 
+bool mock_buffer_is_host_mapped(ggml_backend_buffer_t buffer) {
+    return static_cast<mock_gpu_state *>(buffer->buft->device->context)->mapped;
+}
+
 void * mock_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     auto * st = static_cast<mock_gpu_state *>(reg->context);
     if (st->uma && std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return (void *) mock_buft_is_host_accessible;
+    }
+    if (std::strcmp(name, "ggml_backend_buffer_is_host_mapped") == 0) {
+        return (void *) mock_buffer_is_host_mapped;
     }
     return nullptr;
 }
@@ -310,6 +318,47 @@ void check(bool cond, const char * msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         std::exit(1);
     }
+}
+
+void test_cpu_graph_placement(ggml_backend_t cpu) {
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, false, GGML_OP_NONE);
+    ggml_backend_t backends[] = { &gpu.backend, cpu };
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
+    auto * ctx = ggml_init({ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true});
+    auto * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    auto * buf = ggml_backend_buft_alloc_buffer(&gpu.buft, ggml_nbytes(base));
+    ggml_backend_tensor_alloc(buf, base, ggml_backend_buffer_get_base(buf));
+    auto * view = ggml_view_1d(ctx, base, 8, 8 * sizeof(float));
+    auto * out = ggml_scale_inplace(ctx, view, 2.0f);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+
+    check(!ggml_backend_sched_try_cpu_graph(sched, graph), "device-only storage must stay on the device");
+    gpu.uma = true;
+    gpu.mapped = false;
+    check(!ggml_backend_sched_try_cpu_graph(sched, graph), "UMA capability alone does not guarantee a host mapping");
+    gpu.mapped = true;
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+    check(!ggml_backend_sched_try_cpu_graph(sched, graph), "SSD KV retains its staging path");
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_ANY);
+    ggml_backend_sched_set_tensor_backend(sched, out, &gpu.backend);
+    check(!ggml_backend_sched_try_cpu_graph(sched, graph) &&
+          ggml_backend_sched_get_tensor_backend(sched, out) == &gpu.backend &&
+          !ggml_backend_sched_get_tensor_backend(sched, base), "a late placement conflict must leave the graph unchanged");
+
+    ggml_backend_sched_reset(sched);
+    check(ggml_backend_sched_try_cpu_graph(sched, graph) && ggml_backend_sched_alloc_graph(sched, graph) &&
+          ggml_backend_sched_get_n_splits(sched) == 1 && ggml_backend_sched_get_tensor_backend(sched, out) == cpu,
+          "mapped UMA view should run in one CPU split");
+    std::vector<float> values(16, 3.0f);
+    ggml_backend_tensor_set(base, values.data(), 0, ggml_nbytes(base));
+    check(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS, "CPU view graph compute");
+    ggml_backend_tensor_get(base, values.data(), 0, ggml_nbytes(base));
+    for (int i = 0; i < 16; ++i) { check(values[i] == (i < 8 ? 3.0f : 6.0f), "in-place write through UMA view"); }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
 }
 
 void test_clean_single_split(ggml_backend_t cpu, bool uma) {
@@ -623,6 +672,7 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     check(cpu != nullptr, "cpu backend init");
 
+    test_cpu_graph_placement(cpu);
     test_clean_single_split(cpu, false);
     test_clean_single_split(cpu, true);
     test_fallback_caught_discrete_and_uma(cpu, false);

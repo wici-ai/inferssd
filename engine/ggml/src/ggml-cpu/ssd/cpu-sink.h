@@ -202,6 +202,8 @@ struct ssd_cpu_sink_activation {
     // activation and skip multiplying the down projection afterward (e.g. llama4).
     // Must not be combined with post_exp_norm or per-expert biases.
     bool weight_before_ffn;
+    // A CPU-placed decode graph can keep host experts local, avoiding a second placement decision.
+    bool keep_host_experts;
 };
 
 // ssd_cpu_sink_run with an explicit activation. A configured GPU tier serves

@@ -6682,6 +6682,50 @@ void ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan) {
     free(plan);
 }
 
+bool ggml_backend_sched_try_cpu_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    GGML_ASSERT(sched && graph);
+    if (sched->is_alloc || sched->is_split || sched->prepared_graph || sched->n_copies != 1 ||
+            size_t(graph->n_leafs) + size_t(graph->n_nodes) > sched->hash_set.size) {
+        return false;
+    }
+    using mapped_fn = bool (*)(ggml_backend_buffer_t);
+    const auto dev = sched->backends[0]->device;
+    const auto mapped = dev && dev->reg ? reinterpret_cast<mapped_fn>(
+        ggml_backend_reg_get_proc_address(dev->reg, "ggml_backend_buffer_is_host_mapped")) : nullptr;
+    const int cpu = sched->n_backends - 1; // checked by ggml_backend_sched_new
+    const auto compatible = [&](ggml_tensor * t) {
+        const size_t id = ggml_hash_find(&sched->hash_set, t);
+        if (id == GGML_HASHSET_FULL || (ggml_bitset_get(sched->hash_set.used, id) &&
+                sched->hv_tensor_backend_ids[id] != -1 && sched->hv_tensor_backend_ids[id] != cpu)) {
+            return false;
+        }
+        const auto * base = t->view_src ? t->view_src : t;
+        if (base->buffer && !ggml_backend_buffer_is_host(base->buffer) &&
+                (base->buffer->buft->device != dev || !mapped || !mapped(base->buffer))) {
+            return false;
+        }
+        if (base->buffer && (!base->data || ggml_backend_tensor_is_ssd_kv(base) ||
+                ggml_backend_sched_stream_home(sched, t) || !ggml_backend_sched_can_read_in_place(sched, t, cpu))) {
+            return false;
+        }
+        return ggml_backend_supports_op(sched->backends[cpu], t);
+    };
+
+    // Validate before setting any assignments. Including leaves keeps in-place
+    // writes with their storage and avoids mixed-device synchronization hazards.
+    if (!std::all_of(graph->leafs, graph->leafs + graph->n_leafs, compatible) ||
+        !std::all_of(graph->nodes, graph->nodes + graph->n_nodes, compatible)) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_leafs; ++i) {
+        ggml_backend_sched_set_tensor_backend(sched, graph->leafs[i], sched->backends[cpu]);
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_backend_sched_set_tensor_backend(sched, graph->nodes[i], sched->backends[cpu]);
+    }
+    return true;
+}
+
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
