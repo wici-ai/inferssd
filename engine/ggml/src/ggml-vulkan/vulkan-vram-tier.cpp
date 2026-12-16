@@ -546,11 +546,16 @@ struct vk_tier {
         return std::binary_search(homed_layers.begin(), homed_layers.end(), int32_t(layer));
     }
 
+    bool layer_usable(int32_t layer) const {
+        const expert_format * x = format_of(layer);
+        return x && x->usable;
+    }
+
     void rebuild_active_priority() {
         active_priority.clear();
         active_priority.reserve(priority.size());
         for (int id : priority) {
-            if (!is_homed(id)) { active_priority.push_back(id); }
+            if (!is_homed(id) && layer_usable(id)) { active_priority.push_back(id); }
         }
         pool_classes = (active_priority.empty() || n_experts <= 0)
             ? std::vector<uint8_t>{}
@@ -726,8 +731,9 @@ struct vk_tier {
             x.bytes = x.role_bytes[0] + x.role_bytes[1] + x.role_bytes[2];
             x.usable = format_supported(x);
             if (!x.usable) {
-                throw std::runtime_error("Vulkan device does not support expert format " +
-                    ssd::store::format_name(L.formats[k]));
+                GGML_LOG_WARN("[ssd_vk_vram] format=%s is not supported by Vulkan device; "
+                    "layers using this format will fall back to CPU/RAM\n",
+                    ssd::store::format_name(L.formats[k]).c_str());
             }
             found.push_back(std::move(x));
         }
@@ -3298,7 +3304,7 @@ struct vk_tier {
             return false;
         }
         const expert_format * x = format_of(r.layer);
-        if (!x) { return false; }
+        if (!x || !x->usable) { return false; }
         static const char * const refused = "preloaded expert has another layout than its layer's format";
         for (int role = 0; role < 3; ++role) {
             if (!data[role]) { throw std::runtime_error(refused); }
@@ -3337,9 +3343,9 @@ struct vk_tier {
             free_prefill_buffers();
         }
         prefill_wanted_rows = ntokens;
-        if (!formats.empty()) {
+        if (!formats.empty() && !active_priority.empty()) {
             if (!backend_ready) {
-                initialize_format(active_priority.empty() ? priority.front() : active_priority.front(), false);
+                initialize_format(active_priority.front(), false);
             }
             reserve_prefill_buffers(ntokens);
         }
@@ -3501,7 +3507,7 @@ struct vk_tier {
         }
         if (count) { std::fill(slots, slots + count, -1); }
         if (!active || !count) { return; }
-        if (is_homed(r[0].layer)) { cpu_requests += size_t(count); return; }
+        if (is_homed(r[0].layer) || !layer_usable(r[0].layer)) { cpu_requests += size_t(count); return; }
         if (homed_dirty && table) {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
@@ -3735,6 +3741,14 @@ struct vk_tier {
         }
         if (!keep_across_requests || !count) { return; }
         if (growth_deferred) { observe_settle(); }
+        if (!layer_usable(r[0].layer)) {
+            select(r[0].layer);
+            prefill_slots.assign(size_t(count), -1);
+            prefill_expert_ids.resize(size_t(count));
+            for (int j = 0; j < count; ++j) { prefill_expert_ids[size_t(j)] = r[j].expert; }
+            cpu_requests += size_t(count);
+            return;
+        }
         if (!has_storage() || !table || !backend_ready) {
             initialize_format(r[0].layer, false);
         } else {
@@ -3780,7 +3794,8 @@ struct vk_tier {
     }
 
     int transient_prefill_available() const {
-        return backend_ready && (prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf)) &&
+        return backend_ready && !formats.empty() && formats.at(cur).usable &&
+               (prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf)) &&
                prefill_work_buf && prefill_out_buf &&
                prefill_transient_buf && prefill_transient_slots >= 2 &&
                prefill_transient_banks >= 2 && prefill_transient_bank_slots >= 1;
