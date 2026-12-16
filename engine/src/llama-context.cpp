@@ -6247,21 +6247,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             n_kv_full = std::min<uint64_t>(cparams.n_ctx, GGML_PAD(n_kv_full, uint64_t(llama_kv_cache::n_grow_default)));
             n_kv_swa  = std::min<uint64_t>(n_kv_swa, n_kv_full);
         }
-        const uint64_t bytes_per_el = cparams.flash_attn ? 10ull : 8ull;
-        constexpr uint64_t k_rel_bias_budget      = 64ull << 20;
-        constexpr uint64_t k_rel_bias_tile_budget = 128ull << 20;
+        const uint64_t budget_bytes = llama_inkling2_rel_bias_budget_bytes();
         for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
-            const uint64_t n_head_q = model.hparams.n_head(il);
-            const uint64_t n_kv = model.hparams.is_swa(il) ? n_kv_swa : n_kv_full;
-            if (n_head_q > 0 && n_kv * uint64_t(n_tokens) * n_head_q * bytes_per_el > k_rel_bias_budget) {
-                const uint64_t per_tok_1h = n_kv * bytes_per_el;
-                uint64_t q_tile = n_tokens;
-                if (n_tokens > 64 && per_tok_1h * uint64_t(n_tokens) > k_rel_bias_tile_budget) {
-                    q_tile = std::max<uint64_t>(64ull, k_rel_bias_tile_budget / std::max<uint64_t>(1ull, per_tok_1h));
-                    q_tile = std::max<uint64_t>(64ull, (q_tile / 64ull) * 64ull);
-                }
-                const uint64_t n_tiles = (uint64_t(n_tokens) + q_tile - 1ull) / q_tile;
-                total += n_tiles * (n_head_q * 24ull + 16ull);
+            const int64_t n_head_q = int64_t(model.hparams.n_head(il));
+            const int64_t n_kv = int64_t(model.hparams.is_swa(il) ? n_kv_swa : n_kv_full);
+            const int64_t q_tile = llama_inkling2_rel_bias_q_tile(n_kv, n_head_q, int64_t(n_tokens), budget_bytes);
+            if (q_tile > 0 && q_tile < int64_t(n_tokens)) {
+                const uint64_t n_tiles = (uint64_t(n_tokens) + uint64_t(q_tile) - 1ull) / uint64_t(q_tile);
+                total += n_tiles * 28ull + 16ull;
             }
         }
         return uint32_t(std::min<uint64_t>(total, UINT32_MAX));

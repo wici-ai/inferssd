@@ -4697,9 +4697,9 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     return all_ok ? 0 : 1;
 }
 
-// Regression test for chunked/tiled relative-position attention bias on Inkling2:
-// verifies that per-head chunking (> 64 MiB dense bias) and query-token tiling (> 256 MiB single-head bias)
-// match the unchunked attention path under both flash_attn enabled and disabled.
+// Regression test for query-token tiled relative-position attention bias on Inkling2:
+// verifies that tiling queries (> 256 MiB dense bias, including partial trailing tiles)
+// matches the untiled attention path under both flash_attn enabled and disabled.
 static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
@@ -4718,8 +4718,24 @@ static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level 
         ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
     } restore{ud};
 
+    auto set_budget_env = [](const char * val) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES", val ? val : "");
+#else
+        if (val) {
+            setenv("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES", val, 1);
+        } else {
+            unsetenv("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES");
+        }
+#endif
+    };
+    struct restore_env {
+        decltype(set_budget_env) fn;
+        ~restore_env() { fn(nullptr); }
+    } env_guard{set_budget_env};
+
     bool all_ok = true;
-    auto run_case = [&](uint32_t n_ctx, uint32_t n_ubatch_ref, uint32_t n_ubatch_cand, bool flash_attn, const char * label) {
+    auto run_case = [&](uint32_t n_ctx, uint32_t n_ubatch, const char * tiled_budget, bool flash_attn, const char * label) {
         gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, n_ctx);
         llama_model_params mparams = llama_model_default_params();
         mparams.progress_callback = silent_model_load_progress;
@@ -4730,12 +4746,13 @@ static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level 
         if (!model) {
             throw std::runtime_error("failed to init inkling2_loop model");
         }
-        const std::vector<llama_token> tokens = get_tokens(n_ubatch_cand + 4, 128, seed);
+        const std::vector<llama_token> tokens = get_tokens(n_ubatch + 4, 128, seed);
 
-        auto eval = [&](uint32_t n_ubatch) -> std::vector<float> {
+        auto eval = [&](const char * budget_env) -> std::vector<float> {
+            set_budget_env(budget_env);
             llama_context_params cparams = llama_context_default_params();
             cparams.n_ctx           = n_ctx;
-            cparams.n_batch         = n_ubatch_cand;
+            cparams.n_batch         = n_ubatch;
             cparams.n_ubatch        = n_ubatch;
             cparams.n_seq_max       = 1;
             cparams.kv_unified      = true;
@@ -4747,29 +4764,36 @@ static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level 
             if (!ctx) {
                 throw std::runtime_error("failed to init context for rel-bias chunk test");
             }
-            std::vector<float> out = decode_range(ctx.get(), tokens, 0, n_ubatch_cand);
-            for (size_t p = n_ubatch_cand; p < tokens.size(); ++p) {
+            std::vector<float> out = decode_range(ctx.get(), tokens, 0, n_ubatch);
+            for (size_t p = n_ubatch; p < tokens.size(); ++p) {
                 const auto next = decode_range(ctx.get(), tokens, p, p + 1);
                 out.insert(out.end(), next.begin(), next.end());
             }
             return out;
         };
 
-        const std::vector<float> ref  = eval(n_ubatch_ref);
-        const std::vector<float> cand = eval(n_ubatch_cand);
+        const std::vector<float> ref  = eval("268435456"); // 256 MiB -> untiled for n_ubatch <= 256
+        const std::vector<float> cand = eval(tiled_budget);
         const double err = nmse(ref, cand);
-        const bool ok = std::isfinite(err) && err < 1e-6;
-        printf("%s: %s (fa=%d n_ctx=%u ref_ub=%u cand_ub=%u) nmse=%.3g -> %s\n",
-            __func__, label, flash_attn ? 1 : 0, n_ctx, n_ubatch_ref, n_ubatch_cand, err, ok ? "OK" : "FAIL");
+        // Untiled vs tiled FA on CPU can cross Q_TILE_SZ (32) when a tile is < 32 tokens, giving ~3e-7 F16 rounding;
+        // exact multiples >= 32 (and all non-FA cases) are bit-exact (nmse == 0).
+        const double tol = flash_attn ? 1e-5 : 1e-10;
+        const bool ok = std::isfinite(err) && err < tol;
+        printf("%s: %s (fa=%d n_ctx=%u ub=%u budget=%s) nmse=%.3g -> %s\n",
+            __func__, label, flash_attn ? 1 : 0, n_ctx, n_ubatch, tiled_budget, err, ok ? "OK" : "FAIL");
         all_ok = all_ok && ok;
     };
 
-    // Case 1: n_ctx=8192, n_head=4, n_ubatch=256 -> 8192*256*4*10 = 80 MiB > 64 MiB (per-head chunking)
-    run_case(8192, 64, 256, true,  "head-chunk");
-    run_case(8192, 64, 256, false, "head-chunk");
-
-    // Case 2: n_ctx=8192, n_ubatch=1664 -> 8192*1664*10 = 130 MiB > 128 MiB (per-head chunking + query-token tiling)
-    run_case(8192, 64, 1664, true, "head-chunk+q-tile");
+    // n_kv=256, n_head=4 -> 8 KiB/tok:
+    // ub=128, budget=524288 -> q_tile=64 (tiles: 64+64, both >= Q_TILE_SZ -> exact for fa=1 too)
+    // ub=140, budget=524288 -> q_tile=64 (tiles: 64+64+12, exercises partial trailing tile)
+    // ub=140, budget=131072 -> q_tile=16 (tiles: 8*16+12), budget=32768 -> q_tile=4
+    run_case(1024, 128, "524288", true,  "q-tile-64-even");
+    run_case(1024, 140, "524288", true,  "q-tile-64-tail");
+    run_case(1024, 140, "524288", false, "q-tile-64-tail");
+    run_case(1024, 140, "131072", true,  "q-tile-16-tail");
+    run_case(1024, 140, "131072", false, "q-tile-16-tail");
+    run_case(1024, 140, "32768",  true,  "q-tile-4-tail");
 
     return all_ok ? 0 : 1;
 }
