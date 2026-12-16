@@ -2633,7 +2633,9 @@ int main() {
     if (pre_w_ref == expected) {
         fail("swiglu_weight_before_ffn did not distinguish from post-FFN weighting");
     }
-    std::vector<float> exp_up_scale(size_t(experts)), exp_gate_scale(size_t(experts)), exp_down_scale(size_t(experts));
+    std::vector<float> exp_up_scale(static_cast<size_t>(experts));
+    std::vector<float> exp_gate_scale(static_cast<size_t>(experts));
+    std::vector<float> exp_down_scale(static_cast<size_t>(experts));
     for (int e = 0; e < experts; ++e) {
         exp_up_scale[size_t(e)]   = 0.30f + 0.13f * float(e);
         exp_gate_scale[size_t(e)] = 0.45f + 0.09f * float(e);

@@ -6240,7 +6240,10 @@ extern "C" bool ssd_cpu_sink_run(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input, const int32_t * ids, const float * weights,
         int nslots, float situ_beta, float situ_linear_beta, float * output,
         struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
-    const ssd_cpu_sink_activation activation = { SSD_CPU_SINK_ACTIVATION_SITU, situ_beta, situ_linear_beta, 0.0f, nullptr, 0.0f };
+    ssd_cpu_sink_activation activation = {};
+    activation.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+    activation.situ_beta = situ_beta;
+    activation.situ_linear_beta = situ_linear_beta;
     return ssd_cpu_sink_run_activation(sink, layer, input, ids, weights, nslots, &activation,
         output, stats, error, error_size);
 }
