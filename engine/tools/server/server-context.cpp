@@ -2891,6 +2891,13 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int64_t n = slot.prompt.n_tokens() - n_tokens_cur;
+        if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && checkpoint_at_align > 0 &&
+                pos_min >= 0 && pos_max >= 0) {
+            const llama_pos saved_min = llama_state_seq_pos_min_at(ctx, slot.id, pos_max + 1);
+            if (saved_min >= 0) {
+                pos_min = std::max(pos_min, saved_min);
+            }
+        }
         auto reservation = checkpoint_room(slot, llama_state_seq_get_size_ext(ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), n);
         if (reservation) {
             auto checkpoint = server_get_checkpoint(ctx, slot.id, n, pos_min, pos_max);
@@ -4332,7 +4339,9 @@ private:
                                     const int eval = cached == slot.task->n_tokens() ? cached - 1 : cached;
                                     return llama_model_swa_covers(model, first, slot.prompt.tokens.pos_next(eval));
                                 };
-                                if (full_window ? !covers(pos_min, n_past) : pos_min >= pos_min_thold) {
+                                const bool swa_part_window = n_swa_model > 0 &&
+                                                             slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                                if (swa_part_window ? !covers(pos_min, n_past) : pos_min >= pos_min_thold) {
                                     const auto resume_pos = [&](const server_prompt_checkpoint & cp) {
                                         return std::min(pos_next, std::max(cp.pos_min + 1, cp.pos_max));
                                     };
@@ -4347,7 +4356,7 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
                                                 func_name, (slot).id, ((slot).task ? (slot).task->id : -1), cur.pos_min, cur.pos_max, pos_min_thold);
-                                            if (full_window && !covers(cur.pos_min, resume_tokens(cur))) {
+                                            if (swa_part_window && !covers(cur.pos_min, resume_tokens(cur))) {
                                                 return false;
                                             }
                                             if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
@@ -4357,7 +4366,7 @@ private:
                                                 // the window margin below is for sliding-window states that are truncated after loading
                                                 return cur.pos_max < pos_next && cur.n_tokens < (int64_t) slot.task->n_tokens();
                                             }
-                                            return full_window || cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            return swa_part_window || cur.pos_min < pos_min_thold || cur.pos_min == 0;
                                         }
                                     );
 

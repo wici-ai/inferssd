@@ -155,21 +155,22 @@ struct fixture {
     std::unique_ptr<llama_kv_cache_iswa> kv;
 
     explicit fixture(llama_swa_type swa_type = LLAMA_SWA_TYPE_STANDARD,
-                     ggml_type type_k = GGML_TYPE_F32, ggml_type type_v = GGML_TYPE_F32, bool v_trans = false) {
+                     ggml_type type_k = GGML_TYPE_F32, ggml_type type_v = GGML_TYPE_F32, bool v_trans = false,
+                     uint32_t kv_size = KV_SIZE, uint32_t n_swa = N_SWA, uint32_t n_ubatch = N_BATCH, bool swa_full = false) {
         auto & hp = model.hparams;
         hp.n_layer = 2;
         hp.n_embd = N_EMBD;
-        hp.n_ctx_train = KV_SIZE;
+        hp.n_ctx_train = kv_size;
         hp.n_head_arr.fill(1);
         hp.n_head_kv_arr.fill(1);
         hp.n_embd_head_k_full = hp.n_embd_head_v_full = N_EMBD;
         hp.n_embd_head_k_swa  = hp.n_embd_head_v_swa  = N_EMBD;
         hp.swa_type = swa_type;
-        hp.n_swa = N_SWA;
+        hp.n_swa = n_swa;
         hp.swa_layers.fill(0);
         hp.swa_layers[L_SWA] = 1;
         kv = std::make_unique<llama_kv_cache_iswa>(model, type_k, type_v, v_trans,
-            /*offload*/ false, /*swa_full*/ false, /*unified*/ true, KV_SIZE, /*n_seq_max*/ 1, N_BATCH, /*n_pad*/ 1,
+            /*offload*/ false, swa_full, /*unified*/ true, kv_size, /*n_seq_max*/ 1, n_ubatch, /*n_pad*/ 1,
             nullptr, nullptr);
     }
 
@@ -191,10 +192,13 @@ struct fixture {
         }
     }
 
-    // positions [p0, p1) of sequence 0, in batches of N_BATCH counted from p0
-    void decode(llama_pos p0, llama_pos p1) {
-        for (llama_pos b0 = p0; b0 < p1; b0 += N_BATCH) {
-            const int32_t n = std::min<llama_pos>(N_BATCH, p1 - b0);
+    // positions [p0, p1) of sequence 0, in batches of step counted from p0
+    void decode(llama_pos p0, llama_pos p1, uint32_t step = N_BATCH, bool fit_each_pass = false) {
+        for (llama_pos b0 = p0; b0 < p1; b0 += step) {
+            const int32_t n = std::min<llama_pos>(step, p1 - b0);
+            if (fit_each_pass) {
+                require(kv->fit_cells(uint32_t(n)), "fit_cells failed");
+            }
             std::vector<float> embd(size_t(n) * N_EMBD, 0.0f);
             std::vector<llama_pos> pos(n);
             std::vector<int32_t> n_seq_id(n, 1);
@@ -208,7 +212,7 @@ struct fixture {
             llama_batch batch = { n, nullptr, embd.data(), pos.data(), n_seq_id.data(), seq_id.data(), output.data() };
             llama_batch_allocr balloc(1);
             require(balloc.init(batch, vocab, kv.get(), N_EMBD, 1, false), "batch rejected");
-            auto mctx = kv->init_batch(balloc, N_BATCH, false);
+            auto mctx = kv->init_batch(balloc, step, false);
             require(mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "no room for a batch");
             do {
                 require(mctx->apply(), "batch not applied");
@@ -291,12 +295,77 @@ int check_states(llama_swa_type swa_type) {
             kind + "decoding on from the checkpoint at " + std::to_string(n) + " differs from never stopping");
     }
 
-    // a state saved at the current position is the whole state, as before
+    // a state saved at the current position matches state_write() and trims dead SWA cells outside the window
     io_vector whole;
     a.kv->state_write(whole, 0, 0);
+    const llama_pos from_m = window_from(swa_type, m);
     require(a.save_at(m, 0) == whole.data, kind + "the current state differs from state_write()");
-    require(a.kv->state_pos_min_at(0, m) == a.kv->seq_pos_min(0), kind + "the current state's first position");
+    require(parse(whole.data, false) == expected(m, from_m, false),
+        kind + "the current state holds dead SWA rows outside the window");
+    require(a.kv->state_pos_min_at(0, m) == from_m, kind + "the current state's first position");
     return checked;
+}
+
+// Regression test: growable compact SWA with one-pass n_ubatch == kv_size must recycle masked cells instead of
+// growing linearly with context, and state_write() must serialize only the live sliding window (~n_swa rows)
+// while swa_full preserves all past SWA rows.
+void check_growable_swa_bound() {
+    constexpr uint32_t kv_size = 4096;
+    constexpr uint32_t n_swa   = 256;
+    constexpr uint32_t step    = 256;
+    constexpr llama_pos total  = 2560;
+
+    // 1. Compact growable SWA with n_ubatch == kv_size (one-pass launch ceiling): multi-pass decode stays O(n_swa + step).
+    fixture compact(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, false);
+    require(compact.kv->get_swa()->get_can_grow(), "compact SWA cache must be growable");
+    compact.decode(0, total, step, /*fit_each_pass=*/true);
+    require(compact.kv->get_swa()->get_size() <= n_swa + step,
+        "compact growable SWA grew past n_swa + ubatch (" + std::to_string(compact.kv->get_swa()->get_size()) + ")");
+    require(!compact.kv->get_swa()->cells_short(step),
+        "compact SWA must report enough reusable cells once stabilized");
+
+    io_vector compact_full, compact_partial;
+    compact.kv->state_write(compact_full, 0, 0);
+    compact.kv->state_write(compact_partial, 0, PARTIAL);
+    const auto parsed_full    = parse(compact_full.data, false);
+    const auto parsed_partial = parse(compact_partial.data, true);
+    require(parsed_full.full.size() == size_t(total), "full state missing base rows");
+    require(parsed_full.swa.size() == n_swa, "full state wrote dead SWA rows");
+    require(parsed_partial.swa.size() == n_swa, "partial checkpoint wrote dead SWA rows");
+    require(compact.kv->state_pos_min_at(0, total) == total - llama_pos(n_swa),
+        "compact state_pos_min_at mismatch");
+
+    // 2. Single large pass exceeding n_swa still writes only the live n_swa window and restores identically.
+    fixture big_pass(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, false);
+    big_pass.decode(0, 1024, 1024, /*fit_each_pass=*/true);
+    io_vector big_full, big_partial;
+    big_pass.kv->state_write(big_full, 0, 0);
+    big_pass.kv->state_write(big_partial, 0, PARTIAL);
+    require(parse(big_full.data, false).swa.size() == n_swa, "large-pass full state wrote dead SWA rows");
+    require(parse(big_partial.data, true).swa.size() == n_swa, "large-pass partial checkpoint wrote dead SWA rows");
+
+    fixture restored(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, false);
+    io_reader in(big_full.data);
+    restored.kv->state_read(in, 0, 0);
+    require(restored.kv->seq_pos_min(0) == 1024 - llama_pos(n_swa) && restored.kv->seq_pos_max(0) == 1023,
+        "restored compact state range mismatch");
+    big_pass.decode(1024, 1040, 16, /*fit_each_pass=*/true);
+    restored.decode(1024, 1040, 16, /*fit_each_pass=*/true);
+    io_vector after_orig, after_restored;
+    big_pass.kv->state_write(after_orig, 0, 0);
+    restored.kv->state_write(after_restored, 0, 0);
+    require(parse(after_orig.data, false) == parse(after_restored.data, false),
+        "restored compact state diverged on continued decode");
+
+    // 3. --swa-full must still retain every SWA cell across passes and state_write().
+    fixture full_swa(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, false, kv_size, n_swa, kv_size, true);
+    full_swa.decode(0, 1024, step, /*fit_each_pass=*/true);
+    require(full_swa.kv->get_swa()->get_size() >= 1024, "swa_full must grow to retain all SWA cells");
+    require(full_swa.kv->seq_pos_min(0) == 0, "swa_full overwrote earlier SWA cells");
+    io_vector full_state;
+    full_swa.kv->state_write(full_state, 0, 0);
+    require(parse(full_state.data, false).swa.size() == 1024, "swa_full dropped SWA rows on state_write()");
+    require(full_swa.kv->state_pos_min_at(0, 1024) == 0, "swa_full state_pos_min_at must remain 0");
 }
 
 bool format_matches(const fixture & target, const std::vector<uint8_t> & bytes, llama_state_seq_flags flags) {
@@ -342,9 +411,10 @@ void run() {
         "a symmetric window reaches forward: it can have no earlier states");
     const int standard = check_states(LLAMA_SWA_TYPE_STANDARD);
     const int chunked = check_states(LLAMA_SWA_TYPE_CHUNKED);
+    check_growable_swa_bound();
 
     std::printf("KV_CACHE_ISWA_STATE_AT_OK align=PASS can_write_at=PASS earlier_states=%d chunked=%d pos_min_at=PASS "
-        "restore_decode=PASS current=PASS\n", standard, chunked);
+        "restore_decode=PASS current=PASS growable_bound=PASS\n", standard, chunked);
 }
 
 } // namespace
