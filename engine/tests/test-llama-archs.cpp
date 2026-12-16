@@ -4697,6 +4697,83 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     return all_ok ? 0 : 1;
 }
 
+// Regression test for chunked/tiled relative-position attention bias on Inkling2:
+// verifies that per-head chunking (> 64 MiB dense bias) and query-token tiling (> 256 MiB single-head bias)
+// match the unchunked attention path under both flash_attn enabled and disabled.
+static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+    struct restore_log {
+        user_data_t & ud;
+        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
+    } restore{ud};
+
+    bool all_ok = true;
+    auto run_case = [&](uint32_t n_ctx, uint32_t n_ubatch_ref, uint32_t n_ubatch_cand, bool flash_attn, const char * label) {
+        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, n_ctx);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to init inkling2_loop model");
+        }
+        const std::vector<llama_token> tokens = get_tokens(n_ubatch_cand + 4, 128, seed);
+
+        auto eval = [&](uint32_t n_ubatch) -> std::vector<float> {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = n_ctx;
+            cparams.n_batch         = n_ubatch_cand;
+            cparams.n_ubatch        = n_ubatch;
+            cparams.n_seq_max       = 1;
+            cparams.kv_unified      = true;
+            cparams.swa_full        = false;
+            cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to init context for rel-bias chunk test");
+            }
+            std::vector<float> out = decode_range(ctx.get(), tokens, 0, n_ubatch_cand);
+            for (size_t p = n_ubatch_cand; p < tokens.size(); ++p) {
+                const auto next = decode_range(ctx.get(), tokens, p, p + 1);
+                out.insert(out.end(), next.begin(), next.end());
+            }
+            return out;
+        };
+
+        const std::vector<float> ref  = eval(n_ubatch_ref);
+        const std::vector<float> cand = eval(n_ubatch_cand);
+        const double err = nmse(ref, cand);
+        const bool ok = std::isfinite(err) && err < 1e-6;
+        printf("%s: %s (fa=%d n_ctx=%u ref_ub=%u cand_ub=%u) nmse=%.3g -> %s\n",
+            __func__, label, flash_attn ? 1 : 0, n_ctx, n_ubatch_ref, n_ubatch_cand, err, ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+
+    // Case 1: n_ctx=8192, n_head=4, n_ubatch=256 -> 8192*256*4*10 = 80 MiB > 64 MiB (per-head chunking)
+    run_case(8192, 64, 256, true,  "head-chunk");
+    run_case(8192, 64, 256, false, "head-chunk");
+
+    // Case 2: n_ctx=8192, n_ubatch=1664 -> 8192*1664*10 = 130 MiB > 128 MiB (per-head chunking + query-token tiling)
+    run_case(8192, 64, 1664, true, "head-chunk+q-tile");
+
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -4717,6 +4794,7 @@ int main(int argc, char ** argv) {
     bool gpu_splits = false;
     bool dump_ops = false;
     bool spec_drafts = false;
+    bool inkling2_rel_bias_chunk = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -4761,6 +4839,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--spec-drafts") == 0) {
             spec_drafts = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--inkling2-rel-bias-chunk") == 0) {
+            inkling2_rel_bias_chunk = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -4829,6 +4911,9 @@ int main(int argc, char ** argv) {
         }
         if (spec_drafts) {
             return test_spec_drafts(arch, seed, dump_ops);
+        }
+        if (inkling2_rel_bias_chunk) {
+            return test_inkling2_rel_bias_chunk(seed, log_level);
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);

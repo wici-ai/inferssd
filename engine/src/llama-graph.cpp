@@ -4484,11 +4484,119 @@ ggml_tensor * llm_graph_context::build_attn(
     // fork: materialize indexed relative-position bias into the additive post-scale mask
     // (this tree keeps ggml_flash_attn_ext unchanged without fused indexed-bias arguments)
     if (bias) {
+        const int64_t n_head_q  = q_cur->ne[1];
+        const int64_t n_head_kv = k->ne[1];
+        const int64_t n_stream  = k->ne[3];
+        const int64_t n_tps     = q_cur->ne[2] / n_stream;
+        const int64_t n_kv      = bias_idxs ? bias_idxs->ne[0] : k->ne[2];
+        const uint64_t bytes_per_el = cparams.flash_attn ? 10ull : 8ull;
+        const uint64_t dense_bytes  = bias_idxs
+            ? uint64_t(n_kv) * uint64_t(n_tps) * uint64_t(n_stream) * uint64_t(n_head_q) * bytes_per_el
+            : 0ull;
+        constexpr uint64_t k_rel_bias_budget      = 64ull << 20;  // switch to per-head bias above 64 MiB
+        constexpr uint64_t k_rel_bias_tile_budget = 128ull << 20; // tile query tokens when 1 head exceeds 128 MiB
+        const bool chunk_rel_bias = bias_idxs && n_head_q > 0 && n_head_kv > 0 &&
+            (n_head_q % n_head_kv == 0) && dense_bytes > k_rel_bias_budget;
+
+        if (chunk_rel_bias) {
+            // Compute one query head at a time so ggml_get_rows produces [1, n_kv, nt] directly in
+            // [n_kv, nt, 1, n_stream] order without a full-size permute copy, and tile query tokens
+            // when a single head would still exceed the compute-buffer budget.
+            const uint64_t per_tok_1h = uint64_t(n_kv) * bytes_per_el;
+            int64_t q_tile = n_tps;
+            if (n_stream == 1 && n_tps > 64 && per_tok_1h * uint64_t(n_tps) > k_rel_bias_tile_budget) {
+                q_tile = std::max<int64_t>(64, int64_t(k_rel_bias_tile_budget / std::max<uint64_t>(1ull, per_tok_1h)));
+                q_tile = std::max<int64_t>(64, (q_tile / 64) * 64);
+                q_tile = std::min<int64_t>(n_tps, q_tile);
+            }
+
+            const int64_t n_gqa = n_head_q / n_head_kv;
+            auto concat_tree = [&](std::vector<ggml_tensor *> items, int dim) -> ggml_tensor * {
+                GGML_ASSERT(!items.empty());
+                while (items.size() > 1) {
+                    std::vector<ggml_tensor *> next;
+                    next.reserve((items.size() + 1) / 2);
+                    for (size_t i = 0; i < items.size(); i += 2) {
+                        if (i + 1 < items.size()) {
+                            next.push_back(ggml_concat(ctx0, items[i], items[i + 1], dim));
+                        } else {
+                            next.push_back(items[i]);
+                        }
+                    }
+                    items = std::move(next);
+                }
+                return items.front();
+            };
+
+            std::vector<ggml_tensor *> tile_outs;
+            tile_outs.reserve(size_t((n_tps + q_tile - 1) / q_tile));
+            for (int64_t t0 = 0; t0 < n_tps; t0 += q_tile) {
+                const int64_t nt     = std::min<int64_t>(q_tile, n_tps - t0);
+                const bool    full_t = (t0 == 0 && nt == n_tps);
+                const int64_t n_tok_t = full_t ? q_cur->ne[2] : nt;
+
+                ggml_tensor * mask_t = full_t ? kq_mask
+                    : ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], nt, 1, 1,
+                                   kq_mask->nb[1], nt * kq_mask->nb[1], nt * kq_mask->nb[1],
+                                   t0 * kq_mask->nb[1]);
+                ggml_tensor * mask_f32_t = mask_t->type == GGML_TYPE_F32 ? mask_t : ggml_cast(ctx0, mask_t, GGML_TYPE_F32);
+                ggml_tensor * idxs_t = full_t ? bias_idxs
+                    : ggml_view_2d(ctx0, bias_idxs, bias_idxs->ne[0], nt,
+                                   bias_idxs->nb[1], t0 * bias_idxs->nb[1]);
+
+                std::vector<ggml_tensor *> head_outs;
+                head_outs.reserve(size_t(n_head_q));
+                for (int64_t h = 0; h < n_head_q; ++h) {
+                    const int64_t h_kv = h / n_gqa;
+                    ggml_tensor * q_h = ggml_view_3d(ctx0, q_cur,
+                            q_cur->ne[0], 1, n_tok_t,
+                            q_cur->nb[1], q_cur->nb[2],
+                            h * q_cur->nb[1] + t0 * q_cur->nb[2]);
+                    ggml_tensor * k_h = ggml_view_4d(ctx0, k,
+                            k->ne[0], 1, k->ne[2], k->ne[3],
+                            k->nb[1], k->nb[2], k->nb[3], h_kv * k->nb[1]);
+                    ggml_tensor * v_h = ggml_view_4d(ctx0, v,
+                            v->ne[0], 1, v->ne[2], v->ne[3],
+                            v->nb[1], v->nb[2], v->nb[3], h_kv * v->nb[1]);
+                    ggml_tensor * sinks_h = sinks ? ggml_view_1d(ctx0, sinks, 1, h * sinks->nb[0]) : nullptr;
+
+                    ggml_tensor * bias_h = ggml_view_3d(ctx0, bias,
+                            bias->ne[0], 1, n_tok_t,
+                            bias->nb[1], bias->nb[2],
+                            h * bias->nb[1] + t0 * bias->nb[2]);
+                    bias_h = ggml_reshape_3d(ctx0, ggml_cont(ctx0, bias_h), 1, bias->ne[0], n_tok_t);
+                    ggml_tensor * bias_h_dense = ggml_get_rows(ctx0, bias_h, idxs_t);
+                    bias_h_dense = ggml_reshape_4d(ctx0, bias_h_dense, n_kv, nt, 1, n_stream);
+                    ggml_tensor * kq_mask_h = ggml_add_inplace(ctx0, bias_h_dense, mask_f32_t);
+                    if (cparams.flash_attn) {
+                        kq_mask_h = ggml_cast(ctx0, kq_mask_h, GGML_TYPE_F16);
+                    }
+                    head_outs.push_back(build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask_h, sinks_h, nullptr, kq_scale, il));
+                }
+                ggml_tensor * tile_cur = concat_tree(std::move(head_outs), 0);
+                ggml_build_forward_expand(gf, tile_cur);
+                tile_outs.push_back(tile_cur);
+            }
+
+            ggml_tensor * cur = concat_tree(std::move(tile_outs), 1);
+            cb(cur, "kqv_out", il);
+
+            if (v_rot) {
+                cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
+            }
+
+            if (wo) {
+                cur = build_lora_mm(wo, cur);
+            }
+            if (wo_b) {
+                cur = ggml_add(ctx0, cur, wo_b);
+            }
+
+            return cur;
+        }
+
         ggml_tensor * bias_dense = bias;
         if (bias_idxs) {
-            const int64_t n_head_q = q_cur->ne[1];
-            const int64_t n_stream = k->ne[3];
-            const int64_t n_tps    = q_cur->ne[2] / n_stream;
             ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
             bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
             bias_dense = ggml_reshape_4d(ctx0, bias_dense, n_head_q, bias_idxs->ne[0], n_tps, n_stream);

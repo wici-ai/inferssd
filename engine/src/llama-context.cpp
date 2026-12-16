@@ -20,6 +20,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -6227,12 +6228,48 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         const uint32_t n_pass = std::max<uint32_t>(1u, model.hparams.metis_n_pass);
         return std::max<uint32_t>(1024u, 32u * model.n_tensors() * n_pass);
     }
+    if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // matches upstream graph_nodes_per_tensor() == 32, plus per-head/tiled relative-bias attention nodes
+        uint64_t total = std::max<uint64_t>(1024u, 32ull * model.n_tensors());
+        uint64_t n_kv_full = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
+        uint64_t n_kv_swa  = n_kv_full;
+        if (const auto * mem_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+            if (const auto * attn = mem_iswa->get_mem_attn()) {
+                if (const auto * base = attn->get_base()) {
+                    n_kv_full = std::max<uint64_t>(n_kv_full, base->get_size());
+                }
+                if (const auto * swa = attn->get_swa()) {
+                    n_kv_swa = std::min<uint64_t>(std::max<uint64_t>(n_kv_full, swa->get_size()), swa->get_size_max());
+                }
+            }
+        }
+        if (sched_reserve_n_ctx > 0 && n_kv_full < cparams.n_ctx) {
+            n_kv_full = std::min<uint64_t>(cparams.n_ctx, GGML_PAD(n_kv_full, uint64_t(llama_kv_cache::n_grow_default)));
+            n_kv_swa  = std::min<uint64_t>(n_kv_swa, n_kv_full);
+        }
+        const uint64_t bytes_per_el = cparams.flash_attn ? 10ull : 8ull;
+        constexpr uint64_t k_rel_bias_budget      = 64ull << 20;
+        constexpr uint64_t k_rel_bias_tile_budget = 128ull << 20;
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            const uint64_t n_head_q = model.hparams.n_head(il);
+            const uint64_t n_kv = model.hparams.is_swa(il) ? n_kv_swa : n_kv_full;
+            if (n_head_q > 0 && n_kv * uint64_t(n_tokens) * n_head_q * bytes_per_el > k_rel_bias_budget) {
+                const uint64_t per_tok_1h = n_kv * bytes_per_el;
+                uint64_t q_tile = n_tokens;
+                if (n_tokens > 64 && per_tok_1h * uint64_t(n_tokens) > k_rel_bias_tile_budget) {
+                    q_tile = std::max<uint64_t>(64ull, k_rel_bias_tile_budget / std::max<uint64_t>(1ull, per_tok_1h));
+                    q_tile = std::max<uint64_t>(64ull, (q_tile / 64ull) * 64ull);
+                }
+                const uint64_t n_tiles = (uint64_t(n_tokens) + q_tile - 1ull) / q_tile;
+                total += n_tiles * (n_head_q * 24ull + 16ull);
+            }
+        }
+        return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
+    }
     if (model.arch == LLM_ARCH_HY_V4 ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
-        model.arch == LLM_ARCH_XING4_0 ||
-        model.arch == LLM_ARCH_INKLING2 ||
-        model.arch == LLM_ARCH_INKLING2_LOOP) {
+        model.arch == LLM_ARCH_XING4_0) {
         // matches upstream graph_nodes_per_tensor() == 32
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
