@@ -103,7 +103,7 @@ struct fixture_inputs {
             "dynamic_rows", "read_fixed", "poll_us", "dynamic_chunk_rows", "row_weights",
             "io_cpus", "decode_participants", "prefetch_depth", "prefetch_fail_every", "prefetch_throw_drain",
             "prefetch_throw_schedule", "prefill_lookahead", "lookahead_fail_every",
-            "cache_policy", "cache_allocation", "cache_keep", "cache_prefill_read",
+            "cache_policy", "cache_allocation", "cache_keep", "cache_prefill_read", "cache_prefill_admit",
             "cache_elastic", "cache_partial_reclaim", "cache_reclaimable_file", "cache_reserve_bytes",
             "host_machine_room",
             "cache_prefill_slots", "cache_layer_quotas", "vram_budget", "vram_async",
@@ -198,7 +198,7 @@ struct fixture_inputs {
 #define FIXTURE_INT(field) out.field = integer(#field, out.field)
         FIXTURE_BOOL(ready_first); FIXTURE_BOOL(early_up_gate); FIXTURE_BOOL(role_major);
         FIXTURE_BOOL(nonblocking_down_sched); FIXTURE_BOOL(dynamic_rows); FIXTURE_BOOL(read_fixed);
-        FIXTURE_BOOL(cache_keep); FIXTURE_BOOL(cache_prefill_read); FIXTURE_BOOL(cache_elastic);
+        FIXTURE_BOOL(cache_keep); FIXTURE_BOOL(cache_prefill_read); FIXTURE_BOOL(cache_prefill_admit); FIXTURE_BOOL(cache_elastic);
         FIXTURE_BOOL(cache_partial_reclaim); FIXTURE_BOOL(cache_reclaimable_file);
         FIXTURE_BOOL(vram_async); FIXTURE_BOOL(vram_deferred);
         FIXTURE_BOOL(vram_prefill); FIXTURE_BOOL(prefill_lookahead);

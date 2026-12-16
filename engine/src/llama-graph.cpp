@@ -4496,7 +4496,7 @@ ggml_tensor * llm_graph_context::build_attn(
         }
         ggml_tensor * mask_f32 = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
         cb(bias_dense, "kq_bias", il);
-        kq_mask = ggml_add(ctx0, bias_dense, mask_f32);
+        kq_mask = bias_idxs ? ggml_add_inplace(ctx0, bias_dense, mask_f32) : ggml_add(ctx0, bias_dense, mask_f32);
         if (cparams.flash_attn) {
             kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
         }

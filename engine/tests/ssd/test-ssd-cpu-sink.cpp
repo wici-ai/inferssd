@@ -5115,6 +5115,193 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("CPU_SINK_LOOKAHEAD_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 
+// Grouped prefill admission into the retained RAM cache (cache_prefill_admit=1, lookahead disabled):
+// 1. Multi-pass grouped prefill admits SSD misses into idle/fresh slots so subsequent passes (and looped layers)
+//    hit host RAM instead of re-reading every expert from SSD.
+// 2. When all routed layers start natively homed on GPU (zero RAM slots at load) and are later evicted, grouped
+//    prefill initializes/enables RAM slots and populates them on pass 1 so pass 2 hits 100% RAM.
+// 3. Grouped prefill admission never evicts unique non-backup valid decode entries when a layer's quota is full.
+// 4. With no free host-ledger headroom, grouped prefill skips fresh admission cleanly with zero commit or reclaim.
+static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth) {
+    const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 10.0f, nullptr, 0.0f };
+    scoped_fixture_input policy_env(inputs, "cache_policy", "count_decay2");
+    scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
+    scoped_fixture_input keep_env(inputs, "cache_keep", "1");
+    scoped_fixture_input partial_env(inputs, "cache_partial_reclaim", "1");
+    scoped_fixture_input read_env(inputs, "cache_prefill_read", "1");
+    scoped_fixture_input admit_env(inputs, "cache_prefill_admit", "1");
+    scoped_fixture_input lookahead_env(inputs, "prefill_lookahead", "0");
+    scoped_fixture_input elastic_env(inputs, "cache_elastic", nullptr);
+    scoped_fixture_input prefill_env(inputs, "cache_prefill_slots", nullptr);
+    scoped_fixture_input quotas_env(inputs, "cache_layer_quotas", nullptr);
+
+    fixture f;
+    f.type = f.down_type = GGML_TYPE_Q8_0; f.latent = 256; f.hidden = 128; f.experts = 24;
+    f.layer_ids = { 1, 2 };
+    make_synthetic(f, 20261216);
+    tensors meta1(f, 1), meta2(f, 2);
+    constexpr int nslots = 6, ntokens = 32;
+    std::vector<int32_t> ids(size_t(ntokens) * nslots);
+    std::vector<float> weights(ids.size()), x(size_t(ntokens) * f.latent);
+    for (int t = 0; t < ntokens; ++t) {
+        for (int s = 0; s < nslots; ++s) {
+            ids[size_t(t) * nslots + s] = int32_t((t * 5 + s * 4) % f.experts);
+            weights[size_t(t) * nslots + s] = 0.3f / float(s + 1);
+        }
+    }
+    for (size_t i = 0; i < x.size(); ++i) { x[i] = 0.4f * std::sin(float(i) * 0.37f); }
+    auto graph = [&](int layer, const std::vector<int32_t> & routes, const std::vector<float> & input) {
+        std::vector<float> output;
+        for (int t = 0; t < ntokens; ++t) {
+            const auto row = input.begin() + std::ptrdiff_t(t) * f.latent;
+            const auto slot = std::ptrdiff_t(t) * nslots;
+            const auto y = reference_moe_graph(f, layer, std::vector<float>(row, row + f.latent),
+                std::vector<int32_t>(routes.begin() + slot, routes.begin() + slot + nslots),
+                std::vector<float>(weights.begin() + slot, weights.begin() + slot + nslots), swiglu, 1);
+            output.insert(output.end(), y.begin(), y.end());
+        }
+        return output;
+    };
+    const auto y1 = graph(1, ids, x);
+    const auto y2 = graph(2, ids, y1);
+    char error[512] = {};
+    uint64_t stride = 0;
+    for (int role = 0; role < 3; ++role) {
+        const auto * t = meta1.role[role];
+        stride += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+    }
+    stride = cache_slot_bytes(inputs, stride);
+    using prefill_ptr = std::unique_ptr<ssd_cpu_prefill, decltype(&ssd_cpu_prefill_destroy)>;
+    auto run_layer = [&](ssd_cpu_prefill * prefill, const tensors & meta, const std::vector<int32_t> & routes,
+            const std::vector<float> & input, std::vector<float> & output, uint64_t distinct_experts) {
+        output.assign(input.size(), 0.0f);
+        ssd_cpu_prefill_stats stats = {};
+        require(ssd_cpu_prefill_run_activation(prefill, meta.layer, input.data(),
+            routes.data(), weights.data(), nslots, ntokens, &swiglu, output.data(), &stats, error, sizeof(error)),
+            std::string("prefill_admit: ") + error);
+        require(!stats.stream.read_errors && !stats.stream.pending_reads &&
+            stats.stream.read_completions == stats.stream.read_requests &&
+            stats.stream.read_requests == 3 * stats.ssd_experts &&
+            stats.ram_experts + stats.ssd_experts == distinct_experts &&
+            stats.ram_routes + stats.ssd_routes == routes.size(),
+            "prefill_admit: inconsistent prefill counters");
+        return stats;
+    };
+
+    // Case 1: Pre-reserved empty arena -> pass 1 admits all experts, pass 2 hits 100% RAM on both layers.
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 2 * uint64_t(f.experts) * stride, { 1, 2 }, f.experts);
+        require(ssd_cpu_sink_vram_reserve(sink.get(), nslots, error, sizeof(error)), error);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        std::vector<float> o1, o2;
+        const auto p1_l1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
+        const auto p1_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
+        require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_multi_pass: pass 1 output mismatch");
+        require(p1_l1.ram_experts == 0 && p1_l1.ssd_experts == uint64_t(f.experts) &&
+                p1_l2.ram_experts == 0 && p1_l2.ssd_experts == uint64_t(f.experts),
+                "prefill_admit_multi_pass: expected cold SSD misses on pass 1");
+        const auto p2_l1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
+        const auto p2_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
+        require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_multi_pass: pass 2 output mismatch");
+        require(p2_l1.ram_experts == uint64_t(f.experts) && p2_l1.ssd_experts == 0 &&
+                p2_l2.ram_experts == uint64_t(f.experts) && p2_l2.ssd_experts == 0,
+                "prefill_admit_multi_pass: pass 2 did not reuse RAM-admitted experts");
+        std::printf("case=prefill_admit_multi_pass p2_l1_ram=%llu p2_l2_ram=%llu status=PASS\n",
+            (unsigned long long) p2_l1.ram_experts, (unsigned long long) p2_l2.ram_experts);
+    }
+
+    // Case 2: All layers natively homed at load (0 RAM slots committed), then evicted -> grouped prefill regrows
+    // and admits into RAM on pass 1 so pass 2 hits 100% RAM without waiting for a decode token.
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), UINT64_MAX, { 1, 2 }, f.experts);
+        const int32_t all_homed[2] = { 1, 2 };
+        require(ssd_cpu_sink_cache_configure(sink.get(), 0, all_homed, 2, std::numeric_limits<int>::min(),
+            error, sizeof(error)), error);
+        require(ssd_cpu_sink_vram_reserve(sink.get(), nslots, error, sizeof(error)), error);
+        const auto at_load = cache_snapshot(sink.get());
+        require(at_load.enabled_bytes == 0 && at_load.committed_bytes == 0,
+                "prefill_admit_after_all_homed_evict: expected 0 enabled/committed bytes while all layers homed");
+        require(ssd_cpu_sink_cache_configure(sink.get(), 0, nullptr, 0, std::numeric_limits<int>::min(),
+            error, sizeof(error)), error);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        std::vector<float> o1, o2;
+        const auto p1_l1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
+        const auto p1_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
+        require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_after_all_homed_evict: pass 1 mismatch");
+        require(p1_l1.ssd_experts == uint64_t(f.experts) && p1_l2.ssd_experts == uint64_t(f.experts),
+                "prefill_admit_after_all_homed_evict: expected SSD reads on pass 1");
+        const auto p2_l1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
+        const auto p2_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
+        require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_after_all_homed_evict: pass 2 mismatch");
+        require(p2_l1.ram_experts == uint64_t(f.experts) && p2_l1.ssd_experts == 0 &&
+                p2_l2.ram_experts == uint64_t(f.experts) && p2_l2.ssd_experts == 0,
+                "prefill_admit_after_all_homed_evict: pass 2 did not hit 100% RAM after eviction");
+        std::printf("case=prefill_admit_after_all_homed_evict committed=%llu p2_l1_ram=%llu p2_l2_ram=%llu status=PASS\n",
+            (unsigned long long) cache_snapshot(sink.get()).committed_bytes,
+            (unsigned long long) p2_l1.ram_experts, (unsigned long long) p2_l2.ram_experts);
+    }
+
+    // Case 3: When a layer's RAM quota is already full with decode-trained experts, grouped prefill never evicts them.
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), 8 * stride, { 1, 2 }, 4);
+        begin_cache(sink.get(), 71, 1);
+        const int32_t hot[4] = { 0, 1, 2, 3 };
+        const float quarter[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
+        std::vector<float> single(size_t(f.latent), 0.125f), single_out(size_t(f.latent));
+        ssd_cpu_sink_stats decoded = {};
+        require(ssd_cpu_sink_run_activation(sink.get(), meta1.layer, single.data(), hot, quarter, 4, &swiglu,
+            single_out.data(), &decoded, error, sizeof(error)), error);
+        require(decoded.cache_admitted == 4, "prefill_admit_preserves_decode_hotset: decode did not fill 4 slots");
+        begin_cache(sink.get(), 71, 2, false);
+        const uint64_t evictions_before = cache_snapshot(sink.get()).evictions;
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        std::vector<int32_t> cold_routes(ids.size());
+        for (size_t i = 0; i < cold_routes.size(); ++i) { cold_routes[i] = int32_t(4 + (i % 20)); }
+        std::vector<float> o_cold;
+        const auto cold_stats = run_layer(prefill.get(), meta1, cold_routes, x, o_cold, 20);
+        require(same_bits(o_cold, graph(1, cold_routes, x)), "prefill_admit_preserves_decode_hotset: cold output mismatch");
+        require(cold_stats.ram_experts == 0 && cold_stats.ssd_experts == 20,
+                "prefill_admit_preserves_decode_hotset: unexpected hits on cold routes");
+        require(cache_snapshot(sink.get()).evictions == evictions_before,
+                "prefill_admit_preserves_decode_hotset: grouped prefill evicted decode-trained experts");
+        // Confirm all 4 decode-trained experts are still intact in RAM.
+        std::vector<int32_t> hot_routes(ids.size());
+        for (size_t i = 0; i < hot_routes.size(); ++i) { hot_routes[i] = int32_t(i % 4); }
+        std::vector<float> o_hot;
+        const auto hot_stats = run_layer(prefill.get(), meta1, hot_routes, x, o_hot, 4);
+        require(same_bits(o_hot, graph(1, hot_routes, x)), "prefill_admit_preserves_decode_hotset: hot output mismatch");
+        require(hot_stats.ram_experts == 4 && hot_stats.ssd_experts == 0,
+                "prefill_admit_preserves_decode_hotset: decode-trained experts were lost");
+        std::printf("case=prefill_admit_preserves_decode_hotset evictions=%llu status=PASS\n",
+            (unsigned long long) cache_snapshot(sink.get()).evictions);
+    }
+
+    // Case 4: No free host-ledger headroom -> grouped prefill skips fresh admission cleanly with zero commit.
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        configure_cache(sink.get(), UINT64_MAX, { 1, 2 }, f.experts);
+        ssd_cpu_sink_cache_prefill_room(sink.get(), uint64_t(1) << 50, 0, 0);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        std::vector<float> o1, o2;
+        const auto p1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
+        const auto p2 = run_layer(prefill.get(), meta1, ids, x, o2, uint64_t(f.experts));
+        require(same_bits(o1, y1) && same_bits(o2, y1), "prefill_admit_no_room: output mismatch");
+        const auto snap = cache_snapshot(sink.get());
+        require(p1.ram_experts == 0 && p2.ram_experts == 0 && snap.mapped_bytes == 0 && snap.committed_bytes == 0,
+                "prefill_admit_no_room: committed RAM despite zero free headroom");
+        std::printf("case=prefill_admit_no_room status=PASS\n");
+    }
+
+    std::printf("CPU_SINK_PREFILL_ADMIT_OK threads=%d ring_experts=%d\n", threads, depth);
+}
+
 // ---- A decode step of several rows (a token and the draft rows it verifies) as one run: ssd_cpu_sink_run_rows ----
 
 // A step of a layer: its rows' experts (-1: an empty slot) and routing weights, row-major, nslots a row.
@@ -5495,7 +5682,7 @@ int main(int argc, char ** argv) {
         bool cache_policy_mode = false, cache_large_mode = false, cache_pressure_transition = false, cache_unbounded = false;
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
-        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false, expert_bias_mode = false, weight_before_mode = false;
+        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, prefill_admit_mode = false, rows_mode = false, expert_bias_mode = false, weight_before_mode = false;
         bool swiglu_graph_only = false;
         std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
@@ -5546,6 +5733,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--swiglu-graph-only")) { swiglu_graph_only = true; }
             else if (!std::strcmp(argv[i], "--swiglu-workspace-shape")) { swiglu_workspace_shape = argument(); }
             else if (!std::strcmp(argv[i], "--lookahead-tests")) { lookahead_mode = true; }
+            else if (!std::strcmp(argv[i], "--prefill-admit-tests")) { prefill_admit_mode = true; }
             else if (!std::strcmp(argv[i], "--rows-tests")) { rows_mode = true; }
             else { throw std::runtime_error("usage: test-ssd-cpu-sink [--registered-lifecycle|--cache-tests|--cache-pressure] [--threads N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --ring-experts N --repeats N --warmup N --policy fixture|top16|top8|mass085 --jsonl FILE --resident-dir TMPFS]"); }
         }
@@ -5560,7 +5748,7 @@ int main(int argc, char ** argv) {
                 early_up_gate_mode || rows_mode ||
                 role_major_mode || nonblocking_down_mode || poll_mode || poll_early_mode || schedules_mode ||
                 prefetch_mode || cache_policy_mode || cache_large_mode || activation_mode || muse_q8_mode || muse_bf16_mode ||
-                lookahead_mode) {
+                lookahead_mode || prefill_admit_mode) {
             test_resources::finite_envelope();
         }
 #if defined(__linux__)
@@ -5608,6 +5796,7 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (lookahead_mode) { lookahead_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (prefill_admit_mode) { prefill_admit_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (rows_mode) { rows_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (trace_profile_mode) { trace_profile_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (prefetch_mode) { prefetch_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }

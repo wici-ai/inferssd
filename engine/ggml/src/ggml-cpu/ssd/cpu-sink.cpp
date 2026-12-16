@@ -401,6 +401,7 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.cache_allocation = policy.cache_allocation;
     out.cache_keep = policy.cache_keep;
     out.cache_prefill_read = policy.cache_prefill_read;
+    out.cache_prefill_admit = policy.cache_prefill_admit;
     out.cache_elastic = policy.cache_elastic;
     out.cache_partial_reclaim = policy.cache_partial_reclaim;
     out.cache_prefill_slots = policy.cache_prefill_slots;
@@ -640,6 +641,7 @@ struct ssd_cpu_sink {
     std::vector<sink_request> row_requests;
     std::vector<size_t> row_union;
     std::vector<size_t> io_requests;
+    std::vector<uint8_t> prefill_admit_copied;
     sink_cache cache;
     sink_vram vram;
     uint64_t ledger_refusals = 0; // make_room answers that were no
@@ -3632,7 +3634,8 @@ struct ssd_cpu_sink {
         auto & request = requests[slots[cqe.user_data / 3].request];
         if (trace_enabled) { request.read_bytes += static_cast<uint64_t>(cqe.res); }
         current.read_bytes += static_cast<uint64_t>(cqe.res);
-        if (request.cache_admit >= 0) { current.cache_fill_read_bytes += cqe.res; }
+        const bool cache_fill = request.cache_admit >= 0 && !request.vram_ssd_transient;
+        if (cache_fill) { current.cache_fill_read_bytes += cqe.res; }
         else { current.ring_read_bytes += cqe.res; }
     }
 
@@ -3770,7 +3773,7 @@ struct ssd_cpu_sink {
                     --slots[index].remaining;
                     return;
                 }
-                const bool cache_fill = request.cache_admit >= 0;
+                const bool cache_fill = request.cache_admit >= 0 && !request.vram_ssd_transient;
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
@@ -5124,6 +5127,8 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (sink->requests.size() != static_cast<size_t>(nexperts)) {
             throw std::runtime_error("CPU expert stream requires nonnegative expert IDs");
         }
+        // Ensure RAM cache slots exist for unhomed layers before planning lookahead or prefill admissions.
+        sink->cache.ensure_prefill_slots(size_t(batch->nslots));
         // The next layer's read-ahead plan and its RAM cache slots, taken here: the read-ahead is stopped, and neither
         // this layer's reads nor its GPU work has started.
         sink->lookahead_measure(layer, *batch);
@@ -5154,6 +5159,22 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             if (phase != 1 || slot.state != sink_slot::ready ||
                     slot.request != size_t(request_index)) { return 0; }
+            if (request.cache_admit >= 0 && owner->cache.arena &&
+                    owner->io_error.empty() && !owner->io_cancel) {
+                lock.unlock();
+                for (int role = 0; role < 3; ++role) {
+                    const size_t nbytes = request.role[role].nbytes;
+                    if (!nbytes) { continue; }
+                    const size_t copy_bytes = owner->payload_align_zero && request.role[role].payload_nbytes
+                        ? request.role[role].payload_nbytes : nbytes;
+                    std::memcpy(owner->cache.data(request.cache_admit, role),
+                        slot.role[role].data, copy_bytes);
+                }
+                lock.lock();
+                if (size_t(request_index) < owner->prefill_admit_copied.size()) {
+                    owner->prefill_admit_copied[size_t(request_index)] = 1;
+                }
+            }
             slot.state = sink_slot::empty;
             lock.unlock();
             owner->io_cv.notify_all();
@@ -5202,6 +5223,10 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->vram.select_prefill_transient(
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
+        // Populate idle/backup/fresh RAM cache slots for SSD misses so subsequent passes and looped
+        // layers reuse host RAM instead of re-reading the same experts from SSD.
+        sink->cache.prepare_prefill_admit(sink->requests, layer, size_t(batch->nslots), sink->current);
+        sink->prefill_admit_copied.assign(sink->requests.size(), 0);
 
         size_t ssd_transient_count = 0;
         for (const auto & request : sink->requests) {
@@ -5237,7 +5262,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         auto append_io_request = [&](size_t i) {
             auto & request = sink->requests[i];
             request.io_slot = sink->io_requests.size() % sink->slots.size();
-            if (!request.vram_ssd_transient || request.vram_ssd_streaming) {
+            if (!request.vram_ssd_transient) {
+                for (int role = 0; role < 3; ++role) {
+                    request.read_target[role] = request.cache_admit >= 0
+                        ? sink->cache.data(request.cache_admit, role)
+                        : sink->slots[request.io_slot].role[role].data;
+                }
+            } else if (request.vram_ssd_streaming) {
                 for (int role = 0; role < 3; ++role) {
                     request.read_target[role] = sink->slots[request.io_slot].role[role].data;
                 }
@@ -5391,6 +5422,10 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 std::lock_guard<std::mutex> lock(sink->io_mutex);
                 slot->state = sink_slot::empty;
             }
+            if (request.cache_admit >= 0) {
+                sink->cache.admit(request, sink->current);
+                request.cache_admit = -1;
+            }
             // Every waiter: with streamed GPU transients the tier's worker waits on io_cv for its read beside the
             // I/O thread waiting for this ring slot, and a single wakeup that reached the worker left both asleep.
             if (slot) { sink->io_cv.notify_all(); }
@@ -5408,6 +5443,15 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (batch->gpu_experts || !sink->vram.prefill_transient.empty()) {
             sink->vram.finish_prefill(batch->output, size_t(sink->latent), *batch);
         }
+        for (size_t i = 0; i < sink->requests.size(); ++i) {
+            auto & request = sink->requests[i];
+            if (request.vram_ssd_transient && request.cache_admit >= 0 &&
+                    i < sink->prefill_admit_copied.size() && sink->prefill_admit_copied[i]) {
+                sink->cache.publish_prefill_copy(request);
+                request.cache_admit = -1;
+            }
+        }
+        sink->cache.cancel_prefill_admits(sink->requests);
         sink->slot_import_release_pass();
         sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
             sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
@@ -5460,6 +5504,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->slot_import_release_all_regions();
         // the read-ahead stops and the pass ends
         sink->lookahead_quiesce();
+        sink->cache.cancel_prefill_admits(sink->requests);
         sink->cache.release_prefill_leases(sink->requests);
         sink->cache.release();
         sink->vram.set_host_demand(sink->host_demand());
@@ -5564,7 +5609,7 @@ sink_configuration configured(const settings::snapshot * input, const runtime_se
     for (uint32_t cpu : *out.settings.cpus("cpu.io_cpus")) { p.io_cpus.push_back(int(cpu)); }
     p.cache_policy = "count_decay2";
     p.cache_allocation = "uniform";
-    p.cache_keep = p.cache_prefill_read = p.cache_partial_reclaim = p.cache_reclaimable_file = true;
+    p.cache_keep = p.cache_prefill_read = p.cache_prefill_admit = p.cache_partial_reclaim = p.cache_reclaimable_file = true;
     p.cache_reserve_bytes = 512ull << 20;
     return out;
 }

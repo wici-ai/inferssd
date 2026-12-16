@@ -25,7 +25,7 @@ struct execution_policy {
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
     std::string cache_policy = "window", cache_allocation = "priority";
-    bool cache_keep = false, cache_prefill_read = false, cache_elastic = false, cache_partial_reclaim = false;
+    bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
     uint64_t cache_reserve_bytes = 512ull << 20; // the reserve a configured server runs with
     // macOS and Windows: the rest of the machine frozen at this figure (host::ledger_terms::machine_room), for a case

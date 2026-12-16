@@ -833,6 +833,12 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_lookahead_d1 COMMAND test-ssd-cpu-sink --lookahead-tests --threads 2 --ring-experts 1
         --fixture ready_first=0)
     set_tests_properties(ssd_cpu_sink_lookahead ssd_cpu_sink_lookahead_d1 PROPERTIES TIMEOUT 180)
+    add_test(NAME ssd_cpu_sink_prefill_admit COMMAND test-ssd-cpu-sink --prefill-admit-tests --threads 4 --ring-experts 8
+        --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
+        --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1 --fixture dynamic_chunk_rows=64)
+    add_test(NAME ssd_cpu_sink_prefill_admit_d1 COMMAND test-ssd-cpu-sink --prefill-admit-tests --threads 2 --ring-experts 1
+        --fixture ready_first=0)
+    set_tests_properties(ssd_cpu_sink_prefill_admit ssd_cpu_sink_prefill_admit_d1 PROPERTIES TIMEOUT 180)
     # A decode step of several rows (a token and the draft rows it verifies) as one run, against each row's own run:
     # bit for bit, its experts read once, and the RAM cache as the rows' own runs leave it. Several participants, and
     # one participant with one expert in flight.

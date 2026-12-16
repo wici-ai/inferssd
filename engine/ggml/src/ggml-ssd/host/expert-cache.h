@@ -37,7 +37,7 @@ struct expert_cache_options {
     // experts across layers): an automatic RAM cache then keeps only the slots the next-layer prefetch lands in.
     bool gpu_tier = false;
     std::string cache_policy = "window", cache_allocation = "priority";
-    bool cache_keep = false, cache_prefill_read = false, cache_elastic = false, cache_partial_reclaim = false;
+    bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     size_t cache_prefill_slots = 0;
     std::map<int32_t, size_t> cache_layer_quotas;
 };
@@ -184,6 +184,7 @@ struct expert_cache {
     // the slots.
     uint64_t slot_cost_bytes = 0, metadata_bytes = 0;
     bool prefill_read = false;
+    bool prefill_admit = false;
     bool elastic = false;
     bool partial_reclaim = false;
     size_t prefill_slots = 0;
@@ -350,6 +351,7 @@ struct expert_cache {
         else { throw std::runtime_error("invalid explicit test cache allocation"); }
         keep_across_requests = p.cache_keep;
         prefill_read = p.cache_prefill_read;
+        prefill_admit = p.cache_prefill_admit;
         elastic = p.cache_elastic;
         partial_reclaim = p.cache_partial_reclaim;
         prefill_slots = p.cache_prefill_slots;
@@ -359,6 +361,9 @@ struct expert_cache {
         }
         if (prefill_read && !keep_across_requests) {
             throw std::runtime_error("read-only prefill cache requires retention");
+        }
+        if (prefill_admit && !prefill_read) {
+            throw std::runtime_error("prefill cache admission requires prefill read");
         }
         if (policy == window && allocation == global) {
             throw std::runtime_error("window cache cannot use global allocation");
@@ -2111,6 +2116,193 @@ struct expert_cache {
                 ++stats.prefill_leases;
                 break;
             }
+        }
+    }
+    // Ensure geometry and enabled slots are ready for grouped prefill admission (for example when all routed
+    // layers were natively homed on GPU at load time and later evicted to SSD under context growth).
+    bool ensure_prefill_slots(size_t max_requests) {
+        if (!prefill_admit || !prefill_read || !keep_across_requests || !gives_room_back() || elastic || paused ||
+                !stats.budget_bytes || layers.empty()) {
+            return false;
+        }
+        if (!stride) {
+            try {
+                if (!geometry(std::max<size_t>(1, max_requests)) || entries.empty()) { return false; }
+            } catch (const std::exception &) {
+                return false;
+            }
+        }
+        if (room_sized() && active_layers() > 0) {
+            regrow("prefill", true);
+        }
+        return stride != 0 && !entries.empty();
+    }
+    // Admit grouped-prefill SSD misses into idle empty, redundant VRAM-backup, or fresh enabled RAM cache slots
+    // under strict free host-ledger headroom. Never evicts unique non-backup valid entries and never triggers
+    // host reclaim, so tight-RAM devices and decode-trained hot sets stay untouched.
+    void prepare_prefill_admit(std::vector<expert_request> & requests, int32_t layer_id, size_t max_requests,
+            ssd_cpu_sink_stats & current) {
+        if (!prefill_admit || !prefill_read || !keep_across_requests || !gives_room_back() || elastic || paused ||
+                !stats.budget_bytes || requests.empty()) {
+            return;
+        }
+        if (!ensure_prefill_slots(max_requests)) { return; }
+        const auto found = std::find_if(layers.begin(), layers.end(),
+            [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end() || !found->count || found->homed || !found->stride) { return; }
+        const size_t layer_index = size_t(found - layers.begin());
+        const size_t end = std::min(found->begin + found->count, entries.size());
+
+        std::vector<size_t> misses;
+        misses.reserve(requests.size());
+        for (size_t ri = 0; ri < requests.size(); ++ri) {
+            const auto & r = requests[ri];
+            if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
+            bool fits_roles = true;
+            for (int role = 0; role < 3; ++role) {
+                if (r.role[role].nbytes > found->role_bytes[role]) { fits_roles = false; break; }
+            }
+            if (!fits_roles) { continue; }
+            bool duplicate = false;
+            for (size_t i = found->begin; i < end && !duplicate; ++i) {
+                const auto & e = entries[i];
+                if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == r.id) {
+                    duplicate = true;
+                }
+            }
+            for (const size_t i : lent) {
+                if (duplicate || i >= entries.size()) { break; }
+                const auto & e = entries[i];
+                if ((e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == r.id) {
+                    duplicate = true;
+                }
+            }
+            if (!duplicate) { misses.push_back(ri); }
+        }
+        if (misses.empty()) { return; }
+
+        find_backups(*found, layer_index);
+        std::vector<size_t> resident_empty, resident_backup, fresh_slots;
+        for (size_t i = found->begin; i < end; ++i) {
+            const auto & e = entries[i];
+            if (!e.enabled || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) { continue; }
+            if (!e.resident) {
+                fresh_slots.push_back(i);
+            } else if (!e.valid) {
+                resident_empty.push_back(i);
+            } else if (e.layer_index == layer_index && backup_slots[i - found->begin] != 0) {
+                resident_backup.push_back(i);
+            }
+        }
+        std::sort(resident_backup.begin(), resident_backup.end(), [&](size_t a, size_t b) { return colder(a, b); });
+
+        size_t next_miss = 0;
+        auto bind_slot = [&](size_t ri, size_t slot_idx) {
+            auto & r = requests[ri];
+            auto & e = entries[slot_idx];
+            if (e.valid) {
+                e.valid = false;
+                stats.valid_bytes -= slot_bytes(slot_idx);
+                evicted(e.prefetched);
+                e.prefetched = false;
+            }
+            e.id = r.id;
+            e.layer_index = layer_index;
+            e.reserved = true;
+            e.last_touch = ++clock;
+            for (int role = 0; role < 3; ++role) { e.source[role] = key(r.role[role]); }
+            r.cache_admit = int(slot_idx);
+        };
+
+        if (arena) {
+            for (size_t slot_idx : resident_empty) {
+                if (next_miss >= misses.size()) { break; }
+                bind_slot(misses[next_miss++], slot_idx);
+            }
+            for (size_t slot_idx : resident_backup) {
+                if (next_miss >= misses.size()) { break; }
+                bind_slot(misses[next_miss++], slot_idx);
+            }
+        }
+
+        const size_t want_fresh = std::min(misses.size() - next_miss, fresh_slots.size());
+        if (want_fresh > 0 && found->slot_touch > 0) {
+            uint64_t surplus = 0;
+            if (check_room(0, nullptr, &surplus, true) == room_ok) {
+                const uint64_t overhead = arena ? 0 : 64 * 1024;
+                const uint64_t cushion = room_sized() ? slot_cost_bytes : 0;
+                const uint64_t reserve_floor = add(overhead, cushion);
+                const uint64_t usable = surplus > reserve_floor ? surplus - reserve_floor : 0;
+                const size_t admit_fresh = std::min<size_t>(want_fresh, size_t(usable / found->slot_touch));
+                if (admit_fresh > 0) {
+                    const uint64_t extra = add(multiply(uint64_t(admit_fresh), found->slot_touch), overhead);
+                    if (check_room(extra, nullptr, nullptr, true) == room_ok) {
+                        auto ticket = take_guard(extra);
+                        if (ticket) {
+                            bool mapped = arena != nullptr;
+                            if (!mapped) {
+                                if (!map_arena()) {
+                                    adopt = true;
+                                    mapped = true;
+                                } else {
+                                    release();
+                                }
+                            }
+                            if (mapped) {
+                                uint64_t new_tables = 0;
+                                size_t paged = 0;
+                                for (size_t k = 0; k < admit_fresh; ++k) {
+                                    const size_t slot_idx = fresh_slots[k];
+                                    if (!page_in(slot_idx)) { break; }
+                                    auto & e = entries[slot_idx];
+                                    const uint64_t bytes = slot_bytes(slot_idx);
+                                    if (e.was_released) {
+                                        stats.refaulted_bytes = add(stats.refaulted_bytes, bytes);
+                                        e.was_released = false;
+                                    }
+                                    e.resident = true;
+                                    stats.committed_bytes = add(stats.committed_bytes, bytes);
+                                    current.cache_new_slot_bytes = add(current.cache_new_slot_bytes, bytes);
+                                    new_tables = add(new_tables, found->slot_tables);
+                                    bind_slot(misses[next_miss++], slot_idx);
+                                    ++paged;
+                                }
+                                if (paged > 0) {
+                                    count_page_tables(new_tables);
+                                    stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
+                                    ticket.value.commit();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Publish a grouped-prefill slot filled by copying from a GPU-streaming ring buffer (not a direct cache-fill read,
+    // so decode/direct cache_fill_read_requests accounting stays exact).
+    void publish_prefill_copy(const expert_request & request) {
+        if (request.cache_admit < 0 || size_t(request.cache_admit) >= entries.size()) { return; }
+        auto & e = entries[size_t(request.cache_admit)];
+        if (!e.reserved || !e.enabled || !e.resident) { return; }
+        const uint64_t bytes = slot_bytes(size_t(request.cache_admit));
+        e.valid = true;
+        e.reserved = false;
+        e.prefetched = false;
+        stats.valid_bytes += bytes;
+        stats.admitted_bytes += bytes;
+    }
+    void cancel_prefill_admits(std::vector<expert_request> & requests) {
+        for (auto & r : requests) {
+            if (r.cache_admit < 0) { continue; }
+            if (size_t(r.cache_admit) < entries.size()) {
+                auto & e = entries[size_t(r.cache_admit)];
+                if (e.reserved) {
+                    e.reserved = false;
+                    e.id = -1;
+                }
+            }
+            r.cache_admit = -1;
         }
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
