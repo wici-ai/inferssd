@@ -4,11 +4,11 @@
 Unified pre-PR local verification matching InferSSD's engineering bar:
 - Phase 1 (`compare`, when `--base-build` is given): compares baseline vs. candidate back-to-back on fresh
   owned servers (`inferssd.engine.command.run_native(..., session=...)`) with one frozen `machine.json`
-  profile, verified `bench/prompts/prompt-512.txt` (default), `bench/stream_chat.py` stream/top-5-logprob
-  validation, `numeric` (reproducible CPU-sink bitwise check) + `default` (user defaults, optional
+  profile, each side measured by `scripts/bench/run.py` (fixed `prompt-512.txt` by default, stream/top-5-logprob
+  validation), `numeric` (reproducible CPU-sink bitwise check) + `default` (user defaults, optional
   `--both-orders`), `native-events.jsonl` counters, per-layer phase timing, and `strategy.json` decision diffs.
 - Phase 2 (`e2e`, single owned candidate server): exercises single-slot (`-np 1`) runtime paths using two
-  versioned real client traces in `bench/traces/` (Claude Code `/v1/messages` and Codex CLI `/v1/responses`)
+  versioned real client traces in `scripts/dev/traces/` (Claude Code `/v1/messages` and Codex CLI `/v1/responses`)
   with zero hand-written default requests:
   1. `claude_code_trace`: real Claude Code multi-turn `/v1/messages` SSE streaming, 12 tool schemas, `system` +
      `x-anthropic-billing-header`, multi-turn `tool_use`/`tool_result` prefix-cache reuse
@@ -31,16 +31,13 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
 
 import argparse
 import base64
-import gzip
 import hashlib
 import http.client
 import importlib.util
 import json
-import os
 from pathlib import Path
 import re
 import select
-import signal
 import socket
 import ssl
 import struct
@@ -54,10 +51,6 @@ import urllib.request
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-PROMPTS = {
-    "512": ("prompt-512.txt", "17ac26b4a3bc13d6c51dd10b62eb54931651d48e41ca4071c587a931a662e283"),
-    "4096": ("prompt-4096.txt", "7eac0ca46f379476846f8221e2ab9617d3023c05f3655769eed523a101754dec"),
-}
 TRACES = {
     "claude_code": (
         "claude-code-multiturn.json",
@@ -72,18 +65,13 @@ TRACES = {
 # (strictly > 32,768 across KV alloc, Metal 2 GiB, Vulkan 1 GiB, and CUDA 32K thresholds).
 LONG_PROMPT_MIN_UNCACHED_TOKENS = 32769
 
-NUMERIC_SETS = ("vram.budget=0", "prefetch.depth=0", "prefill.lookahead=0", "model.engram_prefetch=0")
-NUMERIC_BATCH_ARGS = ("--batch", "512", "--ubatch", "512")
-NUMERIC_DRAFTS = {"speculative.n_min": 3, "speculative.n_max": 3}
-DETERMINISTIC = ("demand_bytes",)
-CACHE_DEPENDENT = ("read_bytes", "read_requests", "cache_hit_bytes", "cache_hits", "cache_misses", "vram_hits")
-LAYER_TIMES = ("wall_us", "wait_io_us", "compute_us")
-PHASE_FIELDS = (
-    "layers", "wall_us", "wait_io_us", "compute_us",
-    "read_bytes", "read_requests", "vram_hits", "cache_hits", "cache_misses",
-)
-SUMMARY_LINE = re.compile(r"(?:^|\s)\[(ssd_cpu_sink_total|ssd_cpu_sink_cache|ssd_vram_tier|ssd_host_ledger)\]\s+(.*)$")
-CMAKE_HOME_LINE = re.compile(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$")
+# One measured run (a fresh owned server, one request, its evidence) and the request's client live in
+# scripts/bench, which both sides of a comparison and the E2E launch use.
+_bench_spec = importlib.util.spec_from_file_location("inferssd_bench_run", ROOT / "scripts" / "bench" / "run.py")
+BENCH = importlib.util.module_from_spec(_bench_spec)
+_bench_spec.loader.exec_module(BENCH)
+DETERMINISTIC, CACHE_DEPENDENT = BENCH.DETERMINISTIC, BENCH.CACHE_DEPENDENT
+LAYER_TIMES, PHASE_FIELDS = BENCH.LAYER_TIMES, BENCH.PHASE_FIELDS
 
 PROFILE_SNIPPET = r"""
 import sys
@@ -96,107 +84,12 @@ except SystemExit as stop:
 sys.exit(0 if code in (0, 1) else (code if isinstance(code, int) else 2))
 """
 
-# Run requests INSIDE run_native(..., session=...) so:
-# 1. check_port=True rejects occupied ports before spawning anything;
-# 2. owner.confirm_listener(port) confirms the healthy listener belongs to this owned server PID;
-# 3. run_native's finally block stops the server and waits for confirmed guardian cleanup before exit.
-LAUNCH_SNIPPET = r"""
-import argparse, importlib.util, json, sys, time
-from pathlib import Path
-
-framework_src, verify_script, out_dir, req_cfg_path = sys.argv[1:5]
-launch_argv = sys.argv[5:]
-sys.path.insert(0, framework_src)
-
-from inferssd.app.command import default_policy
-from inferssd.engine.command import run_native
-from inferssd.launch import typed_command
-
-out = Path(out_dir)
-policy = out / "policy.json"
-policy.write_text(json.dumps(default_policy(out)), encoding="utf-8")
-
-parser = argparse.ArgumentParser(prog="inferssd-launch")
-typed_command.add_arguments(parser)
-parsed = parser.parse_args(
-    ["--execute", "--runtime-policy", str(policy), "--output-dir", str(out / "run"), *launch_argv]
-)
-launch_input = typed_command.inputs(parsed)
-
-spec = importlib.util.spec_from_file_location("verify_local_worker", verify_script)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-cfg = json.loads(Path(req_cfg_path).read_text(encoding="utf-8"))
-t0 = time.monotonic()
-
-def run_session():
-    load_s = round(time.monotonic() - t0, 1)
-    kind = cfg.get("session_kind", "single")
-    if kind == "e2e":
-        e2e = mod._run_e2e_session(cfg)
-        (out / "e2e.json").write_text(
-            json.dumps({"load_s": load_s, "e2e": e2e}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        return 0
-    req = mod._send_request(
-        cfg["base_url"],
-        cfg["prompt_text"],
-        cfg["output_tokens"],
-        fields=cfg.get("fields"),
-        timeout=cfg["timeout"],
-    )
-    (out / "request.json").write_text(
-        json.dumps({"load_s": load_s, "request": req}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return 0
-
-try:
-    code = run_native(parsed, launch_input, session=run_session)
-except (OSError, ValueError, RuntimeError) as exc:
-    print(f"inferssd: {exc}", file=sys.stderr)
-    sys.exit(2)
-sys.exit(int(code or 0))
-"""
-
-_STREAM_CHAT = None
-
-
-def _load_stream_chat():
-    global _STREAM_CHAT
-    if _STREAM_CHAT is None:
-        path = ROOT / "bench" / "stream_chat.py"
-        spec = importlib.util.spec_from_file_location("inferssd_bench_stream_chat", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _STREAM_CHAT = mod
-    return _STREAM_CHAT
-
-
-def resolve_prompt(tier=None, explicit_path=None):
-    if explicit_path:
-        path = Path(explicit_path)
-        data = path.read_bytes()
-        return path, data.decode("utf-8"), hashlib.sha256(data).hexdigest()
-    key = str(tier) if tier else "512"
-    if key not in PROMPTS:
-        raise ValueError(f"Unknown prompt tier {tier!r}; expected one of {sorted(PROMPTS)}")
-    name, expected = PROMPTS[key]
-    path = ROOT / "bench" / "prompts" / name
-    data = path.read_bytes()
-    actual = hashlib.sha256(data).hexdigest()
-    if actual != expected:
-        raise ValueError(f"Fixed prompt SHA-256 mismatch for {path}: got {actual}, expected {expected}")
-    return path, data.decode("utf-8"), actual
-
-
 def resolve_trace(key):
-    """Load and SHA-256-verify one versioned real client trace from bench/traces/."""
+    """Load and SHA-256-verify one versioned real client trace from scripts/dev/traces/."""
     if key not in TRACES:
         raise ValueError(f"Unknown trace {key!r}; expected one of {sorted(TRACES)}")
     name, expected = TRACES[key]
-    path = ROOT / "bench" / "traces" / name
+    path = ROOT / "scripts" / "dev" / "traces" / name
     data = path.read_bytes()
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
@@ -216,20 +109,6 @@ def _trace_turn(trace, turn_name):
     raise ValueError(f"Trace {trace.get('id')!r} has no turn named {turn_name!r}")
 
 
-def numeric_context_for(prompt_tier, prompt_text, output_tokens, explicit=None):
-    """Choose a shared reproducible --context size large enough for the prompt + chat template + output tokens."""
-    if explicit is not None:
-        val = int(explicit)
-        if val <= 0:
-            raise ValueError("--numeric-context must be positive")
-        return val
-    tier_hint = int(prompt_tier) if prompt_tier and str(prompt_tier).isdigit() else 0
-    estimated_prompt = max(tier_hint, (len(prompt_text) + 2) // 3)
-    needed = estimated_prompt + int(output_tokens) + 512
-    blocks = (needed + 4095) // 4096
-    return max(4096, blocks * 4096)
-
-
 def e2e_context_for(explicit=None):
     """Return an explicit --e2e-context override, or None so the launcher uses the model/device default max context."""
     if explicit is None:
@@ -238,22 +117,6 @@ def e2e_context_for(explicit=None):
     if val <= 0:
         raise ValueError("--e2e-context must be positive")
     return val
-
-
-def validate_context(prompt_ids, props, output_tokens, *, flag_hint="--numeric-context"):
-    """Verify authoritative prompt token IDs and that server n_ctx fits prompt + output_tokens."""
-    sc = _load_stream_chat()
-    if not sc.token_list(prompt_ids) or not prompt_ids:
-        raise ValueError("template must return nonempty authoritative token IDs")
-    if not isinstance(props, dict) or not isinstance(props.get("default_generation_settings"), dict):
-        raise ValueError("server /props must return default_generation_settings object")
-    context = props["default_generation_settings"].get("n_ctx")
-    if type(context) is not int or context < len(prompt_ids) + output_tokens:
-        raise ValueError(
-            f"server context ({context}) cannot hold {len(prompt_ids)} prompt + {output_tokens} output tokens; "
-            f"increase {flag_hint} or test with a model whose trained context fits this tier"
-        )
-    return context
 
 
 def check_prefill_ubatch_fallback(prefill_graphs):
@@ -275,178 +138,6 @@ def check_prefill_ubatch_fallback(prefill_graphs):
         if cfg_max == 0 or cfg_max is None or (isinstance(cfg_max, int) and cfg_max > 1):
             bad.append(ev)
     return bad
-
-
-def resolve_side_engine_dir(build_dir, framework_src, explicit_engine=None):
-    """Resolve the matching engine/ source directory for one side so revisions and templates stay side-specific."""
-    if explicit_engine:
-        return Path(explicit_engine).resolve()
-    cache = Path(build_dir) / "CMakeCache.txt"
-    if cache.is_file():
-        for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = CMAKE_HOME_LINE.match(line.strip())
-            if m:
-                home = Path(m.group(1).strip())
-                candidate = home / "engine"
-                if candidate.is_dir():
-                    return candidate.resolve()
-                if (home / "models" / "templates").is_dir():
-                    return home.resolve()
-                break
-    fw = Path(framework_src).resolve()
-    if fw.name == "src" and fw.parent.name == "framework":
-        candidate = fw.parents[1] / "engine"
-        if candidate.is_dir():
-            return candidate.resolve()
-    return (ROOT / "engine").resolve()
-
-
-def prepare_side_resources(build_dir, framework_src, out_path, *, explicit_resources=None, explicit_engine=None):
-    """Return (resources_json_path, error_or_None) for one verification side."""
-    if explicit_resources:
-        res_path = Path(explicit_resources).resolve()
-        if not res_path.is_file():
-            return None, f"resources descriptor not found: {res_path}"
-        return res_path, None
-    engine_dir = resolve_side_engine_dir(build_dir, framework_src, explicit_engine=explicit_engine)
-    script = ROOT / "scripts" / "dev" / "engine-resources.py"
-    for candidate in (
-        engine_dir.parent / "scripts" / "dev" / "engine-resources.py",
-        engine_dir.parent / "scripts" / "engine-resources.py",
-    ):
-        if candidate.is_file():
-            script = candidate
-            break
-    resources = Path(out_path) / "engine-resources.json"
-    res = subprocess.run(
-        [
-            sys.executable, "-I", str(script),
-            "--build", str(build_dir),
-            "--engine", str(engine_dir),
-            "--output", str(resources),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    if res.returncode != 0:
-        return None, f"engine-resources.py failed: {res.stdout[-500:]}"
-    return resources, None
-
-
-def extract_launch_decisions(strategy_obj):
-    """Extract normalized launch decisions from strategy.json, excluding ephemeral measurement notes."""
-    if not isinstance(strategy_obj, dict):
-        return None
-    if "chosen" in strategy_obj and isinstance(strategy_obj["chosen"], dict):
-        return {
-            "chosen": strategy_obj["chosen"],
-            "kept": strategy_obj.get("kept", []),
-            "dropped": strategy_obj.get("dropped", []),
-        }
-    legacy = strategy_obj.get("launch")
-    if isinstance(legacy, dict):
-        return legacy
-    return None
-
-
-def drop_caches():
-    """Drop OS page cache on Linux where permitted; returns whether caches were dropped."""
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        os.sync()
-        if os.geteuid() == 0:
-            with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as f:
-                f.write("3\n")
-            return True
-        if subprocess.run(
-            ["sudo", "-n", "sysctl", "-q", "vm.drop_caches=3"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0:
-            return True
-        return subprocess.run(
-            ["sudo", "-n", "/usr/bin/tee", "/proc/sys/vm/drop_caches"],
-            input=b"3\n",
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-    except OSError:
-        return False
-
-
-def _open_maybe_gz(path):
-    p = Path(path)
-    if p.exists():
-        return p.open("rt", encoding="utf-8", errors="replace")
-    gz = Path(str(p) + ".gz")
-    if gz.exists():
-        return gzip.open(gz, "rt", encoding="utf-8", errors="replace")
-    return None
-
-
-def parse_counters(events_path):
-    """Aggregate ssd.place.layer and ssd.prefill.graph telemetry from native-events.jsonl."""
-    handle = _open_maybe_gz(events_path)
-    if handle is None:
-        return {"missing": True}
-    totals = {k: 0 for k in DETERMINISTIC + CACHE_DEPENDENT + LAYER_TIMES}
-    phases = {
-        "prefill": {k: 0 for k in PHASE_FIELDS},
-        "decode": {k: 0 for k in PHASE_FIELDS},
-    }
-    routes = []
-    prefill_graphs = []
-    with handle as f:
-        for raw in f:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            kind = ev.get("ev")
-            if kind == "ssd.prefill.graph":
-                prefill_graphs.append({
-                    k: ev.get(k)
-                    for k in ("requested_tokens", "configured_max", "selected_ubatch")
-                    if k in ev
-                })
-                continue
-            if kind != "ssd.place.layer":
-                continue
-            phase = phases["decode" if ev.get("decode") else "prefill"]
-            phase["layers"] += 1
-            for k in DETERMINISTIC + CACHE_DEPENDENT + LAYER_TIMES:
-                val = ev.get(k) or 0
-                totals[k] += val
-                if k in phase:
-                    phase[k] += val
-            routes.append([ev.get("epoch"), ev.get("token"), ev.get("layer"), ev.get("selected_experts")])
-    totals["routes_sha256"] = hashlib.sha256(json.dumps(routes).encode()).hexdigest()
-    totals["phases"] = phases
-    if prefill_graphs:
-        totals["prefill_graphs"] = prefill_graphs
-    return totals
-
-
-def parse_log_counters(log_path):
-    """Extract shutdown summary lines from server.log (timestamp-prefixed or bare)."""
-    handle = _open_maybe_gz(log_path)
-    if handle is None:
-        return {"missing": True}
-    out = {}
-    with handle as f:
-        for line in f:
-            m = SUMMARY_LINE.search(line.strip())
-            if not m:
-                continue
-            fields = dict(kv.split("=", 1) for kv in m.group(2).split() if "=" in kv)
-            key = m.group(1) + ("." + fields["reason"] if "reason" in fields else "")
-            out[key] = fields
-    return out
 
 
 def _dict_diff(a, b, prefix="", out=None, limit=40):
@@ -743,7 +434,7 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
         if backend is None:
             backend = _detect_build_backend(None, machine_data)
     else:
-        cand_eng = resolve_side_engine_dir(candidate_build, candidate_framework, explicit_engine=candidate_engine)
+        cand_eng = BENCH.resolve_side_engine_dir(candidate_build, candidate_framework, explicit_engine=candidate_engine)
         head_commit = _git_short_head(cand_eng.parent) or _git_short_head(ROOT) or "unknown"
         backend = _detect_build_backend(candidate_build, machine_data)
 
@@ -751,7 +442,7 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
     if base_desc is not None:
         base_commit = _revision_from_descriptor(base_desc)
     elif base_build:
-        base_eng = resolve_side_engine_dir(base_build, base_framework or candidate_framework, explicit_engine=base_engine)
+        base_eng = BENCH.resolve_side_engine_dir(base_build, base_framework or candidate_framework, explicit_engine=base_engine)
         base_commit = _git_short_head(base_eng.parent)
     else:
         base_commit = None
@@ -834,31 +525,6 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
         sections.append("\n".join(lines))
 
     return "\n\n".join(sections)
-
-
-def _kill_tree(proc, run_dir):
-    srv_pid = None
-    try:
-        state = json.loads((Path(run_dir) / "server-state.json").read_text(encoding="utf-8"))
-        pid = state.get("pid")
-        if isinstance(pid, int) and pid > 0 and state.get("returncode") is None:
-            srv_pid = pid
-    except (OSError, ValueError):
-        pass
-    for pid in [p for p in (srv_pid, proc.pid) if p and p > 0]:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            for fn in (lambda x: os.killpg(x, signal.SIGKILL), lambda x: os.kill(x, signal.SIGKILL)):
-                try:
-                    fn(pid)
-                except (ProcessLookupError, PermissionError):
-                    pass
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _http_post_json(base_url, path, body, timeout, *, headers=None):
@@ -1361,67 +1027,6 @@ def _extract_chat_text(resp):
         return ""
     msg = choices[0].get("message") or {}
     return str(msg.get("content") or msg.get("reasoning_content") or "")
-
-
-def _send_request(base_url, prompt_text, n_out, fields=None, timeout=600,
-                  *, min_input_tokens=None, context_flag_hint="--numeric-context"):
-    sc = _load_stream_chat()
-    deadline = time.monotonic() + timeout
-    rem = lambda: max(1.0, deadline - time.monotonic())
-    props = sc.get(base_url, "/props", rem())
-    templated = sc.post(base_url, "/apply-template", sc.chat_request(prompt_text, props), rem())
-    ids = templated.get("tokens")
-    validate_context(ids, props, n_out, flag_hint=context_flag_hint)
-    if min_input_tokens is not None and len(ids) < min_input_tokens:
-        raise ValueError(
-            f"rendered prompt has only {len(ids)} tokens, below required floor {min_input_tokens}"
-        )
-    body = {
-        "prompt": ids,
-        "n_predict": n_out,
-        "stream": True,
-        "temperature": 0,
-        "top_k": 1,
-        "samplers": ["top_k"],
-        "seed": 0,
-        "n_probs": 5,
-        "post_sampling_probs": False,
-        "ignore_eos": True,
-        "cache_prompt": False,
-        "return_tokens": True,
-        "timings_per_token": True,
-    }
-    body.update(fields or {})
-    records = []
-    # Match bench/stream_chat.py's high-resolution perf_counter_ns clock so Windows (where
-    # time.monotonic_ns uses 15.6 ms GetTickCount64 ticks) records strictly increasing milestones.
-    start_ns = time.perf_counter_ns()
-    with urllib.request.urlopen(sc.request(base_url + "/completion", body), timeout=rem()) as r:
-        for event in sc.events(r):
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"request exceeded {timeout}s deadline")
-            records.append({"event": event, "monotonic_ns": time.perf_counter_ns()})
-    end_ns = time.perf_counter_ns()
-    summary = sc.summarize(records, start_ns, end_ns, ids, n_out)
-    probs = [
-        [[c["id"], c["logprob"]] for c in p["top_logprobs"]] + [[p["id"], p["logprob"]]]
-        for p in summary["probabilities"]
-    ]
-    tokens = summary["tokens"]
-    digest = hashlib.sha256(json.dumps([tokens, probs]).encode()).hexdigest()
-    timings = summary["timings"]
-    metrics = summary["metrics"]
-    return {
-        "input_tokens": len(ids),
-        "prompt_ids_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
-        "tokens": tokens,
-        "probs": probs,
-        "output_sha256": digest,
-        "ttft_s": round(metrics["ttft_s"], 3),
-        "total_s": round(metrics["request_wall_s"], 3),
-        "prompt_ms": timings.get("prompt_ms"),
-        "predicted_ms": timings.get("predicted_ms"),
-    }
 
 
 def _count_minimal_anthropic_tokens(base_url, model, timeout, *, headers=None):
@@ -1938,7 +1543,7 @@ def _abort_active_anthropic_stream(
 
 
 def _load_cfg_trace(cfg, key):
-    """Return trace dict from cfg['traces'] or load from cfg['trace_paths'][key] / bench/traces/."""
+    """Return trace dict from cfg['traces'] or load from cfg['trace_paths'][key] / scripts/dev/traces/."""
     traces = cfg.get("traces")
     if isinstance(traces, dict) and key in traces:
         return traces[key]
@@ -2360,158 +1965,18 @@ def _run_e2e_session(cfg):
     }
 
 
-def _side_python(framework_src, venv_dir):
-    venv = Path(venv_dir)
-    py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if not py.exists():
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
-    purelib = subprocess.check_output(
-        [str(py), "-I", "-c", 'import sysconfig; print(sysconfig.get_paths()["purelib"])']
-    ).decode().strip()
-    Path(purelib).mkdir(parents=True, exist_ok=True)
-    (Path(purelib) / "inferssd-side.pth").write_text(str(Path(framework_src).resolve()) + "\n", encoding="utf-8")
-    return str(py)
-
-
-def _run_owned_launcher(*, side_name, build_dir, framework_src, launch_argv, req_cfg_dict,
-                        out_path, timeout, drop_cache, result_filename):
-    req_cfg = out_path / "request-config.json"
-    req_cfg.write_text(json.dumps(req_cfg_dict) + "\n", encoding="utf-8")
-
-    py = _side_python(framework_src, out_path.parent / f".venv-{side_name}")
-    cold = drop_caches() if drop_cache else False
-    launcher_log = out_path / "launcher.log"
-    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    run_dir = out_path / "run"
-    t0 = time.time()
-    with launcher_log.open("w", encoding="utf-8") as log_file:
-        proc = subprocess.Popen(
-            [
-                py, "-I", "-c", LAUNCH_SNIPPET,
-                str(Path(framework_src).resolve()),
-                str(Path(__file__).resolve()),
-                str(out_path),
-                str(req_cfg),
-                *launch_argv,
-            ],
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            **flags,
-        )
-        try:
-            proc.wait(timeout=max(timeout + 960, 1200))
-        except subprocess.TimeoutExpired:
-            if run_dir.is_dir():
-                try:
-                    (run_dir / "STOP").touch()
-                    proc.wait(timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            if proc.poll() is None:
-                _kill_tree(proc, run_dir)
-            return {
-                "cold_page_cache": cold,
-                "wall_s": round(time.time() - t0, 1),
-                "error": f"owned server run exceeded timeout ({timeout}s)",
-            }
-
-    wall_s = round(time.time() - t0, 1)
-    out_file = out_path / result_filename
-    if proc.returncode != 0 or not out_file.is_file():
-        tail = ""
-        try:
-            tail = " | ".join(launcher_log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-6:])
-        except OSError:
-            pass
-        return {
-            "cold_page_cache": cold,
-            "wall_s": wall_s,
-            "error": tail or f"owned launcher exited {proc.returncode} without {result_filename}",
-        }
-    saved = json.loads(out_file.read_text(encoding="utf-8"))
-    saved["cold_page_cache"] = cold
-    saved["wall_s"] = wall_s
-    return saved
-
-
 def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_path, prompt_text,
             output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
             numeric_context=4096, explicit_resources=None, explicit_engine=None, draft_model=None):
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    resources, res_err = prepare_side_resources(
-        build_dir, framework_src, out_path,
-        explicit_resources=explicit_resources,
-        explicit_engine=explicit_engine,
+    """One side's measured run: scripts/bench's measure() with this side's build and framework."""
+    return BENCH.measure(
+        model=model_path, out_dir=out_dir, prompt_text=prompt_text, output_tokens=output_tokens, config=config,
+        framework=framework_src, build=build_dir, resources=explicit_resources, engine=explicit_engine,
+        venv=Path(out_dir).parent / f".venv-{side_name}", machine=machine_path, port=port, sets=extra_sets or (),
+        launch_args=["--draft-model", str(draft_model)] if draft_model else (),
+        context=numeric_context if config == "numeric" else None, context_flag="--numeric-context",
+        timeout=timeout, drop_cache=drop_cache,
     )
-    if res_err:
-        return {"config": config, "error": res_err}
-
-    extra = ["--model", str(model_path), "--resources", str(resources), "--machine", str(machine_path),
-             "--port", str(port), "--prompt-cache", "off"]
-    if draft_model:
-        extra += ["--draft-model", str(draft_model)]
-    if config == "numeric":
-        extra += ["--context", str(numeric_context), *NUMERIC_BATCH_ARGS]
-        for s in NUMERIC_SETS:
-            extra += ["--set", s]
-    for s in extra_sets or ():
-        extra += ["--set", s]
-
-    saved = _run_owned_launcher(
-        side_name=side_name,
-        build_dir=build_dir,
-        framework_src=framework_src,
-        launch_argv=extra,
-        req_cfg_dict={
-            "session_kind": "single",
-            "base_url": f"http://127.0.0.1:{port}",
-            "prompt_text": prompt_text,
-            "output_tokens": output_tokens,
-            "fields": NUMERIC_DRAFTS if config == "numeric" else None,
-            "timeout": timeout,
-        },
-        out_path=out_path,
-        timeout=timeout,
-        drop_cache=drop_cache,
-        result_filename="request.json",
-    )
-    report = {
-        "config": config,
-        "cold_page_cache": saved.get("cold_page_cache"),
-        "resources": str(resources),
-        "wall_s": saved.get("wall_s"),
-    }
-    if saved.get("error"):
-        report["error"] = saved["error"]
-        return report
-
-    run_dir = out_path / "run"
-    report["load_s"] = saved.get("load_s")
-    report["request"] = saved["request"]
-    report["counters"] = parse_counters(run_dir / "native-events.jsonl")
-    report["log_counters"] = parse_log_counters(run_dir / "server.log")
-    strat_path = run_dir / "strategy.json"
-    if strat_path.exists():
-        raw = strat_path.read_bytes()
-        report["strategy_json_sha256"] = hashlib.sha256(raw).hexdigest()
-        try:
-            strat = json.loads(raw.decode("utf-8"))
-            decisions = extract_launch_decisions(strat)
-            if isinstance(decisions, dict):
-                report["launch_strategy"] = decisions
-                report["launch_sha256"] = hashlib.sha256(
-                    json.dumps(decisions, sort_keys=True).encode()
-                ).hexdigest()
-        except ValueError:
-            pass
-    ssd_path = run_dir / "settings.ssd"
-    if ssd_path.exists():
-        text = ssd_path.read_text(encoding="utf-8", errors="replace")
-        report["settings_ssd"] = text
-        report["settings_ssd_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return report
 
 
 def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
@@ -2520,7 +1985,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
             run_mtp=False, draft_model=None, mmproj=None):
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    resources, res_err = prepare_side_resources(
+    resources, res_err = BENCH.prepare_side_resources(
         build_dir, framework_src, out_path,
         explicit_resources=explicit_resources,
         explicit_engine=explicit_engine,
@@ -2547,13 +2012,12 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
         launch_argv += ["--", "--mmproj", str(Path(mmproj).resolve())]
 
     overall_timeout = max(timeout * 4, 2400)
-    saved = _run_owned_launcher(
-        side_name="candidate",
-        build_dir=build_dir,
+    saved = BENCH.launch(
+        python=BENCH.side_python(framework_src, out_path.parent / ".venv-candidate"),
         framework_src=framework_src,
         launch_argv=launch_argv,
-        req_cfg_dict={
-            "session_kind": "e2e",
+        session=(Path(__file__).resolve(), "_run_e2e_session"),
+        config={
             "base_url": f"http://127.0.0.1:{port}",
             "trace_paths": {k: str(v) for k, v in trace_paths.items()},
             "e2e_output_tokens": e2e_output_tokens,
@@ -2562,10 +2026,9 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
             "run_mtp": bool(run_mtp or draft_model),
             "run_vision": bool(mmproj),
         },
-        out_path=out_path,
+        out_dir=out_path,
         timeout=overall_timeout,
         drop_cache=drop_cache,
-        result_filename="e2e.json",
     )
     if saved.get("error"):
         return {
@@ -2576,14 +2039,14 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
         }
 
     run_dir = out_path / "run"
-    e2e = saved["e2e"]
+    e2e = saved["result"]
     e2e["load_s"] = saved.get("load_s")
     e2e["wall_s"] = saved.get("wall_s")
     e2e["resources"] = str(resources)
     e2e["e2e_context"] = e2e_context
-    counters = parse_counters(run_dir / "native-events.jsonl")
+    counters = BENCH.parse_counters(run_dir / "native-events.jsonl")
     e2e["prefill_graphs"] = counters.get("prefill_graphs") or []
-    e2e["log_counters"] = parse_log_counters(run_dir / "server.log")
+    e2e["log_counters"] = BENCH.parse_log_counters(run_dir / "server.log")
 
     # Post-session anti-ubatch=1 silent-fallback check across all multi-token prefills.
     bad_ubatch = check_prefill_ubatch_fallback(e2e["prefill_graphs"])
@@ -2609,7 +2072,7 @@ def ensure_machine_profile(machine_path, *, build_dir, framework_src, model_path
     if mp.exists():
         return mp
     mp.parent.mkdir(parents=True, exist_ok=True)
-    py = _side_python(framework_src, Path(out_dir) / ".venv-profile")
+    py = BENCH.side_python(framework_src, Path(out_dir) / ".venv-profile")
     print(f"[STEP] Profiling machine into {mp} ...")
     res = subprocess.run(
         [py, "-I", "-c", PROFILE_SNIPPET, str(Path(framework_src).resolve()), str(mp),
@@ -2638,7 +2101,7 @@ def main(argv=None):
     parser.add_argument("--candidate-engine", help="Optional candidate engine/ source directory (inferred if omitted)")
     parser.add_argument("--base-resources", help="Optional pre-built baseline engine-resources.json")
     parser.add_argument("--candidate-resources", help="Optional pre-built candidate engine-resources.json")
-    parser.add_argument("--prompt-tier", choices=sorted(PROMPTS), default="512",
+    parser.add_argument("--prompt-tier", choices=sorted(BENCH.PROMPTS, key=int), default="512",
                         help="Fixed prompt tier for Phase 1 A/B comparison (default: 512)")
     parser.add_argument("--prompt", help="Optional custom prompt file for Phase 1 (overrides --prompt-tier)")
     parser.add_argument("--output-tokens", type=int, default=32, help="Greedy output tokens for Phase 1 (default: 32)")
@@ -2705,8 +2168,8 @@ def main(argv=None):
     numeric_ctx = None
 
     if run_phase1:
-        prompt_path, prompt_text, prompt_sha = resolve_prompt(args.prompt_tier, args.prompt)
-        numeric_ctx = numeric_context_for(
+        prompt_path, prompt_text, prompt_sha = BENCH.resolve_prompt(args.prompt_tier, args.prompt)
+        numeric_ctx = BENCH.numeric_context_for(
             None if args.prompt else args.prompt_tier,
             prompt_text,
             args.output_tokens,

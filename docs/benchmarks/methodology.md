@@ -1,6 +1,6 @@
 # Benchmark methodology
 
-[Back to README performance snapshot](../../README.md#performance-benchmarks) · [Benchmark tools](../../bench/README.md) · [Fixed prompts](../../bench/prompts/README.md)
+[Back to README performance snapshot](../../README.md#performance-benchmarks) · [Benchmark tool](../../scripts/bench/README.md) · [Fixed prompts](../../scripts/bench/prompts/README.md)
 
 This page separates **timeless measurement definitions and reproduction protocols** from the **historical October 2026 benchmark snapshots** retained below as archived baselines.
 
@@ -21,10 +21,10 @@ Summary rates are formatted to three decimal places without changing their numer
 
 ## Reproducing a result
 
-Keep the checkpoint revision, quantization, prompt, and template fixed. Use the repository's fixed prompts in [bench/prompts](../../bench/prompts/README.md) (`prompt-512.txt` by default for quick pre-PR checks; `prompt-4096.txt` optionally for long-prefill or formal 4K benchmarks).
+Keep the checkpoint revision, quantization, prompt, and template fixed. Use the repository's fixed prompts in [scripts/bench/prompts](../../scripts/bench/prompts/README.md) (`prompt-512.txt` by default for quick pre-PR checks; `prompt-4096.txt` for long-prefill checks and the 4K tier).
 
 - For same-device base vs. candidate PR verification and E2E functional/long-prompt checks, run [scripts/dev/verify-local.py](../../scripts/dev/verify-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
-- For formal 256-token measurements, use [bench/README.md](../../bench/README.md) and [bench/FINAL.md](../../bench/FINAL.md). Keep deployment checks separate from formal timing and numerical evidence.
+- To measure one machine and model with the 256-token protocol on Linux, macOS, or Windows, run [scripts/bench/run.py](../../scripts/bench/README.md).
 
 Record:
 
@@ -115,4 +115,4 @@ The MacBook Pro DeepSeek inputs are identified by:
 - **Prompt ZIP SHA256:** `22dd769cf8bbcf599efcd8b72195c89f21dc33d320323856d1eed2a90f59a1fe`
 - **Chat template SHA256:** `f6b5ab27e4bd357866487dd71a5026affe1d272c2d6411bcf82fb5937b00abff`
 
-Historical machine-readable **4K-only** data: [README snapshot data](current-comparison.json), [verified Mac runs](performance-20261020-4k.json), [comparison data](reported-comparison-20261022-4k.json), and [baseline calculations](baseline-comparison-20261022-4k.json). These snapshots cover the four platforms shown in the README. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [bench/prompts](../../bench/prompts/README.md). The [setup commands](../getting-started/quickstart.md) are deployment examples.
+Historical machine-readable **4K-only** data: [README snapshot data](current-comparison.json), [verified Mac runs](performance-20261020-4k.json), [comparison data](reported-comparison-20261022-4k.json), and [baseline calculations](baseline-comparison-20261022-4k.json). These snapshots cover the four platforms shown in the README. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [scripts/bench/prompts](../../scripts/bench/prompts/README.md). The [setup commands](../getting-started/quickstart.md) are deployment examples.

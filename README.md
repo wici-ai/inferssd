@@ -107,7 +107,7 @@ Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding 
 
 ## Performance benchmarks
 
-> **Historical snapshot (October 2026).** These tables predate kernel, I/O and placement optimizations on `main`. Later measurements show gains on [specific workloads](docs/benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026). To measure a current build, use the [benchmark methodology](docs/benchmarks/methodology.md#measurement-definitions) and [benchmark tools](bench/README.md).
+> **Historical snapshot (October 2026).** These tables predate kernel, I/O and placement optimizations on `main`. Later measurements show gains on [specific workloads](docs/benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026). To measure a current build, use the [benchmark methodology](docs/benchmarks/methodology.md#measurement-definitions) and the [benchmark tool](scripts/bench/README.md).
 
 **4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details and historical archives](docs/benchmarks/methodology.md).
 

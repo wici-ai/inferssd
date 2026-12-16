@@ -22,7 +22,7 @@ class PreflightTests(unittest.TestCase):
             "scripts/dev/preflight.py": "scripts",
             ".github/workflows/ci.yml": "ci",
             "framework/src/inferssd/launch.py": "framework",
-            "bench/stream_chat.py": "bench",
+            "scripts/bench/run.py": "bench",
             "engine/ggml/src/ggml-cuda/ssd/foo.cu": "cuda",
             "engine/ggml/src/ggml-vulkan/bar.cpp": "vulkan",
             "engine/ggml/src/ggml-metal/baz.m": "metal",

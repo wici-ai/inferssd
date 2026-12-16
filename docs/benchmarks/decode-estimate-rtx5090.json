@@ -41,7 +41,7 @@
     }
   },
   "protocol": {
-    "prompts": "bench/prompts/prompt-{tier}.txt, one user message, chat template applied, greedy decoding, 256 output tokens, ignore EOS, prompt cache off, one sequence, context 8192.",
+    "prompts": "scripts/bench/prompts/prompt-{tier}.txt, one user message, chat template applied, greedy decoding, 256 output tokens, ignore EOS, prompt cache off, one sequence, context 8192.",
     "actual": "128 / (arrival of token 256 - arrival of token 128) on the loopback streaming endpoint. Token ID hashes use the UTF-8 decimal JSON integer array without whitespace.",
     "static": "All rows use the same estimator implementation. The comparison applies both algorithms retrospectively.",
     "direct_reference": "Previous-request and first32 rates are same-deployment diagnostics in decode intervals per second. For each Qwen MoE 4K sample it comes from the earlier 512-tier request in a separate server. Prefix timing uses 32 intervals from T1 to T33 of the target request and excludes every interval in the test window.",

@@ -74,8 +74,8 @@ jobs:
           python3 scripts/tests/test-check-layout.py
       - name: Shell and Python syntax
         run: |
-          shellcheck scripts/dev/upstream-snapshot.sh bench/device/gate.sh
-          python3 -m py_compile scripts/ci/public-scan.py scripts/ci/check-pr-title.py scripts/ci/triage.py scripts/dev/preflight.py scripts/ci/check-layout.py scripts/dev/check-native.py scripts/dev/verify-local.py
+          shellcheck scripts/dev/upstream-snapshot.sh
+          python3 -m py_compile scripts/ci/public-scan.py scripts/ci/check-pr-title.py scripts/ci/triage.py scripts/dev/preflight.py scripts/ci/check-layout.py scripts/dev/check-native.py scripts/dev/verify-local.py scripts/bench/run.py scripts/bench/chat.py
           python3 scripts/tests/test-public-scan.py
           python3 scripts/tests/test-check-pr-title.py
           python3 scripts/tests/test-triage.py
@@ -83,6 +83,7 @@ jobs:
           python3 scripts/tests/test-preflight.py
           python3 scripts/tests/test-check-native.py
           python3 scripts/tests/test-verify-local.py
+          python3 scripts/tests/test-bench.py
       - name: Install pinned secret scanner
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Secret scan
@@ -118,18 +119,12 @@ jobs:
         if: matrix.python == '3.12'
         run: |
           ruff check --config framework/tests/fixtures/adaptive/ruff.toml framework/tests/compat framework/tests/fixtures/adaptive
-          ruff check --isolated --select F bench
+          ruff check --isolated --select F scripts/bench
           ruff check framework
           ruff format --check framework
           mypy --config-file framework/pyproject.toml framework/src
       - name: Framework tests
-        run: python -m pytest -q bench/tests framework/tests
-      - name: Mac measurement lint
-        if: matrix.python == '3.12'
-        run: ruff check --isolated --select F bench/macos/measure.py bench/macos/measurement_images.py tests/integration/test-macos-measurement.py tests/integration/test-macos-measurement-images.py
-      - name: Mac measurement tests
-        if: matrix.python != '3.14'
-        run: python -m pytest -q tests/integration/test-macos-measurement.py tests/integration/test-macos-measurement-images.py
+        run: python -m pytest -q framework/tests
       - name: MoE copy simulator tests
         if: matrix.python == '3.12'
         run: python tests/integration/test-moe-copy-lru-sim.py

@@ -9,7 +9,7 @@ recording server to drive deterministic tool execution during capture.
 After capture, host paths were replaced with InferSSD's stand-in home (`/home/infer` or `/Users/infer`), host
 kernel version strings were normalized, and opaque session/device IDs were replaced with fixed placeholders.
 For how these traces are replayed and asserted during verification, see
-[docs/development/pr-verification.md](../../docs/development/pr-verification.md).
+[docs/development/pr-verification.md](../../../docs/development/pr-verification.md).
 
 Verify integrity from this directory with `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS).
 

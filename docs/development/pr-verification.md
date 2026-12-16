@@ -41,7 +41,7 @@ forbidden AI instruction files), module layering, public-content hygiene on both
 edits, and all fast repository script unit tests.
 
 - Add **`--python`** to run the full Python CI suite (`ruff check`, `ruff format --check framework`, `mypy`, and
-  `pytest` across `bench/tests`, `framework/tests`, and POSIX Mac-measurement tests):
+  `pytest` across `framework/tests`):
 
 ```sh
 python3 scripts/dev/preflight.py --title "area: summary" --python
@@ -99,7 +99,7 @@ python3 scripts/dev/verify-local.py \
 ### Phase 1: Base vs. candidate A/B comparison (`512` default)
 
 Runs fresh owned servers per arm on the same frozen `machine.json` using the short fixed prompt
-([bench/prompts/prompt-512.txt](../../bench/prompts/prompt-512.txt)) so decode throughput and numerical checks stay
+([scripts/bench/prompts/prompt-512.txt](../../scripts/bench/prompts/prompt-512.txt)) so decode throughput and numerical checks stay
 fast and low-noise:
 
 | Configuration | What is run and compared |
@@ -111,26 +111,20 @@ fast and low-noise:
 
 Starts one owned candidate server (with an isolated run-local prompt cache and the launcher's default maximum context
 for the model and device, optionally overridden via `--e2e-context`) and always runs all four core real-trace scenarios
-from [bench/traces/](../../bench/traces/README.md) across Linux, macOS, and Windows with no hand-written default E2E
+from [scripts/dev/traces/](../../scripts/dev/traces/README.md) across Linux, macOS, and Windows with no hand-written default E2E
 prompts (exact rendered token counts depend on the model tokenizer and chat template):
 
 | Scenario | What it verifies |
 | --- | --- |
-| `claude_code_trace` | Replays [claude-code-multiturn.json](../../bench/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok, `turn2_tool_result` ~16.4K tok, and `output_config.effort="high"`) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
-| `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../bench/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
+| `claude_code_trace` | Replays [claude-code-multiturn.json](../../scripts/dev/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok, `turn2_tool_result` ~16.4K tok, and `output_config.effort="high"`) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
+| `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../scripts/dev/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
 | `concurrent_cancel_and_cache` | Runs both real traces concurrently: aborts an active Claude Code `turn1_initial` (`/v1/messages`) stream mid-generation while Codex CLI `turn2_tool_result` (`/v1/responses`) is queued, verifies clean slot release and distinct stream ID/token accounting for Codex, then replays Claude Code `turn2_tool_result` to confirm its prefix cache survived cancellation and protocol switching. |
 | `long_prompt` | Replays Claude Code `turn3_long` (~60K–66K total tokens / ~44K–50K uncached over `turn2`, crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries), reads actual server `n_ctx` from `/props` (failing explicitly with actual `n_ctx` and required tokens if a small-memory device cannot fit the turn), and asserts `total_input - cached > 32,768` uncached prefill tokens. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
 | `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying non-zero speculative drafting (`timings.draft_n > 0`, valid `draft_n_accepted`), drafter KV cleanup, and zero aborts. |
 | `vision_prefix` (`--mmproj`) | Embedded 16×16 PNG multimodal turn plus text follow-up turn. |
 
-For formal 256-token single-tier recordings (`512` and `4096`), you can also drive a running server directly with
-[bench/final_chat.py](../../bench/final_chat.py) and compare outputs with [bench/compare_outputs.py](../../bench/compare_outputs.py):
-
-```sh
-python3 bench/final_chat.py --url http://127.0.0.1:8080 --tier 512 --output base/result.json
-python3 bench/final_chat.py --url http://127.0.0.1:8080 --tier 512 --output candidate/result.json
-python3 bench/compare_outputs.py base/result.json candidate/result.json --output comparison.json
-```
+Each Phase 1 side is one run of the [benchmark tool](../../scripts/bench/README.md)'s measurement; run the tool
+itself to record a build's `512` and `4096` figures with the published protocol.
 
 Attribute every numerical difference and timing/counter delta according to
 [Numerical and performance attribution](../../AGENTS.md#numerical-and-performance-attribution).

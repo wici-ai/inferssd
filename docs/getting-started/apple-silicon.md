@@ -34,5 +34,4 @@ Earlier environment-driven launch scripts are not supported interfaces. Copies
 kept under `framework/tests/fixtures` are test inputs only; do not run them as
 production commands. See [deployment resources](../reference/engine-resources.md) for a wheel
 installation that works without a checkout and
-[measurement tools](../../bench/README.md) for separate numerical and
-performance evidence.
+the [benchmark tool](../../scripts/bench/README.md) to measure performance.

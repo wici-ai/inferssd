@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DIRECTORIES = {"engine", "framework", "bench", "tests", "scripts", "docs", ".github"}
+DIRECTORIES = {"engine", "framework", "tests", "scripts", "docs", ".github"}
 FILES = {
     ".clang-format", ".clang-tidy", ".dockerignore", ".editorconfig", ".gitattributes",
     ".gitignore", ".gitleaks.toml", ".gitleaksignore",

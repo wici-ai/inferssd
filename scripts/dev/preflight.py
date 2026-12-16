@@ -19,6 +19,7 @@ SCRIPT_TESTS = (
     "scripts/tests/test-check-layout.py",
     "scripts/tests/test-check-native.py",
     "scripts/tests/test-verify-local.py",
+    "scripts/tests/test-bench.py",
     "scripts/tests/test-public-scan.py",
     "scripts/tests/test-check-pr-title.py",
     "scripts/tests/test-triage.py",
@@ -69,7 +70,9 @@ def classify_area(path):
         if path.startswith("engine/src/models/"):
             return "model"
         return "engine"
-    if top in ("framework", "bench", "docs", "scripts", "tests"):
+    if path.startswith("scripts/bench/"):
+        return "bench"
+    if top in ("framework", "docs", "scripts", "tests"):
         return top
     if top == ".github":
         return "ci"
@@ -169,16 +172,9 @@ def run_python_suite():
             [ruff, "check", "--config", "framework/tests/fixtures/adaptive/ruff.toml",
              "framework/tests/compat", "framework/tests/fixtures/adaptive"],
         )
-        ok &= run_step("Ruff (bench)", [ruff, "check", "--isolated", "--select", "F", "bench"])
+        ok &= run_step("Ruff (bench)", [ruff, "check", "--isolated", "--select", "F", "scripts/bench"])
         ok &= run_step("Ruff (framework)", [ruff, "check", "framework"])
         ok &= run_step("Ruff format (framework)", [ruff, "format", "--check", "framework"])
-        ok &= run_step(
-            "Ruff (Mac measurement)",
-            [ruff, "check", "--isolated", "--select", "F",
-             "bench/macos/measure.py", "bench/macos/measurement_images.py",
-             "tests/integration/test-macos-measurement.py",
-             "tests/integration/test-macos-measurement-images.py"],
-        )
     else:
         print("[FAIL] Ruff: 'ruff' not found in PATH (install via pip install ruff)")
         ok = False
@@ -192,13 +188,7 @@ def run_python_suite():
         print("[FAIL] Mypy: 'mypy' not found in PATH (install via pip install mypy)")
         ok = False
 
-    test_paths = ["framework/tests"] if os.name == "nt" else [
-        "bench/tests",
-        "framework/tests",
-        "tests/integration/test-macos-measurement.py",
-        "tests/integration/test-macos-measurement-images.py",
-    ]
-    ok &= run_step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *test_paths], env=pytest_env())
+    ok &= run_step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", "framework/tests"], env=pytest_env())
     return ok
 
 
@@ -209,7 +199,7 @@ def main(argv=None):
     parser.add_argument("--python", action="store_true",
                         help="Run the full Python CI suite (ruff, ruff format, mypy, pytest)")
     parser.add_argument("--tests", action="store_true",
-                        help="Also run Python framework (and POSIX bench) pytest suites")
+                        help="Also run the Python framework pytest suite")
     parser.add_argument("--shellcheck", action="store_true",
                         help="Also run shellcheck on tracked shell gate scripts if installed")
     parser.add_argument("--gitleaks", action="store_true",
@@ -252,7 +242,7 @@ def main(argv=None):
 
     if args.shellcheck:
         if shutil.which("shellcheck"):
-            all_ok &= run_step("Shellcheck", ["shellcheck", "scripts/dev/upstream-snapshot.sh", "bench/device/gate.sh"])
+            all_ok &= run_step("Shellcheck", ["shellcheck", "scripts/dev/upstream-snapshot.sh"])
         else:
             print("[WARN] Shellcheck: shellcheck not found in PATH (skipped)")
 
@@ -265,8 +255,7 @@ def main(argv=None):
     if args.python:
         all_ok &= run_python_suite()
     elif args.tests:
-        test_paths = ["framework/tests"] if os.name == "nt" else ["bench/tests", "framework/tests"]
-        all_ok &= run_step("Python tests", [sys.executable, "-m", "pytest", "-q", *test_paths], env=pytest_env())
+        all_ok &= run_step("Python tests", [sys.executable, "-m", "pytest", "-q", "framework/tests"], env=pytest_env())
 
     scope = summarize_scope(base)
     if scope:
