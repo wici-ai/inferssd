@@ -2891,7 +2891,7 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int64_t n = slot.prompt.n_tokens() - n_tokens_cur;
-        if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && checkpoint_at_align > 0 &&
+        if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa_model > 0 &&
                 pos_min >= 0 && pos_max >= 0) {
             const llama_pos saved_min = llama_state_seq_pos_min_at(ctx, slot.id, pos_max + 1);
             if (saved_min >= 0) {
@@ -4277,10 +4277,10 @@ private:
                             // the largest pos_min required for a checkpoint to be useful
                             const auto pos_min_thold = std::max(0, pos_next - n_swa);
 
-                            const bool full_window = n_swa == 0 && n_swa_model > 0 &&
-                                                     slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                            const bool swa_part_window = n_swa_model > 0 &&
+                                                         slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
                             if (n_past > 0 && (n_past < slot.prompt.n_tokens() ||
-                                               (full_window && n_past == slot.task->n_tokens()))) {
+                                               (swa_part_window && n_past == slot.task->n_tokens()))) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
                                 if (pos_min == -1) {
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d - forcing full prompt re-evaluation (non-standard attention architecture cache mismatch)\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -4332,15 +4332,12 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                // A full-size SWA reader may have restored a compact SWA writer's cache.
                                 // Check whether the retained sliding rows cover the first evaluated position
                                 // (including a 1-token replay when n_past == task->n_tokens()).
                                 const auto covers = [&](llama_pos first, int cached) {
                                     const int eval = cached == slot.task->n_tokens() ? cached - 1 : cached;
                                     return llama_model_swa_covers(model, first, slot.prompt.tokens.pos_next(eval));
                                 };
-                                const bool swa_part_window = n_swa_model > 0 &&
-                                                             slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
                                 if (swa_part_window ? !covers(pos_min, n_past) : pos_min >= pos_min_thold) {
                                     const auto resume_pos = [&](const server_prompt_checkpoint & cp) {
                                         return std::min(pos_next, std::max(cp.pos_min + 1, cp.pos_max));

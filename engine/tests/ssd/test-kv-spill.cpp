@@ -1285,6 +1285,31 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
         }
         ok = require(budget->device_used[&dgpu.device] == 0 && budget->host_used == 0 && budget->total_spilled_layers == 0,
                      "10a: DSV4 destructor returned all shared budget bytes") && ok;
+
+        // 10a-2. Compact SWA sub-cache (size_max=512 <= n_grow_default) with resident_cells == 0:
+        //        must stay resident without charging device_used or raising stage_row_bytes above CSA's 64 B/cell.
+        {
+            llama_kv_cache_dsv4 dsv4(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/true,
+                /*swa_full=*/false, /*unified=*/false, /*kv_size=*/32768, /*n_seq_max=*/1,
+                /*n_ubatch=*/128, /*n_pad=*/1, nullptr, nullptr);
+            auto zero_res_budget = std::make_shared<llama_kv_spill_budget>();
+            zero_res_budget->host_spill                  = true;
+            zero_res_budget->host_buft                   = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+            zero_res_budget->resident_cells              = 0;
+            zero_res_budget->device_limit[&dgpu.device]  = size_t(11) << 20;
+            zero_res_budget->device_shared[&dgpu.device] = false;
+            zero_res_budget->host_limit                  = size_t(64) << 20;
+
+            ok = require(dsv4.set_kv_spill(zero_res_budget),
+                         "10a-2: DSV4 set_kv_spill accepted with resident_cells=0") && ok;
+            ok = require(zero_res_budget->device_used[&dgpu.device] == size_t(1280) * 1024 &&
+                         zero_res_budget->stage_row_bytes[&dgpu.device] == 64,
+                         "10a-2: compact SWA kv_raw was not charged to spill budget or stage_row_bytes") && ok;
+            ok = require(dsv4.reserve_cells(24577) &&
+                         dsv4.get_csa()->get_n_layers_in_tier(T::RESIDENT) == 4 &&
+                         dsv4.get_csa()->get_n_layers_in_tier(T::HOST) == 0,
+                         "10a-2: 4 CSA layers stayed resident in 11 MiB budget without spurious spill") && ok;
+        }
     }
 
     // 10b. High compression ratio (ratio = 64 -> initial 256 * 64 = 16384 logical cells > resident_cells = 8192):

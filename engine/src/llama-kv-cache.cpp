@@ -2212,7 +2212,7 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
     if (!budget || layers.empty()) {
         return true;
     }
-    if (n_grow == 0) {
+    if (n_grow == 0 || (swa_type != LLAMA_SWA_TYPE_NONE && !keep_masked_swa && size_max <= n_grow_default)) {
         // A fixed-size sub-cache (e.g. a small SWA window no larger than one growth step) stays resident.
         return size_max <= n_grow_default;
     }
@@ -6972,6 +6972,22 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
     }
     state_write_range(io, seq_id, flags, p0, std::numeric_limits<llama_pos>::max());
+}
+
+llama_pos llama_kv_cache::state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const {
+    if (seq_id >= 0 && n_tokens == seq_pos_max(seq_id) + 1) {
+        const llama_pos pos_min = seq_pos_min(seq_id);
+        if (keep_masked_swa || pos_min < 0 || n_tokens <= 0 ||
+                (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
+            return pos_min;
+        }
+        llama_pos p0 = n_tokens - 1;
+        while (p0 > 0 && !llama_hparams::is_masked_swa(n_swa, swa_type, p0 - 1, n_tokens - 1)) {
+            --p0;
+        }
+        return std::max(pos_min, p0);
+    }
+    return n_tokens - 1;
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

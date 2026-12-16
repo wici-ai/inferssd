@@ -1107,6 +1107,32 @@ static void test_swa_full_restores_compact_swa_cache(const fs::path & work) {
         require(got_exact.cached == 319 && got_exact.token == cold_exact.token,
                 "swa-full must still reuse a compact cache when retained rows cover the replay position");
     }
+
+    // Two unified slots sharing a compact SWA cache (n_swa=16, size_swa=256):
+    // Slot 0 runs a 256-token prompt [0..255]. Slot 1 then runs 241 tokens, reusing cells 0..240
+    // (masked for slot 0's next position 256, leaving slot 0 with pos_min=241). Replaying slot 0's
+    // exact 256-token prompt backs up to eval=255, which attends to evicted position 240 (255-240<16),
+    // so the server must detect the uncovered window instead of skipping validation on exact replay.
+    common_params two_slot = compact;
+    two_slot.n_parallel = 2;
+    two_slot.kv_unified = true;
+    two_slot.n_ctx_checkpoints = 0;
+    two_slot.cache_disk.clear();
+    two_slot.cache_ram_mib = 0;
+
+    llama_tokens exact_prompt(256, base_token);
+    exact_prompt[240] = adapted_token;
+    {
+        server_run run(two_slot);
+        const auto first = first_token(run.server, exact_prompt, {}, /*id_slot=*/0, 0, 0);
+        require(first.cached == 0, "initial exact_prompt on slot 0 must be uncached");
+        first_token(run.server, llama_tokens(241, base_token), {}, /*id_slot=*/1, 0, 0);
+        const llama_pos slot0_min = llama_memory_seq_pos_min(llama_get_memory(run.server.get_llama_context()), 0);
+        require(slot0_min == 241, "slot 1 must overwrite slot 0's compact SWA cells through position 240");
+        const auto replay = first_token(run.server, exact_prompt, {}, /*id_slot=*/0, 0, 0);
+        require(replay.cached == 0 && replay.token == first.token,
+                "compact SWA exact replay must invalidate when pos_min does not cover the replayed last token");
+    }
 }
 
 static void test_settings_binding_and_writable_replacement(common_params params, const fs::path & work) {

@@ -7,6 +7,7 @@
 // standard window and a chunked one.  The first position each state holds is the one the cache reports for it.
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 #include "llama-vocab.h"
@@ -368,6 +369,82 @@ void check_growable_swa_bound() {
     require(full_swa.kv->state_pos_min_at(0, 1024) == 0, "swa_full state_pos_min_at must remain 0");
 }
 
+// Regression test: DSA-iSWA has state_write_at_align() == 0, yet state_write() still trims dead SWA
+// rows when !swa_full; state_pos_min_at() must report the serialized window start so partial
+// checkpoints never advertise evicted history.
+void check_dsa_iswa_state_pos_min() {
+    auto run_case = [](bool swa_full) {
+        constexpr uint32_t kv_size = 2048;
+        constexpr uint32_t n_swa   = 256;
+        constexpr uint32_t n_ub    = 1024;
+        llama_model model(llama_model_default_params());
+        llama_vocab vocab;
+        auto & hp = model.hparams;
+        hp.n_layer = 2;
+        hp.n_embd = N_EMBD;
+        hp.n_ctx_train = kv_size;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        hp.n_embd_head_k_full = hp.n_embd_head_v_full = N_EMBD;
+        hp.n_embd_head_k_swa  = hp.n_embd_head_v_swa  = N_EMBD;
+        hp.indexer_head_size  = N_EMBD;
+        hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hp.n_swa = n_swa;
+        hp.swa_layers.fill(0);
+        hp.swa_layers[L_SWA] = 1;
+
+        const auto filter_lid = [](int32_t il) { return il == L_FULL; };
+        llama_kv_cache_dsa_iswa kv(model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans*/ false,
+            /*offload*/ false, swa_full, /*unified*/ true, kv_size, /*n_seq_max*/ 1, n_ub, /*n_pad*/ 1,
+            nullptr, filter_lid, nullptr);
+        require(kv.state_write_at_align() == 0, "dsa-iswa must have state_write_at_align() == 0");
+
+        std::vector<float> embd(size_t(n_ub) * N_EMBD, 0.0f);
+        std::vector<llama_pos> pos(n_ub);
+        std::vector<int32_t> n_seq_id(n_ub, 1);
+        llama_seq_id seq0 = 0;
+        std::vector<llama_seq_id *> seq_id(n_ub + 1, &seq0);
+        seq_id[n_ub] = nullptr;
+        std::vector<int8_t> output(n_ub, 0);
+        for (uint32_t i = 0; i < n_ub; ++i) {
+            pos[i] = llama_pos(i);
+        }
+        llama_batch batch = { int32_t(n_ub), nullptr, embd.data(), pos.data(), n_seq_id.data(), seq_id.data(), output.data() };
+        llama_batch_allocr balloc(1);
+        require(balloc.init(batch, vocab, &kv, N_EMBD, 1, false), "dsa-iswa batch rejected");
+        require(kv.fit_cells(n_ub), "dsa-iswa fit_cells failed");
+        auto mctx = kv.init_batch(balloc, n_ub, false);
+        require(mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "dsa-iswa init_batch failed");
+        do {
+            require(mctx->apply(), "dsa-iswa apply failed");
+        } while (mctx->next());
+
+        const llama_pos expected_min = swa_full ? 0 : llama_pos(n_ub - n_swa);
+        require(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == llama_pos(n_ub - 1),
+            "dsa-iswa live range mismatch");
+        require(kv.state_pos_min_at(0, llama_pos(n_ub)) == expected_min,
+            "dsa-iswa state_pos_min_at did not match trimmed state_write()");
+
+        io_vector partial_out;
+        kv.state_write(partial_out, 0, PARTIAL);
+        const auto parsed = parse(partial_out.data, true);
+        require(parsed.swa.size() == (swa_full ? size_t(n_ub) : size_t(n_swa)),
+            "dsa-iswa partial state row count mismatch");
+        require(!parsed.swa.empty() && parsed.swa.begin()->first == expected_min,
+            "dsa-iswa partial state first position mismatch");
+
+        llama_kv_cache_dsa_iswa restored(model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans*/ false,
+            /*offload*/ false, swa_full, /*unified*/ true, kv_size, /*n_seq_max*/ 1, n_ub, /*n_pad*/ 1,
+            nullptr, filter_lid, nullptr);
+        io_reader in(partial_out.data);
+        restored.state_read(in, 0, PARTIAL);
+        require(restored.seq_pos_min(0) == expected_min && restored.seq_pos_max(0) == llama_pos(n_ub - 1),
+            "dsa-iswa restored partial range mismatch");
+    };
+    run_case(/*swa_full=*/false);
+    run_case(/*swa_full=*/true);
+}
+
 bool format_matches(const fixture & target, const std::vector<uint8_t> & bytes, llama_state_seq_flags flags) {
     struct file_closer { void operator()(FILE * f) const { if (f) { std::fclose(f); } } };
     std::unique_ptr<FILE, file_closer> file(std::tmpfile());
@@ -412,9 +489,10 @@ void run() {
     const int standard = check_states(LLAMA_SWA_TYPE_STANDARD);
     const int chunked = check_states(LLAMA_SWA_TYPE_CHUNKED);
     check_growable_swa_bound();
+    check_dsa_iswa_state_pos_min();
 
     std::printf("KV_CACHE_ISWA_STATE_AT_OK align=PASS can_write_at=PASS earlier_states=%d chunked=%d pos_min_at=PASS "
-        "restore_decode=PASS current=PASS growable_bound=PASS\n", standard, chunked);
+        "restore_decode=PASS current=PASS growable_bound=PASS dsa_iswa_pos_min=PASS\n", standard, chunked);
 }
 
 } // namespace

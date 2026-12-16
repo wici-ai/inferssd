@@ -338,6 +338,13 @@ void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_
     }
 }
 
+llama_pos llama_kv_cache_dsa_iswa::state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const {
+    if (seq_id >= 0 && n_tokens == seq_pos_max(seq_id) + 1) {
+        return kv_swa->state_pos_min_at(seq_id, n_tokens);
+    }
+    return n_tokens - 1;
+}
+
 llama_kv_cache_dsa * llama_kv_cache_dsa_iswa::get_dsa() const {
     return kv_dsa.get();
 }
