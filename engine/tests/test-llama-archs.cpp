@@ -4722,22 +4722,26 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
     const std::vector<llama_token> tokens = get_tokens(12, 128, seed);
     bool all_ok = true;
 
-    for (llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+    for (llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP, LLM_ARCH_GEMMA4, LLM_ARCH_QWEN3NEXT,
+                           LLM_ARCH_METIS16, LLM_ARCH_ZAYA1, LLM_ARCH_OPENAI_MOE }) {
         gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true);
         auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
         const llama_model * base_model = base.first.get();
-        const int n_phys = arch == LLM_ARCH_INKLING2_LOOP ? base_model->inkling2_n_phys : (int) base_model->hparams.n_layer;
-        const int64_t n_expert = base_model->hparams.n_expert;
+        const int n_phys = arch == LLM_ARCH_INKLING2_LOOP ? base_model->inkling2_n_phys
+                         : (arch == LLM_ARCH_METIS16 && base_model->metis_n_layer_phys > 0
+                            ? (int) base_model->metis_n_layer_phys
+                            : (int) base_model->hparams.n_layer);
 
         const std::string stem = std::string("test-inkling2-exps-scale-") + llm_arch_name(arch);
         const std::string path_plain  = stem + "-plain.gguf";
         const std::string path_scaled = stem + "-scaled.gguf";
+        const std::string path_zeroed = stem + "-zeroed.gguf";
         struct remove_files {
             std::vector<std::string> paths;
             ~remove_files() {
                 for (const auto & p : paths) { std::remove(p.c_str()); }
             }
-        } cleanup{ { path_plain, path_scaled } };
+        } cleanup{ { path_plain, path_scaled, path_zeroed } };
 
         auto is_exps_scale = [](const std::string & name) {
             auto ends_with = [&](const char * suffix) {
@@ -4746,6 +4750,19 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
             };
             return ends_with("exps.scale") || ends_with("exps.input_scale");
         };
+
+        // Zaya1's router includes a virtual skip-expert at index n_expert; prevent random positive skip
+        // bias from zeroing out all MoE outputs for the entire batch on unlucky seeds.
+        if (arch == LLM_ARCH_ZAYA1) {
+            for (int il = 0; il < n_phys; ++il) {
+                const auto & layer = base_model->layers[il];
+                const ggml_tensor * primary = layer.ffn_gate_up_exps ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                if (primary && layer.ffn_exp_probs_b && layer.ffn_exp_probs_b->type == GGML_TYPE_F32 &&
+                        layer.ffn_exp_probs_b->ne[0] > primary->ne[2]) {
+                    static_cast<float *>(layer.ffn_exp_probs_b->data)[primary->ne[2]] = -10.0f;
+                }
+            }
+        }
 
         // Write a plain GGUF with no per-expert scale tensors (llama_model_init_from_user populates
         // optional tensors automatically when files are absent, so filter them out here).
@@ -4762,34 +4779,56 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
             }
         }
 
-        // Build an identical GGUF plus per-expert F32 scale tensors for merged gate_up and down experts.
-        gguf_context_ptr out(gguf_init_empty());
-        gguf_set_kv(out.get(), kv.get());
-        for (const auto & named : base_model->tensors_by_name) {
-            if (!is_exps_scale(named.first) && gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
-                gguf_add_tensor(out.get(), named.second);
+        // Write a variant with per-expert F32 scale tensors matching each physical layer's actual layout
+        // (merged ffn_gate_up_exps.scale + ffn_down_exps.scale, or separate ffn_{up,gate,down}_exps.scale).
+        auto write_scaled_variant = [&](const std::string & path, bool zero_primary_scale) {
+            gguf_context_ptr out(gguf_init_empty());
+            gguf_set_kv(out.get(), kv.get());
+            for (const auto & named : base_model->tensors_by_name) {
+                if (!is_exps_scale(named.first) && gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
+                    gguf_add_tensor(out.get(), named.second);
+                }
             }
-        }
-        const size_t scale_bytes = size_t(n_phys) * 2 * (size_t(n_expert) * sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN);
-        const ggml_init_params scale_params = { scale_bytes, nullptr, false };
-        ggml_context_ptr scale_ctx(ggml_init(scale_params));
-        for (int il = 0; il < n_phys; ++il) {
-            ggml_tensor * gu_s = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, n_expert);
-            ggml_tensor * dn_s = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, n_expert);
-            ggml_format_name(gu_s, "blk.%d.ffn_gate_up_exps.scale", il);
-            ggml_format_name(dn_s, "blk.%d.ffn_down_exps.scale", il);
-            auto * gu_ptr = static_cast<float *>(gu_s->data);
-            auto * dn_ptr = static_cast<float *>(dn_s->data);
-            for (int64_t e = 0; e < n_expert; ++e) {
-                gu_ptr[e] = 6.0f + 2.5f * float((e + il) % n_expert);
-                dn_ptr[e] = 5.0f + 2.0f * float((e + 2 * il) % n_expert);
+            const size_t scale_bytes = size_t(n_phys) * 4 * (size_t(std::max<int64_t>(1, base_model->hparams.n_expert) + 4) * sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN);
+            const ggml_init_params scale_params = { scale_bytes, nullptr, false };
+            ggml_context_ptr scale_ctx(ggml_init(scale_params));
+            for (int il = 0; il < n_phys; ++il) {
+                const auto & layer = base_model->layers[il];
+                const ggml_tensor * primary = layer.ffn_gate_up_exps ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                if (!primary || !layer.ffn_down_exps) {
+                    continue;
+                }
+                const int64_t n_exp = primary->ne[2];
+                auto add_scale = [&](const char * suffix, float base_v, float step_v, bool zero_it) {
+                    ggml_tensor * s = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, n_exp);
+                    ggml_format_name(s, "blk.%d.%s", il, suffix);
+                    auto * ptr = static_cast<float *>(s->data);
+                    for (int64_t e = 0; e < n_exp; ++e) {
+                        ptr[e] = zero_it ? 0.0f : (base_v + step_v * float((e + il) % n_exp));
+                    }
+                    gguf_add_tensor(out.get(), s);
+                };
+                const float mag = arch == LLM_ARCH_METIS16 ? 25000.0f
+                                : (arch == LLM_ARCH_ZAYA1  ? 40.0f
+                                : ((arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_QWEN3NEXT) ? 6.0f
+                                : ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) ? 3.0f : 1.0f)));
+                if (layer.ffn_gate_up_exps) {
+                    add_scale("ffn_gate_up_exps.scale", 6.0f * mag, 2.5f * mag, zero_primary_scale);
+                    add_scale("ffn_down_exps.scale",    5.0f * mag, 2.0f * mag, false);
+                } else {
+                    add_scale("ffn_up_exps.scale",   6.0f * mag, 2.5f * mag, false);
+                    if (layer.ffn_gate_exps) {
+                        add_scale("ffn_gate_exps.scale", 4.0f * mag, 1.5f * mag, false);
+                    }
+                    add_scale("ffn_down_exps.scale", 5.0f * mag, 2.0f * mag, zero_primary_scale);
+                }
             }
-            gguf_add_tensor(out.get(), gu_s);
-            gguf_add_tensor(out.get(), dn_s);
-        }
-        if (!gguf_write_to_file(out.get(), path_scaled.c_str(), false)) {
-            throw std::runtime_error("failed to write " + path_scaled);
-        }
+            if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+                throw std::runtime_error("failed to write " + path);
+            }
+        };
+        write_scaled_variant(path_scaled, /*zero_primary_scale=*/false);
+        write_scaled_variant(path_zeroed, /*zero_primary_scale=*/true);
 
         auto run_file = [&](const std::string & path, bool defer_experts, bool use_ssd) -> std::vector<float> {
             llama_model_params mparams = llama_model_default_params();
@@ -4835,16 +4874,26 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
 
         const std::vector<float> plain_logits  = run_file(path_plain,  false, false);
         const std::vector<float> scaled_ref    = run_file(path_scaled, false, false);
+        const std::vector<float> zeroed_ref    = run_file(path_zeroed, false, false);
         const double diff_plain = nmse(plain_logits, scaled_ref);
-        bool arch_ok = std::isfinite(diff_plain) && diff_plain > 1e-4;
+        const double diff_zero_ref = nmse(scaled_ref, zeroed_ref);
+        bool arch_ok = std::isfinite(diff_plain) && diff_plain > 1e-4 &&
+                       std::isfinite(diff_zero_ref) && diff_zero_ref > 1e-4;
         double diff_ssd = 0.0;
+        double diff_zero_ssd = 0.0;
 #if defined(LLAMA_SSD_STORE)
         const std::vector<float> scaled_ssd = run_file(path_scaled, true, true);
+        const std::vector<float> zeroed_ssd = run_file(path_zeroed, true, true);
         diff_ssd = nmse(scaled_ref, scaled_ssd);
-        arch_ok = arch_ok && std::isfinite(diff_ssd) && diff_ssd < 1e-6;
+        diff_zero_ssd = nmse(scaled_ssd, zeroed_ssd);
+        const double diff_zero_agree = nmse(zeroed_ref, zeroed_ssd);
+        arch_ok = arch_ok &&
+                  std::isfinite(diff_ssd) && diff_ssd < 1e-6 &&
+                  std::isfinite(diff_zero_ssd) && diff_zero_ssd > 1e-4 &&
+                  std::isfinite(diff_zero_agree) && diff_zero_agree < 1e-6;
 #endif
-        printf("%s: %s plain_vs_scaled_nmse=%.3g ref_vs_ssd_nmse=%.3g -> %s\n",
-            __func__, llm_arch_name(arch), diff_plain, diff_ssd, arch_ok ? "OK" : "FAIL");
+        printf("%s: %s plain_vs_scaled=%.3g zero_ref=%.3g zero_ssd=%.3g ref_vs_ssd=%.3g -> %s\n",
+            __func__, llm_arch_name(arch), diff_plain, diff_zero_ref, diff_zero_ssd, diff_ssd, arch_ok ? "OK" : "FAIL");
         all_ok = all_ok && arch_ok;
     }
 

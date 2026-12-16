@@ -168,7 +168,7 @@ llm_build_metis16::llm_build_metis16(const llama_model & model, const llm_graph_
                 ggml_tensor * moe_out = build_moe_ffn(latent, nullptr, nullptr, nullptr, layer.ffn_down_exps, nullptr,
                         n_exp, n_used, LLM_FFN_SILU, false, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT, il_p,
                         logits, layer.ffn_gate_up_exps,
-                        nullptr, nullptr, nullptr,
+                        layer.ffn_up_exps_s, nullptr, layer.ffn_down_exps_s,
                         0, 0.0f, 0,
                         nullptr, 1e-5f,
                         selected);

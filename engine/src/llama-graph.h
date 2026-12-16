@@ -869,6 +869,9 @@ struct llm_graph_params {
     // cross-OS parallel direct-I/O cold-row reader for lazily mapped PLE tables (context-owned)
     ssd::ple_reader * ple_reader = nullptr;
 
+    // owning model pointer so shared builders (e.g. build_moe_ffn) can resolve optional per-layer tensors
+    const llama_model * model = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1096,6 +1099,7 @@ struct llm_graph_context {
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
+    const llama_model * model_ref = nullptr;
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;

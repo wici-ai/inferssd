@@ -7132,6 +7132,7 @@ llm_graph_params llama_context::graph_params(
             model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) ? &mtp_h : nullptr;
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     params.ple_reader = ple_reader.get();
+    params.model = &model;
     if (ssd_runtime) {
         if (const auto * costs = ssd_runtime->settings.costs()) {
             const auto lookup = [&](const char * key) -> double {

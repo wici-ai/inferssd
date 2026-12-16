@@ -356,7 +356,7 @@ std::string describe_refusal(expert_refusal refusal) {
         case expert_refusal::layout:
             return "routed experts must be contiguous separate up/gate/down tensors or merged gate_up/down tensors with matching shapes";
         case expert_refusal::extra_parameters:
-            return "routed experts with biases, scales or weights applied before the layer are not supported";
+            return "routed experts with unsupported biases, invalid scales, or weights applied before the layer are not supported";
         case expert_refusal::lora: return "LoRA adapters are not supported with SSD experts";
         case expert_refusal::incompatible_gate: return "routed expert activation does not match the model";
         case expert_refusal::invalid_clamp: return "the model's SwiGLU clamp must be finite and positive";

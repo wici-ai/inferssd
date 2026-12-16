@@ -1695,6 +1695,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     rope_type        (hparams.rope_type),
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
+    model_ref        (params.model),
     cvec             (params.cvec),
     loras            (params.loras),
     mctx             (params.mctx),
@@ -2499,6 +2500,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // The context's typed runtime selects CPU decode and grouped prefill, unless this layer's
     // routed experts are currently homed natively on the GPU (llama_expert_homes).
     const int physical_layer = cpu_sink_runtime ? cpu_sink_runtime->physical_layer(il) : il;
+    // Resolve loaded per-expert scales from the matching physical layer whenever a model caller
+    // omits the optional scale arguments. Pointer identity guards secondary tables (e.g. GroveMoE chexps).
+    if (model_ref) {
+        int scale_layer = physical_layer;
+        if (!cpu_sink_runtime && arch == LLM_ARCH_INKLING2_LOOP && il >= model_ref->inkling2_n_phys) {
+            const int core_len = (int) (model_ref->inkling2_core_end - model_ref->inkling2_core_start);
+            if (core_len > 0) {
+                scale_layer = (int) model_ref->inkling2_core_start + ((il - model_ref->inkling2_n_phys) % core_len);
+            }
+        }
+        if (scale_layer >= 0 && scale_layer < (int) model_ref->layers.size()) {
+            const auto & pl = model_ref->layers[scale_layer];
+            if (!up_exps_s && ((gate_up_exps && gate_up_exps == pl.ffn_gate_up_exps) ||
+                               (up_exps && up_exps == pl.ffn_up_exps))) {
+                up_exps_s = pl.ffn_up_exps_s;
+            }
+            if (!gate_exps_s && gate_exps && gate_exps == pl.ffn_gate_exps) {
+                gate_exps_s = pl.ffn_gate_exps_s;
+            }
+            if (!down_exps_s && down_exps && down_exps == pl.ffn_down_exps) {
+                down_exps_s = pl.ffn_down_exps_s;
+            }
+        }
+    }
     const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(physical_layer);
     const ggml_tensor * physical_exps = gate_up_exps ? gate_up_exps : up_exps;
     // GroveMoE runs a second, resident chunked expert table (ffn_*_chexps) at the same layer index.
@@ -2690,8 +2715,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         // apply per-expert scale2 to merged gate_up (use up_exps_s since gate and up are fused)
         if (up_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            const int64_t n_exp_s = up_exps_s->ne[0];
+            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_exp_s, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_exp_s, n_tokens, 1);
             s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
             gate_up = ggml_mul(ctx0, gate_up, s);
             cb(gate_up, "ffn_moe_gate_up_scaled", il);
@@ -2720,8 +2746,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         // apply per-expert scale2 to up
         if (up_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            const int64_t n_exp_s = up_exps_s->ne[0];
+            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_exp_s, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_exp_s, n_tokens, 1);
             s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
             up = ggml_mul(ctx0, up, s);
             cb(up, "ffn_moe_up_scaled", il);
@@ -2741,8 +2768,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         // apply per-expert scale2 to gate
         if (gate_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, gate_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            const int64_t n_exp_s = gate_exps_s->ne[0];
+            ggml_tensor * s = ggml_reshape_3d(ctx0, gate_exps_s, 1, n_exp_s, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_exp_s, n_tokens, 1);
             s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
             cur = ggml_mul(ctx0, cur, s);
             cb(cur, "ffn_moe_gate_scaled", il);
@@ -2857,8 +2885,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // apply per-expert scale2 to down
     if (down_exps_s) {
-        ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        const int64_t n_exp_s = down_exps_s->ne[0];
+        ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_exp_s, 1);
+        s = ggml_repeat_4d(ctx0, s, 1, n_exp_s, n_tokens, 1);
         s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
         experts = ggml_mul(ctx0, experts, s);
         cb(experts, "ffn_moe_down_scaled", il);
