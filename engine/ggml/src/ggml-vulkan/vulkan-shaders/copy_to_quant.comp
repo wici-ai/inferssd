@@ -225,8 +225,11 @@ void quantize(uint dst_idx, uint src_idx)
     [[unroll]] for (int j = 0; j < QUANT_K_Q2_0 / 4; ++j) {
         uint b = 0u;
         [[unroll]] for (int k = 0; k < 4; ++k) {
-            const int q = clamp(int(round(data_s[src_idx + j * 4 + k] * id)) + 1, 0, 3);
-            b |= uint(q) << (k * 2);
+            // The block maximum normalizes x to [-1, 1]. Match roundf at both ties
+            // explicitly, since GLSL round may round half-way values to even.
+            const float x = data_s[src_idx + j * 4 + k] * id;
+            const uint q = x <= -0.5 ? 0u : (x >= 0.5 ? 2u : 1u);
+            b |= q << (k * 2);
         }
         data_q[dst_idx].qs[j] = uint8_t(b);
     }

@@ -1446,7 +1446,7 @@ int main() {
         const double q_dec_err = std::min(
             rel_l2(q_out.data(), q_ref_f32.data(), size_t(latent)),
             rel_l2(q_out.data(), q_ref_q8.data(), size_t(latent)));
-        if (q_dec_err > 2e-2) {
+        if (!std::isfinite(q_dec_err) || q_dec_err > 2e-2) {
             std::fprintf(stderr, "IQ1_S/Q2_0 decode rel_l2=%g\n", q_dec_err);
             fail("IQ1_S/Q2_0 Vulkan decode numerical mismatch");
         }
@@ -1477,7 +1477,7 @@ int main() {
                 SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, tref, false);
             for (auto & v : tref) { v *= 0.5f; }
             const double e = rel_l2(qp_out.data() + size_t(t) * latent, tref.data(), size_t(latent));
-            if (e > 2e-2) {
+            if (!std::isfinite(e) || e > 2e-2) {
                 std::fprintf(stderr, "IQ1_S/Q2_0 prefill tok=%d rel_l2=%g\n", t, e);
                 fail("IQ1_S/Q2_0 Vulkan prefill numerical mismatch");
             }
@@ -1492,6 +1492,9 @@ int main() {
         provider->prefill->lane(qtier, &unsup_lane);
         if (unsup_lane.engine != SSD_VRAM_PREFILL_ENGINE_NONE) {
             fail("expected unsupported format prefill lane to report engine=none");
+        }
+        if (provider->prefill->transient_available(qtier)) {
+            fail("expected no transient Vulkan prefill for unsupported format");
         }
         if (provider->api->begin(qtier, 1, 3, 1, err, sizeof(err))) { fail(err); }
         unsup_slot = 0;
