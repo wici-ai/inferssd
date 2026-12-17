@@ -53,21 +53,23 @@ class llama_kv_cache_dsv4_context;
 // Budget derivation (llama_inkling2_rel_bias_budget_for_device):
 // - Backend single-buffer limit: keep total bias workspace <= min_max_buf / 2 so each 4 B/elem tensor
 //   stays <= min_max_buf / 4 (respecting Vulkan maxStorageBufferRange / Metal maxBufferLength).
-// - Device memory proportion: cap bias scratch at 1/64 (~1.56%) of the smallest non-host device's
-//   total memory, bounded to [64 MiB, 256 MiB]:
-//   * 256 MiB ceiling matches Metal's sparse FlashAttention scratch cap (METAL_FA_SPARSE_MAX_BYTES),
-//     preventing dense bias scratch from crowding out KV or expert caches on 16-32 GiB GPUs (<= 1.6%
-//     VRAM) and 48-192 GiB UMA systems (where compute buffer growth triggers host RAM cache eviction).
-//   * 64 MiB floor ensures smaller GPUs still keep a full 64-query tile up to ~4K KV (or a 16-query
-//     warp tile up to ~16K KV) without excessive graph node overhead.
-//   * CPU-only contexts (dev_total_bytes == 0) use the 256 MiB architectural cap.
-static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES =  64ull << 20;
-static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 256ull << 20;
+// - Device memory proportion: cap bias scratch at 1/12 (~8.3%) of the smallest non-host device's
+//   total memory, bounded to [64 MiB, 2048 MiB]:
+//   * Unfused attention backends (e.g. CUDA/ROCm, whose FlashAttention kernels do not support 3D
+//     per-head bias masks) re-read K/V from VRAM once per query tile; keeping the tile budget at
+//     ~8.3% of VRAM (up to 2 GiB on 24+ GiB GPUs) preserves a single pass on <=4K prompts and
+//     >=128-query tiles at 74K context (~8x fewer K/V scans than a 256 MiB cap) while bounding
+//     peak dense-bias + score workspace well below multi-GiB OOM allocations (10+ GiB untiled).
+//   * 64 MiB floor ensures smaller GPUs still keep workable tiles without excessive graph nodes.
+//   * CPU-only contexts (dev_total_bytes == 0) keep a 256 MiB cap for host cache locality.
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES =   64ull << 20;
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_CPU_BYTES =  256ull << 20;
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 2048ull << 20;
 
 inline uint64_t llama_inkling2_rel_bias_budget_for_device(uint64_t dev_total_bytes, uint64_t max_buf_bytes) {
-    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_CPU_BYTES;
     if (dev_total_bytes > 0) {
-        const uint64_t share = dev_total_bytes / 64ull;
+        const uint64_t share = dev_total_bytes / 12ull;
         budget = std::clamp(share, LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES, LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES);
     }
     if (max_buf_bytes > 0) {
@@ -76,11 +78,9 @@ inline uint64_t llama_inkling2_rel_bias_budget_for_device(uint64_t dev_total_byt
     return budget;
 }
 
-// Query-tile size aligned to backend FlashAttention query-block granularities:
-// - >= 64: multiple of 64 (GGML_KQ_MASK_PAD = 64, Vulkan VK_FA_ROW_GRANULE = 64, CUDA/ROCm MMA max
-//   ncols1 = 64, Metal FA block <= 64, and 2x CPU ggml_fa_tile_config::Q = 32), so every non-trailing
-//   tile fills complete FlashAttention query blocks across all backends.
-// - >= 32: 32 (CPU ggml_fa_tile_config::Q = 32 and 32-row GPU FA tiles).
+// Query-tile size aligned to backend attention/GEMM query-block granularities:
+// - >= 32: multiple of 32 (CUDA/ROCm warp MMA & GEMM tile, CPU ggml_fa_tile_config::Q = 32, and
+//   divides 64-row FA blocks without discarding up to half the tile budget between powers of two).
 // - >= 16: 16 (GPU MMA/FlashAttention warp query tile ncols1 = 16).
 // - <  16: exact token count (>= 1) for extreme context lengths (e.g. 1M tokens).
 inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, int64_t n_tps, uint64_t budget_bytes) {
@@ -98,10 +98,8 @@ inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, in
         return n_tps;
     }
     int64_t q_tile = std::max<int64_t>(1, int64_t(std::min<uint64_t>(uint64_t(n_tps), budget_bytes / bytes_per_q)));
-    if (q_tile >= 64) {
-        q_tile = (q_tile / 64) * 64;
-    } else if (q_tile >= 32) {
-        q_tile = 32;
+    if (q_tile >= 32) {
+        q_tile = (q_tile / 32) * 32;
     } else if (q_tile >= 16) {
         q_tile = 16;
     }

@@ -4919,13 +4919,15 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         const uint64_t gib = 1ull << 30;
         const bool policy_ok =
             llama_inkling2_rel_bias_budget_for_device(0, 0) == 256 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(4 * gib, 0) == 64 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(8 * gib, 0) == 128 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(24 * gib, 0) == 256 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(48 * gib, 0) == 256 * mib &&
+            llama_inkling2_rel_bias_budget_for_device(512 * mib, 0) == 64 * mib &&
+            llama_inkling2_rel_bias_budget_for_device(12 * gib, 0) == 1024 * mib &&
+            llama_inkling2_rel_bias_budget_for_device(24 * gib, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_device(48 * gib, 0) == 2048 * mib &&
             llama_inkling2_rel_bias_budget_for_device(24 * gib, 200 * mib) == 100 * mib &&
-            // Alignment boundaries for n_head_q=24, budget=256 MiB:
-            llama_inkling2_rel_bias_q_tile(8192,    24, 2048, 256 * mib) == 128 &&
+            // Alignment boundaries for n_head_q=24, budget=2048 MiB (24 GiB GPU) and 256 MiB (CPU):
+            llama_inkling2_rel_bias_q_tile(4096,    24, 2048, 2048 * mib) == 2048 &&
+            llama_inkling2_rel_bias_q_tile(74641,   24, 2048, 2048 * mib) == 128 &&
+            llama_inkling2_rel_bias_q_tile(90000,   24, 2048, 2048 * mib) == 96 &&
             llama_inkling2_rel_bias_q_tile(16384,   24, 2048, 256 * mib) == 64 &&
             llama_inkling2_rel_bias_q_tile(32768,   24, 2048, 256 * mib) == 32 &&
             llama_inkling2_rel_bias_q_tile(65536,   24, 2048, 256 * mib) == 16 &&
