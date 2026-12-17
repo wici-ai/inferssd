@@ -456,9 +456,10 @@ private:
         }
     };
 
-    // A K or V tensor in a context and buffer of its own. The tensor holds every cell; in a cache that grows, its
-    // buffer holds memory for the cells allocated, a prefix that grows and shrinks at its end
-    // (ggml_backend_dev_buffer_type_growable), so nothing in it moves.
+    // A K or V tensor in a context and buffer of its own. In a VMM-growable cache, the tensor holds every cell and
+    // its buffer commits a prefix in place (ggml_backend_dev_buffer_type_growable); on devices without VMM growable
+    // buffers (realloc_backed) or driver-pinned host stores (driver_pinned), the buffer is sized to alloc_cells and
+    // grown or trimmed by reallocation and copy.
     struct kv_store {
         ggml_backend_buffer_type_t buft = nullptr;
         ggml_type type = GGML_TYPE_COUNT;

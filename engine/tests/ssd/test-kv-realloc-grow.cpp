@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -55,8 +56,18 @@ bool require(bool ok, const char * what) {
 // (mirroring ROCm/HIP with GGML_HIP_NO_VMM=ON). Supports injecting allocation failures for OOM rollback tests.
 struct fake_non_vmm_gpu {
     std::string name;
-    int         fail_after_allocs = -1; // when >= 0, fail alloc_buffer once count reaches this value
-    int         alloc_count       = 0;
+    int         fail_after_allocs     = -1; // when >= 0, fail alloc_buffer once count reaches this value
+    int         alloc_count           = 0;
+    bool        disable_memset_tensor = false;
+    enum ggml_backend_dev_type type_override = GGML_BACKEND_DEVICE_TYPE_GPU;
+    size_t      live_bytes            = 0;
+    size_t      peak_live_bytes       = 0;
+
+    struct tracked_buf {
+        void (*orig_free)(ggml_backend_buffer_t) = nullptr;
+        size_t size = 0;
+    };
+    std::unordered_map<ggml_backend_buffer_t, tracked_buf> live_bufs;
 
     ggml_backend_buffer_type buft   = {};
     ggml_backend_reg         reg    = {};
@@ -77,6 +88,20 @@ struct fake_non_vmm_gpu {
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
 
+    static void tracked_free_buffer(ggml_backend_buffer_t buf) {
+        auto * self = from_buft(buf->buft);
+        auto it = self->live_bufs.find(buf);
+        void (*orig_free)(ggml_backend_buffer_t) = nullptr;
+        if (it != self->live_bufs.end()) {
+            orig_free = it->second.orig_free;
+            self->live_bytes -= it->second.size;
+            self->live_bufs.erase(it);
+        }
+        if (orig_free) {
+            orig_free(buf);
+        }
+    }
+
     static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t b, size_t size) {
         auto * self = from_buft(b);
         if (size > 0) {
@@ -88,13 +113,21 @@ struct fake_non_vmm_gpu {
         ggml_backend_buffer_t buf = self->cpu_buft->iface.alloc_buffer(self->cpu_buft, size);
         if (buf) {
             buf->buft = b;
+            if (self->disable_memset_tensor) {
+                buf->iface.memset_tensor = nullptr;
+            }
+            const size_t tracked = buf->size;
+            self->live_bufs[buf] = { buf->iface.free_buffer, tracked };
+            buf->iface.free_buffer = tracked_free_buffer;
+            self->live_bytes += tracked;
+            self->peak_live_bytes = std::max(self->peak_live_bytes, self->live_bytes);
         }
         return buf;
     }
 
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
-    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type_override; }
     static void dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) {
         *free  = size_t(16) << 30;
         *total = size_t(16) << 30;
@@ -571,12 +604,235 @@ bool test_end_to_end_context_above_32768() {
                  "6: fixed-cache reference decode succeeded") && ok;
     if (ref_ctx && got_logits) {
         const float * ref_logits = llama_get_logits_ith(ref_ctx.get(), 0);
-        float max_diff = 0.0f;
-        for (int i = 0; i < n_vocab; ++i) {
-            max_diff = std::max(max_diff, std::fabs(got_logits[i] - ref_logits[i]));
+        ok = require(ref_logits != nullptr, "6: fixed-cache reference logits readable") && ok;
+        if (ref_logits) {
+            bool all_finite = true;
+            float max_diff = 0.0f;
+            for (int i = 0; i < n_vocab; ++i) {
+                if (!std::isfinite(got_logits[i]) || !std::isfinite(ref_logits[i])) {
+                    all_finite = false;
+                } else {
+                    max_diff = std::max(max_diff, std::fabs(got_logits[i] - ref_logits[i]));
+                }
+            }
+            const bool bytes_equal = std::memcmp(got_logits, ref_logits, size_t(n_vocab) * sizeof(float)) == 0;
+            std::printf("test_end_to_end_context_above_32768: fitted_ctx=%u finite=%d bytes_equal=%d max_diff=%g\n",
+                        fitted_ctx, all_finite ? 1 : 0, bytes_equal ? 1 : 0, max_diff);
+            ok = require(all_finite && bytes_equal,
+                         "6: post-growth logits are finite and match fixed-cache reference bit-for-bit") && ok;
         }
-        std::printf("test_end_to_end_context_above_32768: fitted_ctx=%u max_diff=%g\n", fitted_ctx, max_diff);
-        ok = require(max_diff == 0.0f, "6: post-growth logits match fixed-cache reference bit-for-bit") && ok;
+    }
+
+    return ok;
+}
+
+// Group 7: Buffers lacking memset_tensor (e.g. RPC) and composite META devices (--split-mode tensor).
+bool test_no_memset_tensor_and_meta_eligibility() {
+    bool ok = true;
+    constexpr uint32_t n_layer   = 2;
+    constexpr uint32_t n_head_kv = 2;
+    constexpr uint32_t head_dim  = 64;
+    constexpr uint32_t kv_size   = 1024;
+    constexpr uint32_t n_grow    = 256;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_F16, n_head_kv * head_dim);
+
+    // 7a: Fake device with buf->iface.memset_tensor == nullptr must grow, trim, and promote without aborting,
+    //     preserving live prefix rows and zeroing newly grown tails.
+    {
+        fake_non_vmm_gpu gpu("FakeNoMemsetGPU");
+        gpu.disable_memset_tensor = true;
+        auto model = make_stub_model(n_layer, n_head_kv, head_dim);
+
+        llama_kv_cache kv(*model, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                          /*v_trans=*/false, /*offload=*/true, /*unified=*/true,
+                          kv_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE,
+                          nullptr, nullptr, "", n_grow, &gpu.device);
+        ok = require(kv.get_can_grow() && kv.get_size() == n_grow,
+                     "7a: no-memset non-VMM device initialized growable at n_grow") && ok;
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                  = true;
+        budget->host_buft                   = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        budget->resident_cells              = n_grow;
+        budget->device_limit[&gpu.device]   = size_t(16) << 20;
+        budget->device_shared[&gpu.device]  = false;
+        budget->host_limit                  = size_t(16) << 20;
+        budget->dynamic_q8                  = false;
+        budget->synchronize                 = [](int32_t) {};
+        ok = require(kv.set_kv_spill(budget), "7a: set_kv_spill succeeded") && ok;
+
+        std::vector<uint8_t> k_pat(row_bytes * n_grow);
+        std::vector<uint8_t> v_pat(row_bytes * n_grow);
+        for (size_t i = 0; i < k_pat.size(); ++i) {
+            k_pat[i] = uint8_t((i * 13 + 7) & 0xFF);
+            v_pat[i] = uint8_t((i * 29 + 11) & 0xFF);
+        }
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            ggml_backend_tensor_set(kv.get_k_storage(il), k_pat.data(), 0, k_pat.size());
+            ggml_backend_tensor_set(kv.get_v_storage(il), v_pat.data(), 0, v_pat.size());
+        }
+
+        // Grow 256 -> 512 without memset_tensor: prefix preserved, tail [256..512) zeroed.
+        ok = require(kv.grow_cells(512), "7a: grow_cells(512) succeeded with memset_tensor == nullptr") && ok;
+        ok = require(kv.get_size() == 512, "7a: size grew to 512") && ok;
+        std::vector<uint8_t> got_k(row_bytes * 512);
+        std::vector<uint8_t> got_v(row_bytes * 512);
+        std::vector<uint8_t> zeros(row_bytes * 256, 0);
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            ggml_backend_tensor_get(kv.get_k_storage(il), got_k.data(), 0, got_k.size());
+            ggml_backend_tensor_get(kv.get_v_storage(il), got_v.data(), 0, got_v.size());
+            ok = require(std::memcmp(got_k.data(), k_pat.data(), k_pat.size()) == 0 &&
+                         std::memcmp(got_v.data(), v_pat.data(), v_pat.size()) == 0,
+                         "7a: prefix [0..256) preserved bit-for-bit after growth without memset_tensor") && ok;
+            ok = require(std::memcmp(got_k.data() + k_pat.size(), zeros.data(), zeros.size()) == 0 &&
+                         std::memcmp(got_v.data() + v_pat.size(), zeros.data(), zeros.size()) == 0,
+                         "7a: grown tail [256..512) zero-initialized without memset_tensor") && ok;
+        }
+
+        // Promote from HOST back to RESIDENT on memset_tensor == nullptr device (zeroing tail past copied rows).
+        ok = require(kv.spill_one_device_layer(), "7a: spilled one layer to HOST") && ok;
+        kv.clear(false);
+        kv.trim_cells(n_grow);
+        ok = require(kv.get_size() == n_grow && kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == n_layer,
+                     "7a: trim + promote back to RESIDENT succeeded with memset_tensor == nullptr") && ok;
+    }
+
+    // 7b: Composite META devices (--split-mode tensor) stay on fixed allocation during both no_alloc sizing and live init.
+    {
+        fake_non_vmm_gpu meta_dev("FakeMetaDev");
+        meta_dev.type_override = GGML_BACKEND_DEVICE_TYPE_META;
+        auto model = make_stub_model(n_layer, n_head_kv, head_dim);
+
+        model->hparams.no_alloc = true;
+        llama_kv_cache kv_sizing(*model, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                 /*v_trans=*/false, /*offload=*/true, /*unified=*/true,
+                                 kv_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE,
+                                 nullptr, nullptr, "", n_grow, &meta_dev.device);
+        model->hparams.no_alloc = false;
+        llama_kv_cache kv_live(*model, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                               /*v_trans=*/false, /*offload=*/true, /*unified=*/true,
+                               kv_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE,
+                               nullptr, nullptr, "", n_grow, &meta_dev.device);
+        ok = require(!kv_sizing.get_can_grow() && !kv_live.get_can_grow() && kv_live.get_size() == kv_size,
+                     "7b: META device stays fixed-allocation consistently in sizing and live init") && ok;
+    }
+
+    return ok;
+}
+
+// Group 8: Peak replacement byte admission across growth, trim, and refusal preserving old stores.
+bool test_peak_memory_admission() {
+    bool ok = true;
+    constexpr uint32_t n_layer   = 4;
+    constexpr uint32_t n_head_kv = 2;
+    constexpr uint32_t head_dim  = 64; // row = 256 B, K+V = 512 B/cell/layer -> 128 KiB/layer at 256 cells
+    constexpr uint32_t kv_size   = 1024;
+    constexpr uint32_t n_grow    = 256;
+    const size_t row_bytes   = ggml_row_size(GGML_TYPE_F16, n_head_kv * head_dim);
+    const size_t layer_256   = row_bytes * 2 * n_grow; // 128 KiB per layer
+
+    fake_non_vmm_gpu gpu("FakePeakAdmitGPU");
+    auto model = make_stub_model(n_layer, n_head_kv, head_dim);
+
+    llama_kv_cache kv(*model, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                      /*v_trans=*/false, /*offload=*/true, /*unified=*/true,
+                      kv_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE,
+                      nullptr, nullptr, "", n_grow, &gpu.device);
+    const size_t initial_live = gpu.live_bytes;
+    ok = require(initial_live == n_layer * layer_256, "8: initial 4 layers live == 512 KiB") && ok;
+
+    std::vector<uint8_t> k_pat(row_bytes * n_grow);
+    for (size_t i = 0; i < k_pat.size(); ++i) {
+        k_pat[i] = uint8_t((i * 17 + 3) & 0xFF);
+    }
+    std::vector<void *> orig_k_ptrs(n_layer, nullptr);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        ggml_backend_tensor_set(kv.get_k_storage(il), k_pat.data(), 0, k_pat.size());
+        orig_k_ptrs[il] = kv.get_k_storage(il)->data;
+    }
+
+    size_t ceiling_bytes     = 0;
+    size_t last_req_device   = 0;
+    bool   peak_within_grant = true;
+    kv.set_commit([&](size_t host_b, size_t dev_b, bool, const std::function<bool()> & allocate) {
+        (void) host_b;
+        last_req_device = dev_b;
+        const size_t live_before = gpu.live_bytes;
+        if (live_before + dev_b > ceiling_bytes) {
+            return false;
+        }
+        gpu.peak_live_bytes = live_before;
+        const bool alloc_ok = allocate();
+        if (gpu.peak_live_bytes > live_before + dev_b) {
+            peak_within_grant = false;
+        }
+        return alloc_ok;
+    });
+
+    // 8a: 256 -> 512 needs 512 KiB steady-state + 128 KiB overlap = 640 KiB peak.
+    //     Refusal when ceiling only covers the 512 KiB net increase must preserve old stores untouched.
+    ceiling_bytes = initial_live + 4 * layer_256; // 512 KiB extra (enough for net, NOT 640 KiB peak)
+    gpu.peak_live_bytes = gpu.live_bytes;
+    ok = require(!kv.grow_cells(512), "8a: grow_cells(512) refused when ceiling excludes overlap bytes") && ok;
+    ok = require(last_req_device == 5 * layer_256, "8a: grow_cells(512) requested 640 KiB peak admission") && ok;
+    ok = require(gpu.peak_live_bytes == initial_live && gpu.live_bytes == initial_live && kv.get_size() == 256,
+                 "8a: refused grow did zero allocations and kept size=256") && ok;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        std::vector<uint8_t> got(k_pat.size());
+        ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+        ok = require(kv.get_k_storage(il)->data == orig_k_ptrs[il] && got == k_pat,
+                     "8a: refused grow preserved original buffers and K rows") && ok;
+    }
+
+    // 8b: Granting exact 640 KiB peak succeeds, live bytes stay <= before + grant, steady-state is 1024 KiB.
+    ceiling_bytes = initial_live + 5 * layer_256;
+    peak_within_grant = true;
+    ok = require(kv.grow_cells(512), "8b: grow_cells(512) succeeded with 640 KiB peak grant") && ok;
+    ok = require(peak_within_grant && gpu.peak_live_bytes == initial_live + 5 * layer_256,
+                 "8b: peak live bytes matched 640 KiB grant exactly") && ok;
+    ok = require(gpu.live_bytes == 8 * layer_256 && kv.get_size() == 512,
+                 "8b: steady-state live bytes settled at 1024 KiB (separate from peak overlap)") && ok;
+
+    // 8c: Grow 512 -> 1024 (needs 1024 KiB net + 256 KiB overlap = 1280 KiB peak).
+    ceiling_bytes = gpu.live_bytes + 10 * layer_256;
+    peak_within_grant = true;
+    ok = require(kv.grow_cells(1024), "8c: grow_cells(1024) succeeded with 1280 KiB peak grant") && ok;
+    ok = require(last_req_device == 10 * layer_256 && peak_within_grant && gpu.live_bytes == 16 * layer_256,
+                 "8c: 512 -> 1024 peak admission and 2048 KiB steady-state live bytes verified") && ok;
+
+    // 8d: Trim 1024 -> 256 needs 128 KiB temporary replacement pair on layer 0.
+    //     Refusal when ceiling < live + 128 KiB preserves old 1024-cell stores untouched.
+    std::vector<void *> ptrs_1024(n_layer, nullptr);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        ptrs_1024[il] = kv.get_k_storage(il)->data;
+    }
+    const size_t live_1024 = gpu.live_bytes;
+    ceiling_bytes = live_1024 + layer_256 / 2; // 64 KiB < 128 KiB needed
+    last_req_device = 0;
+    gpu.peak_live_bytes = live_1024;
+    kv.trim_cells(256);
+    ok = require(last_req_device == layer_256, "8d: trim_cells(256) requested 128 KiB temporary replacement admission") && ok;
+    ok = require(gpu.peak_live_bytes == live_1024 && gpu.live_bytes == live_1024 && kv.get_size() == 1024,
+                 "8d: refused trim did zero allocations and kept size=1024") && ok;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        std::vector<uint8_t> got(k_pat.size());
+        ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+        ok = require(kv.get_k_storage(il)->data == ptrs_1024[il] && got == k_pat,
+                     "8d: refused trim preserved old buffers and K rows") && ok;
+    }
+
+    // 8e: Granting exact 128 KiB temporary headroom succeeds, live bytes peak <= before + grant, settle at 512 KiB.
+    ceiling_bytes = live_1024 + layer_256;
+    peak_within_grant = true;
+    kv.trim_cells(256);
+    ok = require(peak_within_grant && gpu.peak_live_bytes == live_1024 + layer_256,
+                 "8e: trim peak live bytes matched 128 KiB temporary grant") && ok;
+    ok = require(gpu.live_bytes == initial_live && kv.get_size() == 256,
+                 "8e: trimmed steady-state live bytes settled at 512 KiB") && ok;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        std::vector<uint8_t> got(k_pat.size());
+        ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+        ok = require(got == k_pat, "8e: trimmed live K rows preserved bit-for-bit") && ok;
     }
 
     return ok;
@@ -593,6 +849,8 @@ int main() {
     ok = test_oom_rollback() && ok;
     ok = test_dynamic_q8_host_and_ssd_spill() && ok;
     ok = test_end_to_end_context_above_32768() && ok;
+    ok = test_no_memset_tensor_and_meta_eligibility() && ok;
+    ok = test_peak_memory_admission() && ok;
 
     llama_backend_free();
     if (!ok) {
