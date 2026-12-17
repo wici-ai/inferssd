@@ -5080,9 +5080,10 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             cand_trace.gather_tiles.size() == ref_trace.gather_tiles.size() * cand_pat.size();
         const bool cand_fa_ok = !flash_attn || (repeats_pattern(cand_trace.fa_tiles, cand_pat) &&
             cand_trace.fa_tiles.size() == ref_trace.fa_tiles.size() * cand_pat.size());
-        // Untiled vs tiled FA on CPU crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~3e-7 F16
-        // rounding vs one_chunk); exact multiples >= 64 (and all non-FA cases) are bit-exact (nmse == 0).
-        const double tol = flash_attn ? 1e-5 : 1e-10;
+        // Untiled vs tiled FA crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~3e-7 F16
+        // rounding vs one_chunk); non-FA GEMM on GPU backends (e.g. Metal) can also pick different
+        // matmul tile shapes for narrow slices (~2e-8 F32 accumulation-order difference).
+        const double tol = 1e-5;
         const bool ok = std::isfinite(err) && err < tol && cand_max_nodes > ref_max_nodes &&
             ref_untiled_ok && cand_gather_ok && cand_fa_ok && cand_trace.aligned_ok;
         printf("%s: %s (fa=%d ub=%u budget=%llu q_tile=%lld tiles=%zu aligned=%d nodes=%u->%u) nmse=%.3g -> %s\n",
