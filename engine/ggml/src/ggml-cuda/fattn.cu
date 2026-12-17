@@ -338,6 +338,10 @@ static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const g
     const bool is_range_mask = mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
     const bool is_sparse_idx = mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
 
+    if (!is_sparse_idx && dst->src[5] != nullptr) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     if (is_sparse_idx) {
         if (!mask || mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || mask->ne[2] != 1 || max_bias != 0.0f) {
             return BEST_FATTN_KERNEL_NONE;
@@ -710,11 +714,16 @@ static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggm
                 return s;
             };
 
+            const ggml_tensor * prefix_vis = dst->src[5];
             for (int64_t is = 0; is < Q->ne[3]; ++is) {
                 ggml_tensor q_s = Q->ne[3] > 1 ? slice_dim(Q, 3, is, 1) : *Q;
                 ggml_tensor k_s = K->ne[3] > 1 ? slice_dim(K, 3, is, 1) : *K;
                 ggml_tensor v_s = V->ne[3] > 1 ? slice_dim(V, 3, is, 1) : *V;
                 ggml_tensor m_s = mask->ne[3] > 1 ? slice_dim(mask, 3, is % mask->ne[3], 1) : *mask;
+                ggml_tensor p_s = {};
+                if (prefix_vis != nullptr) {
+                    p_s = prefix_vis->ne[3] > 1 ? slice_dim(prefix_vis, 3, is % prefix_vis->ne[3], 1) : *prefix_vis;
+                }
                 ggml_tensor d_s = dst->ne[3] > 1 ? slice_dim(dst, 3, is, 1) : *dst;
 
                 if (V == K) {
@@ -727,11 +736,13 @@ static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggm
                     const int64_t rows = std::min(chunk_rows, Q->ne[1] - r0);
                     ggml_tensor q_r = slice_dim(&q_s, 1, r0, rows);
                     ggml_tensor m_r = slice_dim(&m_s, 1, r0, rows);
+                    ggml_tensor p_r = prefix_vis != nullptr ? slice_dim(&p_s, 1, r0, rows) : ggml_tensor{};
                     ggml_tensor d_r = slice_dim(&d_s, 2, r0, rows);
                     d_r.src[0] = &q_r;
                     d_r.src[1] = &k_s;
                     d_r.src[2] = (V == K) ? &k_s : &v_s;
                     d_r.src[3] = &m_r;
+                    d_r.src[5] = prefix_vis != nullptr ? &p_r : nullptr;
                     ggml_cuda_flash_attn_ext_sparse_single(ctx, &d_r);
                     if (ggml_cuda_fattn_pool_size_query != nullptr) {
                         return;

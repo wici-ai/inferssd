@@ -140,12 +140,18 @@ static __global__ void flash_attn_sparse_idx_kernel(
 // Compact valid (0 <= idx < kv_len) I32 sparse KV indices for each (i1, i3) query row in O(idx_len).
 static __global__ void flash_attn_sparse_idx_i32_kernel(
         const char * __restrict__ mask,
+        const char * __restrict__ prefix_vis,
         int32_t    * __restrict__ sp_buf,
         const int32_t idx_len,
         const int32_t kv_len,
         const int32_t ne01,
         const int32_t nb31,
         const int64_t nb33,
+        const int32_t nb51,
+        const int64_t nb53,
+        const int32_t ne53,
+        const int32_t prefix_offset,
+        const int32_t prefix_max,
         const int32_t n_kv_max,
         const int32_t sp_stride,
         const int32_t count_ints) {
@@ -246,6 +252,32 @@ static __global__ void flash_attn_sparse_idx_i32_kernel(
         }
     }
 
+    if (prefix_vis != nullptr && prefix_max > 0 && total < n_kv_max) {
+        const int i53 = ne53 > 1 ? i3 : 0;
+        int vis = *(const int32_t *) (prefix_vis + int64_t(i53) * nb53 + int64_t(i1) * nb51);
+        if (vis < 0) {
+            vis = 0;
+        }
+        if (vis > prefix_max) {
+            vis = prefix_max;
+        }
+        const int max_in_kv = kv_len > prefix_offset ? kv_len - prefix_offset : 0;
+        if (vis > max_in_kv) {
+            vis = max_in_kv;
+        }
+        const int rem = n_kv_max - total;
+        if (vis > rem) {
+            vis = rem;
+        }
+        if (total == 0 && vis > 0 && tid == 0) {
+            first_idx_sh = prefix_offset;
+        }
+        for (int j = tid; j < vis; j += BLOCK_SIZE) {
+            row_sp_idx[total + j] = prefix_offset + j;
+        }
+        total += vis;
+    }
+
     const int final_cnt = total < n_kv_max ? total : n_kv_max;
     if (tid == 0) {
         sp_buf[row] = final_cnt;
@@ -265,6 +297,9 @@ void ggml_cuda_flash_attn_sparse_compact(
         const ggml_tensor * Q,
         const ggml_tensor * K,
         const ggml_tensor * mask,
+        const ggml_tensor * prefix_vis,
+        int32_t             prefix_offset,
+        int32_t             prefix_max,
         int32_t           * sp_buf,
         half              * sp_mask,
         int32_t             n_kv_max,
@@ -279,12 +314,18 @@ void ggml_cuda_flash_attn_sparse_compact(
     if (mask->type == GGML_TYPE_I32) {
         flash_attn_sparse_idx_i32_kernel<<<blocks_num, block_dim, 0, stream>>>(
             (const char *) mask->data,
+            prefix_vis ? (const char *) prefix_vis->data : nullptr,
             sp_buf,
             (int32_t) mask->ne[0],
             (int32_t) K->ne[1],
             (int32_t) Q->ne[1],
             (int32_t) mask->nb[1],
             (int64_t) mask->nb[3],
+            prefix_vis ? (int32_t) prefix_vis->nb[1] : 0,
+            prefix_vis ? (int64_t) prefix_vis->nb[3] : 0,
+            prefix_vis ? (int32_t) prefix_vis->ne[3] : 0,
+            prefix_vis ? prefix_offset : 0,
+            prefix_vis ? prefix_max : 0,
             n_kv_max,
             sp_stride,
             count_ints);
@@ -626,7 +667,12 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
         if (!is_sparse_idx) {
             sp_mask.alloc(sp_mask_el);
         }
-        ggml_cuda_flash_attn_sparse_compact(Q, K, mask, sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
+        ggml_cuda_flash_attn_sparse_compact(
+                Q, K, mask,
+                is_sparse_idx ? dst->src[5] : nullptr,
+                is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0,
+                is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0,
+                sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
     }
 
     const int64_t ntiles_dst = Q->ne[1] * Q->ne[2] * Q->ne[3];

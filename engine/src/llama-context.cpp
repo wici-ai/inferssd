@@ -20,6 +20,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -6162,6 +6163,94 @@ void llama_context::output_reorder() {
 // graph
 //
 
+uint64_t llama_context::inkling2_rel_bias_budget_bytes() const {
+    if (inkling2_rel_bias_budget_override > 0) {
+        return inkling2_rel_bias_budget_override;
+    }
+    if (inkling2_rel_bias_budget_cached > 0) {
+        return inkling2_rel_bias_budget_cached;
+    }
+    bool     has_host_room = false;
+    uint64_t host_room     = 0;
+    if (ssd_runtime && ssd_runtime->host) {
+        const auto measured = ssd_runtime->host->measure(0);
+        if (measured) {
+            has_host_room = true;
+            host_room     = measured.value.envelope_surplus();
+        }
+    }
+    if (!has_host_room && backend_cpu) {
+        if (ggml_backend_dev_t cpu_dev = ggml_backend_get_device(backend_cpu)) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(cpu_dev, &free_b, &total_b);
+            if (total_b > 0) {
+                has_host_room = true;
+                host_room     = uint64_t(total_b);
+            }
+        }
+    }
+    bool     has_dev_total   = false;
+    uint64_t min_dev_total   = 0;
+    uint64_t min_max_buf     = 0;
+    bool     has_non_host    = false;
+    bool     any_shared_host = false;
+    const auto update_max_buf = [&](size_t limit) {
+        if (limit > 0 && limit < SIZE_MAX) {
+            min_max_buf = min_max_buf == 0 ? uint64_t(limit) : std::min(min_max_buf, uint64_t(limit));
+        }
+    };
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (i < backend_buft.size() && ggml_backend_buft_is_host(backend_buft[i])) {
+            continue;
+        }
+        has_non_host = true;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (dev) {
+            if (ssd::gpu::shares_host_memory(dev)) {
+                any_shared_host = true;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            if (total_b > 0) {
+                min_dev_total = has_dev_total ? std::min(min_dev_total, uint64_t(total_b)) : uint64_t(total_b);
+                has_dev_total = true;
+            }
+            update_max_buf(ggml_backend_dev_shader_tensor_limit(dev));
+        }
+        if (i < backend_buft.size() && backend_buft[i]) {
+            update_max_buf(ggml_backend_buft_get_max_size(backend_buft[i]));
+        }
+    }
+    bool     has_binding_mem = false;
+    uint64_t binding_mem     = 0;
+    if (!has_non_host) {
+        has_binding_mem = has_host_room;
+        binding_mem     = host_room;
+        for (size_t i = 0; i < backend_buft.size(); ++i) {
+            if (backend_buft[i]) {
+                update_max_buf(ggml_backend_buft_get_max_size(backend_buft[i]));
+            }
+        }
+    } else {
+        has_binding_mem = has_dev_total;
+        binding_mem     = min_dev_total;
+        if (any_shared_host && has_host_room) {
+            binding_mem     = has_binding_mem ? std::min(binding_mem, host_room) : host_room;
+            has_binding_mem = true;
+        }
+    }
+    inkling2_rel_bias_budget_cached = llama_inkling2_rel_bias_budget_for_memory(has_binding_mem, binding_mem, min_max_buf);
+    return inkling2_rel_bias_budget_cached;
+}
+
+void llama_context::set_inkling2_rel_bias_budget_for_test(uint64_t bytes) {
+    inkling2_rel_bias_budget_override = bytes;
+    inkling2_rel_bias_budget_cached   = 0;
+    clear_gf_cache();
+    sched_need_reserve = true;
+    sched_reserve();
+}
+
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT || model.arch == LLM_ARCH_RAON1_MINI) {
         if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
@@ -6227,12 +6316,50 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         const uint32_t n_pass = std::max<uint32_t>(1u, model.hparams.metis_n_pass);
         return std::max<uint32_t>(1024u, 32u * model.n_tensors() * n_pass);
     }
+    if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // matches upstream graph_nodes_per_tensor() == 32, plus tiled relative-bias attention nodes
+        uint64_t total = std::max<uint64_t>(1024u, 32ull * model.n_tensors());
+        uint64_t n_kv_full = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
+        uint64_t n_kv_swa  = n_kv_full;
+        if (const auto * mem_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+            if (const auto * attn = mem_iswa->get_mem_attn()) {
+                if (const auto * base = attn->get_base()) {
+                    n_kv_full = std::max<uint64_t>(n_kv_full, base->get_size());
+                }
+                if (const auto * swa = attn->get_swa()) {
+                    n_kv_swa = std::min<uint64_t>(std::max<uint64_t>(n_kv_full, swa->get_size()), swa->get_size_max());
+                }
+            }
+        }
+        if (sched_reserve_n_ctx > 0 && n_kv_full < cparams.n_ctx) {
+            n_kv_full = std::min<uint64_t>(cparams.n_ctx, GGML_PAD(n_kv_full, uint64_t(llama_kv_cache::n_grow_default)));
+            n_kv_swa  = std::min<uint64_t>(n_kv_swa, n_kv_full);
+        }
+        const uint64_t budget_bytes = inkling2_rel_bias_budget_bytes();
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            const int64_t n_head_q = int64_t(model.hparams.n_head(il));
+            const int64_t n_kv = int64_t(model.hparams.is_swa(il) ? n_kv_swa : n_kv_full);
+            const int64_t q_tile = llama_inkling2_rel_bias_q_tile(n_kv, n_head_q, int64_t(n_tokens), budget_bytes);
+            if (q_tile > 0 && q_tile < int64_t(n_tokens)) {
+                // Upper bound on extra tensors per tiled layer in llm_graph_context::build_attn():
+                //   per layer outside loop: permute + cont of bias table (2 tensors)
+                //   per tile: 4 views (q_t, bias_table_t, idxs_t, mask_t)
+                //           + up to 4 alignment conts when a view offset is not 256-byte aligned
+                //           + 4 bias expansion ops (get_rows, reshape_4d, permute, cont)
+                //           + up to 3 mask ops (f32 cast, add_inplace, f16 FA cast)
+                //           + up to 15 build_attn_mha ops (view_4d + 3 permute + up to 11 non-FA/softcap/v_trans ops)
+                //           + 1 concat_tree reduction node (n_tiles - 1 concats total)
+                //   = 31 <= 32 per tile, plus 2 <= 16 layer-level headroom.
+                const uint64_t n_tiles = (uint64_t(n_tokens) + uint64_t(q_tile) - 1ull) / uint64_t(q_tile);
+                total += n_tiles * 32ull + 16ull;
+            }
+        }
+        return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
+    }
     if (model.arch == LLM_ARCH_HY_V4 ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
-        model.arch == LLM_ARCH_XING4_0 ||
-        model.arch == LLM_ARCH_INKLING2 ||
-        model.arch == LLM_ARCH_INKLING2_LOOP) {
+        model.arch == LLM_ARCH_XING4_0) {
         // matches upstream graph_nodes_per_tensor() == 32
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
@@ -7133,6 +7260,10 @@ llm_graph_params llama_context::graph_params(
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     params.ple_reader = ple_reader.get();
     params.model = &model;
+    params.inkling2_rel_bias_budget_bytes =
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)
+            ? inkling2_rel_bias_budget_bytes()
+            : 0;
     if (ssd_runtime) {
         if (const auto * costs = ssd_runtime->settings.costs()) {
             const auto lookup = [&](const char * key) -> double {

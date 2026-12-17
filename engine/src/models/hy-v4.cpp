@@ -258,12 +258,28 @@ ggml_tensor * llm_build_hy_v4::build_indexer_top_k(
     // fold both reference scale factors into the weights before the big score tensor
     iw = ggml_scale(ctx0, iw, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
 
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, inp_attn_dsa->self_kq_mask_lid);
-    cb(score, "indexer_score", il);
+    const int64_t n_kv_mla = inp_attn_dsa->mctx->get_mla()->get_n_kv();
+    const int64_t n_top_k  = std::min<int64_t>(ik->ne[2], (int64_t) hparams.indexer_top_k);
+    const int64_t dk       = hparams.n_lora_kv + hparams.n_rot();
+    const int64_t dv       = hparams.n_lora_kv;
 
-    const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-
-    return ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
+    // Check sparse FA on this layer and any following shared-indexer layers that reuse top_k.
+    bool sparse_fa_ok = true;
+    for (int jl = il; jl < n_layer; ++jl) {
+        if (jl > il && hparams.is_indexer_full(jl)) {
+            break;
+        }
+        ggml_tensor * k_mla = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, jl);
+        if (!k_mla || k_mla->ne[3] != 1 ||
+                !can_use_fa_sparse_idx(model.dev_layer(jl), dk, dv, n_tokens, n_kv_mla,
+                    hparams.n_head(jl), 1, 1, n_top_k, k_mla->type, k_mla->type,
+                    model.layers[jl].attn_sinks != nullptr)) {
+            sparse_fa_ok = false;
+            break;
+        }
+    }
+    return build_dsa_select(inp_attn_dsa, iq, ik, iw, hparams.indexer_top_k,
+            model.dev_layer(il), sparse_fa_ok, il);
 }
 
 llm_build_hy_v4::attn_dsa
@@ -287,7 +303,6 @@ llm_build_hy_v4::build_attention_dsa(
     ggml_tensor * top_k = last_top_k;
     if (hparams.is_indexer_full(il)) {
         top_k = build_indexer_top_k(inp_attn_dsa, cur, qr, inp_pos, il);
-        cb(top_k, "top_k", il);
     }
     GGML_ASSERT(top_k != nullptr);
 

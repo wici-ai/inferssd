@@ -19,6 +19,9 @@ layout (binding = 0) readonly buffer A {float16_t data_a[];};
 layout (binding = 0) readonly buffer Av4 {f16vec4 data_av4[];};
 #endif
 layout (binding = 1) writeonly buffer D {uint data_d[];};
+#ifdef SPARSE_IDX_I32
+layout (binding = 2) readonly buffer P {int data_p[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint kv_len;
@@ -30,6 +33,12 @@ layout (push_constant) uniform parameter {
     uint n_kv_max;
     uint sp_stride;
     uint idx_len;
+    uint prefix_offset;
+    uint prefix_max;
+    uint prefix_row_off;
+    uint nbp1;
+    uint nbp3;
+    uint nep3;
 } p;
 
 shared uint sg_totals[NUM_SUBGROUPS];
@@ -125,6 +134,23 @@ void main() {
         if (total >= p.n_kv_max) {
             break;
         }
+    }
+
+    if (p.prefix_max > 0u && total < p.n_kv_max) {
+        const uint i53 = p.nep3 > 1u ? i3 : 0u;
+        int vis = data_p[(i1 + p.prefix_row_off) * p.nbp1 + i53 * p.nbp3];
+        vis = max(0, vis);
+        uint uvis = min(uint(vis), p.prefix_max);
+        if (p.prefix_offset < p.kv_len) {
+            uvis = min(uvis, p.kv_len - p.prefix_offset);
+        } else {
+            uvis = 0u;
+        }
+        const uint emit = min(uvis, p.n_kv_max - total);
+        for (uint j = tid; j < emit; j += BLOCK_SIZE) {
+            data_d[out_base + 4u + total + j] = p.prefix_offset + j;
+        }
+        total += emit;
     }
 #else
     for (uint base = 0u; base < p.kv_len; base += STEP) {

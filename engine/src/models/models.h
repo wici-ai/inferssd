@@ -1318,6 +1318,19 @@ private:
             const char * name,
             int il) const;
 
+    struct lid_inputs {
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * weights;
+    };
+
+    lid_inputs build_lid_inputs(
+            llm_graph_input_dsv4 * inp_dsv4,
+            ggml_tensor * qr,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            int il) const;
+
     ggml_tensor * build_lid_top_k(
             llm_graph_input_dsv4 * inp_dsv4,
             ggml_tensor * qr,

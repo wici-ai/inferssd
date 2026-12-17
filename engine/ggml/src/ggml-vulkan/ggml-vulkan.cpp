@@ -2038,6 +2038,12 @@ struct vk_op_flash_attn_sparse_idx_push_constants {
     uint32_t n_kv_max;
     uint32_t sp_stride;
     uint32_t idx_len;
+    uint32_t prefix_offset;
+    uint32_t prefix_max;
+    uint32_t prefix_row_off;
+    uint32_t nbp1;
+    uint32_t nbp3;
+    uint32_t nep3;
 };
 
 // Allow pre-recording command buffers
@@ -5270,7 +5276,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         const uint32_t sp_block_size = std::min(256u, device->subgroup_size * device->subgroup_size);
         const uint32_t sp_num_subgroups = sp_block_size / device->subgroup_size;
         ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_idx, "fa_sparse_idx", fa_sparse_idx_len, fa_sparse_idx_data, "main", 2, sizeof(vk_op_flash_attn_sparse_idx_push_constants), {1, 1, 1}, {sp_block_size, sp_num_subgroups}, 1, true, true, device->subgroup_size);
-        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_idx_i32, "fa_sparse_idx_i32", fa_sparse_idx_i32_len, fa_sparse_idx_i32_data, "main", 2, sizeof(vk_op_flash_attn_sparse_idx_push_constants), {1, 1, 1}, {sp_block_size, sp_num_subgroups}, 1, true, true, device->subgroup_size);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_idx_i32, "fa_sparse_idx_i32", fa_sparse_idx_i32_len, fa_sparse_idx_i32_data, "main", 3, sizeof(vk_op_flash_attn_sparse_idx_push_constants), {1, 1, 1}, {sp_block_size, sp_num_subgroups}, 1, true, true, device->subgroup_size);
     }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -7926,8 +7932,11 @@ static uint64_t ggml_vk_node_flops(const ggml_tensor * node) {
         const int64_t kv = node->src[1]->ne[1];
         const bool is_sparse_idx = node->src[3] && ggml_flash_attn_ext_get_mask_mode(node) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
         int32_t n_kv_max = ggml_get_op_params_i32(node, 4);
-        if (is_sparse_idx && (n_kv_max <= 0 || n_kv_max > node->src[3]->ne[0])) {
-            n_kv_max = (int32_t) node->src[3]->ne[0];
+        if (is_sparse_idx) {
+            const int64_t sp_cap = node->src[3]->ne[0] + (node->src[5] ? (int64_t) ggml_flash_attn_ext_get_sparse_prefix_max(node) : 0);
+            if (n_kv_max <= 0 || n_kv_max > sp_cap) {
+                n_kv_max = (int32_t) sp_cap;
+            }
         }
         const uint64_t eff_kv = (node->src[3] && n_kv_max > 0 && (is_sparse_idx || kv >= ggml_flash_attn_sparse_min_kv(n_kv_max)))
             ? (uint64_t) n_kv_max
@@ -10337,9 +10346,26 @@ static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, con
         if (mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || mask->ne[2] != 1 || !ggml_is_contiguous(mask) || !device->pipeline_fa_sparse_idx_i32) {
             return 0;
         }
+        int64_t sp_cap = mask->ne[0];
+        const ggml_tensor * prefix_vis = dst->src[5];
+        if (prefix_vis != nullptr) {
+            const int32_t prefix_offset = ggml_flash_attn_ext_get_sparse_prefix_offset(dst);
+            const int32_t prefix_max    = ggml_flash_attn_ext_get_sparse_prefix_max(dst);
+            if (prefix_vis->type != GGML_TYPE_I32 || !ggml_is_contiguous(prefix_vis) ||
+                    prefix_vis->ne[0] != 1 || prefix_vis->ne[1] < dst->src[0]->ne[1] || prefix_vis->ne[2] != 1 ||
+                    (prefix_vis->ne[3] != 1 && prefix_vis->ne[3] != mask->ne[3]) ||
+                    prefix_offset < 0 || prefix_max < 0 ||
+                    (int64_t) prefix_offset + (int64_t) prefix_max > k->ne[1]) {
+                return 0;
+            }
+            sp_cap += (int64_t) prefix_max;
+        }
+        if (sp_cap > INT32_MAX) {
+            return 0;
+        }
         int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-        if (n_kv_max <= 0 || n_kv_max > mask->ne[0]) {
-            n_kv_max = (int32_t) mask->ne[0];
+        if (n_kv_max <= 0 || n_kv_max > sp_cap) {
+            n_kv_max = (int32_t) sp_cap;
         }
         return (uint32_t) n_kv_max;
     }
@@ -10360,7 +10386,7 @@ static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, con
 // One dispatch of a flash attention over the query rows that q, mask and dst hold. n_rows_all is the row count of the
 // whole attention (ggml_vk_flash_attn): the tiles, the pipeline and the KV split are chosen for it, so a range of its
 // rows computes what those rows get in one dispatch of all of them.
-static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst, uint32_t n_rows_all) {
+static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst, uint32_t n_rows_all, uint32_t prefix_row_off = 0) {
     VK_LOG_DEBUG("ggml_vk_flash_attn_rows((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
     std::cerr << "), (" << v << ", name=" << v->name << ", type=" << v->type << ", ne0=" << v->ne[0] << ", ne1=" << v->ne[1] << ", ne2=" << v->ne[2] << ", ne3=" << v->ne[3] << ", nb0=" << v->nb[0] << ", nb1=" << v->nb[1] << ", nb2=" << v->nb[2] << ", nb3=" << v->nb[3];
@@ -10651,6 +10677,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     if (use_sparse)
     {
         const size_t sp_elem_sz = is_sparse_idx ? sizeof(int32_t) : sizeof(ggml_fp16_t);
+        const ggml_tensor * prefix_vis = is_sparse_idx ? dst->src[5] : nullptr;
         const vk_op_flash_attn_sparse_idx_push_constants sp_pc = {
             KV,
             (uint32_t) neq1,
@@ -10661,11 +10688,24 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
             sparse_n_kv_max,
             (uint32_t) sp_stride,
             is_sparse_idx ? nem0 : KV,
+            prefix_vis ? (uint32_t) ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0u,
+            prefix_vis ? (uint32_t) ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0u,
+            prefix_vis ? prefix_row_off : 0u,
+            prefix_vis ? (uint32_t) (prefix_vis->nb[1] / sizeof(int32_t)) : 0u,
+            prefix_vis ? (uint32_t) (prefix_vis->nb[3] / sizeof(int32_t)) : 0u,
+            prefix_vis ? (uint32_t) prefix_vis->ne[3] : 0u,
         };
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_sparse,
-                                  { mask_buf, mask_opt_buf }, sp_pc,
-                                  { (uint32_t) neq1, nem2, nem3 });
+        if (is_sparse_idx) {
+            vk_subbuffer prefix_buf = prefix_vis ? ggml_vk_tensor_subbuffer(ctx, prefix_vis) : mask_buf;
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_sparse,
+                                      { mask_buf, mask_opt_buf, prefix_buf }, sp_pc,
+                                      { (uint32_t) neq1, nem2, nem3 });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_sparse,
+                                      { mask_buf, mask_opt_buf }, sp_pc,
+                                      { (uint32_t) neq1, nem2, nem3 });
+        }
         ggml_vk_sync_buffers(ctx, subctx);
     }
     else if (use_mask_opt)
@@ -10841,7 +10881,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
                 if (mask) {
                     mask_range = ggml_vk_row_range(mask, 1, r0, (r1 == N ? mask->ne[1] : r1) - r0);
                 }
-                ggml_vk_flash_attn_rows(ctx, subctx, &q_range, k, v, mask ? &mask_range : nullptr, sinks, &dst_range, (uint32_t) N);
+                ggml_vk_flash_attn_rows(ctx, subctx, &q_range, k, v, mask ? &mask_range : nullptr, sinks, &dst_range, (uint32_t) N, (uint32_t) r0);
             }
             return;
         }
@@ -18173,6 +18213,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->type != GGML_TYPE_F32) {
                     return false;
                 }
+                if (op->src[5] && (!op->src[3] || ggml_flash_attn_ext_get_mask_mode(op) != GGML_FLASH_ATTN_MASK_SPARSE_IDX)) {
+                    return false;
+                }
                 if (op->src[3]) {
                     const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(op);
                     if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
@@ -20500,6 +20543,14 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             }
             if (src_clone[4]) {
                 ggml_flash_attn_ext_add_sinks(tensor_clone, src_clone[4]);
+            }
+            if (src_clone[5]) {
+                ggml_flash_attn_ext_set_sparse_prefix(tensor_clone, src_clone[5],
+                    ggml_flash_attn_ext_get_sparse_prefix_offset(tensor),
+                    ggml_flash_attn_ext_get_sparse_prefix_max(tensor));
+                if (n_kv_max > 0) {
+                    ggml_flash_attn_ext_set_n_kv_max(tensor_clone, n_kv_max);
+                }
             }
         } else if (tensor->op == GGML_OP_MUL_MAT) {
             tensor_clone = ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);

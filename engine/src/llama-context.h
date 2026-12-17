@@ -203,6 +203,11 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
+    // Per-attention workspace budget for Inkling2 relative-position bias query tiling.
+    // Shared by graph_max_nodes() and graph_params(); test hook overrides the derived device budget.
+    uint64_t inkling2_rel_bias_budget_bytes() const;
+    void set_inkling2_rel_bias_budget_for_test(uint64_t bytes);
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
@@ -662,6 +667,8 @@ private:
 
     bool sched_need_reserve       = true;
     bool sampler_reserve_deferred = false;
+    uint64_t inkling2_rel_bias_budget_override = 0;
+    mutable uint64_t inkling2_rel_bias_budget_cached = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

@@ -404,6 +404,11 @@ typedef struct {
     uint64_t nb33;
     int32_t  n_kv_max;
     int32_t  sp_stride;
+    int32_t  ne53;
+    uint64_t nb51;
+    uint64_t nb53;
+    int32_t  prefix_offset;
+    int32_t  prefix_max;
 } ggml_metal_kargs_flash_attn_ext_sparse_idx;
 
 typedef struct {

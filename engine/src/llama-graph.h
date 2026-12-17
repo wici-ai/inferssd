@@ -44,6 +44,72 @@ class llama_memory_hybrid_iswa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 
+// Inkling2 relative-position bias query-tiling policy shared by llm_graph_context::build_attn()
+// and llama_context::graph_max_nodes().
+//
+// Each dense bias tile keeps bias_f32 (4 B/elem) and permuted bias_t (4 B/elem) live simultaneously
+// before ggml_add_inplace folds in the causal mask (8 B/elem peak across [n_head_q, n_kv, q_tile]).
+//
+// Budget derivation (llama_inkling2_rel_bias_budget_for_memory):
+// - Working-memory share: cap bias scratch at 1/12 (~8.3%) of the binding backend's memory
+//   (smallest non-host device total VRAM on discrete GPUs, min(device total, host working room) on
+//   unified-memory GPUs, or measured host working room on CPU-only contexts), capped at 2048 MiB.
+//   Unfused attention backends (e.g. CUDA/ROCm, whose FlashAttention kernels do not support 3D
+//   per-head bias masks) re-read K/V once per query tile; 1/12 up to 2048 MiB keeps <=4K prompts
+//   single-pass and >=128-query tiles at 74K on 24+ GiB machines while avoiding multi-GiB single-op
+//   allocations (10+ GiB untiled). No artificial floor is enforced on small-memory devices.
+// - Measured exhaustion vs. missing telemetry: when `has_mem` is true and `mem_bytes == 0` (for
+//   example a finite host arbiter envelope with zero surplus), return 1 byte so query tiling selects
+//   the minimum tile (q_tile = 1) rather than falling back to the 2048 MiB ceiling.
+// - Backend single-buffer / shader binding limit: keep total bias workspace <= max_buf_bytes / 2 so
+//   each 4 B/elem tensor stays <= max_buf_bytes / 4.
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 2048ull << 20;
+
+inline uint64_t llama_inkling2_rel_bias_budget_for_memory(bool has_mem, uint64_t mem_bytes, uint64_t max_buf_bytes) {
+    if (has_mem && mem_bytes == 0) {
+        return 1ull;
+    }
+    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+    if (has_mem) {
+        budget = std::min(budget, std::max<uint64_t>(1ull, mem_bytes / 12ull));
+    }
+    if (max_buf_bytes > 0) {
+        budget = std::min(budget, std::max<uint64_t>(1ull, max_buf_bytes / 2ull));
+    }
+    return budget;
+}
+
+// Query-tile size aligned to backend attention/GEMM query-block granularities:
+// - >= 64: multiple of 64 (matches CPU tiled FlashAttention threshold GGML_FA_TILE_Q = 64 in
+//   ggml-cpu/common.h & ggml-cpu/ops.cpp, plus GPU 64-row FA / 32-row GEMM tiles).
+// - >= 32: 32 (GPU warp MMA / GEMM query tile when budget fits 32..63 queries).
+// - >= 16: 16 (GPU MMA / FlashAttention warp query tile ncols1 = 16).
+// - <  16: exact token count (>= 1) for extreme context lengths (e.g. 1M tokens).
+inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, int64_t n_tps, uint64_t budget_bytes) {
+    if (n_tps <= 1 || n_kv <= 0 || n_head_q <= 0 || budget_bytes == 0) {
+        return std::max<int64_t>(1, n_tps);
+    }
+    const uint64_t elems_per_q = uint64_t(n_kv) * uint64_t(n_head_q);
+    if (elems_per_q > UINT64_MAX / 8ull) {
+        return 1;
+    }
+    const uint64_t bytes_per_q = elems_per_q * 8ull;
+    const uint64_t total_bytes = uint64_t(n_tps) > UINT64_MAX / bytes_per_q
+        ? UINT64_MAX : uint64_t(n_tps) * bytes_per_q;
+    if (total_bytes <= budget_bytes) {
+        return n_tps;
+    }
+    int64_t q_tile = std::max<int64_t>(1, int64_t(std::min<uint64_t>(uint64_t(n_tps), budget_bytes / bytes_per_q)));
+    if (q_tile >= 64) {
+        q_tile = (q_tile / 64) * 64;
+    } else if (q_tile >= 32) {
+        q_tile = 32;
+    } else if (q_tile >= 16) {
+        q_tile = 16;
+    }
+    return std::max<int64_t>(1, std::min<int64_t>(q_tile, n_tps));
+}
+
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
@@ -438,6 +504,7 @@ public:
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_visible  = nullptr; // I32 [n_batch] (compact prefix count for tiled DSA)
     int64_t       self_n_kv        = 0;
     uint32_t      self_generation  = 0;
 
@@ -472,6 +539,7 @@ public:
 
     ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid    = nullptr; // F16     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_visible_lid = nullptr; // I32     [n_batch] (compact prefix count for tiled DSA)
     int64_t       self_n_kv_mla       = 0;
     int64_t       self_n_kv_lid       = 0;
     uint32_t      self_generation_mla = 0;
@@ -872,6 +940,9 @@ struct llm_graph_params {
     // owning model pointer so shared builders (e.g. build_moe_ffn) can resolve optional per-layer tensors
     const llama_model * model = nullptr;
 
+    // per-attention dense workspace budget for Inkling2 relative-position bias query tiling
+    uint64_t inkling2_rel_bias_budget_bytes = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -946,6 +1017,7 @@ struct llm_graph_params {
             kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
             ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&
+            inkling2_rel_bias_budget_bytes == other.inkling2_rel_bias_budget_bytes &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1087,6 +1159,7 @@ struct llm_graph_context {
     const bool mtp_argmax;
     const llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs;
     ssd::ple_reader * const ple_reader;
+    const uint64_t inkling2_rel_bias_budget_bytes;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
     // token's for its prefetch, every token's of a sink prefill for its read-ahead.
     ggml_tensor * cpu_sink_prefetch_hint = nullptr;
@@ -1293,7 +1366,9 @@ struct llm_graph_context {
             int64_t   n_idx,
             ggml_type type_k,
             ggml_type type_v,
-            bool      has_sinks);
+            bool      has_sinks,
+            int64_t   prefix_offset = 0,
+            int64_t   prefix_max = 0);
 
     bool can_use_fa_sparse_idx(
             ggml_backend_dev_t dev,
@@ -1307,7 +1382,9 @@ struct llm_graph_context {
             int64_t   n_idx,
             ggml_type type_k,
             ggml_type type_v,
-            bool      has_sinks) const;
+            bool      has_sinks,
+            int64_t   prefix_offset = 0,
+            int64_t   prefix_max = 0) const;
 
     static int64_t indexer_tile_tokens(
             int64_t n_pool,
@@ -1342,7 +1419,10 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * sparse_prefix_vis = nullptr,
+                int64_t   sparse_prefix_offset = 0,
+                int64_t   sparse_prefix_max = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1400,6 +1480,16 @@ struct llm_graph_context {
             ggml_tensor * kq_mask,
             ggml_tensor * top_k,
             ggml_backend_dev_t dev,
+                    int   il) const;
+
+    ggml_tensor * build_dsa_select(
+            llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * indexer_q,
+            ggml_tensor * indexer_k,
+            ggml_tensor * indexer_weights,
+            int64_t       n_top_k_max,
+            ggml_backend_dev_t dev,
+            bool          sparse_fa_ok,
                     int   il) const;
 
     ggml_tensor * build_attn(

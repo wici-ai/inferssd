@@ -91,10 +91,9 @@ static bool want_range_kq_mask(
         return false;
     }
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
-    // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
+    // Kimi-K3.1 still needs a dense attention mask for its indexer fallback.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
-        arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
-        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MINIMAX_M3 ||
+        arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
@@ -681,9 +680,12 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
-    // leave unallocated when a pooled indexer supplies its own pool_mask instead of self_kq_mask_lid
+    // A pooled mask or compact prefix counts can leave the dense indexer mask unallocated.
     if (self_kq_mask_lid && self_kq_mask_lid->buffer) {
         mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    }
+    if (self_kq_visible_lid && self_kq_visible_lid->buffer) {
+        mctx->get_lid()->set_input_kq_visible(self_kq_visible_lid, ubatch, cparams.causal_attn);
     }
 }
 
@@ -703,6 +705,11 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(self_kq_mask_mla, self_n_kv_mla, mctx->get_mla(), params.ubatch, params.cparams, params.arch, params.sched);
     res &= can_reuse_kq_mask(self_kq_mask_lid, self_n_kv_lid, mctx->get_lid(), params.ubatch, params.cparams, params.arch, params.sched, true);
+    const bool want_vis_lid = mctx->get_lid()->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+    res &= (want_vis_lid == (self_kq_visible_lid != nullptr));
+    if (self_kq_visible_lid != nullptr) {
+        res &= self_kq_visible_lid->ne[0] == params.ubatch.n_tokens;
+    }
 
     return res;
 }
@@ -1177,6 +1184,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
+    if (inp_attn->self_kq_visible && inp_attn->self_kq_visible->buffer) {
+        mctx->get_attn()->set_input_kq_visible(inp_attn->self_kq_visible, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1202,6 +1212,13 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
+    if (params.arch == LLM_ARCH_KIMI_K31) {
+        const bool want_vis = mctx->get_attn()->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+        res &= (want_vis == (inp_attn->self_kq_visible != nullptr));
+        if (inp_attn->self_kq_visible != nullptr) {
+            res &= inp_attn->self_kq_visible->ne[0] == params.ubatch.n_tokens;
+        }
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1690,6 +1707,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mtp_argmax       (params.mtp_argmax),
     kv_cpu_decode_costs (params.kv_cpu_decode_costs),
     ple_reader       (params.ple_reader),
+    inkling2_rel_bias_budget_bytes (params.inkling2_rel_bias_budget_bytes),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -3207,10 +3225,13 @@ bool llm_graph_context::can_use_fa_sparse_idx(
         int64_t   n_idx,
         ggml_type type_k,
         ggml_type type_v,
-        bool      has_sinks) const {
+        bool      has_sinks,
+        int64_t   prefix_offset,
+        int64_t   prefix_max) const {
     return can_use_fa_sparse_idx(
             hparams, cparams, dev, backend_cpu,
-            dk, dv, n_q, n_kv, n_h, n_h_kv, n_stream, n_idx, type_k, type_v, has_sinks);
+            dk, dv, n_q, n_kv, n_h, n_h_kv, n_stream, n_idx, type_k, type_v, has_sinks,
+            prefix_offset, prefix_max);
 }
 
 bool llm_graph_context::can_use_fa_sparse_idx(
@@ -3228,11 +3249,17 @@ bool llm_graph_context::can_use_fa_sparse_idx(
         int64_t   n_idx,
         ggml_type type_k,
         ggml_type type_v,
-        bool      has_sinks) {
+        bool      has_sinks,
+        int64_t   prefix_offset,
+        int64_t   prefix_max) {
     if (!llama_fa_sparse_idx_enabled() || !cparams.flash_attn || hparams.f_max_alibi_bias != 0.0f) {
         return false;
     }
     if (dk <= 0 || dv <= 0 || n_q <= 0 || n_kv <= 0 || n_h <= 0 || n_h_kv <= 0 || n_stream <= 0 || n_idx <= 0) {
+        return false;
+    }
+    if (prefix_offset < 0 || prefix_max < 0 || prefix_offset > INT32_MAX || prefix_max > INT32_MAX ||
+            prefix_offset + prefix_max > n_kv || n_idx + prefix_max > INT32_MAX) {
         return false;
     }
 
@@ -3257,12 +3284,16 @@ bool llm_graph_context::can_use_fa_sparse_idx(
     ggml_tensor * v    = ggml_new_tensor_4d(probe_ctx, eff_v,         dv, n_kv, n_h_kv, n_stream);
     ggml_tensor * mask = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, n_idx, n_q, 1, n_stream);
     ggml_tensor * sinks = has_sinks ? ggml_new_tensor_1d(probe_ctx, GGML_TYPE_F32, n_h) : nullptr;
+    ggml_tensor * prefix_vis = prefix_max > 0 ? ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, 1, n_q, 1, n_stream) : nullptr;
 
     ggml_tensor * fa = ggml_flash_attn_ext(probe_ctx, q, k, v, mask, 1.0f, 0.0f,
             hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
     ggml_flash_attn_ext_add_sinks(fa, sinks);
     ggml_flash_attn_ext_set_mask_mode(fa, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
-    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx));
+    if (prefix_vis != nullptr) {
+        ggml_flash_attn_ext_set_sparse_prefix(fa, prefix_vis, static_cast<int32_t>(prefix_offset), static_cast<int32_t>(prefix_max));
+    }
+    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx + prefix_max));
     ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
 
     const bool supported = ggml_backend_dev_supports_op(target_dev, fa);
@@ -3273,7 +3304,7 @@ bool llm_graph_context::can_use_fa_sparse_idx(
 int64_t llm_graph_context::indexer_tile_tokens(
         int64_t n_pool,
         int64_t n_tokens) {
-    // Reuse the 64 MiB fused score-tile budget and 64-token alignment from qwen4exp / deepseek41
+    // Match qwen4exp / deepseek41's 64 MiB fused tile budget and 64-token alignment
     // (64 * sizeof(int32_t) == 256 B satisfies Vulkan minStorageBufferOffsetAlignment).
     const int64_t budget    = int64_t(64) << 20;
     const int64_t per_token = n_pool * int64_t(sizeof(float));
@@ -3354,7 +3385,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * sparse_prefix_vis,
+             int64_t   sparse_prefix_offset,
+             int64_t   sparse_prefix_max) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const bool is_spilled_fa = use_flash_attn &&
@@ -3375,7 +3409,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const size_t pinned_active_bytes = pinned_eligible
         ? llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max)
         : 0;
-    if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+    if (!cpu_spilled_decode && !sparse_prefix_vis && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
@@ -3438,6 +3472,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (n_kv_max > 0) {
             if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
                 ggml_flash_attn_ext_set_mask_mode(cur, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+                if (sparse_prefix_vis != nullptr && sparse_prefix_max > 0) {
+                    GGML_ASSERT(sparse_prefix_offset >= 0 && sparse_prefix_offset <= INT32_MAX);
+                    GGML_ASSERT(sparse_prefix_max <= INT32_MAX);
+                    ggml_flash_attn_ext_set_sparse_prefix(cur, sparse_prefix_vis,
+                            static_cast<int32_t>(sparse_prefix_offset),
+                            static_cast<int32_t>(sparse_prefix_max));
+                }
             }
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -3797,6 +3838,11 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_n_kv();
         inp->self_generation = mctx_cur->get_generation();
+        if (arch == LLM_ARCH_KIMI_K31 && mctx_cur->can_use_prefix_visible_kq_mask(ubatch, cparams)) {
+            inp->self_kq_visible = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_name(inp->self_kq_visible, "attn_inp_kq_visible");
+            ggml_set_input(inp->self_kq_visible);
+        }
     }
 
     return inp;
@@ -3891,6 +3937,11 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
         inp->self_kq_mask_lid    = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, arch, sched, true);
         inp->self_n_kv_lid       = mctx_cur->get_lid()->get_n_kv();
         inp->self_generation_lid = mctx_cur->get_lid()->get_generation();
+        if (mctx_cur->get_lid()->can_use_prefix_visible_kq_mask(ubatch, cparams)) {
+            inp->self_kq_visible_lid = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_name(inp->self_kq_visible_lid, "attn_inp_kq_visible_lid");
+            ggml_set_input(inp->self_kq_visible_lid);
+        }
     }
 
     return inp;
@@ -3956,6 +4007,54 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
     return ggml_add(ctx0, kq_mask_top_k, kq_mask);
 }
 
+ggml_tensor * llm_graph_context::build_dsa_select(
+        llm_graph_input_attn_k_dsa * inp,
+        ggml_tensor * indexer_q,
+        ggml_tensor * indexer_k,
+        ggml_tensor * indexer_weights,
+        int64_t       n_top_k_max,
+        ggml_backend_dev_t dev,
+        bool          sparse_fa_ok,
+                int   il) const {
+    const int64_t n_kv     = indexer_k->ne[2];
+    const int64_t n_stream = indexer_k->ne[3];
+    const int64_t n_top_k  = std::min<int64_t>(n_kv, n_top_k_max);
+
+    if (sparse_fa_ok && n_stream == 1 && n_kv == inp->mctx->get_mla()->get_n_kv() &&
+            indexer_q->type == GGML_TYPE_F32 && indexer_weights->type == GGML_TYPE_F32 &&
+            indexer_q->ne[2] == n_tokens && indexer_q->ne[3] == 1 &&
+            indexer_k->ne[1] == 1 && indexer_k->ne[3] == 1 &&
+            indexer_weights->ne[1] == n_tokens && indexer_weights->ne[2] == 1 && indexer_weights->ne[3] == 1) {
+        const int64_t n_tile = indexer_tile_tokens(n_kv, n_tokens);
+        ggml_tensor * mask_or_vis = inp->self_kq_visible_lid ? inp->self_kq_visible_lid : inp->self_kq_mask_lid;
+        if (mask_or_vis &&
+                (mask_or_vis->type == GGML_TYPE_I32 || mask_or_vis->type == GGML_TYPE_F16) &&
+                can_use_lightning_indexer_select(dev,
+                    indexer_q->ne[0], indexer_q->ne[1], n_tokens, n_kv, indexer_k->type,
+                    /*n_blk=*/0, n_top_k, /*n_extra=*/0, n_kv, /*idx_offset=*/0,
+                    /*flags=*/0, n_tile, mask_or_vis->type == GGML_TYPE_I32,
+                    /*per_token_weights=*/true)) {
+            ggml_tensor * sel = ggml_lightning_indexer_select(
+                    ctx0, indexer_q, indexer_k, indexer_weights, mask_or_vis,
+                    nullptr, nullptr, (int32_t) n_top_k, (int32_t) n_kv, 0, 0, (int32_t) n_tile);
+            cb(sel, "top_k", il);
+            ggml_build_forward_expand(gf, sel);
+            return sel;
+        }
+    }
+
+    ggml_tensor * lid_mask = inp->self_kq_mask_lid;
+    if (lid_mask->type != GGML_TYPE_F16) {
+        lid_mask = ggml_cast(ctx0, lid_mask, GGML_TYPE_F16);
+    }
+    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, lid_mask);
+    cb(indexer_score, "indexer_score", il);
+
+    ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+    cb(top_k, "top_k", il);
+    return top_k;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_dsa * inp,
         ggml_tensor * wo,
@@ -3989,14 +4088,19 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    // top_k indexes the cells, and the indexer mask of the same type is built the same way;
-    // reuse it so self_kq_mask_mla stays unallocated when flash attention also uses F16
-    ggml_tensor * kq_mask = inp->self_kq_mask_mla;
-    if (inp->self_kq_mask_lid->type == kq_mask->type) {
-        kq_mask = inp->self_kq_mask_lid;
+    ggml_tensor * kq_mask_top_k = nullptr;
+    if (top_k->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+        // Already filtered sparse I32 cell indices [n_top, n_tokens, 1, 1] from build_dsa_select.
+        kq_mask_top_k = top_k;
+    } else {
+        // top_k indexes the cells, and the indexer mask of the same type is built the same way;
+        // reuse it so self_kq_mask_mla stays unallocated when flash attention also uses F16
+        ggml_tensor * kq_mask = inp->self_kq_mask_mla;
+        if (inp->self_kq_mask_lid->type == kq_mask->type || kq_mask->type == GGML_TYPE_I32) {
+            kq_mask = inp->self_kq_mask_lid;
+        }
+        kq_mask_top_k = build_top_k_mask(kq_mask, top_k, dev, il);
     }
-
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, dev, il);
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -4596,11 +4700,113 @@ ggml_tensor * llm_graph_context::build_attn(
     // fork: materialize indexed relative-position bias into the additive post-scale mask
     // (this tree keeps ggml_flash_attn_ext unchanged without fused indexed-bias arguments)
     if (bias) {
+        const int64_t n_head_q = q_cur->ne[1];
+        const int64_t n_stream = k->ne[3];
+        const int64_t n_tps    = q_cur->ne[2] / n_stream;
+        const int64_t n_kv     = bias_idxs ? bias_idxs->ne[0] : k->ne[2];
+        const int64_t q_tile   = (bias_idxs && n_stream == 1)
+            ? llama_inkling2_rel_bias_q_tile(n_kv, n_head_q, n_tps, inkling2_rel_bias_budget_bytes)
+            : n_tps;
+
+        if (bias_idxs && n_stream == 1 && q_tile < n_tps) {
+            // Tile query tokens while keeping all n_head_q heads together so ggml_get_rows uses full
+            // n_head_q-wide rows and FlashAttention preserves full GQA K/V sharing.
+            auto concat_tree = [&](std::vector<ggml_tensor *> items, int dim) -> ggml_tensor * {
+                GGML_ASSERT(!items.empty());
+                while (items.size() > 1) {
+                    std::vector<ggml_tensor *> next;
+                    next.reserve((items.size() + 1) / 2);
+                    for (size_t i = 0; i < items.size(); i += 2) {
+                        if (i + 1 < items.size()) {
+                            next.push_back(ggml_concat(ctx0, items[i], items[i + 1], dim));
+                        } else {
+                            next.push_back(items[i]);
+                        }
+                    }
+                    items = std::move(next);
+                }
+                return items.front();
+            };
+
+            // Permute the compact relative-position table once: [n_rel, n_head_q, n_tps] -> [n_head_q, n_rel, n_tps].
+            ggml_tensor * bias_table_all = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+
+            // Vulkan requires storage-buffer view offsets for GET_ROWS (and other non-misalign ops) to
+            // satisfy minStorageBufferOffsetAlignment (worst-case 256 bytes); materialize a contiguous
+            // slice via GGML_OP_CPY (which supports misaligned source views) whenever a tile offset
+            // falls off a 256-byte boundary (for example q_tile < 16 on arbitrary n_rel / n_kv).
+            constexpr size_t k_storage_align = 256;
+
+            std::vector<ggml_tensor *> tile_outs;
+            tile_outs.reserve(size_t((n_tps + q_tile - 1) / q_tile));
+            for (int64_t t0 = 0; t0 < n_tps; t0 += q_tile) {
+                const int64_t nt = std::min<int64_t>(q_tile, n_tps - t0);
+
+                const size_t q_offs          = size_t(t0) * q_cur->nb[2];
+                const size_t bias_table_offs = size_t(t0) * bias_table_all->nb[2];
+                const size_t idxs_offs       = size_t(t0) * bias_idxs->nb[1];
+                const size_t mask_offs       = size_t(t0) * kq_mask->nb[1];
+
+                ggml_tensor * q_t = ggml_view_3d(ctx0, q_cur,
+                        q_cur->ne[0], q_cur->ne[1], nt,
+                        q_cur->nb[1], q_cur->nb[2], q_offs);
+                if (q_offs % k_storage_align != 0) {
+                    q_t = ggml_cont(ctx0, q_t);
+                }
+                ggml_tensor * bias_table_t = ggml_view_3d(ctx0, bias_table_all,
+                        bias_table_all->ne[0], bias_table_all->ne[1], nt,
+                        bias_table_all->nb[1], bias_table_all->nb[2], bias_table_offs);
+                if (bias_table_offs % k_storage_align != 0) {
+                    bias_table_t = ggml_cont(ctx0, bias_table_t);
+                }
+                ggml_tensor * idxs_t = ggml_view_2d(ctx0, bias_idxs,
+                        bias_idxs->ne[0], nt,
+                        bias_idxs->nb[1], idxs_offs);
+                if (idxs_offs % k_storage_align != 0) {
+                    idxs_t = ggml_cont(ctx0, idxs_t);
+                }
+                ggml_tensor * mask_t = ggml_view_4d(ctx0, kq_mask,
+                        kq_mask->ne[0], nt, 1, 1,
+                        kq_mask->nb[1], nt * kq_mask->nb[1], nt * kq_mask->nb[1],
+                        mask_offs);
+                if (mask_offs % k_storage_align != 0) {
+                    mask_t = ggml_cont(ctx0, mask_t);
+                }
+
+                ggml_tensor * bias_dense_t = ggml_get_rows(ctx0, bias_table_t, idxs_t);
+                bias_dense_t = ggml_reshape_4d(ctx0, bias_dense_t, n_head_q, n_kv, nt, 1);
+                bias_dense_t = ggml_cont(ctx0, ggml_permute(ctx0, bias_dense_t, 2, 0, 1, 3));
+
+                ggml_tensor * mask_f32_t = mask_t->type == GGML_TYPE_F32 ? mask_t : ggml_cast(ctx0, mask_t, GGML_TYPE_F32);
+                ggml_tensor * kq_mask_t  = ggml_add_inplace(ctx0, bias_dense_t, mask_f32_t);
+                if (cparams.flash_attn) {
+                    kq_mask_t = ggml_cast(ctx0, kq_mask_t, GGML_TYPE_F16);
+                }
+
+                ggml_tensor * tile_cur = build_attn_mha(q_t, k, v, nullptr, kq_mask_t, sinks, nullptr, kq_scale, il);
+                ggml_build_forward_expand(gf, tile_cur);
+                tile_outs.push_back(tile_cur);
+            }
+
+            ggml_tensor * cur = concat_tree(std::move(tile_outs), 1);
+            cb(cur, "kqv_out", il);
+
+            if (v_rot) {
+                cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
+            }
+
+            if (wo) {
+                cur = build_lora_mm(wo, cur);
+            }
+            if (wo_b) {
+                cur = ggml_add(ctx0, cur, wo_b);
+            }
+
+            return cur;
+        }
+
         ggml_tensor * bias_dense = bias;
         if (bias_idxs) {
-            const int64_t n_head_q = q_cur->ne[1];
-            const int64_t n_stream = k->ne[3];
-            const int64_t n_tps    = q_cur->ne[2] / n_stream;
             ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
             bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
             bias_dense = ggml_reshape_4d(ctx0, bias_dense, n_head_q, bias_idxs->ne[0], n_tps, n_stream);
@@ -4608,7 +4814,7 @@ ggml_tensor * llm_graph_context::build_attn(
         }
         ggml_tensor * mask_f32 = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
         cb(bias_dense, "kq_bias", il);
-        kq_mask = ggml_add(ctx0, bias_dense, mask_f32);
+        kq_mask = bias_idxs ? ggml_add_inplace(ctx0, bias_dense, mask_f32) : ggml_add(ctx0, bias_dense, mask_f32);
         if (cparams.flash_attn) {
             kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
         }

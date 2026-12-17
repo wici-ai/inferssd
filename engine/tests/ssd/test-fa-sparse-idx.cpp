@@ -978,10 +978,181 @@ void test_device_side_attn_rot_hadamard() {
     ggml_backend_free(cpu);
 }
 
+static void test_cpu_fa_sparse_prefix_vs_dense() {
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    require(cpu != nullptr, "CPU backend init failed");
+
+    struct prefix_case {
+        int64_t   hsk, hsv, nh, nr2, nr3, kv, nb, n_idx, prefix_max;
+        int32_t   n_kv_max;
+        bool      use_sinks;
+        bool      broadcast_prefix;
+        ggml_type type_kv;
+    };
+
+    const prefix_case cases[] = {
+        { 128, 128, 2, 4, 1, 320, 12, 32,  96,  0, false, false, GGML_TYPE_F16  },
+        { 128, 128, 2, 4, 1, 320,  1, 48, 160,  0, true,  false, GGML_TYPE_F16  },
+        {  64,  64, 2, 4, 2, 256,  8, 24,  64,  0, true,  false, GGML_TYPE_F16  },
+        {  64,  64, 2, 4, 2, 256,  8, 24,  64,  0, false, true,  GGML_TYPE_F16  },
+        { 128, 128, 2, 2, 1, 256, 10, 32,  64, 48, true,  false, GGML_TYPE_Q8_0 },
+        { 128, 128, 2, 4, 1, 256,  1, 32, 128,  0, false, false, GGML_TYPE_F32  },
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto & c = cases[ci];
+        const int64_t raw_kv     = c.kv - c.prefix_max;
+        const int32_t prefix_off = (int32_t) raw_kv;
+        const int64_t p_ne3      = c.broadcast_prefix ? 1 : c.nr3;
+
+        std::mt19937 gen(0x7100u + (uint32_t) ci);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        auto make_vec = [&](int64_t n) {
+            std::vector<float> v((size_t) n);
+            for (auto & x : v) x = dist(gen);
+            return v;
+        };
+
+        const std::vector<float> q_data = make_vec(c.hsk * c.nb * c.nh * c.nr2 * c.nr3);
+        const std::vector<float> k_f32  = make_vec(c.hsk * c.kv * c.nh * c.nr3);
+        const std::vector<float> v_f32  = make_vec(c.hsv * c.kv * c.nh * c.nr3);
+        const std::vector<float> s_data = make_vec(c.nh * c.nr2);
+
+        std::vector<int32_t>     idx_data((size_t) (c.n_idx * c.nb * c.nr3), -1);
+        std::vector<int32_t>     pfx_data((size_t) (c.nb * p_ne3), 0);
+        std::vector<ggml_fp16_t> dense_data((size_t) (c.kv * c.nb * c.nr3), ggml_fp32_to_fp16(-INFINITY));
+
+        for (int64_t s = 0; s < p_ne3; ++s) {
+            for (int64_t r = 0; r < c.nb; ++r) {
+                int32_t vis = (c.nb == 1) ? (int32_t) (c.prefix_max - 3)
+                            : (r == 0)    ? (int32_t) (c.prefix_max / 2)
+                            : (r == 1)    ? 0
+                            : (r == 2)    ? -4
+                            : (r == 3)    ? (int32_t) (c.prefix_max + 5)
+                            : (int32_t) ((r * 11 + s * 5 + 3) % (c.prefix_max + 1));
+                pfx_data[(size_t) (s * c.nb + r)] = vis;
+            }
+        }
+
+        const int64_t eff_cap = c.n_kv_max > 0 ? c.n_kv_max : (c.n_idx + c.prefix_max);
+        std::vector<int32_t> perm((size_t) raw_kv);
+        for (int64_t i = 0; i < raw_kv; ++i) perm[(size_t) i] = (int32_t) i;
+        for (int64_t s = 0; s < c.nr3; ++s) {
+            for (int64_t r = 0; r < c.nb; ++r) {
+                int32_t *     row  = idx_data.data()   + (s * c.nb + r) * c.n_idx;
+                ggml_fp16_t * drow = dense_data.data() + (s * c.nb + r) * c.kv;
+                int64_t valid_seen = 0;
+                if (!(c.nb >= 4 && r == 0)) {
+                    const int64_t keep = std::min<int64_t>(raw_kv, 1 + ((r * 13 + s * 7 + 5) % c.n_idx));
+                    for (int64_t k = 0; k < keep; ++k) {
+                        std::uniform_int_distribution<int64_t> d(k, raw_kv - 1);
+                        std::swap(perm[(size_t) k], perm[(size_t) d(gen)]);
+                    }
+                    for (int64_t j = 0; j < keep; ++j) {
+                        const int32_t cell = perm[(size_t) j];
+                        row[j] = cell;
+                        if (valid_seen < eff_cap) {
+                            drow[cell] = ggml_fp32_to_fp16(0.0f);
+                            ++valid_seen;
+                        }
+                    }
+                }
+                const int64_t ps  = p_ne3 > 1 ? s : 0;
+                const int32_t raw_vis = pfx_data[(size_t) (ps * c.nb + r)];
+                const int64_t vis = std::max<int64_t>(0, std::min<int64_t>(raw_vis, c.prefix_max));
+                for (int64_t j = 0; j < vis && valid_seen < eff_cap; ++j) {
+                    drow[prefix_off + j] = ggml_fp32_to_fp16(0.0f);
+                    ++valid_seen;
+                }
+            }
+        }
+
+        auto eval = [&](bool sparse_prefix) -> std::vector<float> {
+            const size_t ctx_size = 64 * ggml_tensor_overhead() + ggml_graph_overhead();
+            ggml_init_params params = { ctx_size, nullptr, true };
+            ggml_context_ptr ctx(ggml_init(params));
+
+            ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, c.hsk, c.nb, c.nh * c.nr2, c.nr3);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), c.type_kv,     c.hsk, c.kv, c.nh,         c.nr3);
+            ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), c.type_kv,     c.hsv, c.kv, c.nh,         c.nr3);
+            ggml_tensor * m = sparse_prefix
+                ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, c.n_idx, c.nb, 1, c.nr3)
+                : ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.kv,    c.nb, 1, c.nr3);
+            ggml_tensor * s = c.use_sinks ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, c.nh * c.nr2) : nullptr;
+            ggml_tensor * p = sparse_prefix ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, 1, c.nb, 1, p_ne3) : nullptr;
+
+            ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, 1.0f / std::sqrt((float) c.hsk), 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(out, s);
+            ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+            if (sparse_prefix) {
+                ggml_flash_attn_ext_set_mask_mode(out, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+                ggml_flash_attn_ext_set_sparse_prefix(out, p, prefix_off, (int32_t) c.prefix_max);
+                if (c.n_kv_max > 0) {
+                    ggml_flash_attn_ext_set_n_kv_max(out, c.n_kv_max);
+                }
+            }
+
+            ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu));
+            require(buf != nullptr, "alloc ctx tensors failed");
+
+            ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+            if (c.type_kv == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(k, k_f32.data(), 0, ggml_nbytes(k));
+                ggml_backend_tensor_set(v, v_f32.data(), 0, ggml_nbytes(v));
+            } else {
+                std::vector<uint8_t> k_q(ggml_nbytes(k));
+                std::vector<uint8_t> v_q(ggml_nbytes(v));
+                ggml_quantize_chunk(c.type_kv, k_f32.data(), k_q.data(), 0, c.kv * c.nh * c.nr3, c.hsk, nullptr);
+                ggml_quantize_chunk(c.type_kv, v_f32.data(), v_q.data(), 0, c.kv * c.nh * c.nr3, c.hsv, nullptr);
+                ggml_backend_tensor_set(k, k_q.data(), 0, k_q.size());
+                ggml_backend_tensor_set(v, v_q.data(), 0, v_q.size());
+            }
+            if (sparse_prefix) {
+                ggml_backend_tensor_set(m, idx_data.data(), 0, ggml_nbytes(m));
+                ggml_backend_tensor_set(p, pfx_data.data(), 0, ggml_nbytes(p));
+            } else {
+                ggml_backend_tensor_set(m, dense_data.data(), 0, ggml_nbytes(m));
+            }
+            if (s != nullptr) {
+                ggml_backend_tensor_set(s, s_data.data(), 0, ggml_nbytes(s));
+            }
+
+            require(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "cpu prefix graph compute failed");
+            std::vector<float> res((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            return res;
+        };
+
+        const std::vector<float> ref = eval(false);
+        const std::vector<float> got = eval(true);
+        require(ref.size() == got.size(), "prefix size mismatch");
+        double max_abs = 0.0;
+        double mse_ab = 0.0;
+        double mse_a0 = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            require(std::isfinite(got[i]), "non-finite sparse_prefix output");
+            const double d = std::fabs((double) got[i] - (double) ref[i]);
+            max_abs = std::max(max_abs, d);
+            mse_ab += d * d;
+            mse_a0 += (double) ref[i] * (double) ref[i];
+        }
+        const double tol = (c.type_kv == GGML_TYPE_F16) ? 2e-3 : 1e-4;
+        const double nmse = mse_a0 > 0.0 ? (mse_ab / mse_a0) : mse_ab;
+        require(max_abs < tol && nmse < 1e-4,
+                "CPU SPARSE_IDX + sparse_prefix diverged from dense F16 FA reference: ci=" +
+                std::to_string(ci) + " max_abs=" + std::to_string(max_abs) + " nmse=" + std::to_string(nmse));
+    }
+
+    ggml_backend_free(cpu);
+}
+
 } // namespace
 
 int main() {
     test_cpu_fa_sparse_idx_vs_dense();
+    test_cpu_fa_sparse_prefix_vs_dense();
     test_top_k_idx_vs_top_k_mask();
     test_spilled_kv_pack_i32_vs_f16();
     test_kv_cache_sparse_idx();

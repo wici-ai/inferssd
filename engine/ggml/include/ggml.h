@@ -2542,6 +2542,23 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // For GGML_FLASH_ATTN_MASK_SPARSE_IDX, append clamp(prefix_vis[row], 0, prefix_max)
+    // consecutive KV indices starting at prefix_offset after the valid mask indices.
+    // Set a tighter n_kv_max after attaching the prefix to cap the combined row.
+    // prefix_vis: contiguous I32 [1, n_batch_pad, 1, ne53], ne53 == 1 or ne53 == mask->ne[3].
+    // Stored in src[5], op_params[6] = prefix_offset, op_params[7] = prefix_max.
+    GGML_API void ggml_flash_attn_ext_set_sparse_prefix(
+            struct ggml_tensor * a,
+            struct ggml_tensor * prefix_vis,
+            int32_t              prefix_offset,
+            int32_t              prefix_max);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_sparse_prefix_offset(
+            const struct ggml_tensor * a);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_sparse_prefix_max(
+            const struct ggml_tensor * a);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

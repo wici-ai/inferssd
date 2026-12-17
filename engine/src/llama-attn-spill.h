@@ -971,9 +971,10 @@ static inline size_t llm_spilled_kv_active_bytes_fa(const ggml_tensor * fa) {
         if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
             int32_t n_kv_max = 0;
             std::memcpy(&n_kv_max, fa->op_params + 4, sizeof(n_kv_max));
+            const int64_t sp_cap = mask->ne[0] + (fa->src[5] ? (int64_t) ggml_flash_attn_ext_get_sparse_prefix_max(fa) : 0);
             active_rows = (n_kv_max > 0)
-                ? std::min<int64_t>(n_kv_max, mask->ne[0])
-                : mask->ne[0];
+                ? std::min<int64_t>(n_kv_max, sp_cap)
+                : sp_cap;
         }
     }
     if (active_rows <= 0) {
