@@ -424,13 +424,13 @@ ggml_tensor * llm_build_deepseek4::build_overlap_compressed_kv_from_state(
     return comp;
 }
 
-ggml_tensor * llm_build_deepseek4::build_lid_top_k(
+llm_build_deepseek4::lid_inputs llm_build_deepseek4::build_lid_inputs(
         llm_graph_input_dsv4 * inp_dsv4,
         ggml_tensor * qr,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
         int           il) const {
-    const auto & layer = model.layers[il];
+    const auto & layer   = model.layers[il];
     const auto & inp_lid = inp_dsv4->get_lid();
     const int64_t n_embd_indexer_head      = hparams.indexer_head_size;
     const int64_t n_embd_indexer_head_rope = hparams.n_rot();
@@ -469,19 +469,31 @@ ggml_tensor * llm_build_deepseek4::build_lid_top_k(
             indexer_k->nb[1], indexer_k->nb[2], indexer_k->nb[3], 0);
     cb(indexer_k, "lid_k", il);
 
-    const int64_t n_stream = indexer_k->ne[3];
-    indexer_q = ggml_view_4d(ctx0, indexer_q,
-            indexer_q->ne[0], indexer_q->ne[1], indexer_q->ne[2] / n_stream, n_stream,
-            indexer_q->nb[1], indexer_q->nb[2], indexer_q->nb[2] * (indexer_q->ne[2] / n_stream), 0);
-    indexer_weights = ggml_view_4d(ctx0, indexer_weights,
-            indexer_weights->ne[0], indexer_weights->ne[1] / n_stream, indexer_weights->ne[2], n_stream,
-            indexer_weights->nb[1], indexer_weights->nb[1] * (indexer_weights->ne[1] / n_stream),
-            indexer_weights->nb[1] * (indexer_weights->ne[1] / n_stream), 0);
+    return { indexer_q, indexer_k, indexer_weights };
+}
+
+ggml_tensor * llm_build_deepseek4::build_lid_top_k(
+        llm_graph_input_dsv4 * inp_dsv4,
+        ggml_tensor * qr,
+        ggml_tensor * cur,
+        ggml_tensor * inp_pos,
+        int           il) const {
+    const auto & inp_lid = inp_dsv4->get_lid();
+    lid_inputs lid = build_lid_inputs(inp_dsv4, qr, cur, inp_pos, il);
+
+    const int64_t n_stream = lid.k->ne[3];
+    ggml_tensor * indexer_q = ggml_view_4d(ctx0, lid.q,
+            lid.q->ne[0], lid.q->ne[1], lid.q->ne[2] / n_stream, n_stream,
+            lid.q->nb[1], lid.q->nb[2], lid.q->nb[2] * (lid.q->ne[2] / n_stream), 0);
+    ggml_tensor * indexer_weights = ggml_view_4d(ctx0, lid.weights,
+            lid.weights->ne[0], lid.weights->ne[1] / n_stream, lid.weights->ne[2], n_stream,
+            lid.weights->nb[1], lid.weights->nb[1] * (lid.weights->ne[1] / n_stream),
+            lid.weights->nb[1] * (lid.weights->ne[1] / n_stream), 0);
 
     ggml_tensor * lid_mask = inp_lid.kq_mask->type == GGML_TYPE_F16
         ? inp_lid.kq_mask
         : ggml_cast(ctx0, inp_lid.kq_mask, GGML_TYPE_F16);
-    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, lid_mask);
+    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, lid.k, indexer_weights, lid_mask);
     cb(indexer_score, "lid_score_masked", il);
 
     const uint32_t n_top_k = indexer_score->ne[0] < hparams.indexer_top_k ? indexer_score->ne[0] : hparams.indexer_top_k;
@@ -539,9 +551,10 @@ ggml_tensor * llm_build_deepseek4::build_csa_lid_attention(
         float         kq_scale,
         int           il) const {
     const auto & inp_csa = inp_dsv4->get_csa();
+    const auto & inp_lid = inp_dsv4->get_lid();
     GGML_ASSERT(inp_csa.kq_mask);
-
-    ggml_tensor * top_k = build_lid_top_k(inp_dsv4, qr, cur, inp_pos, il);
+    GGML_ASSERT(inp_lid.kq_mask);
+    GGML_ASSERT(inp_lid.k_rot);
 
     ggml_tensor * k_rot = inp_attn->self_k_rot;
     if (k_rot) {
@@ -572,13 +585,51 @@ ggml_tensor * llm_build_deepseek4::build_csa_lid_attention(
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, csa_k, 2);
     cb(k_all, "csa_k_all", il);
 
-    ggml_tensor * raw_mask = inp_attn->get_kq_mask();
-    ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
+    const int64_t n_lid    = inp_lid.kq_mask->ne[0];
+    const int64_t n_top_k  = std::min<int64_t>(n_lid, hparams.indexer_top_k);
+    const int64_t n_raw    = raw_k->ne[2];
+    const int64_t n_stream = csa_k->ne[3];
+    const int64_t nt       = cur->ne[1];
+    ggml_tensor * raw_idxs = inp_attn->get_kq_raw_idxs();
+    ggml_tensor * mask_or_vis = inp_lid.kq_visible ? inp_lid.kq_visible : inp_lid.kq_mask;
 
-    ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
-    cb(kq_mask, "csa_lid_kq_mask", il);
+    ggml_tensor * kq_mask  = nullptr;
+    int64_t       n_kv_max = 0;
 
-    const int64_t n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
+    if (raw_idxs != nullptr && n_stream == 1 && n_csa == n_lid &&
+            raw_idxs->ne[0] > 0 && raw_idxs->ne[1] == nt && raw_idxs->ne[2] == 1 && raw_idxs->ne[3] == 1 &&
+            can_use_fa_sparse_idx(model.dev_layer(il),
+                q->ne[0], q->ne[0], q->ne[2] / k_all->ne[3], k_all->ne[2],
+                q->ne[1], k_all->ne[1], k_all->ne[3], n_top_k + raw_idxs->ne[0],
+                k_all->type, k_all->type, sinks != nullptr)) {
+        ggml_tensor * lid_k_cache = inp_dsv4->mctx->get_lid()->get_k(ctx0, il);
+        const int64_t n_tile = indexer_tile_tokens(n_lid, nt);
+        if (mask_or_vis != nullptr &&
+                (mask_or_vis->type == GGML_TYPE_I32 || mask_or_vis->type == GGML_TYPE_F16) &&
+                can_use_lightning_indexer_select(model.dev_layer(il),
+                hparams.indexer_head_size, hparams.indexer_n_head, nt, n_lid, lid_k_cache->type,
+                0, n_top_k, raw_idxs->ne[0], n_csa, n_raw,
+                0, n_tile, mask_or_vis->type == GGML_TYPE_I32, /*per_token_weights=*/true)) {
+            lid_inputs lid = build_lid_inputs(inp_dsv4, qr, cur, inp_pos, il);
+            kq_mask = ggml_lightning_indexer_select(
+                    ctx0, lid.q, lid.k, lid.weights, mask_or_vis, nullptr, raw_idxs,
+                    (int32_t) n_top_k, (int32_t) n_csa, (int32_t) n_raw, 0, (int32_t) n_tile);
+            cb(kq_mask, "csa_lid_top_k_idx", il);
+            n_kv_max = kq_mask->ne[0];
+        }
+    }
+
+    if (kq_mask == nullptr) {
+        ggml_tensor * top_k = build_lid_top_k(inp_dsv4, qr, cur, inp_pos, il);
+
+        ggml_tensor * raw_mask = inp_attn->get_kq_mask();
+        ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
+
+        kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
+        cb(kq_mask, "csa_lid_kq_mask", il);
+        n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
+    }
+
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
@@ -628,13 +679,38 @@ ggml_tensor * llm_build_deepseek4::build_hca_attention(
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, hca_k, 2);
     cb(k_all, "hca_k_all", il);
 
-    ggml_tensor * raw_mask = inp_attn->get_kq_mask();
-    ggml_tensor * hca_mask = inp_hca.kq_mask;
+    ggml_tensor * raw_idxs      = inp_attn->get_kq_raw_idxs();
+    ggml_tensor * kq_mask       = nullptr;
+    ggml_tensor * prefix_vis    = nullptr;
+    int64_t       prefix_offset = 0;
+    int64_t       prefix_max    = 0;
+    int64_t       n_kv_max      = 0;
+    const int64_t n_stream      = k_all->ne[3];
+    const int64_t n_q_per_s     = q->ne[2] / n_stream;
+    const int64_t n_raw         = raw_k->ne[2];
+    if (raw_idxs != nullptr && inp_hca.kq_visible != nullptr &&
+            can_use_fa_sparse_idx(model.dev_layer(il),
+                q->ne[0], q->ne[0], n_q_per_s, k_all->ne[2],
+                q->ne[1], k_all->ne[1], n_stream, raw_idxs->ne[0],
+                k_all->type, k_all->type, sinks != nullptr,
+                n_raw, n_hca)) {
+        kq_mask       = raw_idxs;
+        prefix_vis    = ggml_reshape_4d(ctx0, inp_hca.kq_visible, 1, n_q_per_s, 1, n_stream);
+        prefix_offset = n_raw;
+        prefix_max    = n_hca;
+        n_kv_max      = raw_idxs->ne[0] + n_hca;
+        cb(prefix_vis, "hca_prefix_vis", il);
+    } else {
+        ggml_tensor * raw_mask = inp_attn->get_kq_mask();
+        ggml_tensor * hca_mask = inp_hca.kq_mask;
+        kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
+        cb(kq_mask, "hca_kq_mask", il);
+    }
 
-    ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
-    cb(kq_mask, "hca_kq_mask", il);
-
-    ggml_tensor * out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, sinks, nullptr, 0, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(
+            q, k_all, k_all, nullptr, kq_mask, sinks, nullptr,
+            n_kv_max, kq_scale, il,
+            prefix_vis, prefix_offset, prefix_max);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -665,10 +741,18 @@ ggml_tensor * llm_build_deepseek4::build_raw_attention(
 
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
-    ggml_tensor * kq_mask = inp_attn->get_kq_mask();
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * raw_idxs = inp_attn->get_kq_raw_idxs();
+    ggml_tensor * kq_mask  = inp_attn->get_kq_mask();
+    int64_t       n_kv_max = 0;
+    if (raw_idxs != nullptr && can_use_fa_sparse_idx(model.dev_layer(il),
+            q->ne[0], q->ne[0], q->ne[2] / k->ne[3], k->ne[2],
+            q->ne[1], k->ne[1], k->ne[3], raw_idxs->ne[0], k->type, k->type, sinks != nullptr)) {
+        kq_mask  = raw_idxs;
+        n_kv_max = raw_idxs->ne[0];
+    }
 
-    ggml_tensor * out = build_attn_mha(q, k, k, nullptr, kq_mask, sinks, nullptr, 0, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q, k, k, nullptr, kq_mask, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -1062,8 +1146,6 @@ llm_build_deepseek4::llm_build_deepseek4(const llama_model & model, const llm_gr
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     llm_graph_input_dsv4     * inp_dsv4 = build_inp_dsv4();
-    llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
-    ggml_build_forward_expand(gf, inp_attn->get_kq_mask());
 
     const int64_t hc = hparams.dsv4_hc_mult;
     ggml_tensor * inpL = ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens);

@@ -1295,7 +1295,9 @@ struct llm_graph_context {
             int64_t   n_idx,
             ggml_type type_k,
             ggml_type type_v,
-            bool      has_sinks);
+            bool      has_sinks,
+            int64_t   prefix_offset = 0,
+            int64_t   prefix_max = 0);
 
     bool can_use_fa_sparse_idx(
             ggml_backend_dev_t dev,
@@ -1309,7 +1311,9 @@ struct llm_graph_context {
             int64_t   n_idx,
             ggml_type type_k,
             ggml_type type_v,
-            bool      has_sinks) const;
+            bool      has_sinks,
+            int64_t   prefix_offset = 0,
+            int64_t   prefix_max = 0) const;
 
     static int64_t indexer_tile_tokens(
             int64_t n_pool,
@@ -1344,7 +1348,10 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * sparse_prefix_vis = nullptr,
+                int64_t   sparse_prefix_offset = 0,
+                int64_t   sparse_prefix_max = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

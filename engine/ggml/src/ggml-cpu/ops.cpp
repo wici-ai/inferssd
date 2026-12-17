@@ -8853,6 +8853,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const bool is_range_mask = mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
     const bool is_sparse_idx = mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
     const int32_t n_kv_max   = is_sparse_idx ? ggml_get_op_params_i32(dst, 4) : 0;
+    const ggml_tensor * prefix_vis = is_sparse_idx ? dst->src[5] : NULL;
+    const int32_t prefix_offset = prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0;
+    const int32_t prefix_max    = prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0;
+    const int64_t mask_len      = is_sparse_idx ? mask->ne[0] : 0;
 
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
@@ -8886,6 +8890,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             const int32_t * rp = (const int32_t *)((const char *) mask->data + iq1*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]);
             ic_lo = std::max<int64_t>(ic_start, rp[0]);
             ic_hi = std::min<int64_t>(ic_end,   rp[1]);
+        } else if (is_sparse_idx && prefix_vis != NULL) {
+            int32_t vis = *(const int32_t *)((const char *) prefix_vis->data + iq1*prefix_vis->nb[1] + (iq3%prefix_vis->ne[3])*prefix_vis->nb[3]);
+            vis = std::max<int32_t>(0, std::min<int32_t>(vis, prefix_max));
+            vis = std::min<int32_t>(vis, (int32_t) std::max<int64_t>(0, nek1 - prefix_offset));
+            ic_hi = std::min<int64_t>(ic_end, mask_len + (int64_t) vis);
         }
 
         // k indices
@@ -8907,7 +8916,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         for (int64_t is = ic_lo; is < ic_hi; ++is) {
             int64_t ic = is;
             if (is_sparse_idx) {
-                ic = (int64_t) sp[is];
+                ic = (is < mask_len) ? (int64_t) sp[is] : (int64_t) prefix_offset + (is - mask_len);
                 if (ic < 0 || ic >= nek1) {
                     continue;
                 }
@@ -9974,6 +9983,17 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
     const bool shared_mask    = is_dense_mask && mask->ne[2] == 1;
     const ggml_fp16_t * mp0   = shared_mask ? (const ggml_fp16_t *) mask->data : nullptr;
     const int32_t     * sp    = is_sparse_idx ? (const int32_t *) ((const char *) mask->data + row * mask->nb[1]) : nullptr;
+    const ggml_tensor * prefix_vis    = is_sparse_idx ? dst->src[5] : nullptr;
+    const int32_t       prefix_offset = prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0;
+    const int32_t       prefix_max    = prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0;
+    const int64_t       mask_len      = is_sparse_idx ? mask->ne[0] : 0;
+    int64_t             prefix_vis_n  = 0;
+    if (prefix_vis != nullptr && prefix_max > 0) {
+        int32_t vis = *(const int32_t *) ((const char *) prefix_vis->data + row * prefix_vis->nb[1]);
+        vis = std::max<int32_t>(0, std::min<int32_t>(vis, prefix_max));
+        vis = std::min<int32_t>(vis, (int32_t) std::max<int64_t>(0, nek1 - prefix_offset));
+        prefix_vis_n = vis;
+    }
     const bool is_interleaved = (nek2 > 1) && (nbk1 > nbk2 || nbv1 > nbv2) && (!is_dense_mask || shared_mask);
 
     float * thread_base    = (float *) params->wdata + (size_t) params->ith * per_thread;
@@ -10141,8 +10161,9 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
                 flush_all_heads();
             }
         } else if (is_sparse_idx) {
-            for (int64_t is = ic_start; is < ic_end; ++is) {
-                const int64_t ic = (int64_t) sp[is];
+            const int64_t sp_end = prefix_vis != nullptr ? std::min<int64_t>(ic_end, mask_len + prefix_vis_n) : ic_end;
+            for (int64_t is = ic_start; is < sp_end; ++is) {
+                const int64_t ic = (is < mask_len) ? (int64_t) sp[is] : (int64_t) prefix_offset + (is - mask_len);
                 if (ic < 0 || ic >= nek1) {
                     continue;
                 }
@@ -10208,8 +10229,9 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
                     flush_one_group();
                 }
             } else if (is_sparse_idx) {
-                for (int64_t is = ic_start; is < ic_end; ++is) {
-                    const int64_t ic = (int64_t) sp[is];
+                const int64_t sp_end = prefix_vis != nullptr ? std::min<int64_t>(ic_end, mask_len + prefix_vis_n) : ic_end;
+                for (int64_t is = ic_start; is < sp_end; ++is) {
+                    const int64_t ic = (is < mask_len) ? (int64_t) sp[is] : (int64_t) prefix_offset + (is - mask_len);
                     if (ic < 0 || ic >= nek1) {
                         continue;
                     }
@@ -10399,7 +10421,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool is_range_mask  = dst->src[3] != NULL && mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
     const bool is_sparse_idx  = dst->src[3] != NULL && mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
     const int32_t n_kv_max    = is_sparse_idx ? ggml_get_op_params_i32(dst, 4) : 0;
-    const int64_t kv_loop_len = is_sparse_idx ? dst->src[3]->ne[0] : nek1;
+    const int64_t prefix_max  = (is_sparse_idx && dst->src[5] != NULL) ? (int64_t) ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0;
+    const int64_t kv_loop_len = is_sparse_idx ? (dst->src[3]->ne[0] + prefix_max) : nek1;
 
     int64_t loop_lo = 0;
     int64_t loop_hi = kv_loop_len;
@@ -10437,8 +10460,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // A sparse mask's capacity overstates work when it contains padding or holes.
     for (int64_t row = 0; use_split_kv_path && sparse_verify && row < neq1; ++row) {
+        const int64_t idx_len = std::min<int64_t>(active_len, dst->src[3]->ne[0]);
         const auto * indices = (const int32_t *) ((const char *) dst->src[3]->data + row * dst->src[3]->nb[1]);
-        use_split_kv_path = std::all_of(indices, indices + active_len, [=](int32_t i) { return i >= 0 && i < nek1; });
+        use_split_kv_path = std::all_of(indices, indices + idx_len, [=](int32_t i) { return i >= 0 && i < nek1; });
+        if (use_split_kv_path && dst->src[5] != NULL && prefix_max > 0) {
+            const int32_t vis = *(const int32_t *) ((const char *) dst->src[5]->data + row * dst->src[5]->nb[1]);
+            use_split_kv_path = (vis >= prefix_max);
+        }
     }
 
     if (use_split_kv_path) {

@@ -3224,10 +3224,13 @@ bool llm_graph_context::can_use_fa_sparse_idx(
         int64_t   n_idx,
         ggml_type type_k,
         ggml_type type_v,
-        bool      has_sinks) const {
+        bool      has_sinks,
+        int64_t   prefix_offset,
+        int64_t   prefix_max) const {
     return can_use_fa_sparse_idx(
             hparams, cparams, dev, backend_cpu,
-            dk, dv, n_q, n_kv, n_h, n_h_kv, n_stream, n_idx, type_k, type_v, has_sinks);
+            dk, dv, n_q, n_kv, n_h, n_h_kv, n_stream, n_idx, type_k, type_v, has_sinks,
+            prefix_offset, prefix_max);
 }
 
 bool llm_graph_context::can_use_fa_sparse_idx(
@@ -3245,11 +3248,17 @@ bool llm_graph_context::can_use_fa_sparse_idx(
         int64_t   n_idx,
         ggml_type type_k,
         ggml_type type_v,
-        bool      has_sinks) {
+        bool      has_sinks,
+        int64_t   prefix_offset,
+        int64_t   prefix_max) {
     if (!llama_fa_sparse_idx_enabled() || !cparams.flash_attn || hparams.f_max_alibi_bias != 0.0f) {
         return false;
     }
     if (dk <= 0 || dv <= 0 || n_q <= 0 || n_kv <= 0 || n_h <= 0 || n_h_kv <= 0 || n_stream <= 0 || n_idx <= 0) {
+        return false;
+    }
+    if (prefix_offset < 0 || prefix_max < 0 || prefix_offset > INT32_MAX || prefix_max > INT32_MAX ||
+            prefix_offset + prefix_max > n_kv || n_idx + prefix_max > INT32_MAX) {
         return false;
     }
 
@@ -3274,12 +3283,16 @@ bool llm_graph_context::can_use_fa_sparse_idx(
     ggml_tensor * v    = ggml_new_tensor_4d(probe_ctx, eff_v,         dv, n_kv, n_h_kv, n_stream);
     ggml_tensor * mask = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, n_idx, n_q, 1, n_stream);
     ggml_tensor * sinks = has_sinks ? ggml_new_tensor_1d(probe_ctx, GGML_TYPE_F32, n_h) : nullptr;
+    ggml_tensor * prefix_vis = prefix_max > 0 ? ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, 1, n_q, 1, n_stream) : nullptr;
 
     ggml_tensor * fa = ggml_flash_attn_ext(probe_ctx, q, k, v, mask, 1.0f, 0.0f,
             hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
     ggml_flash_attn_ext_add_sinks(fa, sinks);
     ggml_flash_attn_ext_set_mask_mode(fa, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
-    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx));
+    if (prefix_vis != nullptr) {
+        ggml_flash_attn_ext_set_sparse_prefix(fa, prefix_vis, static_cast<int32_t>(prefix_offset), static_cast<int32_t>(prefix_max));
+    }
+    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx + prefix_max));
     ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
 
     const bool supported = ggml_backend_dev_supports_op(target_dev, fa);
@@ -3371,7 +3384,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * sparse_prefix_vis,
+             int64_t   sparse_prefix_offset,
+             int64_t   sparse_prefix_max) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const bool is_spilled_fa = use_flash_attn &&
@@ -3392,7 +3408,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const size_t pinned_active_bytes = pinned_eligible
         ? llm_spilled_kv_active_bytes_pre_permute(k, v, n_kv_max)
         : 0;
-    if (!cpu_spilled_decode && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+    if (!cpu_spilled_decode && !sparse_prefix_vis && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
@@ -3455,6 +3471,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (n_kv_max > 0) {
             if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
                 ggml_flash_attn_ext_set_mask_mode(cur, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+                if (sparse_prefix_vis != nullptr && sparse_prefix_max > 0) {
+                    GGML_ASSERT(sparse_prefix_offset >= 0 && sparse_prefix_offset <= INT32_MAX);
+                    GGML_ASSERT(sparse_prefix_max <= INT32_MAX);
+                    ggml_flash_attn_ext_set_sparse_prefix(cur, sparse_prefix_vis,
+                            static_cast<int32_t>(sparse_prefix_offset),
+                            static_cast<int32_t>(sparse_prefix_max));
+                }
             }
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));

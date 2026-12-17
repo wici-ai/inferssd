@@ -6993,6 +6993,7 @@ kernel void kernel_flash_attn_ext_sparse_idx_i32(
         constant ggml_metal_kargs_flash_attn_ext_sparse_idx & args,
         device const char * mask,
         device       char * dst,
+        device const char * prefix_vis,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -7087,6 +7088,21 @@ kernel void kernel_flash_attn_ext_sparse_idx_i32(
         if (total >= (uint32_t) args.n_kv_max) {
             break;
         }
+    }
+
+    if (args.prefix_max > 0 && total < (uint32_t) args.n_kv_max) {
+        const int32_t i53 = args.ne53 > 1 ? i3 : 0;
+        int32_t vis = *(device const int32_t *) (prefix_vis +
+                (uint64_t) i1 * args.nb51 +
+                (uint64_t) i53 * args.nb53);
+        vis = max(0, min(vis, args.prefix_max));
+        vis = min(vis, max(0, args.ne11 - args.prefix_offset));
+        const uint32_t rem  = (uint32_t) args.n_kv_max - total;
+        const uint32_t emit = min((uint32_t) vis, rem);
+        for (uint32_t j = tid; j < emit; j += BLOCK) {
+            out_idx[total + j] = args.prefix_offset + (int32_t) j;
+        }
+        total += emit;
     }
 
     if (tid == 0) {

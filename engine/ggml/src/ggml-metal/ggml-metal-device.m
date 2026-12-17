@@ -1309,6 +1309,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 576) {
                 return false;
             }
+            if (op->src[5] && (!op->src[3] || ggml_flash_attn_ext_get_mask_mode(op) != GGML_FLASH_ATTN_MASK_SPARSE_IDX)) {
+                return false;
+            }
             if (op->src[3]) {
                 const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(op);
                 if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
@@ -1323,12 +1326,28 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     if (op->src[0]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0 || op->src[1]->ne[0] < op->src[2]->ne[0]) {
                         return false;
                     }
+                    int64_t sp_cap = op->src[3]->ne[0];
+                    if (op->src[5]) {
+                        const int32_t prefix_offset = ggml_flash_attn_ext_get_sparse_prefix_offset(op);
+                        const int32_t prefix_max    = ggml_flash_attn_ext_get_sparse_prefix_max(op);
+                        if (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]) ||
+                                op->src[5]->ne[0] != 1 || op->src[5]->ne[1] < op->src[0]->ne[1] || op->src[5]->ne[2] != 1 ||
+                                (op->src[5]->ne[3] != 1 && op->src[5]->ne[3] != op->src[3]->ne[3]) ||
+                                prefix_offset < 0 || prefix_max < 0 ||
+                                (int64_t) prefix_offset + (int64_t) prefix_max > op->src[1]->ne[1]) {
+                            return false;
+                        }
+                        sp_cap += (int64_t) prefix_max;
+                    }
+                    if (sp_cap > INT32_MAX) {
+                        return false;
+                    }
                     int32_t sp_max = ggml_get_op_params_i32(op, 4);
-                    if (sp_max <= 0 || sp_max > op->src[3]->ne[0]) {
-                        sp_max = (int32_t) op->src[3]->ne[0];
+                    if (sp_max <= 0 || sp_max > sp_cap) {
+                        sp_max = (int32_t) sp_cap;
                     }
                     const int64_t sp_stride = GGML_PAD((int64_t) sp_max + 4, 4);
-                    const bool can_chunk = op->src[0]->ne[3] == 1 && op->ne[3] == 1 && op->src[3]->ne[2] == 1 && op->src[3]->ne[3] == 1;
+                    const bool can_chunk = op->src[0]->ne[3] == 1 && op->ne[3] == 1 && op->src[3]->ne[2] == 1 && op->src[3]->ne[3] == 1 && (!op->src[5] || op->src[5]->ne[3] == 1);
                     const int64_t sp_rows = can_chunk ? 32 : op->src[0]->ne[1];
                     const uint64_t sp_bytes = (uint64_t) sp_rows * (uint64_t) op->src[3]->ne[3] * (uint64_t) sp_stride * sizeof(int32_t);
                     if (sp_bytes > 256ULL * 1024 * 1024) {

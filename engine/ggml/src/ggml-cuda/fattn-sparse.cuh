@@ -18,9 +18,26 @@ static inline int32_t ggml_cuda_flash_attn_sparse_n_kv_max(const ggml_tensor * d
         if (mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || Q->ne[1] <= 0 || mask->ne[3] <= 0) {
             return 0;
         }
+        int64_t sp_cap = mask->ne[0];
+        const ggml_tensor * prefix_vis = dst->src[5];
+        if (prefix_vis != nullptr) {
+            const int32_t prefix_offset = ggml_flash_attn_ext_get_sparse_prefix_offset(dst);
+            const int32_t prefix_max    = ggml_flash_attn_ext_get_sparse_prefix_max(dst);
+            if (prefix_vis->type != GGML_TYPE_I32 || !ggml_is_contiguous(prefix_vis) ||
+                    prefix_vis->ne[0] != 1 || prefix_vis->ne[1] < Q->ne[1] || prefix_vis->ne[2] != 1 ||
+                    (prefix_vis->ne[3] != 1 && prefix_vis->ne[3] != mask->ne[3]) ||
+                    prefix_offset < 0 || prefix_max < 0 ||
+                    (int64_t) prefix_offset + (int64_t) prefix_max > K->ne[1]) {
+                return 0;
+            }
+            sp_cap += (int64_t) prefix_max;
+        }
+        if (sp_cap > INT32_MAX) {
+            return 0;
+        }
         int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-        if (n_kv_max <= 0 || n_kv_max > mask->ne[0]) {
-            n_kv_max = (int32_t) mask->ne[0];
+        if (n_kv_max <= 0 || n_kv_max > sp_cap) {
+            n_kv_max = (int32_t) sp_cap;
         }
         const int64_t sp_stride = GGML_PAD((int64_t) n_kv_max, 128);
         const size_t  one_row_bytes = size_t(32 + sp_stride) * sizeof(int32_t);
@@ -55,6 +72,9 @@ void ggml_cuda_flash_attn_sparse_compact(
         const ggml_tensor * Q,
         const ggml_tensor * K,
         const ggml_tensor * mask,
+        const ggml_tensor * prefix_vis,
+        int32_t             prefix_offset,
+        int32_t             prefix_max,
         int32_t           * sp_buf,
         half              * sp_mask,
         int32_t             n_kv_max,
@@ -356,7 +376,12 @@ void launch_fattn_sparse_mma(
         if (!is_sparse_idx) {
             sp_mask.alloc(sp_mask_el);
         }
-        ggml_cuda_flash_attn_sparse_compact(Q, K, mask, sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
+        ggml_cuda_flash_attn_sparse_compact(
+                Q, K, mask,
+                is_sparse_idx ? dst->src[5] : nullptr,
+                is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0,
+                is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0,
+                sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
     }
 
     const int ntiles_x     = (int) Q->ne[1];

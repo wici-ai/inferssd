@@ -3859,9 +3859,12 @@ static constexpr int64_t METAL_FA_SPARSE_MAX_ROWS = 2048;
 static constexpr size_t  METAL_FA_SPARSE_MAX_BYTES = 256ULL * 1024 * 1024;
 
 static bool ggml_metal_op_flash_attn_ext_can_chunk(const ggml_tensor * op) {
-    const ggml_tensor * q    = op->src[0];
-    const ggml_tensor * mask = op->src[3];
-    return q->ne[3] == 1 && op->ne[3] == 1 && (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1));
+    const ggml_tensor * q          = op->src[0];
+    const ggml_tensor * mask       = op->src[3];
+    const ggml_tensor * prefix_vis = op->src[5];
+    return q->ne[3] == 1 && op->ne[3] == 1 &&
+           (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
+           (!prefix_vis || prefix_vis->ne[3] == 1);
 }
 
 static int64_t ggml_metal_op_flash_attn_ext_sparse_chunk_rows(const ggml_tensor * op, int32_t sp_max) {
@@ -3890,9 +3893,26 @@ static int32_t ggml_metal_op_flash_attn_ext_sparse_max(const ggml_tensor * op) {
         if (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] < 1) {
             return 0;
         }
+        int64_t sp_cap = op->src[3]->ne[0];
+        const ggml_tensor * prefix_vis = op->src[5];
+        if (prefix_vis != nullptr) {
+            const int32_t prefix_offset = ggml_flash_attn_ext_get_sparse_prefix_offset(op);
+            const int32_t prefix_max    = ggml_flash_attn_ext_get_sparse_prefix_max(op);
+            if (prefix_vis->type != GGML_TYPE_I32 || !ggml_is_contiguous(prefix_vis) ||
+                    prefix_vis->ne[0] != 1 || prefix_vis->ne[1] < op->src[0]->ne[1] || prefix_vis->ne[2] != 1 ||
+                    (prefix_vis->ne[3] != 1 && prefix_vis->ne[3] != op->src[3]->ne[3]) ||
+                    prefix_offset < 0 || prefix_max < 0 ||
+                    (int64_t) prefix_offset + (int64_t) prefix_max > op->src[1]->ne[1]) {
+                return 0;
+            }
+            sp_cap += (int64_t) prefix_max;
+        }
+        if (sp_cap > INT32_MAX) {
+            return 0;
+        }
         int32_t n_kv_max = ggml_get_op_params_i32(op, 4);
-        if (n_kv_max <= 0 || n_kv_max > op->src[3]->ne[0]) {
-            n_kv_max = (int32_t) op->src[3]->ne[0];
+        if (n_kv_max <= 0 || n_kv_max > sp_cap) {
+            n_kv_max = (int32_t) sp_cap;
         }
         const int64_t ne01      = op->src[0]->ne[1];
         const int64_t ne32      = op->src[3]->ne[2];
@@ -4129,17 +4149,23 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
     auto encode_sparse_idx = [&]() {
         assert(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
 
+        const ggml_tensor * prefix_vis = is_sparse_idx ? op->src[5] : nullptr;
         ggml_metal_kargs_flash_attn_ext_sparse_idx args_sp = {
-            /*.ne01      =*/ ne01,
-            /*.ne11      =*/ ne11,
-            /*.ne30      =*/ ne30,
-            /*.ne32      =*/ ne32,
-            /*.ne33      =*/ ne33,
-            /*.nb31      =*/ nb31,
-            /*.nb32      =*/ nb32,
-            /*.nb33      =*/ nb33,
-            /*.n_kv_max  =*/ sp_max,
-            /*.sp_stride =*/ sp_stride,
+            /*.ne01          =*/ ne01,
+            /*.ne11          =*/ ne11,
+            /*.ne30          =*/ ne30,
+            /*.ne32          =*/ ne32,
+            /*.ne33          =*/ ne33,
+            /*.nb31          =*/ nb31,
+            /*.nb32          =*/ nb32,
+            /*.nb33          =*/ nb33,
+            /*.n_kv_max      =*/ sp_max,
+            /*.sp_stride     =*/ sp_stride,
+            /*.ne53          =*/ prefix_vis ? (int32_t) prefix_vis->ne[3] : 0,
+            /*.nb51          =*/ prefix_vis ? (uint64_t) prefix_vis->nb[1] : 0,
+            /*.nb53          =*/ prefix_vis ? (uint64_t) prefix_vis->nb[3] : 0,
+            /*.prefix_offset =*/ prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_offset(op) : 0,
+            /*.prefix_max    =*/ prefix_vis ? ggml_flash_attn_ext_get_sparse_prefix_max(op) : 0,
         };
 
         auto pipeline_sp = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_idx(lib, op);
@@ -4148,6 +4174,10 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
         ggml_metal_encoder_set_bytes   (enc, &args_sp, sizeof(args_sp), 0);
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  2);
+        if (is_sparse_idx) {
+            ggml_metal_buffer_id bid_src5 = prefix_vis ? ggml_metal_get_buffer_id(prefix_vis) : bid_src3;
+            ggml_metal_encoder_set_buffer(enc, bid_src5, 3);
+        }
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne32, ne33, 32, 8, 1);
     };
@@ -4536,8 +4566,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_tmp = bid_blk;
     bid_tmp.offs += ggml_metal_op_flash_attn_ext_extra_blk(op);
 
-    const ggml_tensor * q    = op->src[0];
-    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * q          = op->src[0];
+    const ggml_tensor * mask       = op->src[3];
+    const ggml_tensor * prefix_vis = op->src[5];
     const int64_t N = q->ne[1];
     const int32_t sp_max   = ggml_metal_op_flash_attn_ext_sparse_max(op);
     const int64_t max_rows = (sp_max > 0 && ggml_metal_op_flash_attn_ext_can_chunk(op))
@@ -4548,7 +4579,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     }
 
     // the kernel addresses q, the mask and dst as one block of rows per sequence
-    GGML_ASSERT(q->ne[3] == 1 && op->ne[3] == 1 && (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)));
+    GGML_ASSERT(q->ne[3] == 1 && op->ne[3] == 1 &&
+                (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
+                (!prefix_vis || prefix_vis->ne[3] == 1));
 
     const int64_t ranges = (N + max_rows - 1) / max_rows;
     const int64_t rows   = ((N + ranges - 1) / ranges + 31) / 32 * 32;
@@ -4562,9 +4595,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (mask) {
             mask_range = ggml_metal_op_row_range(mask, 1, r0, (r1 == N ? mask->ne[1] : r1) - r0);
         }
+        ggml_tensor prefix_range;
+        if (prefix_vis) {
+            prefix_range = ggml_metal_op_row_range(prefix_vis, 1, r0, (r1 == N ? prefix_vis->ne[1] : r1) - r0);
+        }
         ggml_tensor op_range = ggml_metal_op_row_range(op, 2, r0, r1 - r0);
         op_range.src[0] = &q_range;
         op_range.src[3] = mask ? &mask_range : nullptr;
+        op_range.src[5] = prefix_vis ? &prefix_range : nullptr;
         ggml_metal_op_flash_attn_ext_rows(ctx, &op_range, bid_pad, bid_blk, bid_tmp);
     }
 

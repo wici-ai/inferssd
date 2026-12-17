@@ -5814,8 +5814,10 @@ void ggml_flash_attn_ext_set_mask_mode(
 
     if (mode == GGML_FLASH_ATTN_MASK_DENSE) {
         GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(a->src[5] == NULL);
     } else if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
         GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] == 2 && mask->ne[2] == 1 && max_bias == 0.0f);
+        GGML_ASSERT(a->src[5] == NULL);
     } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
         GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] >= 1 && mask->ne[0] <= INT32_MAX && mask->ne[2] == 1 && max_bias == 0.0f);
         if (ggml_get_op_params_i32(a, 4) == 0) {
@@ -5851,6 +5853,55 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+void ggml_flash_attn_ext_set_sparse_prefix(
+        struct ggml_tensor * a,
+        struct ggml_tensor * prefix_vis,
+        int32_t              prefix_offset,
+        int32_t              prefix_max) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (prefix_vis == NULL) {
+        a->src[5] = NULL;
+        ggml_set_op_params_i32(a, 6, 0);
+        ggml_set_op_params_i32(a, 7, 0);
+        return;
+    }
+
+    GGML_ASSERT(ggml_flash_attn_ext_get_mask_mode(a) == GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+    GGML_ASSERT(a->src[3] != NULL);
+    GGML_ASSERT(prefix_vis->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(prefix_vis));
+    GGML_ASSERT(prefix_vis->ne[0] == 1);
+    GGML_ASSERT(prefix_vis->ne[1] >= a->src[0]->ne[1]);
+    GGML_ASSERT(prefix_vis->ne[2] == 1);
+    GGML_ASSERT(prefix_vis->ne[3] == 1 || prefix_vis->ne[3] == a->src[3]->ne[3]);
+    GGML_ASSERT(a->src[0]->ne[3] % prefix_vis->ne[3] == 0);
+    GGML_ASSERT(prefix_offset >= 0 && prefix_max >= 0);
+    GGML_ASSERT((int64_t) prefix_offset + (int64_t) prefix_max <= a->src[1]->ne[1]);
+    GGML_ASSERT(a->src[3]->ne[0] + (int64_t) prefix_max <= INT32_MAX);
+
+    a->src[5] = prefix_vis;
+    ggml_set_op_params_i32(a, 6, prefix_offset);
+    ggml_set_op_params_i32(a, 7, prefix_max);
+
+    const int64_t cap = a->src[3]->ne[0] + (int64_t) prefix_max;
+    if (ggml_get_op_params_i32(a, 4) < cap) {
+        ggml_set_op_params_i32(a, 4, (int32_t) cap);
+    }
+}
+
+int32_t ggml_flash_attn_ext_get_sparse_prefix_offset(
+        const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    return a->src[5] ? ggml_get_op_params_i32(a, 6) : 0;
+}
+
+int32_t ggml_flash_attn_ext_get_sparse_prefix_max(
+        const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    return a->src[5] ? ggml_get_op_params_i32(a, 7) : 0;
 }
 
 // ggml_flash_attn_back
