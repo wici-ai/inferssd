@@ -141,22 +141,24 @@ once the local checks below pass. This starts full Hosted CI and, for collaborat
 ## Review workflow and responsibility boundaries
 
 - **Automated review (`main` and stacked PRs):**
-  - PRs from collaborators with write access are reviewed and verified on hardware automatically once marked ready.
-    A review checks the approach first and stops there when it breaks an engineering principle; otherwise it reviews
-    the whole diff, waits for Hosted CI, and verifies on devices once nothing else blocks.
+  - PRs from collaborators with write access enter automated review once marked ready. The first review checks
+    the approach and stops if it breaks an engineering principle. Otherwise the reviewer checks the whole diff,
+    waits for Hosted CI, and runs any required device checks once nothing else blocks. After approach approval,
+    follow-up reviews focus on open findings, new changes, and the checks they affect.
   - **Stacked PRs (`base != main`)** are reviewed and verified against their base branch (`base...HEAD`) and approved
     without merging; once the parent PR merges and GitHub retargets the PR to `main`, the reviewer completes final
     verification and merges automatically.
   - **External PRs** (authors without write access) wait for a maintainer to inspect the head commit and trigger the
     automated review workflow.
-  - **New commits and description edits:** A new commit stops the review in progress and starts one on the new
-    head, and after a change request an edited description starts a new review of the same head. To have a round
-    of fixes and its description reviewed once, turn the PR back into a Draft while you make them and mark it
-    Ready again.
-- **Answering findings:** Answer each blocking finding with a fix, with the measurement or reasoning it asks for, or
-  with an explicit dispute in a PR comment (including that you cannot provide what it asks for), which goes to the
-  maintainer. Removing the code a finding concerns answers it only if what remains meets the merge criterion of its
-  kind on its own; then retitle the PR, rewrite its description for what remains, and name what was removed.
+  - **New commits and description edits:** When you push a new commit, the review in progress stops. For ready
+    PRs from collaborators with write access, a new commit starts a review of the new head and a description
+    edit after a change request starts a review of the same head. A comment alone does not start a review.
+    To have a round of fixes and its description reviewed once, turn the PR back into a Draft while you make
+    them and mark it Ready again.
+- **Answering findings:** Answer each blocking finding with a fix or the requested measurement or reasoning.
+  If you dispute a finding or cannot provide the requested evidence, say so explicitly in a PR comment for the
+  maintainer. Removing the code a finding concerns answers it only if what remains meets the merge criterion of
+  its kind on its own. Then retitle the PR, rewrite its description for what remains, and name what was removed.
 - **Clear division of responsibilities:**
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
