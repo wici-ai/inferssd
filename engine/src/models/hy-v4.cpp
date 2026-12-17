@@ -303,7 +303,6 @@ llm_build_hy_v4::build_attention_dsa(
     ggml_tensor * top_k = last_top_k;
     if (hparams.is_indexer_full(il)) {
         top_k = build_indexer_top_k(inp_attn_dsa, cur, qr, inp_pos, il);
-        cb(top_k, "top_k", il);
     }
     GGML_ASSERT(top_k != nullptr);
 

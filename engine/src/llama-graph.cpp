@@ -91,7 +91,7 @@ static bool want_range_kq_mask(
         return false;
     }
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
-    // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
+    // Kimi-K3.1 still needs a dense attention mask for its indexer fallback.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
         arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
@@ -680,7 +680,7 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
-    // leave unallocated when a pooled indexer supplies its own pool_mask instead of self_kq_mask_lid
+    // A pooled mask or compact prefix counts can leave the dense indexer mask unallocated.
     if (self_kq_mask_lid && self_kq_mask_lid->buffer) {
         mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
     }

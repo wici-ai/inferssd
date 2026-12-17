@@ -5397,6 +5397,12 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
 }
 
 static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
+    struct op_counts {
+        int prefix = 0;
+        int dense_mask = 0;
+        int sparse_fa = 0;
+    };
+
     struct log_ud {
         ggml_log_callback cb;
         void *            ud;
@@ -5436,7 +5442,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
         const LLM_KV kv(arch);
         gguf_set_val_u32(gguf_ctx.get(), kv(LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8u);
 
-        auto run_workload = [&](bool flash_attn, bool kv_unified, int & tiled_select_ops) -> std::vector<float> {
+        auto run_workload = [&](bool flash_attn, bool kv_unified, op_counts & ops) -> std::vector<float> {
             llama_model_params mparams = llama_model_default_params();
             mparams.progress_callback = silent_model_load_progress;
             mparams.n_gpu_layers = 0;
@@ -5455,16 +5461,21 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
             cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
             cparams.offload_kqv     = false;
 
-            struct eval_ud {
-                int * count;
-            } eud{ &tiled_select_ops };
             cparams.cb_eval = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+                auto & counts = *static_cast<op_counts *>(ud);
                 if (ask && t && t->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
-                    (*static_cast<eval_ud *>(ud)->count)++;
+                    if (t->src[3]->type == GGML_TYPE_I32) {
+                        counts.prefix++;
+                    } else {
+                        counts.dense_mask++;
+                    }
+                } else if (ask && t && t->op == GGML_OP_FLASH_ATTN_EXT &&
+                           ggml_flash_attn_ext_get_mask_mode(t) == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+                    counts.sparse_fa++;
                 }
                 return false;
             };
-            cparams.cb_eval_user_data = &eud;
+            cparams.cb_eval_user_data = &ops;
 
             llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
             GGML_ASSERT(ctx != nullptr);
@@ -5479,7 +5490,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
                 all_logits.insert(all_logits.end(), l, l + n_vocab);
             };
 
-            // 1) Single-sequence prefill (20 tokens > top_k=8 -> exercises sparse top-k selection + self_kq_visible)
+            // 1) Prefill beyond top_k=8. Only the unified cache has one stream with n_seq_max=2.
             {
                 llama_batch batch = llama_batch_init(20, 0, 1);
                 for (int i = 0; i < 20; ++i) {
@@ -5490,7 +5501,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
                 llama_batch_free(batch);
             }
 
-            // 2) Single-sequence decode steps (exercises graph reuse with self_kq_visible)
+            // 2) Repeated decode steps with the same graph shape.
             for (int step = 0; step < 4; ++step) {
                 llama_batch batch = llama_batch_init(1, 0, 1);
                 common_batch_add(batch, toks[20 + step], 20 + step, { 0 }, true);
@@ -5499,7 +5510,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
                 llama_batch_free(batch);
             }
 
-            // 3) Second sequence prefill (seq 1 starts at cell != 0 -> switches off prefix visible mask)
+            // 3) Sequence 1 starts after sequence 0 in the unified cache, requiring a dense mask.
             {
                 llama_batch batch = llama_batch_init(12, 0, 1);
                 for (int i = 0; i < 12; ++i) {
@@ -5521,7 +5532,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
                 llama_batch_free(batch);
             }
 
-            // 5) Back to single-sequence decode on seq 0 (switches back to compact self_kq_visible)
+            // 5) Sequence 0 now spans disjoint cell ranges in the unified cache.
             {
                 llama_batch batch = llama_batch_init(1, 0, 1);
                 common_batch_add(batch, toks[38], 25, { 0 }, true);
@@ -5534,8 +5545,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
         };
 
         for (bool kv_unified : { true, false }) {
-            int ops_ref = 0;
-            int ops_new = 0;
+            op_counts ops_ref, ops_new;
             const std::vector<float> ref_logits = run_workload(false, kv_unified, ops_ref);
             const std::vector<float> new_logits = run_workload(true,  kv_unified, ops_new);
 
@@ -5554,9 +5564,12 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
                 sum_ref2 += r * r;
             }
             const double nmse = sum_ref2 > 0.0 ? sum_err2 / sum_ref2 : sum_err2;
-            const bool ok = (ops_new > 0) && (ops_ref == 0) && std::isfinite(nmse) && nmse < 1e-4 && max_abs < 2e-2;
-            printf("dsa-tiled-select [%-14s unified=%d]: %s tiled_ops=%d nmse=%.3e max_abs=%.3e\n",
-                    aname, (int) kv_unified, ok ? "PASS" : "FAIL", ops_new, nmse, max_abs);
+            const bool paths_ok = ops_ref.prefix == 0 && ops_ref.dense_mask == 0 && ops_ref.sparse_fa == 0 &&
+                                  (!kv_unified || ops_new.prefix > 0) && ops_new.dense_mask > 0 && ops_new.sparse_fa > 0;
+            const bool ok = paths_ok && std::isfinite(nmse) && nmse < 1e-4 && max_abs < 2e-2;
+            printf("dsa-tiled-select [%-14s unified=%d]: %s prefix=%d dense_mask=%d sparse_fa=%d nmse=%.3e max_abs=%.3e\n",
+                    aname, (int) kv_unified, ok ? "PASS" : "FAIL", ops_new.prefix, ops_new.dense_mask,
+                    ops_new.sparse_fa, nmse, max_abs);
             if (!ok) {
                 failures++;
             }
