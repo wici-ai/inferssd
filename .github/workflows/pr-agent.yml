@@ -7,7 +7,9 @@ on:
     # edited: only when the base changes, so a pull request stacked on another one is reviewed once GitHub
     # retargets it to main after the one below merges; an edit of the title or description starts nothing.
     # review_requested: someone asks wici-infer for a review again, which is how an author answers a change
-    # request in the description or a comment, and how a maintainer has a review go on after a ruling.
+    # request in the description or a comment, and how a maintainer has a review go on after a ruling. The
+    # request GitHub makes for the code owners when a pull request becomes ready precedes any decision, and the
+    # reviewer skips it.
     types: [opened, synchronize, reopened, ready_for_review, edited, review_requested]
   # A maintainer starts the reviewer by hand, for example on a pull request from an author without write
   # access after reading its head commit.

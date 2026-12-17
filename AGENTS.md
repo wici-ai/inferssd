@@ -157,9 +157,9 @@ once the local checks below pass. This starts full Hosted CI and, for collaborat
 - **Answering findings:** Answer each blocking finding with a fix or the requested measurement or reasoning. If you
   dispute a finding or cannot provide the requested evidence, say so explicitly in a PR comment; the reviewer passes
   a dispute to the maintainer. When you answer without a new commit, in the description or a comment, re-request a
-  review from `wici-infer`. Removing the code a finding concerns answers it only if what remains meets the merge
-  criterion of its kind on its own. Then retitle the PR, rewrite its description for what remains, and name what was
-  removed.
+  review from `wici-infer`; authors without write access ask the maintainer instead. Removing the code a finding
+  concerns answers it only if what remains meets the merge criterion of its kind on its own. Then retitle the PR,
+  rewrite its description for what remains, and name what was removed.
 - **Clear division of responsibilities:**
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
