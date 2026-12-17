@@ -2277,10 +2277,11 @@ struct ssd_cpu_sink {
     // At load, after the load's passes, before any request (ssd_cpu_sink_preload): the expert caches filled from the
     // drive, which nothing else uses then. No request has named an expert yet, so every expert of a layer is as likely
     // as any other: the GPU tier takes each routed layer's first experts, its empty slots shared alike among the
-    // layers, and the RAM cache the experts after them, as many as each layer's empty slots. What no request uses is as
-    // good as an empty slot to whatever allocates later (the tier's preloaded entries; the RAM cache's entries, which
-    // decode evicts first and a pass's read-ahead takes unless the pass is likely to use them). The tier's experts are
-    // read through the ring's slots, the RAM cache's into their own.
+    // layers, and the RAM cache fills its empty or redundant VRAM-backup slots with experts not held in VRAM (never
+    // evicting unique non-backup entries). What no request uses is as good as an empty slot to whatever allocates later
+    // (the tier's preloaded entries; the RAM cache's entries, which decode evicts first and a pass's read-ahead takes
+    // unless the pass is likely to use them). The tier's experts are read through the ring's slots, the RAM cache's
+    // into their own.
     struct preload_read {
         int32_t layer = -1;
         sink_request expert = {};

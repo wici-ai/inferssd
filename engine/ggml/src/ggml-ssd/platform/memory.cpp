@@ -43,6 +43,17 @@ size_t heap_page_size() {
 #endif
 }
 
+uint64_t arena_regrow_headroom_bytes() {
+#if defined(_WIN32)
+    // Keep 256 MiB above the host-ledger floor when regrowing an active cache
+    // so Windows retains standby/working-set headroom instead of trimming cache
+    // arena pages (measured transition between ~120 MiB and ~240 MiB surplus).
+    return 256ull << 20;
+#else
+    return 0;
+#endif
+}
+
 void * aligned_alloc_bytes(size_t alignment, size_t bytes) {
 #if defined(_WIN32)
     return _aligned_malloc(bytes, alignment);

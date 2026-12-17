@@ -118,9 +118,10 @@ GGML_BACKEND_API uint64_t ssd_cpu_sink_vram_device_bytes(struct ssd_cpu_sink * s
 GGML_BACKEND_API bool ssd_cpu_sink_vram_release(struct ssd_cpu_sink * sink, char * error, size_t error_size);
 // At load, after the load's passes, before any request: the expert caches filled from the drive. No request has named
 // an expert, so each layer's experts are taken in their order: the GPU tier's empty slots, shared alike among the
-// layers, take each layer's first experts, then the RAM cache's empty slots the next ones. What no request uses is as
-// good as an empty slot to whatever allocates later. A tier made at load on a discrete GPU first grows into the card
-// if its memory has settled in the load's passes.
+// layers, take each layer's first experts, then the RAM cache fills its empty or redundant VRAM-backup slots with
+// experts not held in VRAM (without evicting unique non-backup entries). What no request uses is as good as an empty
+// slot to whatever allocates later. A tier made at load on a discrete GPU first grows into the card if its memory has
+// settled in the load's passes.
 GGML_BACKEND_API bool ssd_cpu_sink_preload(struct ssd_cpu_sink * sink, char * error, size_t error_size);
 GGML_BACKEND_API void ssd_cpu_sink_cache_get_stats(
         struct ssd_cpu_sink * sink, struct ssd_cpu_sink_cache_stats * stats);

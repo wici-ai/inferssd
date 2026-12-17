@@ -80,9 +80,10 @@ LLAMA_API enum llama_ssd_state_admission llama_ssd_state_admit(
 LLAMA_API bool llama_ssd_state_admits_before_replace(const struct llama_context * ctx);
 
 // Once the load's passes are done and before any request: the expert caches filled from the drive (the GPU tier's
-// empty slots and the RAM cache's), each routed layer's experts taken in their order, since no request has named one.
-// What no request uses is as good as an empty slot to what allocates later. A context without SSD experts returns
-// true and does nothing; false reports a failure, after which the caches fill as requests run.
+// empty slots, and the RAM cache's empty or redundant VRAM-backup slots with experts not held in VRAM), each routed
+// layer's experts taken in their order, since no request has named one. What no request uses is as good as an empty
+// slot to what allocates later. A context without SSD experts returns true and does nothing; false reports a failure,
+// after which the caches fill as requests run.
 LLAMA_API bool llama_ssd_preload(struct llama_context * ctx);
 
 // The wall time in microseconds the context's CPU expert sink has spent in its calls since the context was created:

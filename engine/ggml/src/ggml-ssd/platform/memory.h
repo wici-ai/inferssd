@@ -12,6 +12,15 @@ size_t page_size();
 // transparent huge page (page_size() * page_size() / 8); page_size() on macOS
 // and Windows, whose heaps use ordinary pages.
 size_t heap_page_size();
+// Extra physical headroom kept free when an already-populated room-sized cache
+// regrows enabled slots after a shrink. Linux (si_mem_available + watermark
+// boost) and macOS (vm_page_free_target + vm_page_filecache_min) already deduct
+// kernel reclaim watermarks from ledger availability, so 0 suffices beyond one
+// slot. Windows GlobalMemoryStatusEx().ullAvailPhys includes the entire Standby
+// List without a working-set watermark; regrowing down to one slot above the
+// host-ledger floor triggers working-set trimming on the cache arena and decode
+// shrink/regrow thrashing, slowing IoRing buffer probing and page_in refaults.
+uint64_t arena_regrow_headroom_bytes();
 
 // Heap blocks with a power-of-two alignment that is a multiple of
 // sizeof(void *); nullptr on failure. Release only with aligned_free.

@@ -1615,6 +1615,11 @@ struct expert_cache {
     // again at this request. A grow leaves one slot of room unused: the cache changes by whole slots, and a slot
     // enabled into the last of the room would be taken back by the next dip smaller than a slot, when it is filled.
     // `after` "decode": a later decode token of a room-sized cache; quiet: no line unless it grew.
+    uint64_t regrow_cushion_bytes(size_t before) const noexcept {
+        return before > 0
+            ? std::max<uint64_t>(slot_cost_bytes, ssd::platform::arena_regrow_headroom_bytes())
+            : slot_cost_bytes;
+    }
     void regrow(const char * after, bool quiet = false) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
@@ -1638,9 +1643,11 @@ struct expert_cache {
                     }
                 }
             }
-            // the room past the metadata, the slots owed and one largest slot
+            // the room past the metadata, the slots owed, and the regrowth cushion (at least one largest slot,
+            // plus OS working-set headroom when regrowing an already-populated cache)
             const uint64_t room = surplus > metadata_bytes ? surplus - metadata_bytes : 0;
-            const uint64_t spare = room > add(owed_bytes, slot_cost_bytes) ? room - owed_bytes - slot_cost_bytes : 0;
+            const uint64_t cushion = regrow_cushion_bytes(before);
+            const uint64_t spare = room > add(owed_bytes, cushion) ? room - owed_bytes - cushion : 0;
             const auto added_touch = [&](size_t target) {
                 const auto wanted = uniform_wanted(target, true);
                 uint64_t total = 0;

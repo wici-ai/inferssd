@@ -38,7 +38,8 @@ int main() {
     e.protected_now = true; cache.release_lease(0); require(!e.protected_now && !e.leases && e.valid);
     {
         // A read-ahead slot comes from an entry its pass is not likely to use (keep), the older one first otherwise;
-        // a load-time preload takes only an empty slot, and none while decode runs.
+        // a load-time preload takes only an empty or redundant VRAM-backup slot (never a unique entry), and none while
+        // decode runs.
         sink_cache c(configuration); sink_cache::layer l; l.id = 1; l.count = 2;
         c.layers.push_back(l); c.entries.resize(2); lay_out(c, 12288, 4096); c.stats.budget_bytes = 1; c.prefill_read = true;
         std::vector<char> arena(2 * c.stride); c.arena = arena.data();
@@ -749,6 +750,22 @@ int main() {
         }
         c.tier_held = nullptr;
         c.release();
+    }
+    {
+        // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
+        // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
+        const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();
+#if defined(_WIN32)
+        require(os_headroom == (256ull << 20));
+#else
+        require(os_headroom == 0);
+#endif
+        sink_cache c(configuration);
+        c.slot_cost_bytes = 10ull << 20;
+        require(c.regrow_cushion_bytes(0) == c.slot_cost_bytes);
+        require(c.regrow_cushion_bytes(1) == std::max<uint64_t>(c.slot_cost_bytes, os_headroom));
+        c.slot_cost_bytes = 512ull << 20;
+        require(c.regrow_cushion_bytes(1) == c.slot_cost_bytes);
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }
