@@ -10871,7 +10871,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Sparse index mask + contiguous prefix range (ggml_flash_attn_ext_set_sparse_prefix, src[5] I32 [1, nb, 1, ne53]):
     // covers single-token decode (CPU split-KV), empty-mask + non-zero-prefix rows, sinks, multi-stream (per-stream & broadcast),
-    // tighter n_kv_max cap across mask+prefix, multi-range Vulkan chunking (nb >= 128), quantized/F32/BF16 KV, softcap, and MLA 576/512.
+    // a tighter n_kv_max across mask and prefix, nb=130 eligible for Vulkan row ranges, Q8_0/F32/F16 KV, softcap, and MLA 576/512.
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  320,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   32,   64));
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  320,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   32,  -64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   48,  128));
