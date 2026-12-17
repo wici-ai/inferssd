@@ -1351,6 +1351,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     inferssd_ci_test(test-llama-archs test-inkling2-exps-scale)
     llama_test(test-llama-archs NAME test-kpool-tiled-select ARGS --kpool-tiled-select -s 42 LABEL unit)
     inferssd_ci_test(test-llama-archs test-kpool-tiled-select)
+    llama_test(test-llama-archs NAME test-dsa-tiled-select ARGS --dsa-tiled-select -s 42 LABEL unit)
+    inferssd_ci_test(test-llama-archs test-dsa-tiled-select)
     # Not on Windows: exercises llama internal graph-builder classes not exported by llama.dll.
     if (UNIX)
         target_include_directories(test-llama-archs PRIVATE ../src)

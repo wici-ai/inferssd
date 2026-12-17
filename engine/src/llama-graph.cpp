@@ -93,8 +93,7 @@ static bool want_range_kq_mask(
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
     // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
-        arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
-        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MINIMAX_M3 ||
+        arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
@@ -685,6 +684,9 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     if (self_kq_mask_lid && self_kq_mask_lid->buffer) {
         mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
     }
+    if (self_kq_visible_lid && self_kq_visible_lid->buffer) {
+        mctx->get_lid()->set_input_kq_visible(self_kq_visible_lid, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -703,6 +705,11 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(self_kq_mask_mla, self_n_kv_mla, mctx->get_mla(), params.ubatch, params.cparams, params.arch, params.sched);
     res &= can_reuse_kq_mask(self_kq_mask_lid, self_n_kv_lid, mctx->get_lid(), params.ubatch, params.cparams, params.arch, params.sched, true);
+    const bool want_vis_lid = mctx->get_lid()->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+    res &= (want_vis_lid == (self_kq_visible_lid != nullptr));
+    if (self_kq_visible_lid != nullptr) {
+        res &= self_kq_visible_lid->ne[0] == params.ubatch.n_tokens;
+    }
 
     return res;
 }
@@ -1177,6 +1184,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
+    if (inp_attn->self_kq_visible && inp_attn->self_kq_visible->buffer) {
+        mctx->get_attn()->set_input_kq_visible(inp_attn->self_kq_visible, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1202,6 +1212,13 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
+    if (params.arch == LLM_ARCH_KIMI_K31) {
+        const bool want_vis = mctx->get_attn()->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+        res &= (want_vis == (inp_attn->self_kq_visible != nullptr));
+        if (inp_attn->self_kq_visible != nullptr) {
+            res &= inp_attn->self_kq_visible->ne[0] == params.ubatch.n_tokens;
+        }
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3273,7 +3290,7 @@ bool llm_graph_context::can_use_fa_sparse_idx(
 int64_t llm_graph_context::indexer_tile_tokens(
         int64_t n_pool,
         int64_t n_tokens) {
-    // Reuse the 64 MiB fused score-tile budget and 64-token alignment from qwen4exp / deepseek41
+    // Match qwen4exp / deepseek41's 64 MiB fused tile budget and 64-token alignment
     // (64 * sizeof(int32_t) == 256 B satisfies Vulkan minStorageBufferOffsetAlignment).
     const int64_t budget    = int64_t(64) << 20;
     const int64_t per_token = n_pool * int64_t(sizeof(float));
@@ -3797,6 +3814,11 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_n_kv();
         inp->self_generation = mctx_cur->get_generation();
+        if (arch == LLM_ARCH_KIMI_K31 && mctx_cur->can_use_prefix_visible_kq_mask(ubatch, cparams)) {
+            inp->self_kq_visible = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_name(inp->self_kq_visible, "attn_inp_kq_visible");
+            ggml_set_input(inp->self_kq_visible);
+        }
     }
 
     return inp;
@@ -3891,6 +3913,11 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
         inp->self_kq_mask_lid    = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, arch, sched, true);
         inp->self_n_kv_lid       = mctx_cur->get_lid()->get_n_kv();
         inp->self_generation_lid = mctx_cur->get_lid()->get_generation();
+        if (mctx_cur->get_lid()->can_use_prefix_visible_kq_mask(ubatch, cparams)) {
+            inp->self_kq_visible_lid = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_name(inp->self_kq_visible_lid, "attn_inp_kq_visible_lid");
+            ggml_set_input(inp->self_kq_visible_lid);
+        }
     }
 
     return inp;
@@ -3956,6 +3983,54 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
     return ggml_add(ctx0, kq_mask_top_k, kq_mask);
 }
 
+ggml_tensor * llm_graph_context::build_dsa_select(
+        llm_graph_input_attn_k_dsa * inp,
+        ggml_tensor * indexer_q,
+        ggml_tensor * indexer_k,
+        ggml_tensor * indexer_weights,
+        int64_t       n_top_k_max,
+        ggml_backend_dev_t dev,
+        bool          sparse_fa_ok,
+                int   il) const {
+    const int64_t n_kv     = indexer_k->ne[2];
+    const int64_t n_stream = indexer_k->ne[3];
+    const int64_t n_top_k  = std::min<int64_t>(n_kv, n_top_k_max);
+
+    if (sparse_fa_ok && n_stream == 1 && n_kv == inp->mctx->get_mla()->get_n_kv() &&
+            indexer_q->type == GGML_TYPE_F32 && indexer_weights->type == GGML_TYPE_F32 &&
+            indexer_q->ne[2] == n_tokens && indexer_q->ne[3] == 1 &&
+            indexer_k->ne[1] == 1 && indexer_k->ne[3] == 1 &&
+            indexer_weights->ne[1] == n_tokens && indexer_weights->ne[2] == 1 && indexer_weights->ne[3] == 1) {
+        const int64_t n_tile = indexer_tile_tokens(n_kv, n_tokens);
+        ggml_tensor * mask_or_vis = inp->self_kq_visible_lid ? inp->self_kq_visible_lid : inp->self_kq_mask_lid;
+        if (mask_or_vis &&
+                (mask_or_vis->type == GGML_TYPE_I32 || mask_or_vis->type == GGML_TYPE_F16) &&
+                can_use_lightning_indexer_select(dev,
+                    indexer_q->ne[0], indexer_q->ne[1], n_tokens, n_kv, indexer_k->type,
+                    /*n_blk=*/0, n_top_k, /*n_extra=*/0, n_kv, /*idx_offset=*/0,
+                    /*flags=*/0, n_tile, mask_or_vis->type == GGML_TYPE_I32,
+                    /*per_token_weights=*/true)) {
+            ggml_tensor * sel = ggml_lightning_indexer_select(
+                    ctx0, indexer_q, indexer_k, indexer_weights, mask_or_vis,
+                    nullptr, nullptr, (int32_t) n_top_k, (int32_t) n_kv, 0, 0, (int32_t) n_tile);
+            cb(sel, "top_k", il);
+            ggml_build_forward_expand(gf, sel);
+            return sel;
+        }
+    }
+
+    ggml_tensor * lid_mask = inp->self_kq_mask_lid;
+    if (lid_mask->type != GGML_TYPE_F16) {
+        lid_mask = ggml_cast(ctx0, lid_mask, GGML_TYPE_F16);
+    }
+    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, lid_mask);
+    cb(indexer_score, "indexer_score", il);
+
+    ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+    cb(top_k, "top_k", il);
+    return top_k;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_dsa * inp,
         ggml_tensor * wo,
@@ -3989,14 +4064,19 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    // top_k indexes the cells, and the indexer mask of the same type is built the same way;
-    // reuse it so self_kq_mask_mla stays unallocated when flash attention also uses F16
-    ggml_tensor * kq_mask = inp->self_kq_mask_mla;
-    if (inp->self_kq_mask_lid->type == kq_mask->type) {
-        kq_mask = inp->self_kq_mask_lid;
+    ggml_tensor * kq_mask_top_k = nullptr;
+    if (top_k->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+        // Already filtered sparse I32 cell indices [n_top, n_tokens, 1, 1] from build_dsa_select.
+        kq_mask_top_k = top_k;
+    } else {
+        // top_k indexes the cells, and the indexer mask of the same type is built the same way;
+        // reuse it so self_kq_mask_mla stays unallocated when flash attention also uses F16
+        ggml_tensor * kq_mask = inp->self_kq_mask_mla;
+        if (inp->self_kq_mask_lid->type == kq_mask->type || kq_mask->type == GGML_TYPE_I32) {
+            kq_mask = inp->self_kq_mask_lid;
+        }
+        kq_mask_top_k = build_top_k_mask(kq_mask, top_k, dev, il);
     }
-
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, dev, il);
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);

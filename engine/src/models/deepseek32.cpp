@@ -132,13 +132,16 @@ llm_build_deepseek32::llm_build_deepseek32(const llama_model & model, const llm_
                 indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(n_embd_indexer_head * n_indexer_head)));
                 cb(indexer_weights, "indexer_weights", il);
 
-                ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_kq_mask_lid);
-                cb(indexer_score, "indexer_score", il);
-
-                // get indices of top k indexer scores
-                const int64_t n_top_k = std::min<int64_t>(indexer_score->ne[0], n_indexer_top_k);
-                top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
-                cb(top_k, "top_k", il);
+                const int64_t n_kv_mla = inp_attn_dsa->mctx->get_mla()->get_n_kv();
+                const int64_t n_top_k  = std::min<int64_t>(indexer_k->ne[2], n_indexer_top_k);
+                ggml_tensor * k_mla    = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, il);
+                const bool sparse_fa_ok = k_mla != nullptr && k_mla->ne[3] == 1 &&
+                    can_use_fa_sparse_idx(model.dev_layer(il),
+                        kv_lora_rank + n_embd_head_qk_rope, kv_lora_rank,
+                        n_tokens, n_kv_mla, n_head, 1, 1, n_top_k,
+                        k_mla->type, k_mla->type, false);
+                top_k = build_dsa_select(inp_attn_dsa, indexer_q, indexer_k, indexer_weights,
+                        n_indexer_top_k, model.dev_layer(il), sparse_fa_ok, il);
             }
 
             ggml_tensor * q = build_lora_mm(model.layers[il].wq_b, qr);

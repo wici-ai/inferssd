@@ -421,20 +421,54 @@ llm_build_kimi_k31::build_dsa_layer(
         iw = ggml_view_4d(ctx0, iw, n_idx_head, n_tokens / n_stream, 1, n_stream,
                 iw->nb[1], iw->nb[2] / n_stream, iw->nb[2] / n_stream, 0);
 
-        ggml_tensor * kq_mask_lid = inp_attn->self_kq_mask;
-        if (kq_mask_lid->type != GGML_TYPE_F16) {
-            kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, GGML_TYPE_F16);
+        const int64_t n_kv_lid = ik->ne[2];
+        const int64_t n_top_k  = std::min<int64_t>(n_kv_lid, (int64_t) hparams.indexer_top_k);
+        const int64_t dk       = kv_lora_rank + n_embd_head_qk_rope;
+        bool use_tiled_select  = (n_stream == 1 && n_kv_lid == mctx_mla->get_n_kv());
+        for (int jl = il; use_tiled_select && jl < n_layer; ++jl) {
+            if (hparams.is_recurrent(jl)) {
+                continue;
+            }
+            if (jl > il && hparams.is_indexer_full(jl) && model.layers[jl].indexer_attn_q_b) {
+                break;
+            }
+            ggml_tensor * k_mla = mctx_mla->get_k(ctx0, jl);
+            if (!k_mla || k_mla->ne[3] != 1 ||
+                    !can_use_fa_sparse_idx(model.dev_layer(jl), dk, kv_lora_rank,
+                        n_tokens, n_kv_lid, n_head, 1, 1, n_top_k,
+                        k_mla->type, k_mla->type, false)) {
+                use_tiled_select = false;
+                break;
+            }
         }
+        const int64_t n_tile = indexer_tile_tokens(n_kv_lid, n_tokens);
+        ggml_tensor * mask_or_vis = inp_attn->self_kq_visible ? inp_attn->self_kq_visible : inp_attn->self_kq_mask;
+        if (use_tiled_select && mask_or_vis &&
+                (mask_or_vis->type == GGML_TYPE_I32 || mask_or_vis->type == GGML_TYPE_F16) &&
+                can_use_lightning_indexer_select(model.dev_layer(il),
+                    n_idx_dim, n_idx_head, n_tokens, n_kv_lid, ik->type,
+                    0, n_top_k, 0, n_kv_lid, 0, 0, n_tile,
+                    mask_or_vis->type == GGML_TYPE_I32, /*per_token_weights=*/true)) {
+            sel = ggml_lightning_indexer_select(
+                    ctx0, iq, ik, iw, mask_or_vis, nullptr, nullptr,
+                    (int32_t) n_top_k, (int32_t) n_kv_lid, 0, 0, (int32_t) n_tile);
+            cb(sel, "kq_mask_dsa", il);
+            ggml_build_forward_expand(gf, sel);
+        } else {
+            ggml_tensor * kq_mask_lid = inp_attn->self_kq_mask;
+            if (kq_mask_lid->type != GGML_TYPE_F16) {
+                kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, GGML_TYPE_F16);
+            }
 
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
-        cb(score, "indexer_score", il);
+            ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
+            cb(score, "indexer_score", il);
 
-        const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-        ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
-        cb(top_k, "indexer_top_k", il);
+            ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
+            cb(top_k, "indexer_top_k", il);
 
-        sel = build_top_k_mask(inp_attn->self_kq_mask, top_k, il);
-        cb(sel, "kq_mask_dsa", il);
+            sel = build_top_k_mask(inp_attn->self_kq_mask, top_k, il);
+            cb(sel, "kq_mask_dsa", il);
+        }
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
     }

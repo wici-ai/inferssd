@@ -438,6 +438,7 @@ public:
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_visible  = nullptr; // I32 [n_batch] (compact prefix count for tiled DSA)
     int64_t       self_n_kv        = 0;
     uint32_t      self_generation  = 0;
 
@@ -472,6 +473,7 @@ public:
 
     ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid    = nullptr; // F16     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_visible_lid = nullptr; // I32     [n_batch] (compact prefix count for tiled DSA)
     int64_t       self_n_kv_mla       = 0;
     int64_t       self_n_kv_lid       = 0;
     uint32_t      self_generation_mla = 0;
@@ -1400,6 +1402,16 @@ struct llm_graph_context {
             ggml_tensor * kq_mask,
             ggml_tensor * top_k,
             ggml_backend_dev_t dev,
+                    int   il) const;
+
+    ggml_tensor * build_dsa_select(
+            llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * indexer_q,
+            ggml_tensor * indexer_k,
+            ggml_tensor * indexer_weights,
+            int64_t       n_top_k_max,
+            ggml_backend_dev_t dev,
+            bool          sparse_fa_ok,
                     int   il) const;
 
     ggml_tensor * build_attn(
