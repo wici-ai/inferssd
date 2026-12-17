@@ -3,8 +3,7 @@
 This file is the single source of truth for contributors, coding agents, and automated PR review in `wici-ai/inferssd`.
 Contributions are accepted under [Apache-2.0](LICENSE) (no CLA or DCO required) and governed by the
 [Code of Conduct](.github/CODE_OF_CONDUCT.md). AI-assisted contributions are welcome when you understand, verify,
-and take responsibility for the change. Open an issue (using the repository forms) before implementing new
-modalities, runtime policies, or broad interface changes.
+and take responsibility for the change.
 
 ## Engineering principles
 
@@ -29,8 +28,8 @@ modalities, runtime policies, or broad interface changes.
    - **Extend** that owner when the framework already covers the problem (e.g., adding a new MoE architecture or activation
      must extend the shared SSD expert path, not build a model-specific executor or parallel scheduler).
    - **Add a new mechanism** when `main` genuinely lacks the capability and it is necessary (e.g., a new modality such as
-     image or video generation). Discuss the boundary in an issue first, and reuse shared lower-level infrastructure
-     (memory budget, read ring, engine resources, telemetry, launcher contract).
+     image or video generation). State its boundary in the PR description, and reuse shared lower-level
+     infrastructure (memory budget, read ring, engine resources, telemetry, launcher contract).
 
 4. **Prioritize InferSSD's native high-performance path.**
    - InferSSD exists for high-performance native inference: SSD-backed expert streaming, elastic VRAM tiering, measured
@@ -72,12 +71,13 @@ modalities, runtime policies, or broad interface changes.
 4. **`approach`:** Violation of Engineering Principles 1–5 (symptom workaround/bypass, unjustified magic tuning,
    unnecessary parallel mechanism beside an existing owner, generic low-perf fallback instead of InferSSD's native
    path, or bundled unrelated changes).
+5. **`merge_criterion`:** The change does not meet the [merge criterion](#merge-criteria-by-change-kind) of its kind
+   for what its description says it does (for example, a performance change with no measured gain).
 
 ### What does not block merge
 
-Never bounce a PR back to the author for these. Leave a brief note or file a follow-up issue for the first two; the
-third is the automated reviewer's to fix (see
-[division of responsibilities](#review-workflow-and-responsibility-boundaries)):
+Never bounce a PR back to the author for these. Leave a brief note for the first two; the third is the automated
+reviewer's to fix (see [division of responsibilities](#review-workflow-and-responsibility-boundaries)):
 - **Pre-existing `main` limitations:** Gaps that already exist on `main` (always verify `main` first). Do not make
   an unrelated PR pay for pre-existing debt.
 - **Unrealistic or unsupported scenarios:** Failures that only occur under artificial fault injection or unsupported
@@ -128,8 +128,8 @@ and `ssd.place.layer` `wall_us`/`wait_io_us`/`compute_us` split by `prefill` and
 ## Pre-PR self-check
 
 Open PRs as **Draft** while iterating. Drafts run the lint, Python, and title checks. Mark the PR **Ready for review**
-once the local checks below pass. This starts full Hosted CI and, for collaborators with write access, automated
-review. The reviewer waits for Hosted CI before verifying on devices.
+once the local checks below pass. This starts full Hosted CI and, for collaborators with write access, the
+[automated review](#review-workflow-and-responsibility-boundaries).
 
 | Change scope | Required pre-PR verification | Script / Reference |
 | --- | --- | --- |
@@ -142,11 +142,21 @@ review. The reviewer waits for Hosted CI before verifying on devices.
 
 - **Automated review (`main` and stacked PRs):**
   - PRs from collaborators with write access are reviewed and verified on hardware automatically once marked ready.
+    A review checks the approach first and stops there when it breaks an engineering principle; otherwise it reviews
+    the whole diff, waits for Hosted CI, and verifies on devices once nothing else blocks.
   - **Stacked PRs (`base != main`)** are reviewed and verified against their base branch (`base...HEAD`) and approved
     without merging; once the parent PR merges and GitHub retargets the PR to `main`, the reviewer completes final
     verification and merges automatically.
   - **External PRs** (authors without write access) wait for a maintainer to inspect the head commit and trigger the
     automated review workflow.
+  - **New commits and description edits:** A new commit stops the review in progress and starts one on the new
+    head, and after a change request an edited description starts a new review of the same head. To have a round
+    of fixes and its description reviewed once, turn the PR back into a Draft while you make them and mark it
+    Ready again.
+- **Answering findings:** Answer each blocking finding with a fix, with the measurement or reasoning it asks for, or
+  with an explicit dispute in a PR comment (including that you cannot provide what it asks for), which goes to the
+  maintainer. Removing the code a finding concerns answers it only if what remains meets the merge criterion of its
+  kind on its own; then retitle the PR, rewrite its description for what remains, and name what was removed.
 - **Clear division of responsibilities:**
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
