@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cuda-13-0, cuda-13-4, rocm-7-2]
+        target: [cuda-13-0, cuda-13-4, rocm-7-2, vulkan]
     permissions:
       contents: read
       packages: write
@@ -47,6 +47,8 @@ jobs:
           docker run --rm "$image" sh -ec 'cmake --version; ninja --version; git --version; dpkg-query -W libssl-dev'
           if [[ "$TARGET" == rocm-* ]]; then
             docker run --rm "$image" sh -ec 'dpkg-query -W hipblas-dev rocblas-dev; /opt/rocm/llvm/bin/clang++ --version'
+          elif [[ "$TARGET" == vulkan ]]; then
+            docker run --rm "$image" sh -ec 'dpkg-query -W libvulkan-dev; glslc --version; g++ --version'
           else
             docker run --rm "$image" nvcc --version
           fi

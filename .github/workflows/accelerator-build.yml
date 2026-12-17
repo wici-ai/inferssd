@@ -28,11 +28,12 @@ jobs:
       CUDA_130: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE || 'nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6' }}
       CUDA_134: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE || 'nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367' }}
       ROCM: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+      VULKAN: ${{ vars.INFERSSD_VULKAN_CI_IMAGE || 'ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18' }}
     steps:
       - name: Load all pinned accelerator images onto the runner
         shell: bash
         run: |
-          for image in "$CUDA_130" "$CUDA_134" "$ROCM"; do
+          for image in "$CUDA_130" "$CUDA_134" "$ROCM" "$VULKAN"; do
             if ! docker image inspect "$image" >/dev/null 2>&1; then
               docker pull "$image"
             fi
@@ -120,6 +121,34 @@ jobs:
         run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_HIP_COMPILER_LAUNCHER=sccache -DGPU_TARGETS=gfx1201
       - name: Build
         run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
+
+  vulkan-compile:
+    if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: *linux-runner
+    timeout-minutes: 75
+    container: ${{ vars.INFERSSD_VULKAN_CI_IMAGE || 'ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18' }}
+    steps:
+      - name: Install tools in the upstream image
+        if: vars.INFERSSD_VULKAN_CI_IMAGE == ''
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build git libssl-dev libvulkan-dev glslc
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up compiler cache
+        uses: ./.github/actions/linux-accelerator-cache
+        with:
+          backend: vulkan
+          toolchain-image: ${{ vars.INFERSSD_VULKAN_CI_IMAGE || 'ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18' }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: linux-vulkan
+          toolchain-image: ${{ vars.INFERSSD_VULKAN_CI_IMAGE || 'ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18' }}
+          configure-flags: -DGGML_NATIVE=OFF
+      - name: Configure
+        run: cmake --preset linux-vulkan -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+      - name: Build
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server test-vulkan-vram-tier
 
   windows-cuda-compile:
     if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
