@@ -354,7 +354,6 @@ struct ggml_cgraph {
 
     // owning context for dynamically growable no_alloc graphs (NULL for non-owning graph views)
     struct ggml_context * ctx;
-    size_t n_visited;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

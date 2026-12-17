@@ -1812,11 +1812,7 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
             return NULL;
         }
 
-        const size_t min_grow_slab = 64 * 1024;
         size_t next_size = active_size <= SIZE_MAX / 2 ? active_size * 2 : SIZE_MAX;
-        if (next_size < min_grow_slab) {
-            next_size = min_grow_slab;
-        }
         if (next_size < obj_total) {
             next_size = obj_total;
         }
@@ -7593,10 +7589,9 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         return node_hash_pos;
     }
 
-    if (ggml_graph_can_grow(cgraph) &&
-        (node_hash_pos == GGML_HASHSET_FULL || (cgraph->n_visited + 1) * 4 >= cgraph->visited_hash_set.size * 3)) {
+    if (node_hash_pos == GGML_HASHSET_FULL && ggml_graph_can_grow(cgraph)) {
         const size_t base_size = cgraph->size > 0 ? (size_t) cgraph->size * 2 : 16;
-        const size_t min_size = MAX(base_size, cgraph->n_visited + 1);
+        const size_t min_size = MAX(base_size, cgraph->visited_hash_set.size / 2 + 1);
         ggml_graph_grow(cgraph, min_size);
         node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
     }
@@ -7606,7 +7601,6 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
     cgraph->visited_hash_set.keys[node_hash_pos] = node;
     ggml_bitset_set(cgraph->visited_hash_set.used, node_hash_pos);
     cgraph->use_counts[node_hash_pos] = 0;
-    cgraph->n_visited++;
 
     const size_t saved_hash_size = cgraph->visited_hash_set.size;
 
@@ -7898,7 +7892,6 @@ static bool ggml_graph_grow(struct ggml_cgraph * cgraph, size_t min_size) {
         memset(new_grad_accs, 0, new_hash_size * sizeof(struct ggml_tensor *));
     }
 
-    size_t rehashed = 0;
     for (size_t i = 0; i < cgraph->visited_hash_set.size; ++i) {
         if (ggml_bitset_get(cgraph->visited_hash_set.used, i)) {
             const size_t new_pos = ggml_hash_insert(&new_hash_set, cgraph->visited_hash_set.keys[i]);
@@ -7907,7 +7900,6 @@ static bool ggml_graph_grow(struct ggml_cgraph * cgraph, size_t min_size) {
                 new_grads[new_pos]     = cgraph->grads[i];
                 new_grad_accs[new_pos] = cgraph->grad_accs[i];
             }
-            rehashed++;
         }
     }
 
@@ -7918,7 +7910,6 @@ static bool ggml_graph_grow(struct ggml_cgraph * cgraph, size_t min_size) {
     cgraph->grads            = new_grads;
     cgraph->grad_accs        = new_grad_accs;
     cgraph->visited_hash_set = new_hash_set;
-    cgraph->n_visited        = rehashed;
 
     return true;
 }
@@ -7969,7 +7960,6 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
         /*.ctx          =*/ ctx,
-        /*.n_visited    =*/ 0,
     };
 
     ggml_hash_set_reset(&cgraph->visited_hash_set);
@@ -7999,7 +7989,6 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
         /*.order            =*/ cgraph0->order,
         /*.uid              =*/ 0,
         /*.ctx              =*/ NULL,
-        /*.n_visited        =*/ 0,
     };
 
     return cgraph;
@@ -8033,7 +8022,6 @@ void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
         if (ggml_bitset_get(src->visited_hash_set.used, i)) {
             size_t new_hash_pos = ggml_hash_insert(&dst->visited_hash_set, src->visited_hash_set.keys[i]);
             dst->use_counts[new_hash_pos] = src->use_counts[i];
-            dst->n_visited++;
         }
     }
 
@@ -8117,7 +8105,6 @@ void ggml_graph_reset(struct ggml_cgraph * cgraph) {
 void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     cgraph->n_leafs = 0;
     cgraph->n_nodes = 0;
-    cgraph->n_visited = 0;
     ggml_hash_set_reset(&cgraph->visited_hash_set);
 }
 

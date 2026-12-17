@@ -1023,17 +1023,13 @@ static void ggml_backend_sched_grow_hash_set(ggml_backend_sched_t sched, size_t 
 }
 
 static void ggml_backend_sched_ensure_hash_capacity(ggml_backend_sched_t sched, size_t min_entries) {
-    if (min_entries == 0) {
+    // Follow main's ggml_hash_size capacity contract: keep the current table while
+    // min_entries fits, and step directly to ggml_hash_size(min_entries) when it overflows
+    // (ggml_hash_size already picks the next prime near a power of two, avoiding prime-doubling overshoot).
+    if (min_entries <= sched->hash_set.size) {
         return;
     }
-    if (sched->hash_set.size > min_entries && min_entries * 4 < sched->hash_set.size * 3) {
-        return;
-    }
-    size_t target = sched->hash_set.size > 0 ? sched->hash_set.size * 2 : 16;
-    if (target < min_entries * 2) {
-        target = min_entries * 2;
-    }
-    ggml_backend_sched_grow_hash_set(sched, target);
+    ggml_backend_sched_grow_hash_set(sched, min_entries);
 }
 
 // returns the priority of the backend, lower id is higher priority

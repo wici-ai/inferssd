@@ -265,10 +265,55 @@ void test_non_growable_contexts_preserve_fixed_pool() {
 
 } // namespace
 
+// Verifies geometric slab sizing without an artificial floor (F1) and exact-capacity
+// growth without premature rehashing at 75% occupancy (F2).
+void test_sizing_contracts() {
+    // 1. A full 4 KiB owned no_alloc context grows by 2x (8 KiB), not an arbitrary larger floor.
+    constexpr size_t small_pool = 4096;
+    ggml_init_params params = { small_pool, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+    GGML_ASSERT(ggml_get_mem_size(ctx) == small_pool);
+
+    const size_t t_overhead = ggml_tensor_overhead();
+    const size_t fits_in_slab0 = small_pool / t_overhead;
+    for (size_t i = 0; i < fits_in_slab0; ++i) {
+        GGML_ASSERT(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4) != nullptr);
+    }
+    GGML_ASSERT(ggml_get_mem_size(ctx) == small_pool);
+
+    // One more tensor triggers exactly one 2x growth slab (8192 bytes).
+    GGML_ASSERT(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4) != nullptr);
+    GGML_ASSERT(ggml_get_mem_size(ctx) == small_pool + small_pool * 2);
+    ggml_free(ctx);
+
+    // 2. A ggml_cgraph(size=16) with 15 leafs + 15 nodes (30/37 > 75% hash occupancy)
+    // must keep its initial capacity without premature growth.
+    const size_t graph_pool = ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(16, false);
+    ggml_init_params gparams = { graph_pool, nullptr, true };
+    ggml_context * gctx = ggml_init(gparams);
+    GGML_ASSERT(gctx != nullptr);
+    const size_t gctx_init_size = ggml_get_mem_size(gctx);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
+    GGML_ASSERT(gf != nullptr);
+    ggml_tensor * cur = nullptr;
+    for (int i = 0; i < 15; ++i) {
+        ggml_tensor * leaf = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, 4);
+        cur = (cur == nullptr) ? ggml_scale(gctx, leaf, 1.0f) : ggml_add(gctx, cur, leaf);
+    }
+    ggml_build_forward_expand(gf, cur);
+    GGML_ASSERT(ggml_graph_n_nodes(gf) == 15);
+    GGML_ASSERT(ggml_graph_size(gf) == 16);
+    GGML_ASSERT(ggml_get_mem_size(gctx) == gctx_init_size);
+    ggml_free(gctx);
+}
+
 int main() {
     test_growable_context_graph_and_sched();
     test_growable_graph_cpy_and_add_node();
     test_non_growable_contexts_preserve_fixed_pool();
+    test_sizing_contracts();
     std::puts("growable context, cgraph, and scheduler tests passed");
     return 0;
 }
