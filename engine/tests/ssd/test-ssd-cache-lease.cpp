@@ -577,7 +577,7 @@ int main() {
             c.layers.push_back(l);
         }
         c.entries.resize(16);
-        lay_out(c, 12288, 4096);
+        lay_out(c, 3 * c.page_size, c.page_size);
         c.stats.budget_bytes = 16 * c.stride;
         require(!c.map_arena());
         require(c.commit_slots(0, 16));

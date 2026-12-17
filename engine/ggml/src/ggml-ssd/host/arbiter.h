@@ -184,8 +184,8 @@ class context_client {
     [[nodiscard]] result<allocation_ticket> take(uint64_t host, uint64_t device = 0,
                            requester who = requester::outside, bool require_finite_cgroup = false,
                            allocation_class classification = allocation_class::external) noexcept;
-    // Atomically reserves only currently free room under the arbiter mutex without running any
-    // cache, GPU-tier, or homed-layer reclaimer; refuses on shortage while leaving existing caches untouched.
+    // Reserve free room under the arbiter mutex. A shortage refuses the ticket without reclaiming.
+    // A successful take still trims the warm file page cache as described above.
     [[nodiscard]] result<allocation_ticket> try_take_free(uint64_t host, uint64_t device = 0,
                            requester who = requester::ram_cache, bool require_finite_cgroup = false,
                            allocation_class classification = allocation_class::tracked) noexcept;

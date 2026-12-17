@@ -1910,8 +1910,8 @@ struct expert_cache {
     }
     // The room for a grouped prefill's read-ahead or demand admission to page in `slots` fresh slots, priced as a
     // decode admission prices its first touches (prepare), and the arena when the cache has none yet. Free room only:
-    // reserves atomically under the arbiter lock via try_take_free without running any reclaimer, so a concurrent
-    // shortage refuses cleanly (an empty ticket) and leaves existing decode entries untouched. The ticket stays open
+    // try_take_free reserves atomically under the arbiter lock. A concurrent shortage returns an empty ticket
+    // and leaves existing decode entries untouched. The ticket stays open
     // until the slots are paged in and counted (paged_in), as an admission's stays open over its first touches.
     allocation_ticket take_fresh(uint64_t slots, uint64_t per_slot_touch = 0) {
         if (!slots || !stride || entries.empty()) { return {}; }
@@ -2200,7 +2200,7 @@ struct expert_cache {
     }
     // Admit grouped-prefill SSD misses through the shared reservation and first-touch lifecycle
     // (reserve_slot with protect_unique, fit_fresh_slots + take_fresh, commit_slots + paged_in).
-    // Never evicts unique non-backup valid entries and never triggers host reclaim; returns the cache
+    // Protects unique valid entries and refuses fresh slots on shortage. Returns the cache
     // generation that callers pass to commit_prefill_admit() / prefetch_done().
     // When `out_ticket` is provided, fresh slots commit virtual memory here without synchronous
     // zero-page touching on the sink thread; the caller keeps `*out_ticket` open until the layer's
