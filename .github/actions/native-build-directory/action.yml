@@ -47,7 +47,12 @@ runs:
                 fi
                 ;;
               macOS) xcodebuild -version; xcrun --show-sdk-path; xcrun --show-sdk-version; clang --version ;;
-              Linux) cc --version; c++ --version ;;
+              Linux)
+                cc --version; c++ --version
+                if [[ "$PRESET" == linux-vulkan ]]; then
+                  glslc --version
+                fi
+                ;;
             esac
         }
         build_dir="$PWD/build-$PRESET"
