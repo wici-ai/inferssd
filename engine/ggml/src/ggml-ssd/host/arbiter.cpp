@@ -529,8 +529,9 @@ result<room> context_client::make_room(uint64_t extra) noexcept {
         return reclaimed.value ? measured() : observed;
     });
 }
-result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, requester who,
-        bool finite, allocation_class classification) noexcept {
+result<allocation_ticket> context_client::take_impl(
+        uint64_t host, uint64_t device, requester who, bool finite,
+        allocation_class classification, bool allow_reclaim) noexcept {
     return guarded<allocation_ticket>([&]() -> result<allocation_ticket> {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
         if (operation.error) { return failed<allocation_ticket>(status::invalid, operation.error); }
@@ -599,6 +600,7 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
             }
             return ticket;
         }
+        if (!allow_reclaim) { return ticket; }
         if (ticket.code == status::resource) {
             const auto reclaimed = owner.reclaim(extra, ticket.value.observation(), state_, who);
             if (!reclaimed) { return failed<allocation_ticket>(reclaimed.code, reclaimed.error.c_str()); }
@@ -609,6 +611,14 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
         if ((needed || pass) && ticket.code == status::io) { return admit(admission::limits); }
         return ticket;
     });
+}
+result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, requester who,
+        bool finite, allocation_class classification) noexcept {
+    return take_impl(host, device, who, finite, classification, true);
+}
+result<allocation_ticket> context_client::try_take_free(uint64_t host, uint64_t device, requester who,
+        bool finite, allocation_class classification) noexcept {
+    return take_impl(host, device, who, finite, classification, false);
 }
 result<bool> context_client::update_file_reserve() noexcept {
     return guarded<bool>([&]() -> result<bool> {

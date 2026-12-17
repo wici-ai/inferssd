@@ -564,5 +564,44 @@ int main() {
         c.tier_held = nullptr;
         c.arena = nullptr;
     }
+    {
+        // Guard-reclaim empty-slot shedding with a VRAM tier (shrink_to) must balance discards across
+        // layers via water-filling instead of draining layer 0 to exhaustion before preload/prefill.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 4; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 4); l.count = 4;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(16);
+        lay_out(c, 12288, 4096);
+        c.stats.budget_bytes = 16 * c.stride;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 16));
+        for (size_t i = 0; i < 16; ++i) {
+            c.entries[i].layer_index = i / 4;
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = 16 * c.stride;
+        c.tier_held = [](void *, int32_t, const int32_t *, int count, uint8_t * held) {
+            std::fill(held, held + count, uint8_t(0));
+        };
+        // Shed 4 of 16 empty resident slots: must remove 1 slot per layer (leaving 3 per layer),
+        // never 4 from layer 0.
+        require(c.shrink_to(12, true, "prefill_headroom", false) == 12);
+        for (size_t li = 0; li < 4; ++li) {
+            size_t en = 0;
+            for (size_t i = c.layers[li].begin; i < c.layers[li].begin + c.layers[li].count; ++i) {
+                en += c.entries[i].enabled ? 1 : 0;
+            }
+            require(en == 3);
+        }
+        c.tier_held = nullptr;
+        c.release();
+    }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

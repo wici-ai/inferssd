@@ -1823,6 +1823,172 @@ static void tier_cache_budget_cap_and_prefill_headroom() {
         "tier_cache: geometry did not re-size after regrow dropped empty geometry");
 }
 
+// Atomic non-reclaiming admission (try_take_free) and concurrent grouped-prefill admission refusal:
+// When a peer client consumes free host room between fit_fresh_slots() and take_fresh(), try_take_free
+// must refuse atomically without running the cache reclaimer, leaving valid RAM-only decode entries intact.
+static void try_take_free_never_reclaims_decode_entry() {
+    // 1. Direct try_take_free contract: reserves free room atomically, never invokes reclaimers on shortage.
+    {
+        files f;
+        f.limit = 8 * GiB;
+        f.current = 7 * GiB;
+        f.available = 8 * GiB; // surplus = 8 GiB - 7 GiB - 512 MiB = 512 MiB
+        auto owner = std::make_shared<process_arbiter>(f.reader());
+        auto client = checked(owner->make_client());
+        auto peer = checked(owner->make_client());
+        auto conf = config(false);
+        conf.reclaimable_file = false;
+        checked(client->configure(conf));
+        checked(peer->configure(conf));
+
+        int reclaim_calls = 0;
+        actions act;
+        act.reclaim_cache = [&](uint64_t) { ++reclaim_calls; return true; };
+        act.reclaim_tier = [&](uint64_t) { ++reclaim_calls; return true; };
+        checked(client->set_reclaimer(act));
+        checked(client->set_homes_reclaimer([&](uint64_t) { ++reclaim_calls; return true; }));
+        checked(client->set_page_cache_reclaimer([&](uint64_t) { ++reclaim_calls; return true; }));
+
+        auto t1 = client->try_take_free(256 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+        require(bool(t1) && reclaim_calls == 0, "try_take_free: failed when 512 MiB free for 256 MiB take");
+        require(checked(peer->measure(0, true)).surplus() == 256 * MiB,
+            "try_take_free: did not publish pending reservation to peer");
+
+        auto t2 = client->try_take_free(300 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+        require(!t2 && t2.code == ssd::status::resource && reclaim_calls == 0,
+            "try_take_free: ran reclaimer or admitted past free surplus");
+
+        t1.value.cancel();
+        auto t3 = client->try_take_free(512 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+        require(bool(t3) && reclaim_calls == 0, "try_take_free: did not admit after peer/self cancel");
+        t3.value.cancel();
+        client->clear_page_cache_reclaimer();
+        client->clear_homes_reclaimer();
+        client->clear_reclaimer();
+    }
+
+    // 2. Two-client interleaving on prepare_prefill_admit(): peer takes prefill pages at the second
+    //    tier_held query (between fit_fresh_slots() and take_fresh()), leaving enough room for the
+    //    existing valid decode entry but not for the fresh slot. Must refuse with cache_admit=-1 and
+    //    preserve the unique decode entry with zero evictions and zero reclaimed bytes.
+    {
+        files f;
+        f.limit = 8 * GiB;
+        f.available = 8 * GiB;
+        f.current = 4 * GiB;
+        auto owner = std::make_shared<process_arbiter>(f.reader());
+        auto client = checked(owner->make_client());
+        auto peer = checked(owner->make_client());
+        auto conf = config(false);
+        conf.reclaimable_file = false;
+        checked(peer->configure(conf));
+
+        expert_cache_options options;
+        options.host = client.get();
+        options.budget = conf;
+        options.cache_policy = "lru";
+        options.cache_allocation = "uniform";
+        options.cache_keep = true;
+        options.cache_prefill_read = true;
+        options.cache_prefill_admit = true;
+        options.cache_partial_reclaim = true;
+        expert_cache cache(options);
+
+        const int32_t layers[1] = { 1 };
+        const uint64_t read[3] = { 512 * 1024, 512 * 1024, 512 * 1024 }; // 1.5 MiB slot stride
+        cache.configure(expert_cache::auto_budget, layers, 1, 2, read, 2);
+        require(cache.geometry(2) && cache.entries.size() == 2 && !cache.map_arena(),
+            "prefill_admit_race: failed to size and map 2-slot arena");
+        require(cache.page_in(0), "prefill_admit_race: failed to page in hot decode slot");
+
+        // Slot 0: unique valid RAM-only decode entry; Slot 1: enabled fresh (!resident) slot.
+        auto & hot = cache.entries[0];
+        hot.id = 10;
+        hot.layer_index = 0;
+        hot.enabled = true;
+        hot.resident = true;
+        hot.valid = true;
+        hot.last_touch = 1;
+        auto make_src = [](uint64_t off) {
+            ssd_cpu_sink_source s = {};
+            s.fd_direct = 1;
+            s.offset = off;
+            s.nbytes = 512 * 1024;
+            s.payload_nbytes = 512 * 1024;
+            s.file.device = 1;
+            s.file.id_lo = 42;
+            s.file.size = 64 * MiB;
+            return s;
+        };
+        for (int role = 0; role < 3; ++role) {
+            hot.source[role] = expert_cache::key(make_src(uint64_t(role) * 512 * 1024));
+        }
+        cache.entries[1].layer_index = 0;
+        cache.entries[1].enabled = true;
+        cache.entries[1].resident = false;
+        cache.entries[1].valid = false;
+        cache.stats.committed_bytes = cache.stride;
+        cache.stats.valid_bytes = cache.stride;
+        cache.stats.enabled_bytes = 2 * cache.stride;
+
+        const uint64_t slot_cost = cache.layers[0].slot_touch;
+        const uint64_t spare = 3 * slot_cost; // fits cushion + 1 fresh slot at fit_fresh_slots()
+        f.current = f.limit - conf.reserve_bytes - spare;
+        require(checked(client->measure(0, true)).surplus() == spare,
+            "prefill_admit_race: initial spare room mismatch");
+
+        int reclaim_calls = 0;
+        actions act;
+        act.reclaim_cache = [&](uint64_t bytes) {
+            ++reclaim_calls;
+            return cache.arena ? cache.reclaim_for_guard(bytes, "host_room", true) : false;
+        };
+        checked(client->set_reclaimer(act));
+
+        struct race_state {
+            context_client * peer = nullptr;
+            uint64_t steal_bytes = 0;
+            int queries = 0;
+        } race{ peer.get(), (5 * slot_cost) / 2, 0 }; // leaves 0.5 * slot_cost: enough for hot, short for fresh
+        cache.tier_held_arg = &race;
+        cache.tier_held = [](void * arg, int32_t, const int32_t *, int count, uint8_t * held) {
+            auto * st = static_cast<race_state *>(arg);
+            std::memset(held, 0, size_t(count));
+            ++st->queries;
+            if (st->queries == 2) {
+                checked(st->peer->set_prefill_pages(st->steal_bytes));
+            }
+        };
+
+        expert_request req;
+        req.id = 11;
+        for (int role = 0; role < 3; ++role) {
+            req.role[role] = make_src(uint64_t(3 + role) * 512 * 1024);
+        }
+        std::vector<expert_request> reqs = { req };
+        ssd_cpu_sink_stats cur = {};
+        allocation_ticket out_ticket;
+        (void) cache.prepare_prefill_admit(reqs, 1, 2, cur, &out_ticket);
+
+        require(race.queries == 2, "prefill_admit_race: did not hit the second tier_held interleaving point");
+        require(reqs[0].cache_admit == -1 && !out_ticket,
+            "prefill_admit_race: admitted fresh slot despite peer consuming free room");
+        require(reclaim_calls == 0,
+            "prefill_admit_race: refused admission invoked cache reclaimer");
+        require(hot.valid && hot.resident && hot.enabled && hot.id == 10,
+            "prefill_admit_race: evicted the only valid RAM-only decode entry");
+        require(!cache.entries[1].inflight && !cache.entries[1].valid && !cache.entries[1].resident,
+            "prefill_admit_race: did not cleanly restore refused fresh slot");
+        require(cache.stats.evictions == 0 && cache.stats.released_bytes == 0 &&
+                cache.stats.valid_bytes == cache.stride && cache.stats.committed_bytes == cache.stride,
+            "prefill_admit_race: unexpected eviction or release accounting on refusal");
+
+        cache.tier_held = nullptr;
+        cache.tier_held_arg = nullptr;
+        client->clear_reclaimer();
+    }
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -1834,6 +2000,7 @@ int main() {
         ple_warmer_self_accounting_reclaim_and_stop(); reclaimable_file_accounting_and_ple_warmer();
         ple_warmer_discrete_margin_and_atomic_watermarks();
         file_reserve_cap_and_decay(); tier_cache_budget_cap_and_prefill_headroom();
+        try_take_free_never_reclaims_decode_entry();
         std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, and tier_cache headroom passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

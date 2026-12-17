@@ -23,7 +23,7 @@ struct ssd_cpu_sink_stats {
     uint64_t cache_misses;
     uint64_t cache_admitted;
     uint64_t cache_admitted_bytes;
-    double cache_copy_us;        // zero for direct fills; streamed GPU prefill copies at ring release
+    double cache_copy_us;        // zero for direct fills (including unlocked streamed GPU prefill); locked-ring GPU prefill copies at ring release
     uint64_t cache_fill_read_requests; // submitted SSD reads targeting cache payload
     uint64_t cache_fill_read_bytes;    // positive CQE bytes, including a possible short read
     uint64_t ring_read_requests;

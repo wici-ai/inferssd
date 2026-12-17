@@ -1942,6 +1942,193 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
         std::printf("PERSISTENT_HOST_IMPORT_OK regs=%llu unregs=%llu\n",
             (unsigned long long) pmock.cache_regs, (unsigned long long) pmock.cache_unregs);
     }
+    // Streamed GPU prefill cache admission accounting: compare unlocked direct cache fills (ring_locked=0)
+    // against locked-ring copies (ring_locked=1) using the shared direct_prefill_admit predicate.
+    {
+        struct mock_stream_admit_state {
+            bool allow_ring_lock = false;
+            const fixture * verify_fixture = nullptr;
+            int32_t verify_layer = 1;
+            std::vector<int32_t> prepared_experts;
+            uint64_t ssd_transients = 0, ram_transients = 0, payload_errors = 0;
+        };
+        static mock_stream_admit_state * active_stream = nullptr;
+        static int stream_ctx = 0;
+        static const ssd_vram_tier_api api = { 3, sizeof(ssd_vram_tier_api),
+            [](uint64_t, char *, size_t) -> void * { return &stream_ctx; }, [](void *) {},
+            [](void *, const ssd_expert_layout *, char *, size_t) { return 0; },
+            [](void *, uint64_t, uint64_t, int, char *, size_t) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; },
+            [](void *, float *, size_t, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; } };
+        static const ssd_vram_prefill_api prefill_api = { 12, sizeof(ssd_vram_prefill_api),
+            [](void *, const ssd_vram_request * reqs, int count, int * slots, char *, size_t) {
+                active_stream->prepared_experts.resize(size_t(count));
+                for (int i = 0; i < count; ++i) {
+                    active_stream->prepared_experts[size_t(i)] = reqs[i].expert;
+                    slots[i] = -1;
+                }
+                return 0;
+            },
+            [](void *) { return 1; },
+            [](void *, const void *, size_t, const int32_t *, const float *, int, int,
+               const ssd_vram_prefill_transient * transient, int count, const ssd_vram_prefill_launch *,
+               char *, size_t) {
+                for (int i = 0; i < count; ++i) {
+                    const auto & t = transient[i];
+                    if (t.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) { ++active_stream->ram_transients; }
+                    if (t.source == SSD_VRAM_PREFILL_TRANSIENT_SSD) { ++active_stream->ssd_transients; }
+                    if (!t.stage || t.stage(t.stage_context, t.request_index, 0)) {
+                        if (active_stream->verify_fixture && t.request_index >= 0 &&
+                                size_t(t.request_index) < active_stream->prepared_experts.size()) {
+                            const int32_t eid = active_stream->prepared_experts[size_t(t.request_index)];
+                            for (int r = 0; r < 3; ++r) {
+                                const auto it = active_stream->verify_fixture->entries.find(
+                                    { tensor_name(active_stream->verify_layer, r), eid });
+                                if (it == active_stream->verify_fixture->entries.end() ||
+                                        std::memcmp(t.role[r], it->second.data.data(), it->second.raw_bytes) != 0) {
+                                    ++active_stream->payload_errors;
+                                }
+                            }
+                        }
+                        if (t.stage) { t.stage(t.stage_context, t.request_index, 1); }
+                    }
+                }
+                return 0;
+            },
+            [](void *, float *, size_t, ssd_vram_prefill_stats * st, char *, size_t) {
+                if (st) {
+                    *st = {};
+                    st->ssd_transient_experts = active_stream->ssd_transients;
+                }
+                return 0;
+            },
+            [](void *, char *, size_t) { return 0; },
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * a, char *, size_t) {
+                if (a) { *a = 0; } return 0; },
+            [](void *, ssd_vram_prefill_lane * out) {
+                *out = {};
+                out->engine = SSD_VRAM_PREFILL_ENGINE_BATCHED;
+                out->vector_tokens = 1;
+                out->in_place = 0;
+                out->post_norm = 1;
+            },
+            [](void *, const int32_t *, int, char *, size_t) { return 0; },
+            [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
+            [](void *, int32_t, char *, size_t) { return 0; } };
+        static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+            [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; },
+            [](void *, int * s, char *, size_t) { *s = 0; return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
+                *c = 0; return 0; },
+            [](void *, int, char *, size_t) { return 0; } };
+        static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },
+            [](void *, double * r, double * h) { *r = 50.0; *h = 50.0; },
+            [](void *, const void *, size_t, char *, size_t) {
+                return active_stream->allow_ring_lock ? 0 : 1;
+            },
+            [](void *, const void *, char *, size_t) { return 0; },
+            [](void *, ssd_vram_host_costs * c) {
+                *c = {};
+                c->vector_tokens = 1;
+                c->in_place = 0;
+                c->in_place_only = 0;
+                c->copy_us_per_mb = 50.0;
+                c->pageable_us_per_mb = 150.0;
+                c->host_expert_us = 1e6;
+            } };
+        static const ssd::gpu::settings_api settings_api = {};
+        static const ssd::gpu::testing::api testing_api = { 3, sizeof(ssd::gpu::testing::api),
+            [](uint64_t, const ssd::gpu::testing::tier_options *, char *, size_t) noexcept -> void * {
+                return &stream_ctx; } };
+        static const ssd::gpu::provider_v1 sprovider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, nullptr,
+            &prefill_api, &elastic_api, nullptr, &host_api, nullptr, &settings_api, &testing_api, nullptr,
+            [](int) { return true; }, [](ggml_backend_t) { return 0; },
+            [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+            [](ggml_backend_t) -> void * { return nullptr; } };
+
+        for (const bool locked_ring : { false, true }) {
+            mock_stream_admit_state smock;
+            smock.allow_ring_lock = locked_ring;
+            smock.verify_fixture = &f;
+            smock.verify_layer = 1;
+            active_stream = &smock;
+
+            fixture_inputs slocal = inputs;
+            slocal.set("ready_first", "1");
+            slocal.set("vram_budget", "1");
+            slocal.set("vram_prefill", "1");
+            slocal.set("cache_policy", "lfu");
+            slocal.set("cache_allocation", "uniform");
+            slocal.set("cache_prefill_read", "1");
+            slocal.set("cache_prefill_admit", "1");
+            slocal.set("cache_keep", "1");
+            slocal.set("cache_partial_reclaim", "1");
+            slocal.set("prefill_lookahead", "0");
+            ssd::runtime_services sservices;
+            sservices.gpu = &sprovider;
+            sservices.gpu_device = 0;
+            slocal.set_runtime_services(sservices);
+
+            executor se(slocal, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(se.sink.get(), 8 * unit, layers.data(), int(layers.size()), 4,
+                    error, sizeof(error)), std::string("stream admit cache configure: ") + error);
+
+            auto grp = synthetic_batch(f, 32, 4);
+            for (int t = 0; t < 32; ++t) {
+                for (int s = 0; s < 4; ++s) {
+                    grp.ids[size_t(t) * 4 + size_t(s)] = s + 1;
+                    grp.weights[size_t(t) * 4 + size_t(s)] = 0.25f;
+                }
+            }
+            tensors meta(f, 1);
+            std::vector<float> out(size_t(grp.tokens) * f.latent, 0.0f);
+            ssd_cpu_prefill_stats p1 = {}, p2 = {};
+            require(ssd_cpu_prefill_run(se.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, out.data(), &p1, error, sizeof(error)),
+                    std::string("stream admit pass 1: ") + error);
+            const auto snap1 = cache_snapshot(se.sink.get());
+            require(smock.payload_errors == 0 && smock.ssd_transients == 4 && p1.gpu_ssd_transient_experts == 4,
+                    "stream admit pass 1 did not stream all 4 cold SSD experts cleanly");
+            if (!locked_ring) {
+                // Unlocked ring: direct-to-cache SSD reads report cache_fill_* + cache_admitted + cache_new_slot_bytes.
+                require(p1.stream.cache_fill_read_requests == 12 &&
+                        p1.stream.cache_fill_read_bytes == p1.stream.read_bytes && p1.stream.read_bytes > 0 &&
+                        p1.stream.ring_read_requests == 0 && p1.stream.ring_read_bytes == 0 &&
+                        p1.stream.cache_admitted == 4 && p1.stream.cache_admitted_bytes == 4 * unit &&
+                        p1.stream.cache_new_slot_bytes == 4 * unit &&
+                        snap1.admitted_bytes == 4 * unit && snap1.valid_bytes == 4 * unit,
+                        "unlocked direct GPU cache fill counter mismatch");
+            } else {
+                // Locked ring: reads target the pinned ring (ring_read_*) and copy on release without counting as direct fills.
+                require(p1.stream.ring_read_requests == 12 &&
+                        p1.stream.ring_read_bytes == p1.stream.read_bytes && p1.stream.read_bytes > 0 &&
+                        p1.stream.cache_fill_read_requests == 0 && p1.stream.cache_fill_read_bytes == 0 &&
+                        p1.stream.cache_admitted == 0 && p1.stream.cache_admitted_bytes == 0 &&
+                        p1.stream.cache_new_slot_bytes == 0 &&
+                        snap1.admitted_bytes == 0 && snap1.valid_bytes == 4 * unit,
+                        "locked-ring GPU prefill copy counter mismatch");
+            }
+            // Pass 2: all 4 admitted experts must hit RAM directly with zero SSD reads and exact payload bytes.
+            smock.ssd_transients = smock.ram_transients = 0;
+            require(ssd_cpu_prefill_run(se.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, out.data(), &p2, error, sizeof(error)),
+                    std::string("stream admit pass 2: ") + error);
+            require(smock.payload_errors == 0 && p2.ram_experts == 4 && p2.ssd_experts == 0 &&
+                    p2.gpu_ssd_transient_experts == 0 && smock.ram_transients == 4,
+                    "stream admit pass 2 did not reuse all 4 RAM-admitted experts");
+            active_stream = nullptr;
+            std::printf("STREAM_PREFILL_ADMIT_OK locked_ring=%d fill_reqs=%llu ring_reqs=%llu admitted=%llu\n",
+                locked_ring ? 1 : 0, (unsigned long long) p1.stream.cache_fill_read_requests,
+                (unsigned long long) p1.stream.ring_read_requests, (unsigned long long) p1.stream.cache_admitted);
+        }
+    }
     bounded_decode_hot_import_tests(inputs, f, threads, depth);
     std::printf("CACHE_PREFILL_READ_ONLY_OK hits=2 misses=2 lease_error_recovery=1\n");
 }

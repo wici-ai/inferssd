@@ -184,6 +184,11 @@ class context_client {
     [[nodiscard]] result<allocation_ticket> take(uint64_t host, uint64_t device = 0,
                            requester who = requester::outside, bool require_finite_cgroup = false,
                            allocation_class classification = allocation_class::external) noexcept;
+    // Atomically reserves only currently free room under the arbiter mutex without running any
+    // cache, GPU-tier, or homed-layer reclaimer; refuses on shortage while leaving existing caches untouched.
+    [[nodiscard]] result<allocation_ticket> try_take_free(uint64_t host, uint64_t device = 0,
+                           requester who = requester::ram_cache, bool require_finite_cgroup = false,
+                           allocation_class classification = allocation_class::tracked) noexcept;
     [[nodiscard]] result<bool> update_file_reserve() noexcept;
     // The margin learns growth nobody accounts (unified memory), one decode token at a time. `held` is the bytes the
     // engine knows it holds in this DRAM (GPU tier blocks, committed RAM cache slots). An interval begins after a
@@ -207,6 +212,8 @@ class context_client {
   private:
     friend class process_arbiter;
     context_client(std::shared_ptr<process_arbiter>, std::shared_ptr<detail::client_state>) noexcept;
+    [[nodiscard]] result<allocation_ticket> take_impl(uint64_t host, uint64_t device, requester who,
+                           bool require_finite_cgroup, allocation_class classification, bool allow_reclaim) noexcept;
     std::shared_ptr<process_arbiter> owner_;
     std::shared_ptr<detail::client_state> state_;
 };
