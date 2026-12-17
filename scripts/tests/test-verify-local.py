@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 spec = importlib.util.spec_from_file_location(
     "verify_local", Path(__file__).resolve().parents[1] / "dev" / "verify-local.py"
@@ -1157,6 +1158,38 @@ class VerifyLocalTests(unittest.TestCase):
             stop_all.set()
             srv.shutdown()
             srv.server_close()
+
+    def test_memory_budget_reaches_every_launch(self):
+        seen = {}
+
+        def measure(**kw):
+            seen["measure"] = kw["memory_budget"]
+            return {}
+
+        def launch(**kw):
+            seen["launch"] = kw["memory_budget"]
+            return {"error": "not launched in this test"}
+
+        bench = verify_local.BENCH
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(bench, "measure", measure), \
+                unittest.mock.patch.object(bench, "launch", launch), \
+                unittest.mock.patch.object(bench, "prepare_side_resources",
+                                           lambda *a, **k: (Path(tmp) / "resources.json", None)), \
+                unittest.mock.patch.object(bench, "side_python", lambda *a, **k: "python"):
+            verify_local.run_one(
+                "candidate", "default", build_dir=tmp, framework_src=tmp, model_path="m.gguf", machine_path=None,
+                prompt_text="p", output_tokens=1, port=1, out_dir=Path(tmp) / "run", extra_sets=None, timeout=1,
+                drop_cache=False, memory_budget=7)
+            result = verify_local.run_e2e(
+                build_dir=tmp, framework_src=tmp, model_path="m.gguf", machine_path=Path(tmp) / "machine.json",
+                trace_paths={}, e2e_context=None, e2e_output_tokens=1, port=1, out_dir=Path(tmp) / "e2e",
+                extra_sets=None, timeout=1, drop_cache=False, memory_budget=7)
+        self.assertEqual(seen, {"measure": 7, "launch": 7})
+        self.assertEqual(result["error"], "not launched in this test")
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            verify_local.main(["--candidate-build", "b", "--model", "m.gguf", "--memory-gib", "0"])
+        self.assertEqual(str(stop.exception), "--memory-gib must be positive")
 
 
 if __name__ == "__main__":
