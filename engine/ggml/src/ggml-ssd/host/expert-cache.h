@@ -474,10 +474,11 @@ struct expert_cache {
     }
     void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
         if (!decode) {
-            // No run can be in flight under run_mutex. The optional read-only
-            // prefill path may lease retained valid entries, but never trains,
-            // admits or evicts here. Recheck headroom before each grouped
-            // workspace/stream; an error or explicit configure still unmaps.
+            // No run can be in flight under run_mutex. Grouped prefill may
+            // lease retained valid entries read-only and admit SSD misses into
+            // spare slots without evicting decode entries or exceeding headroom.
+            // Recheck headroom before each grouped workspace/stream; an error
+            // or explicit configure still unmaps.
             if (elastic && arena) {
                 shrink_to(prefill_slots, false, "prefill_phase", true);
                 elastic_prefill = true;

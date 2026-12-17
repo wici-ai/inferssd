@@ -5412,10 +5412,16 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         }
         for (size_t i = 0; i < big_x.size(); ++i) { big_x[i] = 0.25f * std::sin(float(i) * 0.13f); }
         auto sink = make_sink(inputs, big, threads, depth);
-        configure_cache(sink.get(), uint64_t(big.experts) * big_stride, { 1 }, big.experts);
         prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
         require(bool(prefill), error);
-        std::vector<float> o1(big_x.size(), 0.0f), o2(big_x.size(), 0.0f);
+        std::vector<float> o0(big_x.size(), 0.0f), o1(big_x.size(), 0.0f), o2(big_x.size(), 0.0f);
+        // Warm the read ring and grouped-prefill scratch with caching disabled so the partial
+        // headroom below measures cache growth rather than first-touch ring allocation.
+        ssd_cpu_prefill_stats p0 = {};
+        require(ssd_cpu_prefill_run_activation(prefill.get(), big_meta.layer, big_x.data(),
+            big_ids.data(), big_w.data(), big_nslots, big_tokens, &swiglu, o0.data(), &p0, error, sizeof(error)),
+            std::string("prefill_admit_partial_room warmup: ") + error);
+        configure_cache(sink.get(), uint64_t(big.experts) * big_stride, { 1 }, big.experts);
         probe_ledger probe;
         inputs.configure(probe, false);
         const uint64_t room = probe.measure(0).surplus();
@@ -5427,6 +5433,7 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         require(ssd_cpu_prefill_run_activation(prefill.get(), big_meta.layer, big_x.data(),
             big_ids.data(), big_w.data(), big_nslots, big_tokens, &swiglu, o1.data(), &p1, error, sizeof(error)),
             std::string("prefill_admit_partial_room pass 1: ") + error);
+        require(same_bits(o0, o1), "prefill_admit_partial_room: warmup vs pass 1 output mismatch");
         const auto snap1 = cache_snapshot(sink.get());
         require(p1.stream.cache_admitted > 0 && p1.stream.cache_admitted < uint64_t(big.experts) &&
                 p1.stream.cache_fill_read_requests == 3 * p1.stream.cache_admitted &&

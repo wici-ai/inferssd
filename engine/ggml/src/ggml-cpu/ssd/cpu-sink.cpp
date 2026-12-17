@@ -5108,8 +5108,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
-        // The default remains ring-only. CACHE_PREFILL_READ may borrow retained
-        // decode entries under explicit leases after the phase headroom check.
+        // Without cache prefill read enabled, grouped prefill stays ring-only.
+        // CACHE_PREFILL_READ borrows retained entries under explicit leases and
+        // may admit SSD misses into spare slots within prefill headroom.
         if (!sink->slot_imports.persistent && !sink->slot_imports.decode_regions.empty()) {
             sink->slot_import_release_decode();
         }
@@ -5237,8 +5238,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
         }
         // Source order is strict: retained VRAM, then a read-only leased
-        // RAM entry, then a direct read. This lookup does not train or admit the
-        // decode cache and an SSD miss never receives a duplicate RAM slot.
+        // RAM entry, then an SSD read. Lookup itself does not train or admit;
+        // remaining SSD misses may be admitted into spare slots after staging
+        // selection when prefill headroom allows (never duplicating a hit).
         sink->cache.prepare_prefill_read(sink->requests, layer, sink->current);
         // among the hits, the experts the previous layer's call read ahead
         sink->lookahead_count_used();
