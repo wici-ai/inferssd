@@ -1160,36 +1160,32 @@ class VerifyLocalTests(unittest.TestCase):
             srv.server_close()
 
     def test_memory_budget_reaches_every_launch(self):
-        seen = {}
-
-        def measure(**kw):
-            seen["measure"] = kw["memory_budget"]
-            return {}
-
-        def launch(**kw):
-            seen["launch"] = kw["memory_budget"]
-            return {"error": "not launched in this test"}
-
         bench = verify_local.BENCH
-        with tempfile.TemporaryDirectory() as tmp, \
-                unittest.mock.patch.object(bench, "measure", measure), \
-                unittest.mock.patch.object(bench, "launch", launch), \
-                unittest.mock.patch.object(bench, "prepare_side_resources",
-                                           lambda *a, **k: (Path(tmp) / "resources.json", None)), \
-                unittest.mock.patch.object(bench, "side_python", lambda *a, **k: "python"):
-            verify_local.run_one(
-                "candidate", "default", build_dir=tmp, framework_src=tmp, model_path="m.gguf", machine_path=None,
-                prompt_text="p", output_tokens=1, port=1, out_dir=Path(tmp) / "run", extra_sets=None, timeout=1,
-                drop_cache=False, memory_budget=7)
-            result = verify_local.run_e2e(
-                build_dir=tmp, framework_src=tmp, model_path="m.gguf", machine_path=Path(tmp) / "machine.json",
-                trace_paths={}, e2e_context=None, e2e_output_tokens=1, port=1, out_dir=Path(tmp) / "e2e",
-                extra_sets=None, timeout=1, drop_cache=False, memory_budget=7)
-        self.assertEqual(seen, {"measure": 7, "launch": 7})
-        self.assertEqual(result["error"], "not launched in this test")
-        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
-            verify_local.main(["--candidate-build", "b", "--model", "m.gguf", "--memory-gib", "0"])
-        self.assertEqual(str(stop.exception), "--memory-gib must be positive")
+        for args, budget in (([], 0), (["--memory-gib", "7.25"], 7 * 2**30 + 2**28)):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(bench, "prepare_side_resources",
+                                               return_value=(Path(tmp) / "resources.json", None)), \
+                    unittest.mock.patch.object(bench, "side_python", return_value="python"), \
+                    unittest.mock.patch.object(bench, "launch", return_value={"error": "mock launch"}) as launch, \
+                    unittest.mock.patch.object(verify_local, "collect_run_metadata", return_value={}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                machine = Path(tmp) / "machine.json"
+                machine.write_text("{}", encoding="utf-8")
+                verify_local.main(["--base-build", "a", "--candidate-build", "b", "--model", "m.gguf",
+                                   "--machine", str(machine), "--out", tmp, "--both-orders", *args])
+                # Numeric pair, both default orders, then the candidate E2E server.
+                self.assertEqual([call.kwargs["memory_budget"] for call in launch.call_args_list], [budget] * 7)
+                report = json.loads((Path(tmp) / "verification.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["memory_budget_bytes"], budget or None)
+                self.assertEqual(report["e2e"]["error"], "mock launch")
+
+    def test_invalid_memory_budget_stops_before_profiling(self):
+        for value in ("0", "-1", "1e-10", "nan", "inf", "1e300"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(verify_local, "ensure_machine_profile",
+                                               side_effect=AssertionError("unexpected profiling")), \
+                    self.assertRaisesRegex(SystemExit, "--memory-gib must be"):
+                verify_local.main(["--candidate-build", "b", "--model", "m.gguf", "--out", tmp, "--memory-gib", value])
 
 
 if __name__ == "__main__":

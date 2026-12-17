@@ -28,8 +28,8 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      fallback in `ssd.prefill.graph`.
   5. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
 
-`--memory-gib N` plans every launch of both phases with N GiB of memory, less than the machine has, and holds
-it to it, as the option of `scripts/bench/run.py` does: a check of how a smaller machine would run.
+Use `--memory-gib N` to test a smaller memory budget. As in `scripts/bench/run.py`, every launch in both
+phases plans and runs within N GiB. The launcher rejects budgets above the machine's limit.
 """
 
 import argparse
@@ -38,6 +38,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import select
@@ -2133,7 +2134,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=600, help="Per-phase server/request timeout in seconds")
     parser.add_argument("--no-drop-caches", action="store_true", help="Do not attempt Linux page-cache drops")
     parser.add_argument("--memory-gib", type=float,
-                        help="Plan every launch with this much memory, less than the machine has, and hold it to it")
+                        help="Limit planning and execution to this many GiB for every launch")
     parser.add_argument("--fail-on-numeric-diff", action="store_true",
                         help="Exit non-zero if Phase 1 numeric config outputs differ")
     args = parser.parse_args(argv)
@@ -2143,9 +2144,12 @@ def main(argv=None):
     run_phase2 = mode in ("all", "e2e")
     if run_phase1 and not args.base_build:
         raise SystemExit(f"--base-build is required for --mode {mode}")
-    if args.memory_gib is not None and args.memory_gib <= 0:
-        raise SystemExit("--memory-gib must be positive")
-    memory_budget = int(args.memory_gib * 2 ** 30) if args.memory_gib else 0
+    memory_budget = 0  # Only an omitted option selects the machine's full budget.
+    if args.memory_gib is not None:
+        requested_bytes = args.memory_gib * 2 ** 30
+        if not math.isfinite(requested_bytes) or requested_bytes < 1:
+            raise SystemExit("--memory-gib must be finite and specify at least one byte")
+        memory_budget = int(requested_bytes)
 
     trace_paths = {}
     trace_sha256 = {}
