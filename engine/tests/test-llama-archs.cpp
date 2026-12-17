@@ -5080,10 +5080,14 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             cand_trace.gather_tiles.size() == ref_trace.gather_tiles.size() * cand_pat.size();
         const bool cand_fa_ok = !flash_attn || (repeats_pattern(cand_trace.fa_tiles, cand_pat) &&
             cand_trace.fa_tiles.size() == ref_trace.fa_tiles.size() * cand_pat.size());
-        // Untiled vs tiled FA crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~3e-7 F16
-        // rounding vs one_chunk); non-FA GEMM on GPU backends (e.g. Metal) can also pick different
-        // matmul tile shapes for narrow slices (~2e-8 F32 accumulation-order difference).
-        const double tol = 1e-5;
+        const int64_t tail_q = (n_ubatch % expect_q_tile) ? (n_ubatch % expect_q_tile) : expect_q_tile;
+        const bool crosses_arm_f16_sgemm_cutoff = !flash_attn && (expect_q_tile < 8 || tail_q < 8);
+        // Untiled vs tiled FA crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~8.8e-7 F16
+        // rounding vs one_chunk). Non-FA stays exact (<= 1e-10) unless a narrow (< 8 query) tile
+        // crosses Arm's FP16 llamafile SGEMM cutoff (ggml-cpu/llamafile/sgemm.cpp:3854-3863:
+        // n < 8 falls back from tinyBLAS<8, float16x8_t> to ggml_vec_dot_f16, ~1.7e-8 NMSE on
+        // portable arm64 builds where GGML_USE_LLAMAFILE is active).
+        const double tol = flash_attn ? 1e-5 : (crosses_arm_f16_sgemm_cutoff ? 1e-6 : 1e-10);
         const bool ok = std::isfinite(err) && err < tol && cand_max_nodes > ref_max_nodes &&
             ref_untiled_ok && cand_gather_ok && cand_fa_ok && cand_trace.aligned_ok;
         printf("%s: %s (fa=%d ub=%u budget=%llu q_tile=%lld tiles=%zu aligned=%d nodes=%u->%u) nmse=%.3g -> %s\n",
@@ -5105,6 +5109,7 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
     run_case(1024, 140, 262144, 32, true,  "q-tile-32-tail");
     run_case(1024, 140, 122880, 15, true,  "q-tile-15-misalign-tail");
     run_case(1024, 140, 122880, 15, false, "q-tile-15-misalign-tail");
+    run_case(1024, 143, 122880, 15, false, "q-tile-15-misalign-tail8");
     run_case(1024, 140,  32768,  4, true,  "q-tile-4-tail");
 
     // Verify CPU-only context derives a stable host-memory budget (no fixed 256 MiB cap).
