@@ -566,6 +566,23 @@ int main() {
         // If preload_reserve later covers a cold warmup-admitted expert, it promotes its last_touch
         // into the monotonic preload order while returning -2 (already cached).
         require(c.preload_reserve(1, 8, req_overflow.role) == -2 && c.entries[1].last_touch > 0);
+        // When VRAM holds expert 5 (slots 0 and 2), preload_reserve reclaims redundant VRAM backup
+        // slots for unique experts instead of leaving duplicate VRAM copies in RAM, while never evicting
+        // unique non-backup slot 1 (expert 8).
+        c.tier_held = [](void *, int32_t layer, const int32_t * experts, int count, uint8_t * held) {
+            for (int i = 0; i < count; ++i) { held[i] = layer == 1 && experts[i] == 5; }
+        };
+        sink_request preload_unique; preload_unique.id = 12;
+        for (int role = 0; role < 3; ++role) { preload_unique.role[role] = { fd, uint64_t(48 + role) * 4096, 4096 }; }
+        const int reclaimed = c.preload_reserve(1, 12, preload_unique.role);
+        require((reclaimed == 0 || reclaimed == 2) && c.entries[size_t(reclaimed)].inflight &&
+                c.entries[1].valid && c.entries[1].id == 8);
+        c.prefetch_done(reclaimed, c.generation, true, false);
+        const int reclaimed2 = c.preload_reserve(1, 13, req_new.role);
+        require((reclaimed2 == 0 || reclaimed2 == 2) && reclaimed2 != reclaimed && c.entries[1].valid && c.entries[1].id == 8);
+        c.prefetch_done(reclaimed2, c.generation, true, false);
+        // Once all backups are replaced with unique entries, preload_reserve stops without evicting uniques.
+        require(c.preload_reserve(1, 14, src_b.role) == -1 && c.entries[1].valid && c.entries[1].id == 8);
         c.tier_held = nullptr;
         c.arena = nullptr;
     }

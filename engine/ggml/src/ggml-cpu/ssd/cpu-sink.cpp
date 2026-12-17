@@ -2339,11 +2339,19 @@ struct ssd_cpu_sink {
         if (cache.arena) {
             std::vector<preload_read> batch;
             for (size_t l = 0; l < routed.size(); ++l) {
-                for (int e = first_ram[l]; e < routed[l].second; ++e) {
+                // Skip experts already resident in VRAM (preloaded or warmup-seeded) and reclaim any
+                // warmup-admitted RAM duplicates of VRAM entries so RAM preload maximizes unique coverage.
+                const int n_experts = routed[l].second;
+                std::vector<int32_t> ids(static_cast<size_t>(n_experts));
+                std::iota(ids.begin(), ids.end(), 0);
+                std::vector<uint8_t> held(size_t(n_experts), 0);
+                vram.held(routed[l].first, ids.data(), n_experts, held.data());
+                for (int e = 0; e < n_experts; ++e) {
+                    if (held[size_t(e)]) { continue; }
                     preload_read r;
                     if (!preload_resolve(routed[l].first, e, r)) { ++failed; continue; }
                     r.entry = cache.preload_reserve(r.layer, e, r.expert.role);
-                    if (r.entry == -1) { break; } // the layer has no empty slot left
+                    if (r.entry == -1) { break; } // the layer has no empty or backup slot left
                     if (r.entry < 0) { continue; }
                     for (int role = 0; role < 3; ++role) { r.target[role] = cache.data(r.entry, role); }
                     batch.push_back(r);

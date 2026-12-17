@@ -1867,7 +1867,6 @@ struct expert_cache {
     enum class reserve_mode {
         any,            // empty -> VRAM backup -> coldest valid (unless kept) -> fresh
         protect_unique, // empty -> VRAM backup -> fresh (never evicts unique non-backup valid entries)
-        empty_only,     // empty only (load-time preload)
     };
     int prefetch_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             const std::vector<uint8_t> * keep = nullptr, prefetch_prior * prior = nullptr, bool fresh = false) {
@@ -1963,15 +1962,17 @@ struct expert_cache {
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
         if (new_slot_bytes) { *new_slot_bytes = add(*new_slot_bytes, bytes); }
     }
-    // At load (the sink's preload), before any request: an empty slot of the layer for an expert no request has named,
-    // its read to follow as a prefetch's (prefetch_done publishes it). -1 when the layer has no empty slot.
+    // At load (the sink's preload), before any request: an empty or redundant VRAM-backup slot of the layer
+    // for an expert not yet cached, its read to follow as a prefetch's (prefetch_done publishes it).
+    // Never evicts unique non-backup entries; returns -1 when none is available and -2 when already cached.
     int preload_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles) {
         if (active || paused || !stats.budget_bytes || !arena || !stride) { return -1; }
-        return reserve_slot(layer_id, expert, roles, nullptr, reserve_mode::empty_only);
+        return reserve_slot(layer_id, expert, roles, nullptr, reserve_mode::protect_unique,
+            nullptr, /*fresh=*/false, /*backups_ready=*/false, /*cold=*/false, /*promote_cold=*/true);
     }
     int reserve_slot(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             const std::vector<uint8_t> * keep, reserve_mode mode, prefetch_prior * prior = nullptr,
-            bool fresh = false, bool backups_ready = false, bool cold = false) {
+            bool fresh = false, bool backups_ready = false, bool cold = false, bool promote_cold = false) {
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end() || !found->count || !found->stride) { return -1; }
         for (int role = 0; role < 3; ++role) {
@@ -1982,8 +1983,7 @@ struct expert_cache {
         for (int role = 0; role < 3; ++role) { keys[role] = key(roles[role]); }
         // an empty slot, else a backup (even of an expert `keep` names: the tier serves that one), else the coldest
         // (when mode == any), else (fresh) one without pages: a resident slot costs no memory and no page-in
-        if (mode == reserve_mode::empty_only) { backup_slots.assign(found->count, 0); }
-        else if (!backups_ready) { find_backups(*found, layer_index); }
+        if (!backups_ready) { find_backups(*found, layer_index); }
         int victim = -1, victim_rank = 4;
         for (size_t i = found->begin; i < found->begin + found->count; ++i) {
             auto & e = entries[i];
@@ -1992,7 +1992,7 @@ struct expert_cache {
                     e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) {
                 // An expert admitted cold during warmup before preload() ran still belongs to the
                 // preload baseline set; give it its monotonic preload touch so it is not evicted first.
-                if (mode == reserve_mode::empty_only && e.valid && e.last_touch == 0) {
+                if (promote_cold && e.valid && e.last_touch == 0) {
                     e.last_touch = ++clock;
                 }
                 return -2;
