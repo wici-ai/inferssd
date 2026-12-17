@@ -2582,6 +2582,11 @@ struct tier {
         }
         if(!host_copy_stream)cuda_check(cudaStreamCreateWithFlags(&host_copy_stream,cudaStreamNonBlocking));
         for(size_t i=0;i<tasks.size();++i){
+            const size_t j=size_t(tasks[i].job.row);
+            if(reserved[i]>=0 && j<pending_demotes.size() && pending_demotes[j]){
+                pending_demotes[j]=0;
+                if(ram_demote && !unified)demote_victim(reserved[i],table->evicted[j],&table->requests[j]);
+            }
             auto & task=tasks[i];task.scratch=scratch[i];
             char * dst=reserved[i]>=0?slot_base(size_t(reserved[i])):host_scratch+size_t(scratch[i])*stride;
             cuda_check(cudaEventRecord(task.start,host_copy_stream));
@@ -2764,6 +2769,12 @@ struct tier {
         }
         layer_input_ready=false;
         {std::lock_guard<std::mutex> lock(mutex);release_calls();std::fill(host_scratch_busy.begin(),host_scratch_busy.end(),0);}
+        for(size_t j=0;j<pending_demotes.size() && j<table->admissions.size();++j){
+            if(pending_demotes[j] && table->admissions[j]>=0){
+                pending_demotes[j]=0;
+                if(ram_demote && !unified)demote_victim(table->admissions[j],table->evicted[j],nullptr);
+            }
+        }
         table->finish();work.clear();output_rows.clear();output_weights.clear();pending_demotes.clear();
     }
     void prepare_prefill(const ssd_vram_request * r,int count,int * slots){

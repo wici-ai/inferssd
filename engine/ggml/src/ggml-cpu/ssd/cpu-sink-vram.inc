@@ -416,8 +416,6 @@ struct sink_vram {
     // The tier's engines take the f32 input row.
     void launch(const float * input, size_t bytes, const ssd_cpu_sink_activation & activation) {
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
-        demote_exclude_layer = -1;
-        demote_exclude_ids.clear();
         char error[512] = {};
         int result;
         if (format_path) {
@@ -652,8 +650,11 @@ struct sink_vram {
     }
     void finish(float * contributions, size_t stride, sink_cache & cache, const std::vector<sink_request> & source) {
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
-        demote_exclude_layer = -1;
-        demote_exclude_ids.clear();
+        struct exclude_guard {
+            int32_t & l;
+            std::vector<int32_t> & ids;
+            ~exclude_guard() { l = -1; ids.clear(); }
+        } guard{ demote_exclude_layer, demote_exclude_ids };
         char error[512] = {};
         const int result = api->finish(context, contributions, stride, error, sizeof(error));
         check(result, error);
@@ -1069,7 +1070,7 @@ struct sink_vram {
     }
     // Called by the RAM cache before it unmaps its arena.
     void wait_deferred() {
-        if (!deferred_upload || !context || deferred.empty()) { return; }
+        if (!deferred_upload || !context || (deferred.empty() && pending_async_demotes.empty())) { return; }
         char error[512] = {};
         check(deferred_api->wait(context, error, sizeof(error)), error);
     }
