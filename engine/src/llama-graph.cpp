@@ -94,7 +94,7 @@ static bool want_range_kq_mask(
     // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
         arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
-        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_MINIMAX_M3 ||
+        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
@@ -3268,6 +3268,67 @@ bool llm_graph_context::can_use_fa_sparse_idx(
     const bool supported = ggml_backend_dev_supports_op(target_dev, fa);
     ggml_free(probe_ctx);
     return supported;
+}
+
+int64_t llm_graph_context::indexer_tile_tokens(
+        int64_t n_pool,
+        int64_t n_tokens) {
+    // Reuse the 64 MiB fused score-tile budget and 64-token alignment from qwen4exp / deepseek41
+    // (64 * sizeof(int32_t) == 256 B satisfies Vulkan minStorageBufferOffsetAlignment).
+    const int64_t budget    = int64_t(64) << 20;
+    const int64_t per_token = n_pool * int64_t(sizeof(float));
+    const int64_t fit       = budget / std::max<int64_t>(per_token, 1);
+    if (fit >= n_tokens) {
+        return n_tokens;
+    }
+    return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit / 64 * 64));
+}
+
+bool llm_graph_context::can_use_lightning_indexer_select(
+        ggml_backend_dev_t dev,
+        int64_t   idx_dim,
+        int64_t   n_idx_h,
+        int64_t   n_tokens,
+        int64_t   n_pool,
+        ggml_type type_k_idx,
+        int64_t   n_blk,
+        int64_t   n_top,
+        int64_t   n_extra,
+        int64_t   n_kv,
+        int64_t   idx_offset,
+        int32_t   flags,
+        int64_t   n_tile,
+        bool      use_visible,
+        bool      per_token_weights) {
+    if (!dev || idx_dim <= 0 || n_idx_h <= 0 || n_tokens <= 0 || n_pool <= 0 ||
+            n_top <= 0 || n_top > n_pool || n_blk < 0 || n_extra < 0 ||
+            n_kv < 0 || idx_offset < 0 || n_tile <= 0 ||
+            n_tokens > INT32_MAX || n_pool > INT32_MAX || n_top > INT32_MAX ||
+            n_kv > INT32_MAX || idx_offset > INT32_MAX || n_tile > INT32_MAX) {
+        return false;
+    }
+    if ((flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0 && n_kv != n_pool) {
+        return false;
+    }
+    const int64_t w_rows = per_token_weights ? n_tokens : std::min<int64_t>(n_tile, n_tokens);
+    alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+    ggml_init_params p = { sizeof(buf), buf, true };
+    ggml_context * pctx = ggml_init(p);
+    ggml_tensor * pq  = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_tokens);
+    ggml_tensor * pk  = ggml_new_tensor_3d(pctx, type_k_idx, idx_dim, 1, n_pool);
+    ggml_tensor * pw  = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_idx_h, w_rows);
+    ggml_tensor * pm  = use_visible
+            ? ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_tokens)
+            : ggml_new_tensor_2d(pctx, GGML_TYPE_F16, n_pool, n_tokens);
+    ggml_tensor * pb  = n_blk > 0 ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_blk, n_pool) : nullptr;
+    ggml_tensor * pe  = n_extra > 0 ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_extra, n_tokens) : nullptr;
+    ggml_tensor * pop = ggml_lightning_indexer_select(
+            pctx, pq, pk, pw, pm, pb, pe,
+            (int32_t) n_top, (int32_t) n_kv, (int32_t) idx_offset,
+            flags, (int32_t) n_tile);
+    const bool ok = ggml_backend_dev_supports_op(dev, pop);
+    ggml_free(pctx);
+    return ok;
 }
 
 ggml_tensor * llm_graph_context::build_attn_mha(

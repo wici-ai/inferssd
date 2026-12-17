@@ -94,7 +94,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
 static void usage(char ** argv) {
     printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow]"
-           " [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
+           " [--kpool-tiled-select] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
            " [--long-context-graph]"
 #endif
@@ -4934,8 +4934,8 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
         { LLM_ARCH_DEEPSEEK41,     false, nullptr },
         // Temporary exemptions for sparse-indexer architectures not yet unified onto GGML_OP_LIGHTNING_INDEXER_SELECT.
         // Each exemption is checked for non-staleness: once migrated, flip to false in the same PR.
-        { LLM_ARCH_GLM5_NEXT,      true,  "unmigrated kpool indexer (pool_mask / untiled score)" },
-        { LLM_ARCH_HY_V4_FLASH,    true,  "unmigrated kpool indexer (pool_mask / untiled score / dense kq_mask)" },
+        { LLM_ARCH_GLM5_NEXT,      false, nullptr },
+        { LLM_ARCH_HY_V4_FLASH,    false, nullptr },
         { LLM_ARCH_DEEPSEEK32,     true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
         { LLM_ARCH_DEEPSEEK4,      true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
         { LLM_ARCH_HY_V4,          true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
@@ -5188,6 +5188,192 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
 }
 #endif
 
+
+// Parity test for kpool tiled select (glm5-next, hy_v4_flash): verifies that the fused
+// GGML_OP_LIGHTNING_INDEXER_SELECT + compact pool_visible + sparse FA path matches the
+// unfused dense pool_mask reference across single-seq prefill/decode, multi-seq switching,
+// multi-stream fallback (glm5-next), and both indexer_kpool_select_tail modes (hy_v4_flash).
+static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
+    struct log_ud {
+        ggml_log_callback cb;
+        void *            ud;
+        ggml_log_level    min_level;
+    } lud;
+    llama_log_get(&lud.cb, &lud.ud);
+    lud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        auto * l = (log_ud *) user_data;
+        if (level >= l->min_level) {
+            l->cb(level, text, l->ud);
+        }
+    }, &lud);
+    struct restore_log {
+        log_ud & l;
+        ~restore_log() { llama_log_set(l.cb, l.ud); }
+    } log_guard{lud};
+
+    struct parity_case {
+        llm_arch arch;
+        bool     select_tail;
+        bool     kv_unified;
+        bool     expect_tiled;
+    };
+    const std::vector<parity_case> cases = {
+        { LLM_ARCH_GLM5_NEXT,   true,  true,  true },
+        { LLM_ARCH_GLM5_NEXT,   true,  false, true }, // single-stream tiled + 2-stream equal-seq fallback
+        { LLM_ARCH_HY_V4_FLASH, true,  true,  true },
+        { LLM_ARCH_HY_V4_FLASH, false, true,  true },
+    };
+
+    int failures = 0;
+    int checked  = 0;
+
+    for (const auto & tc : cases) {
+        if (target_arch != LLM_ARCH_UNKNOWN && tc.arch != target_arch) {
+            continue;
+        }
+        checked++;
+        const char * aname = llm_arch_name(tc.arch);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(tc.arch, /*moe=*/true, /*n_ctx=*/256);
+        const LLM_KV kv(tc.arch);
+        gguf_set_val_u32(gguf_ctx.get(), kv(LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8u);
+        gguf_set_val_bool(gguf_ctx.get(), kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL).c_str(), tc.select_tail);
+
+        auto run_workload = [&](bool flash_attn, int & tiled_select_ops) -> std::vector<float> {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            mparams.n_gpu_layers = 0;
+            size_t tmp_seed = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp_seed, mparams));
+            GGML_ASSERT(model != nullptr);
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = tc.kv_unified;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams.offload_kqv     = false;
+
+            struct eval_ud {
+                int * count;
+            } eud{ &tiled_select_ops };
+            cparams.cb_eval = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+                if (ask && t && t->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+                    (*static_cast<eval_ud *>(ud)->count)++;
+                }
+                return false;
+            };
+            cparams.cb_eval_user_data = &eud;
+
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            GGML_ASSERT(ctx != nullptr);
+
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const auto toks = get_tokens(48, n_vocab, seed + (tc.select_tail ? 1 : 2));
+            std::vector<float> all_logits;
+
+            auto append_logits = [&](int32_t idx) {
+                const float * l = llama_get_logits_ith(ctx.get(), idx);
+                GGML_ASSERT(l != nullptr);
+                all_logits.insert(all_logits.end(), l, l + n_vocab);
+            };
+
+            // 1) Single-sequence prefill (22 tokens: 5 complete pools of 4 + partial tail of 2)
+            {
+                llama_batch batch = llama_batch_init(22, 0, 1);
+                for (int i = 0; i < 22; ++i) {
+                    common_batch_add(batch, toks[i], i, { 0 }, i == 21);
+                }
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(21);
+                llama_batch_free(batch);
+            }
+
+            // 2) Single-sequence decode across a pool boundary (pos 22..27)
+            for (int step = 0; step < 6; ++step) {
+                llama_batch batch = llama_batch_init(1, 0, 1);
+                common_batch_add(batch, toks[22 + step], 22 + step, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                llama_batch_free(batch);
+            }
+
+            // 3) Multi-sequence ubatch (switches compact pool_visible -> dense pool_mask via can_reuse)
+            {
+                llama_batch batch = llama_batch_init(11, 0, 1);
+                for (int i = 0; i < 10; ++i) {
+                    common_batch_add(batch, toks[28 + i], i, { 1 }, i == 9);
+                }
+                common_batch_add(batch, toks[38], 28, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(9);
+                append_logits(10);
+                llama_batch_free(batch);
+            }
+
+            // 4) Equal-length multi-sequence decode (exercises n_stream=2 fallback when kv_unified=false)
+            {
+                llama_batch batch = llama_batch_init(2, 0, 1);
+                common_batch_add(batch, toks[39], 29, { 0 }, true);
+                common_batch_add(batch, toks[40], 10, { 1 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                append_logits(1);
+                llama_batch_free(batch);
+            }
+
+            // 5) Single-sequence decode on seq 0 (switches back to compact pool_visible / single stream)
+            {
+                llama_batch batch = llama_batch_init(1, 0, 1);
+                common_batch_add(batch, toks[41], 30, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                llama_batch_free(batch);
+            }
+
+            return all_logits;
+        };
+
+        int ops_ref = 0;
+        int ops_new = 0;
+        const std::vector<float> ref_logits = run_workload(false, ops_ref);
+        const std::vector<float> new_logits = run_workload(true,  ops_new);
+
+        GGML_ASSERT(ref_logits.size() == new_logits.size());
+        double max_abs  = 0.0;
+        double sum_err2 = 0.0;
+        double sum_ref2 = 0.0;
+        for (size_t i = 0; i < ref_logits.size(); ++i) {
+            const double r = ref_logits[i];
+            const double n = new_logits[i];
+            const double d = std::fabs(n - r);
+            if (d > max_abs) {
+                max_abs = d;
+            }
+            sum_err2 += d * d;
+            sum_ref2 += r * r;
+        }
+        const double nmse = sum_ref2 > 0.0 ? sum_err2 / sum_ref2 : sum_err2;
+        const bool ops_ok = tc.expect_tiled ? (ops_new > 0) : (ops_new == 0);
+        const bool ok = ops_ok && (ops_ref == 0) && std::isfinite(nmse) && nmse < 1e-4 && max_abs < 2e-2;
+        printf("kpool-tiled-select [%-12s tail=%d unified=%d]: %s tiled_ops=%d nmse=%.3e max_abs=%.3e\n",
+                aname, (int) tc.select_tail, (int) tc.kv_unified, ok ? "PASS" : "FAIL", ops_new, nmse, max_abs);
+        if (!ok) {
+            failures++;
+        }
+    }
+
+    if (checked == 0) {
+        fprintf(stderr, "FAIL: no kpool architectures matched target_arch\n");
+        return 1;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -5210,6 +5396,7 @@ int main(int argc, char ** argv) {
     bool spec_drafts = false;
     bool inkling2_exps_scale = false;
     bool long_context_graph = false;
+    bool kpool_tiled_select = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -5262,6 +5449,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--long-context-graph") == 0) {
             long_context_graph = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--kpool-tiled-select") == 0) {
+            kpool_tiled_select = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -5333,6 +5524,9 @@ int main(int argc, char ** argv) {
         }
         if (inkling2_exps_scale) {
             return test_inkling2_exps_scale(seed, log_level);
+        }
+        if (kpool_tiled_select) {
+            return test_kpool_tiled_select(arch, seed, log_level);
         }
         if (long_context_graph) {
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
