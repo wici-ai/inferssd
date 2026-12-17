@@ -150,15 +150,16 @@ once the local checks below pass. This starts full Hosted CI and, for collaborat
     verification and merges automatically.
   - **External PRs** (authors without write access) wait for a maintainer to inspect the head commit and trigger the
     automated review workflow.
-  - **New commits and description edits:** When you push a new commit, the review in progress stops. For ready
-    PRs from collaborators with write access, a new commit starts a review of the new head and a description
-    edit after a change request starts a review of the same head. A comment alone does not start a review.
-    To have a round of fixes and its description reviewed once, turn the PR back into a Draft while you make
-    them and mark it Ready again.
-- **Answering findings:** Answer each blocking finding with a fix or the requested measurement or reasoning.
-  If you dispute a finding or cannot provide the requested evidence, say so explicitly in a PR comment for the
-  maintainer. Removing the code a finding concerns answers it only if what remains meets the merge criterion of
-  its kind on its own. Then retitle the PR, rewrite its description for what remains, and name what was removed.
+  - **New commits, edits, and comments:** When you push a new commit, the review in progress stops, and for ready
+    PRs from collaborators with write access a review of the new head starts. Editing the title or description
+    or adding a comment starts and stops nothing; the reviewer reads the title and description as they are when
+    it decides.
+- **Answering findings:** Answer each blocking finding with a fix or the requested measurement or reasoning. If you
+  dispute a finding or cannot provide the requested evidence, say so explicitly in a PR comment; the reviewer passes
+  a dispute to the maintainer. When you answer without a new commit, in the description or a comment, re-request a
+  review from `wici-infer`. Removing the code a finding concerns answers it only if what remains meets the merge
+  criterion of its kind on its own. Then retitle the PR, rewrite its description for what remains, and name what was
+  removed.
 - **Clear division of responsibilities:**
   - **PR author owns:** architecture, algorithms, scheduling/placement policy, public API/CLI/schema contracts,
     numerical precision choices, structural `approach` fixes, and design trade-offs.
