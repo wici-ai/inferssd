@@ -470,7 +470,7 @@ public:
     ggml_tensor * self_k_idxs_mla     = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid     = nullptr; // I64 [n_batch]
 
-    ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid    = nullptr; // F16     [n_kv, n_batch/n_stream, 1, n_stream]
     int64_t       self_n_kv_mla       = 0;
     int64_t       self_n_kv_lid       = 0;

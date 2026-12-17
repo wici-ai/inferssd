@@ -402,7 +402,11 @@ llm_build_hy_v4_flash::llm_graph_input_pool * llm_build_hy_v4_flash::build_inp_p
     const int64_t  n_tile     = indexer_tile_tokens(std::max<int64_t>(n_pool, n_kv / kpool), n_tokens);
     const bool     want_vis   = mctx_lid->can_use_kpool_prefix_mask(ubatch);
 
-    bool tiled_ok = (n_kv == mctx_mla->get_n_kv()) && n_top_pool > 0 && n_sel > 0;
+    // Pool ranks break temporal ties by cell id. For causal image inputs only the range
+    // mask guarantees that this order also respects (y, x). Otherwise keep the per-cell mask.
+    const bool needs_spatial_mask = cparams.causal_attn && ubatch.embd && ubatch.is_pos_2d() &&
+                                    inp_attn->get_dsa()->self_kq_mask_mla->type != GGML_TYPE_I32;
+    bool tiled_ok = !needs_spatial_mask && n_kv == mctx_mla->get_n_kv() && n_top_pool > 0 && n_sel > 0;
     const int64_t dk = hparams.n_lora_kv + hparams.n_rot();
     const int64_t dv = hparams.n_lora_kv;
     for (int il = 0; tiled_ok && il < n_layer; ++il) {
@@ -553,7 +557,7 @@ ggml_tensor * llm_build_hy_v4_flash::build_pool_select(
     weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_idx * n_idx_head)));
     cb(weights, "indexer_weights", il);
 
-    // the token's own pool is always kept, so it does not take a pick
+    // When enabled, the token's own pool is kept separately from history picks.
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool - hparams.indexer_kpool_select_tail);
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 

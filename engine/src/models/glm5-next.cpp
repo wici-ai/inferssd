@@ -533,7 +533,7 @@ ggml_tensor * llm_build_glm5_next::build_kda_layer(
     return cur;
 }
 
-// Scores pools of kpool consecutive tokens, expands the selected pools and optional incomplete tail into an additive mask.
+// Expand the selected pools and optional incomplete tail into sparse cell indices or an additive mask.
 ggml_tensor * llm_build_glm5_next::build_kpool_select(
         ggml_tensor * cur,
         ggml_tensor * qr,

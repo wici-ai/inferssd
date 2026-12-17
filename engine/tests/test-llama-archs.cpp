@@ -4932,10 +4932,10 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
         { LLM_ARCH_GLM_DSA,        false, nullptr },
         { LLM_ARCH_QWEN4EXP,       false, nullptr },
         { LLM_ARCH_DEEPSEEK41,     false, nullptr },
-        // Temporary exemptions for sparse-indexer architectures not yet unified onto GGML_OP_LIGHTNING_INDEXER_SELECT.
-        // Each exemption is checked for non-staleness: once migrated, flip to false in the same PR.
         { LLM_ARCH_GLM5_NEXT,      false, nullptr },
         { LLM_ARCH_HY_V4_FLASH,    false, nullptr },
+        // Temporary exemptions for sparse-indexer architectures not yet unified onto GGML_OP_LIGHTNING_INDEXER_SELECT.
+        // Each exemption is checked for non-staleness: once migrated, flip to false in the same PR.
         { LLM_ARCH_DEEPSEEK32,     true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
         { LLM_ARCH_DEEPSEEK4,      true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
         { LLM_ARCH_HY_V4,          true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
@@ -5302,7 +5302,7 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
                 llama_batch_free(batch);
             }
 
-            // 3) Multi-sequence ubatch (switches compact pool_visible -> dense pool_mask via can_reuse)
+            // 3) Multi-sequence ubatch (switches compact pool_visible -> dense pool_mask)
             {
                 llama_batch batch = llama_batch_init(11, 0, 1);
                 for (int i = 0; i < 10; ++i) {
@@ -5333,6 +5333,28 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
                 GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
                 append_logits(0);
                 llama_batch_free(batch);
+            }
+
+            if (tc.arch == LLM_ARCH_HY_V4_FLASH) {
+                // One image pool at a tied temporal position. The last patch (0, 2) must
+                // not attend to (1, 0), even though that cell comes earlier in the pool.
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                std::vector<float> embd(4 * llama_model_n_embd_inp(model.get()));
+                std::mt19937 gen(seed);
+                std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+                for (float & v : embd) {
+                    v = dis(gen);
+                }
+                llama_pos pos[] = { 0, 0, 0, 0,  0, 0, 1, 0,  0, 1, 0, 2,  0, 0, 0, 0 };
+                int32_t n_seq_id[] = { 1, 1, 1, 1 };
+                llama_seq_id seq = 0;
+                llama_seq_id * seq_id[] = { &seq, &seq, &seq, &seq, nullptr };
+                int8_t logits[] = { 0, 0, 0, 1 };
+                llama_batch image = { 4, nullptr, embd.data(), pos, n_seq_id, seq_id, logits };
+                const int ops_before = tiled_select_ops;
+                GGML_ASSERT(llama_decode(ctx.get(), image) == 0);
+                append_logits(3);
+                GGML_ASSERT(tiled_select_ops == ops_before);
             }
 
             return all_logits;
