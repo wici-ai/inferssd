@@ -202,6 +202,12 @@ struct ssd_cpu_sink_activation {
     // activation and skip multiplying the down projection afterward (e.g. llama4).
     // Must not be combined with post_exp_norm or per-expert biases.
     bool weight_before_ffn;
+    // Optional borrowed per-expert F32 scales indexed by expert ID ([experts]).
+    // Applied after optional bias and before activation (up/gate) or post_exp_norm/routing weight (down).
+    // Null leaves the corresponding projection unscaled.
+    const float * up_scale;
+    const float * gate_scale;
+    const float * down_scale;
 };
 
 // ssd_cpu_sink_run with an explicit activation. A configured GPU tier serves

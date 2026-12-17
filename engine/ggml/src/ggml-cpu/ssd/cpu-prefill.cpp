@@ -34,7 +34,8 @@ static void prefill_error(char * dst, size_t size, const char * message) {
 static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation) {
     if (!activation || (activation->post_exp_norm &&
             (!std::isfinite(activation->post_exp_norm_eps) || activation->post_exp_norm_eps <= 0.0f))) { return false; }
-    if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR && activation->gate_bias != nullptr) { return false; }
+    if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR &&
+            (activation->gate_bias != nullptr || activation->gate_scale != nullptr)) { return false; }
     if (activation->weight_before_ffn && (activation->post_exp_norm != nullptr ||
             activation->up_bias != nullptr || activation->gate_bias != nullptr ||
             activation->down_bias != nullptr)) { return false; }
@@ -207,6 +208,8 @@ struct ssd_cpu_prefill {
     size_t quant_bytes_input = 0, quant_bytes_hidden = 0;
     const char * up_data = nullptr, * gate_data = nullptr, * down_data = nullptr;
     const float * up_bias_row = nullptr, * gate_bias_row = nullptr, * down_bias_row = nullptr;
+    float up_scale_val = 1.0f, gate_scale_val = 1.0f, down_scale_val = 1.0f;
+    bool has_up_scale = false, has_gate_scale = false, has_down_scale = false;
     const float * weights = nullptr;
     float * output = nullptr;
     const prefill_group * active_group = nullptr;
@@ -435,6 +438,7 @@ struct ssd_cpu_prefill {
                     self.dot_up(self.latent, &value, 0, up, 0, input, 0, 1);
                     if (self.activation_config.weight_before_ffn) { value *= self.weights[columns[column].slots.front()]; }
                     else if (self.up_bias_row) { value += self.up_bias_row[row]; }
+                    if (self.has_up_scale) { value *= self.up_scale_val; }
                     self.activation[column * self.hidden + row] = ssd_cpu_sink_relu_sqr(value);
                 }
                 return;
@@ -484,6 +488,14 @@ struct ssd_cpu_prefill {
                             for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
                         }
                     }
+                    if (self.has_up_scale) {
+                        const float us = self.up_scale_val;
+                        for (size_t offset = 0; offset < count; ++offset) { u[offset] *= us; }
+                    }
+                    if (self.has_gate_scale) {
+                        const float gs = self.gate_scale_val;
+                        for (size_t offset = 0; offset < count; ++offset) { g[offset] *= gs; }
+                    }
                     for (size_t offset = 0; offset < count; ++offset) {
                         float value;
                         if (ssd_cpu_sink_is_vec_glu(self.activation_config.kind)) {
@@ -528,6 +540,10 @@ struct ssd_cpu_prefill {
                     if (self.down_bias_row) {
                         const float db = self.down_bias_row[row];
                         for (size_t offset = 0; offset < count; ++offset) { values[offset] += db; }
+                    }
+                    if (self.has_down_scale) {
+                        const float ds = self.down_scale_val;
+                        for (size_t offset = 0; offset < count; ++offset) { values[offset] *= ds; }
                     }
                     for (size_t offset = 0; offset < count; ++offset) {
                         const auto & current = columns[column + offset];
@@ -612,6 +628,12 @@ struct ssd_cpu_prefill {
             self.activation_config.gate_bias + expert_id * size_t(self.hidden) : nullptr;
         self.down_bias_row = self.activation_config.down_bias ?
             self.activation_config.down_bias + expert_id * size_t(self.latent) : nullptr;
+        self.has_up_scale = self.activation_config.up_scale != nullptr;
+        self.has_gate_scale = self.activation_config.gate_scale != nullptr;
+        self.has_down_scale = self.activation_config.down_scale != nullptr;
+        self.up_scale_val = self.has_up_scale ? self.activation_config.up_scale[expert_id] : 1.0f;
+        self.gate_scale_val = self.has_gate_scale ? self.activation_config.gate_scale[expert_id] : 1.0f;
+        self.down_scale_val = self.has_down_scale ? self.activation_config.down_scale[expert_id] : 1.0f;
         self.consumed[expert] = 1;
         auto start = prefill_clock::now();
         self.down_phase = false;
@@ -854,9 +876,10 @@ extern "C" bool ssd_cpu_prefill_run(
         struct ssd_cpu_prefill * prefill, int32_t layer, const float * input, const int32_t * ids, const float * weights, int nslots, int ntokens,
         float situ_beta, float situ_linear_beta, float * output,
         struct ssd_cpu_prefill_stats * stats, char * error, size_t error_size) {
-    const ssd_cpu_sink_activation activation = {
-        SSD_CPU_SINK_ACTIVATION_SITU, situ_beta, situ_linear_beta, 0.0f, nullptr, 0.0f,
-    };
+    ssd_cpu_sink_activation activation = {};
+    activation.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+    activation.situ_beta = situ_beta;
+    activation.situ_linear_beta = situ_linear_beta;
     return ssd_cpu_prefill_run_activation(prefill, layer, input, ids, weights, nslots, ntokens,
             &activation, output, stats, error, error_size);
 }

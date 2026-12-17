@@ -71,7 +71,7 @@ void set_error(char * error, size_t size, const char * message) {
 // Upper bound on tensors created per expert in a single ggml_cgraph:
 // 3 weights + idx + get_rows + 3 mul_mat + up to 10 activation nodes +
 // post_norm mul/rms_norm + weight mul = ~22.
-constexpr size_t tensors_per_expert = 40;
+constexpr size_t tensors_per_expert = 44;
 constexpr size_t decode_resident_batch_max = 256;
 constexpr size_t prefill_resident_batch_experts = 16;
 constexpr int    prefill_max_chunk_rows = 1536;
@@ -228,6 +228,9 @@ struct vk_tier {
     std::vector<float>        decode_up_bias;
     std::vector<float>        decode_gate_bias;
     std::vector<float>        decode_down_bias;
+    std::vector<float>        decode_up_scale;
+    std::vector<float>        decode_gate_scale;
+    std::vector<float>        decode_down_scale;
     std::vector<decode_group> decode_groups;
     ssd_vram_activation       decode_activation = {};
     bool                      decode_launched = false;
@@ -281,6 +284,9 @@ struct vk_tier {
     std::vector<float>   prefill_up_bias;
     std::vector<float>   prefill_gate_bias;
     std::vector<float>   prefill_down_bias;
+    std::vector<float>   prefill_up_scale;
+    std::vector<float>   prefill_gate_scale;
+    std::vector<float>   prefill_down_scale;
     float                prefill_post_norm_eps = 0.0f;
     std::vector<int32_t> prefill_active_tokens;
     std::vector<float>   prefill_accumulator;
@@ -546,11 +552,16 @@ struct vk_tier {
         return std::binary_search(homed_layers.begin(), homed_layers.end(), int32_t(layer));
     }
 
+    bool layer_usable(int32_t layer) const {
+        const expert_format * x = format_of(layer);
+        return x && x->usable;
+    }
+
     void rebuild_active_priority() {
         active_priority.clear();
         active_priority.reserve(priority.size());
         for (int id : priority) {
-            if (!is_homed(id)) { active_priority.push_back(id); }
+            if (!is_homed(id) && layer_usable(id)) { active_priority.push_back(id); }
         }
         pool_classes = (active_priority.empty() || n_experts <= 0)
             ? std::vector<uint8_t>{}
@@ -726,8 +737,9 @@ struct vk_tier {
             x.bytes = x.role_bytes[0] + x.role_bytes[1] + x.role_bytes[2];
             x.usable = format_supported(x);
             if (!x.usable) {
-                throw std::runtime_error("Vulkan device does not support expert format " +
-                    ssd::store::format_name(L.formats[k]));
+                GGML_LOG_WARN("[ssd_vk_vram] format=%s is not supported by Vulkan device; "
+                    "layers using this format will fall back to CPU/RAM\n",
+                    ssd::store::format_name(L.formats[k]).c_str());
             }
             found.push_back(std::move(x));
         }
@@ -1780,10 +1792,14 @@ struct vk_tier {
     }
 
     void stage_decode_biases(const ssd_vram_activation & a) {
-        if ((!a.up_bias && !a.gate_bias && !a.down_bias) || decode_groups.empty()) {
+        if ((!a.up_bias && !a.gate_bias && !a.down_bias && !a.up_scale && !a.gate_scale && !a.down_scale) ||
+                decode_groups.empty()) {
             decode_up_bias.clear();
             decode_gate_bias.clear();
             decode_down_bias.clear();
+            decode_up_scale.clear();
+            decode_gate_scale.clear();
+            decode_down_scale.clear();
             return;
         }
         std::vector<int32_t> ids(decode_groups.size());
@@ -1791,6 +1807,9 @@ struct vk_tier {
         pack_expert_biases(a.up_bias, hidden, ids.data(), ids.size(), decode_up_bias);
         pack_expert_biases(a.gate_bias, hidden, ids.data(), ids.size(), decode_gate_bias);
         pack_expert_biases(a.down_bias, latent, ids.data(), ids.size(), decode_down_bias);
+        pack_expert_biases(a.up_scale, 1, ids.data(), ids.size(), decode_up_scale);
+        pack_expert_biases(a.gate_scale, 1, ids.data(), ids.size(), decode_gate_scale);
+        pack_expert_biases(a.down_scale, 1, ids.data(), ids.size(), decode_down_scale);
     }
 
     static ggml_tensor * bind_bias_tensor(ggml_context * ctx, ggml_backend_buffer_t buf,
@@ -1873,6 +1892,9 @@ struct vk_tier {
         const bool has_up_bias = !decode_up_bias.empty();
         const bool has_gate_bias = !decode_gate_bias.empty();
         const bool has_down_bias = !decode_down_bias.empty();
+        const bool has_up_scale = !decode_up_scale.empty();
+        const bool has_gate_scale = !decode_gate_scale.empty();
+        const bool has_down_scale = !decode_down_scale.empty();
         const size_t hidden_f32_bytes = size_t(hidden) * sizeof(float);
         std::vector<size_t> up_b_offsets(has_up_bias ? n_groups : 0, 0);
         std::vector<size_t> gate_b_offsets(has_gate_bias ? n_groups : 0, 0);
@@ -1925,7 +1947,7 @@ struct vk_tier {
             : nullptr;
 
         const bool can_fuse_up_gate =
-            !weight_before && !has_up_bias && !has_gate_bias &&
+            !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -2009,12 +2031,23 @@ struct vk_tier {
                         gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, decode_bias_buf, bias_base, gate_b_offsets[i], hidden));
                     }
                 }
+                if (has_up_scale) {
+                    u = ggml_scale_inplace(ctx, u, decode_up_scale[i]);
+                }
+                if (has_gate_scale) {
+                    gt = ggml_scale_inplace(ctx, gt, decode_gate_scale[i]);
+                }
                 act_nodes[i]  = activate(ctx, gt, u, decode_activation);
             }
             down_raw[i] = ggml_mul_mat(ctx, down, act_nodes[i]);
-            outputs[i] = has_down_bias
-                ? ggml_add_inplace(ctx, down_raw[i], bind_bias_tensor(ctx, decode_bias_buf, bias_base, down_b_offsets[i], latent))
-                : down_raw[i];
+            ggml_tensor * down_out = down_raw[i];
+            if (has_down_bias) {
+                down_out = ggml_add_inplace(ctx, down_out, bind_bias_tensor(ctx, decode_bias_buf, bias_base, down_b_offsets[i], latent));
+            }
+            if (has_down_scale) {
+                down_out = ggml_scale_inplace(ctx, down_out, decode_down_scale[i]);
+            }
+            outputs[i] = down_out;
         }
 
         // Expand breadth-first by wave (all up/gate matvecs -> all activations -> all down matvecs)
@@ -2029,7 +2062,7 @@ struct vk_tier {
         }
         for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
         for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, down_raw[i]); }
-        if (has_down_bias) {
+        if (has_down_bias || has_down_scale) {
             for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, outputs[i]); }
         }
 
@@ -2188,6 +2221,9 @@ struct vk_tier {
         const bool has_up_bias = !prefill_up_bias.empty();
         const bool has_gate_bias = !prefill_gate_bias.empty();
         const bool has_down_bias = !prefill_down_bias.empty();
+        const bool has_up_scale = !prefill_up_scale.empty();
+        const bool has_gate_scale = !prefill_gate_scale.empty();
+        const bool has_down_scale = !prefill_down_scale.empty();
         const size_t hidden_f32_bytes = size_t(hidden) * sizeof(float);
         std::vector<size_t> up_b_offsets(has_up_bias ? count : 0, 0);
         std::vector<size_t> gate_b_offsets(has_gate_bias ? count : 0, 0);
@@ -2241,7 +2277,7 @@ struct vk_tier {
             : nullptr;
 
         const bool can_fuse_up_gate =
-            !weight_before && !has_up_bias && !has_gate_bias &&
+            !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -2361,13 +2397,25 @@ struct vk_tier {
                         gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, gate_b_offsets[i], hidden));
                     }
                 }
+                const size_t req = size_t(job.request);
+                if (has_up_scale) {
+                    u = ggml_scale_inplace(ctx, u, prefill_up_scale[req]);
+                }
+                if (has_gate_scale) {
+                    gt = ggml_scale_inplace(ctx, gt, prefill_gate_scale[req]);
+                }
                 act_nodes[i]  = activate(ctx, gt, u, prefill_activation);
             }
 
             down_outputs[i] = ggml_mul_mat(ctx, down, act_nodes[i]);
-            down_biased[i] = has_down_bias
-                ? ggml_add_inplace(ctx, down_outputs[i], bind_bias_tensor(ctx, prefill_bias_buf, bias_base, down_b_offsets[i], latent))
-                : down_outputs[i];
+            ggml_tensor * down_out = down_outputs[i];
+            if (has_down_bias) {
+                down_out = ggml_add_inplace(ctx, down_out, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, down_b_offsets[i], latent));
+            }
+            if (has_down_scale) {
+                down_out = ggml_scale_inplace(ctx, down_out, prefill_down_scale[size_t(job.request)]);
+            }
+            down_biased[i] = down_out;
 
             if (apply_gpu_post) {
                 ggml_tensor * out_node = down_biased[i];
@@ -2400,7 +2448,7 @@ struct vk_tier {
         }
         for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
         for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, down_outputs[i]); }
-        if (has_down_bias) {
+        if (has_down_bias || has_down_scale) {
             for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, down_biased[i]); }
         }
         if (apply_gpu_post) {
@@ -3298,7 +3346,7 @@ struct vk_tier {
             return false;
         }
         const expert_format * x = format_of(r.layer);
-        if (!x) { return false; }
+        if (!x || !x->usable) { return false; }
         static const char * const refused = "preloaded expert has another layout than its layer's format";
         for (int role = 0; role < 3; ++role) {
             if (!data[role]) { throw std::runtime_error(refused); }
@@ -3337,9 +3385,9 @@ struct vk_tier {
             free_prefill_buffers();
         }
         prefill_wanted_rows = ntokens;
-        if (!formats.empty()) {
+        if (!formats.empty() && !active_priority.empty()) {
             if (!backend_ready) {
-                initialize_format(active_priority.empty() ? priority.front() : active_priority.front(), false);
+                initialize_format(active_priority.front(), false);
             }
             reserve_prefill_buffers(ntokens);
         }
@@ -3501,7 +3549,7 @@ struct vk_tier {
         }
         if (count) { std::fill(slots, slots + count, -1); }
         if (!active || !count) { return; }
-        if (is_homed(r[0].layer)) { cpu_requests += size_t(count); return; }
+        if (is_homed(r[0].layer) || !layer_usable(r[0].layer)) { cpu_requests += size_t(count); return; }
         if (homed_dirty && table) {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
@@ -3555,6 +3603,7 @@ struct vk_tier {
         decode_input_rows.assign(static_cast<const float *>(q), static_cast<const float *>(q) + latent);
         decode_activation = *a;
         decode_activation.up_bias = decode_activation.gate_bias = decode_activation.down_bias = nullptr;
+        decode_activation.up_scale = decode_activation.gate_scale = decode_activation.down_scale = nullptr;
 
         for (size_t j = 0; j < table->hits.size(); ++j) {
             const int slot = table->hits[j];
@@ -3600,6 +3649,7 @@ struct vk_tier {
         decode_input_rows.clear();
         decode_activation = *a;
         decode_activation.up_bias = decode_activation.gate_bias = decode_activation.down_bias = nullptr;
+        decode_activation.up_scale = decode_activation.gate_scale = decode_activation.down_scale = nullptr;
 
         // Compact unique input rows and group resident routes by VRAM slot.
         std::vector<int32_t> unique_rows;
@@ -3735,6 +3785,14 @@ struct vk_tier {
         }
         if (!keep_across_requests || !count) { return; }
         if (growth_deferred) { observe_settle(); }
+        if (!layer_usable(r[0].layer)) {
+            select(r[0].layer);
+            prefill_slots.assign(size_t(count), -1);
+            prefill_expert_ids.resize(size_t(count));
+            for (int j = 0; j < count; ++j) { prefill_expert_ids[size_t(j)] = r[j].expert; }
+            cpu_requests += size_t(count);
+            return;
+        }
         if (!has_storage() || !table || !backend_ready) {
             initialize_format(r[0].layer, false);
         } else {
@@ -3780,7 +3838,8 @@ struct vk_tier {
     }
 
     int transient_prefill_available() const {
-        return backend_ready && (prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf)) &&
+        return backend_ready && !formats.empty() && formats.at(cur).usable &&
+               (prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf)) &&
                prefill_work_buf && prefill_out_buf &&
                prefill_transient_buf && prefill_transient_slots >= 2 &&
                prefill_transient_banks >= 2 && prefill_transient_bank_slots >= 1;
@@ -3887,17 +3946,24 @@ struct vk_tier {
         prefill_ntokens = ntokens;
         prefill_activation = *a;
         prefill_activation.up_bias = prefill_activation.gate_bias = prefill_activation.down_bias = nullptr;
-        if (a->up_bias || a->gate_bias || a->down_bias) {
+        prefill_activation.up_scale = prefill_activation.gate_scale = prefill_activation.down_scale = nullptr;
+        if (a->up_bias || a->gate_bias || a->down_bias || a->up_scale || a->gate_scale || a->down_scale) {
             if (prefill_expert_ids.size() != prefill_slots.size()) {
-                throw std::runtime_error("Vulkan grouped-prefill missing expert IDs for bias");
+                throw std::runtime_error("Vulkan grouped-prefill missing expert IDs for bias or scale");
             }
             pack_expert_biases(a->up_bias, hidden, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_up_bias);
             pack_expert_biases(a->gate_bias, hidden, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_gate_bias);
             pack_expert_biases(a->down_bias, latent, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_down_bias);
+            pack_expert_biases(a->up_scale, 1, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_up_scale);
+            pack_expert_biases(a->gate_scale, 1, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_gate_scale);
+            pack_expert_biases(a->down_scale, 1, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_down_scale);
         } else {
             prefill_up_bias.clear();
             prefill_gate_bias.clear();
             prefill_down_bias.clear();
+            prefill_up_scale.clear();
+            prefill_gate_scale.clear();
+            prefill_down_scale.clear();
         }
         if (options->post_norm) {
             prefill_post_norm.assign(options->post_norm, options->post_norm + latent);

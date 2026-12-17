@@ -52,7 +52,9 @@ template <typename T> void device_alloc(int device, T ** ptr, size_t bytes, cons
 }
 
 __global__ void group_activate(const float * up, const float * gate, const float * up_bias,
-        const float * gate_bias, const float * route_weights, float * hidden, int hidden_dim, int count,
+        const float * gate_bias, const float * route_weights,
+        bool has_up_scale, float up_scale, bool has_gate_scale, float gate_scale,
+        float * hidden, int hidden_dim, int count,
         int kind, float situ_beta, float situ_linear_beta, float swiglu_limit) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= count) {
@@ -60,22 +62,25 @@ __global__ void group_activate(const float * up, const float * gate, const float
     }
     const int row = (up_bias || gate_bias) ? (i % hidden_dim) : 0;
     const float scale = route_weights ? route_weights[i / hidden_dim] : 1.0f;
-    const float u = route_weights ? up[i] * scale : (up[i] + (up_bias ? up_bias[row] : 0.f));
+    float u = route_weights ? up[i] * scale : (up[i] + (up_bias ? up_bias[row] : 0.f));
+    if (has_up_scale) { u *= up_scale; }
     if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
         const float positive = u > 0.f ? u : 0.f;
         hidden[i] = positive * positive;
     } else {
-        const float g = route_weights ? gate[i] * scale : (gate[i] + (gate_bias ? gate_bias[row] : 0.f));
+        float g = route_weights ? gate[i] * scale : (gate[i] + (gate_bias ? gate_bias[row] : 0.f));
+        if (has_gate_scale) { g *= gate_scale; }
         hidden[i] = ssd_vram_activate(u, g, kind, situ_beta, situ_linear_beta, swiglu_limit);
     }
 }
 
 constexpr int scatter_threads = 256;
 
-// One block per column (token) of the chunk: the optional down bias, the post norm when there is one,
+// One block per column (token) of the chunk: the optional down bias and scale, the post norm when there is one,
 // the routing weight, and the add into the token's accumulator row.
 __global__ void group_scatter(const float * down, int latent, const int32_t * rows, const float * weights,
-        const float * down_bias, const float * norm, float eps, bool norm_after_rms, float * accumulator) {
+        const float * down_bias, bool has_down_scale, float down_scale,
+        const float * norm, float eps, bool norm_after_rms, float * accumulator) {
     const int column = blockIdx.x;
     const float * values = down + size_t(column) * latent;
     float scale = 1.0f;
@@ -83,7 +88,8 @@ __global__ void group_scatter(const float * down, int latent, const int32_t * ro
         __shared__ float partial[scatter_threads / 32];
         float sum = 0.0f;
         for (int i = threadIdx.x; i < latent; i += blockDim.x) {
-            const float raw = down_bias ? values[i] + down_bias[i] : values[i];
+            float raw = down_bias ? values[i] + down_bias[i] : values[i];
+            if (has_down_scale) { raw *= down_scale; }
             const float v = norm_after_rms ? raw : raw * norm[i];
             sum += v * v;
         }
@@ -103,7 +109,8 @@ __global__ void group_scatter(const float * down, int latent, const int32_t * ro
     const float weight = weights ? weights[column] : 1.0f;
     float * out = accumulator + size_t(rows[column]) * latent;
     for (int i = threadIdx.x; i < latent; i += blockDim.x) {
-        const float raw = down_bias ? values[i] + down_bias[i] : values[i];
+        float raw = down_bias ? values[i] + down_bias[i] : values[i];
+        if (has_down_scale) { raw *= down_scale; }
         if (!weights) {
             out[i] += raw;
         } else if (norm_after_rms) {
@@ -149,8 +156,9 @@ struct group_engine {
     void * up_operand = nullptr, * gate_operand = nullptr, * down_operand = nullptr;
     float * host_norm = nullptr;
     int norm_rows = 1;
-    // per-layer group-packed host copies, populated only when the layer passes per-expert biases
+    // per-layer group-packed host copies, populated only when the layer passes per-expert biases or scales
     std::vector<float> staged_up_bias, staged_gate_bias, staged_down_bias;
+    std::vector<float> staged_up_scale, staged_gate_scale, staged_down_scale;
     // per pass
     int rows_capacity = 0, routes_capacity = 0;
     float * input = nullptr, * accumulator = nullptr;
@@ -163,6 +171,7 @@ struct group_engine {
     int rows = 0, groups = 0;
     bool has_norm = false;
     bool has_up_bias = false, has_gate_bias = false, has_down_bias = false;
+    bool has_up_scale = false, has_gate_scale = false, has_down_scale = false;
     vram_group_activation activation = {};
     std::vector<int32_t> first;
     std::vector<cudaEvent_t> events;      // two an expert, reused across layers
@@ -308,6 +317,7 @@ struct group_engine {
         if (scratch) { (void) cudaFree(scratch); scratch = nullptr; }
         d_up_bias = d_gate_bias = d_down_bias = nullptr;
         has_up_bias = has_gate_bias = has_down_bias = false;
+        has_up_scale = has_gate_scale = has_down_scale = false;
         scratch_bytes = 0;
         if (mm_context) { mm_release(mm_context); }
     }
@@ -431,8 +441,8 @@ struct group_engine {
         if (activation_->post_norm && (!std::isfinite(activation_->post_norm_eps) || activation_->post_norm_eps <= 0.0f)) {
             throw std::runtime_error("grouped VRAM engine post-norm epsilon");
         }
-        if (ungated && activation_->gate_bias) {
-            throw std::runtime_error("grouped VRAM engine unexpected gate bias");
+        if (ungated && (activation_->gate_bias || activation_->gate_scale)) {
+            throw std::runtime_error("grouped VRAM engine unexpected gate bias or scale");
         }
         if (a.weight_before_ffn && (activation_->post_norm || activation_->up_bias || activation_->gate_bias ||
                 activation_->down_bias || a.up_bias || a.gate_bias || a.down_bias)) {
@@ -495,6 +505,9 @@ struct group_engine {
         has_up_bias = stage_bias(activation_->up_bias, groups, hidden, staged_up_bias);
         has_gate_bias = stage_bias(activation_->gate_bias, groups, hidden, staged_gate_bias);
         has_down_bias = stage_bias(activation_->down_bias, groups, latent, staged_down_bias);
+        has_up_scale = stage_bias(activation_->up_scale, groups, 1, staged_up_scale);
+        has_gate_scale = stage_bias(activation_->gate_scale, groups, 1, staged_gate_scale);
+        has_down_scale = stage_bias(activation_->down_scale, groups, 1, staged_down_scale);
         layer_h2d += (staged_up_bias.size() + staged_gate_bias.size() + staged_down_bias.size()) * sizeof(float);
         cuda_check(cudaMemsetAsync(accumulator, 0, input_bytes, stream), "grouped accumulator zero");
         cuda_check(cudaEventRecord(begin_end, stream), "event");
@@ -548,8 +561,13 @@ struct group_engine {
             }
             const int elements = n * hidden;
             const bool weight_before = a.weight_before_ffn != 0;
+            const float group_up_scale = has_up_scale ? staged_up_scale[size_t(group)] : 1.0f;
+            const float group_gate_scale = has_gate_scale ? staged_gate_scale[size_t(group)] : 1.0f;
+            const float group_down_scale = has_down_scale ? staged_down_scale[size_t(group)] : 1.0f;
             group_activate<<<(elements + 255) / 256, 256, 0, stream>>>(up, gate, group_up_bias, group_gate_bias,
-                weight_before ? route_weights + c : nullptr, act, hidden, elements,
+                weight_before ? route_weights + c : nullptr,
+                has_up_scale, group_up_scale, has_gate_scale, group_gate_scale,
+                act, hidden, elements,
                 a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit);
             cuda_check(cudaGetLastError(), "grouped activation launch");
             if (!mm_quantize(mm_context, down_type, act, nullptr, hidden, hidden, n, down_operand, stream) ||
@@ -558,7 +576,8 @@ struct group_engine {
             }
             group_scatter<<<n, scatter_threads, 0, stream>>>(down, latent, route_rows + c,
                 weight_before ? nullptr : route_weights + c,
-                group_down_bias, group_norm, activation.post_norm_eps, ungated, accumulator);
+                group_down_bias, has_down_scale, group_down_scale,
+                group_norm, activation.post_norm_eps, ungated, accumulator);
             cuda_check(cudaGetLastError(), "grouped scatter launch");
         }
         cuda_check(cudaEventRecord(end, stream), "event");

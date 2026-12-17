@@ -37,7 +37,8 @@ size_t q8_1_bytes(int columns) {
 }
 
 __global__ void generic_activate(const float * up_gate, const float * up_bias, const float * gate_bias,
-        const float * pre_weights, float * hidden, int hits, int rows,
+        const float * pre_weights, const float * up_scales, const float * gate_scales,
+        float * hidden, int hits, int rows,
         int kind, float situ_beta, float situ_linear_beta, float swiglu_limit) {
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (index >= hits * rows) {
@@ -46,23 +47,29 @@ __global__ void generic_activate(const float * up_gate, const float * up_bias, c
     const int hit = index / rows;
     const float scale = pre_weights ? pre_weights[hit] : 1.0f;
     if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
-        const float u = pre_weights ? up_gate[index] * scale : (up_gate[index] + (up_bias ? up_bias[index] : 0.f));
+        float u = pre_weights ? up_gate[index] * scale : (up_gate[index] + (up_bias ? up_bias[index] : 0.f));
+        if (up_scales) { u *= up_scales[hit]; }
         const float positive = u > 0.f ? u : 0.f;
         hidden[index] = positive * positive;
         return;
     }
     const int row = index - hit * rows;
-    const float u = pre_weights ? up_gate[(2 * hit) * rows + row] * scale :
+    float u = pre_weights ? up_gate[(2 * hit) * rows + row] * scale :
         (up_gate[(2 * hit) * rows + row] + (up_bias ? up_bias[index] : 0.f));
-    const float g = pre_weights ? up_gate[(2 * hit + 1) * rows + row] * scale :
+    float g = pre_weights ? up_gate[(2 * hit + 1) * rows + row] * scale :
         (up_gate[(2 * hit + 1) * rows + row] + (gate_bias ? gate_bias[index] : 0.f));
+    if (up_scales) { u *= up_scales[hit]; }
+    if (gate_scales) { g *= gate_scales[hit]; }
     hidden[index] = ssd_vram_activate(u, g, kind, situ_beta, situ_linear_beta, swiglu_limit);
 }
 
-__global__ void generic_add_bias(float * values, const float * bias, int count) {
+__global__ void generic_post_down(float * values, const float * bias, const float * down_scales, int count, int latent) {
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (index < count) {
-        values[index] += bias[index];
+        float v = values[index];
+        if (bias) { v += bias[index]; }
+        if (down_scales) { v *= down_scales[index / latent]; }
+        values[index] = v;
     }
 }
 
@@ -90,6 +97,9 @@ struct generic_engine {
     float * device_gate_bias = nullptr;
     float * device_down_bias = nullptr;
     float * device_pre_weight = nullptr;
+    float * device_up_scale = nullptr;
+    float * device_gate_scale = nullptr;
+    float * device_down_scale = nullptr;
     void * device_q8 = nullptr; // the operands of the products being queued: the stream runs one call after another
     float * host_input = nullptr;
     float * host_down = nullptr;
@@ -97,6 +107,9 @@ struct generic_engine {
     float * host_gate_bias = nullptr;
     float * host_down_bias = nullptr;
     float * host_pre_weight = nullptr;
+    float * host_up_scale = nullptr;
+    float * host_gate_scale = nullptr;
+    float * host_down_scale = nullptr;
     uint64_t calls = 0;
     uint64_t hits = 0;
     double total_us = 0.0;
@@ -166,10 +179,15 @@ struct generic_engine {
         };
         if (stream || device_input || device_up_gate || device_hidden || device_down || device_q8 || host_input || host_down ||
                 device_up_bias || device_gate_bias || device_down_bias || device_pre_weight ||
-                host_up_bias || host_gate_bias || host_down_bias || host_pre_weight) {
+                device_up_scale || device_gate_scale || device_down_scale ||
+                host_up_bias || host_gate_bias || host_down_bias || host_pre_weight ||
+                host_up_scale || host_gate_scale || host_down_scale) {
             checked(cudaSetDevice(device), "cudaSetDevice during close");
         }
         if (stream) { checked(cudaStreamSynchronize(stream), "compute drain during close"); }
+        if (host_down_scale)   { checked(cudaFreeHost(host_down_scale), "free host down scale"); host_down_scale = nullptr; }
+        if (host_gate_scale)   { checked(cudaFreeHost(host_gate_scale), "free host gate scale"); host_gate_scale = nullptr; }
+        if (host_up_scale)     { checked(cudaFreeHost(host_up_scale), "free host up scale"); host_up_scale = nullptr; }
         if (host_pre_weight)   { checked(cudaFreeHost(host_pre_weight), "free host pre weight"); host_pre_weight = nullptr; }
         if (host_down_bias)    { checked(cudaFreeHost(host_down_bias), "free host down bias"); host_down_bias = nullptr; }
         if (host_gate_bias)    { checked(cudaFreeHost(host_gate_bias), "free host gate bias"); host_gate_bias = nullptr; }
@@ -177,6 +195,9 @@ struct generic_engine {
         if (host_down)         { checked(cudaFreeHost(host_down), "free host down"); host_down = nullptr; }
         if (host_input)        { checked(cudaFreeHost(host_input), "free host input"); host_input = nullptr; }
         if (device_q8)         { checked(cudaFree(device_q8), "free Q8 scratch"); device_q8 = nullptr; }
+        if (device_down_scale) { checked(cudaFree(device_down_scale), "free device down scale"); device_down_scale = nullptr; }
+        if (device_gate_scale) { checked(cudaFree(device_gate_scale), "free device gate scale"); device_gate_scale = nullptr; }
+        if (device_up_scale)   { checked(cudaFree(device_up_scale), "free device up scale"); device_up_scale = nullptr; }
         if (device_pre_weight) { checked(cudaFree(device_pre_weight), "free device pre weight"); device_pre_weight = nullptr; }
         if (device_down_bias) { checked(cudaFree(device_down_bias), "free device down bias"); device_down_bias = nullptr; }
         if (device_gate_bias) { checked(cudaFree(device_gate_bias), "free device gate bias"); device_gate_bias = nullptr; }
@@ -204,6 +225,9 @@ struct generic_engine {
             (device_gate_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
             (device_down_bias ? size_t(max_hits) * latent * sizeof(float) : 0) +
             (device_pre_weight ? size_t(max_hits) * sizeof(float) : 0) +
+            (device_up_scale ? size_t(max_hits) * sizeof(float) : 0) +
+            (device_gate_scale ? size_t(max_hits) * sizeof(float) : 0) +
+            (device_down_scale ? size_t(max_hits) * sizeof(float) : 0) +
             (device_q8 ? q8_bytes : 0);
     }
 
@@ -213,7 +237,10 @@ struct generic_engine {
             (host_up_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
             (host_gate_bias ? size_t(max_hits) * hidden * sizeof(float) : 0) +
             (host_down_bias ? size_t(max_hits) * latent * sizeof(float) : 0) +
-            (host_pre_weight ? size_t(max_hits) * sizeof(float) : 0);
+            (host_pre_weight ? size_t(max_hits) * sizeof(float) : 0) +
+            (host_up_scale ? size_t(max_hits) * sizeof(float) : 0) +
+            (host_gate_scale ? size_t(max_hits) * sizeof(float) : 0) +
+            (host_down_scale ? size_t(max_hits) * sizeof(float) : 0);
     }
 
     void check(const vram_compute_expert * experts, int count, int first, const void * input, size_t input_bytes,
@@ -254,8 +281,8 @@ struct generic_engine {
             if (!experts[i].up || !experts[i].down || bool(experts[i].gate) != gated) {
                 throw std::runtime_error("generic VRAM engine weight roles");
             }
-            if (!gated && experts[i].gate_bias) {
-                throw std::runtime_error("generic VRAM engine unexpected gate bias");
+            if (!gated && (experts[i].gate_bias || experts[i].gate_scale)) {
+                throw std::runtime_error("generic VRAM engine unexpected gate bias or scale");
             }
             if (weight_before && (experts[i].up_bias || experts[i].gate_bias || experts[i].down_bias)) {
                 throw std::runtime_error("generic VRAM engine cannot combine weight_before_ffn with expert bias");
@@ -329,6 +356,26 @@ struct generic_engine {
         return dev_dst;
     }
 
+    const float * stage_scale(const vram_compute_expert * experts, int count, int first,
+            const float * vram_compute_expert::* field, float *& dev_ptr, float *& host_ptr, const char * label) {
+        bool any = false;
+        for (int i = 0; i < count; ++i) {
+            if (experts[i].*field) { any = true; break; }
+        }
+        if (!any) { return nullptr; }
+        const size_t total_bytes = size_t(max_hits) * sizeof(float);
+        if (!dev_ptr) { cuda_check(cudaMalloc(reinterpret_cast<void **>(&dev_ptr), total_bytes), label); }
+        if (!host_ptr) { cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_ptr), total_bytes), label); }
+        float * host_dst = host_ptr + size_t(first);
+        float * dev_dst = dev_ptr + size_t(first);
+        for (int i = 0; i < count; ++i) {
+            const float * src = experts[i].*field;
+            host_dst[i] = src ? *src : 1.0f;
+        }
+        cuda_check(cudaMemcpyAsync(dev_dst, host_dst, size_t(count) * sizeof(float), cudaMemcpyHostToDevice, stream), label);
+        return dev_dst;
+    }
+
     // Queues a call on the stream over rows [first, first + count): its input; each expert's up and gate against the
     // input, quantized once for up and once more for a gate of another type, in one product where gate follows up (as
     // in a tier slot) and is of up's type; the activation; each expert's down against its row, the rows quantized at
@@ -360,21 +407,29 @@ struct generic_engine {
         const float * gate_bias = gated ? stage_bias(experts, count, first, hidden, &vram_compute_expert::gate_bias,
             device_gate_bias, host_gate_bias, "generic gate bias") : nullptr;
         const float * pre_weights = stage_pre_weights(experts, count, first, activation.weight_before_ffn != 0);
+        const float * up_scales = stage_scale(experts, count, first, &vram_compute_expert::up_scale,
+            device_up_scale, host_up_scale, "generic up scale");
+        const float * gate_scales = gated ? stage_scale(experts, count, first, &vram_compute_expert::gate_scale,
+            device_gate_scale, host_gate_scale, "generic gate scale") : nullptr;
         const int rows = count * hidden;
         generic_activate<<<(rows + 255) / 256, 256, 0, stream>>>(device_up_gate + size_t(up_roles * first) * hidden,
-            up_bias, gate_bias, pre_weights, device_hidden + size_t(first) * hidden, count, hidden, activation.kind,
+            up_bias, gate_bias, pre_weights, up_scales, gate_scales,
+            device_hidden + size_t(first) * hidden, count, hidden, activation.kind,
             activation.situ_beta, activation.situ_linear_beta, activation.swiglu_limit);
         cuda_check(cudaGetLastError(), "generic activation launch");
         const void * h = operand(down_type_, device_hidden + size_t(first) * hidden, hidden, count);
         for (int i = 0; i < count; ++i) {
             product(down_type_, experts[i].down, latent, hidden, h, i, device_down + size_t(first + i) * latent);
         }
-        if (const float * down_bias = stage_bias(experts, count, first, latent, &vram_compute_expert::down_bias,
-                device_down_bias, host_down_bias, "generic down bias")) {
+        const float * down_bias = stage_bias(experts, count, first, latent, &vram_compute_expert::down_bias,
+            device_down_bias, host_down_bias, "generic down bias");
+        const float * down_scales = stage_scale(experts, count, first, &vram_compute_expert::down_scale,
+            device_down_scale, host_down_scale, "generic down scale");
+        if (down_bias || down_scales) {
             const int down_rows = count * latent;
-            generic_add_bias<<<(down_rows + 255) / 256, 256, 0, stream>>>(
-                device_down + size_t(first) * latent, down_bias, down_rows);
-            cuda_check(cudaGetLastError(), "generic down bias launch");
+            generic_post_down<<<(down_rows + 255) / 256, 256, 0, stream>>>(
+                device_down + size_t(first) * latent, down_bias, down_scales, down_rows, latent);
+            cuda_check(cudaGetLastError(), "generic down post launch");
         }
         cuda_check(cudaMemcpyAsync(host_down + size_t(first) * latent, device_down + size_t(first) * latent,
             size_t(count) * latent * sizeof(float), cudaMemcpyDeviceToHost, stream), "generic output D2H");

@@ -62,7 +62,8 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
                 const float * x, int act_kind, float limit, float beta, float linear_beta,
                 const std::vector<float> * post_norm, float post_norm_eps, std::vector<float> & d,
                 bool quantize_x = false, const float * up_bias = nullptr, const float * gate_bias = nullptr,
-                const float * down_bias = nullptr, float pre_weight = 1.0f, bool weight_before_ffn = false) {
+                const float * down_bias = nullptr, float pre_weight = 1.0f, bool weight_before_ffn = false,
+                float up_scale = 1.0f, float gate_scale = 1.0f, float down_scale = 1.0f) {
     std::vector<float> u, g, h(hidden);
     matvec(up.data(), hidden, latent, x, u, quantize_x);
     matvec(gate.data(), hidden, latent, x, g, quantize_x);
@@ -75,6 +76,8 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
         if (up_bias) { for (int i = 0; i < hidden; ++i) { u[i] += up_bias[i]; } }
         if (gate_bias) { for (int i = 0; i < hidden; ++i) { g[i] += gate_bias[i]; } }
     }
+    if (up_scale != 1.0f) { for (int i = 0; i < hidden; ++i) { u[i] *= up_scale; } }
+    if (gate_scale != 1.0f) { for (int i = 0; i < hidden; ++i) { g[i] *= gate_scale; } }
     const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
     const auto gelu = [](float v) {
         return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
@@ -101,6 +104,7 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
     }
     matvec(down.data(), latent, hidden, h.data(), d, quantize_x);
     if (down_bias) { for (int i = 0; i < latent; ++i) { d[i] += down_bias[i]; } }
+    if (down_scale != 1.0f) { for (int i = 0; i < latent; ++i) { d[i] *= down_scale; } }
     if (post_norm && !post_norm->empty()) {
         double sum = 0.0;
         for (int i = 0; i < latent; ++i) {
@@ -471,8 +475,51 @@ int main() {
         }
     }
 
+    // Token 10b: Verify SITU with per-expert up/gate/down scales on dec_w.
+    {
+        std::vector<float> up_s(static_cast<size_t>(experts));
+        std::vector<float> gate_s(static_cast<size_t>(experts));
+        std::vector<float> down_s(static_cast<size_t>(experts));
+        for (int i = 0; i < experts; ++i) {
+            up_s[size_t(i)]   = 0.30f + 0.13f * float(i);
+            gate_s[size_t(i)] = 0.45f + 0.09f * float(i);
+            down_s[size_t(i)] = 0.35f + 0.11f * float(i);
+        }
+        if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i] < 0) { fail("expected resident hit on scaled decode"); }
+        }
+        const ssd_vram_activation act_scale = {
+            SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f,
+            nullptr, nullptr, nullptr, 0,
+            up_s.data(), gate_s.data(), down_s.data(),
+        };
+        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_scale, err, sizeof(err))) {
+            fail(err);
+        }
+        contrib.assign(4 * size_t(latent), 0.0f);
+        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> ref_scaled, ref_unscaled;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SITU,
+                0.0f, beta, linear_beta, nullptr, 0.0f, ref_scaled, false, nullptr, nullptr, nullptr,
+                1.0f, false, up_s[size_t(i)], gate_s[size_t(i)], down_s[size_t(i)]);
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SITU,
+                0.0f, beta, linear_beta, nullptr, 0.0f, ref_unscaled, false);
+            for (auto & v : ref_scaled) { v *= dec_w[i]; }
+            for (auto & v : ref_unscaled) { v *= dec_w[i]; }
+            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref_scaled.data(), size_t(latent));
+            const double sep = rel_l2(contrib.data() + size_t(i) * latent, ref_unscaled.data(), size_t(latent));
+            if (e > 5e-3 || sep <= 0.1) {
+                std::fprintf(stderr, "scaled decode expert=%d rel_l2=%g sep=%g\n", i, e, sep);
+                fail("scaled decode numerical mismatch");
+            }
+        }
+    }
+
     // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
-    if (provider->api->begin(tier, 1, 11, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 12, 1, err, sizeof(err))) { fail(err); }
     ssd_vram_request l1_reqs[2] = {
         make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
         make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
@@ -489,7 +536,7 @@ int main() {
     }
     if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
 
-    if (provider->api->begin(tier, 1, 12, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 13, 1, err, sizeof(err))) { fail(err); }
     if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
     if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
     if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
@@ -509,7 +556,7 @@ int main() {
     }
 
     // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
-    if (provider->api->begin(tier, 1, 13, 1, err, sizeof(err))) { fail(err); }
+    if (provider->api->begin(tier, 1, 14, 1, err, sizeof(err))) { fail(err); }
     int row_slots[4] = {};
     if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
     const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };
@@ -1378,6 +1425,130 @@ int main() {
             }
             provider->api->destroy(rtier);
         }
+    }
+
+    // ---- Test 12: Native IQ1_S / Q2_0 expert execution and unsupported-format CPU/RAM fallback ----
+    {
+        const size_t iq1s_up_bytes = ggml_row_size(GGML_TYPE_IQ1_S, latent) * hidden;
+        const size_t iq1s_gate_bytes = ggml_row_size(GGML_TYPE_IQ1_S, latent) * hidden;
+        const size_t q2_0_down_bytes = ggml_row_size(GGML_TYPE_Q2_0, hidden) * latent;
+        const size_t tq2_0_up_bytes = ggml_row_size(GGML_TYPE_TQ2_0, latent) * hidden;
+        const size_t tq2_0_down_bytes = ggml_row_size(GGML_TYPE_TQ2_0, hidden) * latent;
+
+        std::vector<uint8_t> iq_up(iq1s_up_bytes), iq_gate(iq1s_gate_bytes), q2_down(q2_0_down_bytes);
+        std::vector<float> f_up = make_normal(size_t(hidden) * latent, 701);
+        std::vector<float> f_gate = make_normal(size_t(hidden) * latent, 702);
+        std::vector<float> f_down = make_normal(size_t(latent) * hidden, 703);
+        std::vector<float> ones_lat(size_t(latent), 1.0f);
+        ggml_quantize_chunk(GGML_TYPE_IQ1_S, f_up.data(), iq_up.data(), 0, hidden, latent, ones_lat.data());
+        ggml_quantize_chunk(GGML_TYPE_IQ1_S, f_gate.data(), iq_gate.data(), 0, hidden, latent, ones_lat.data());
+        ggml_quantize_chunk(GGML_TYPE_Q2_0, f_down.data(), q2_down.data(), 0, latent, hidden, nullptr);
+
+        std::vector<float> ref_up(size_t(hidden) * latent), ref_gate(size_t(hidden) * latent), ref_down(size_t(latent) * hidden);
+        const auto * iq1s_traits = ggml_get_type_traits(GGML_TYPE_IQ1_S);
+        const auto * q2_0_traits = ggml_get_type_traits(GGML_TYPE_Q2_0);
+        for (int r = 0; r < hidden; ++r) {
+            iq1s_traits->to_float(iq_up.data() + size_t(r) * ggml_row_size(GGML_TYPE_IQ1_S, latent),
+                ref_up.data() + size_t(r) * latent, latent);
+            iq1s_traits->to_float(iq_gate.data() + size_t(r) * ggml_row_size(GGML_TYPE_IQ1_S, latent),
+                ref_gate.data() + size_t(r) * latent, latent);
+        }
+        for (int r = 0; r < latent; ++r) {
+            q2_0_traits->to_float(q2_down.data() + size_t(r) * ggml_row_size(GGML_TYPE_Q2_0, hidden),
+                ref_down.data() + size_t(r) * hidden, hidden);
+        }
+
+        // Layer 0 uses IQ1_S/IQ1_S/Q2_0 (natively supported); layer 1 uses TQ2_0 (unsupported -> CPU/RAM fallback).
+        const declared_layout q2_layout(latent, hidden, 4, {
+            { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, GGML_TYPE_Q2_0 },
+            { GGML_TYPE_TQ2_0, GGML_TYPE_TQ2_0, GGML_TYPE_TQ2_0 },
+        });
+
+        void * qtier = provider->testing->create(64ull << 20, &opts, err, sizeof(err));
+        if (!qtier) { fail(err); }
+        if (provider->api->declare(qtier, &q2_layout.c, err, sizeof(err))) { fail(err); }
+
+        // 12a: Decode admit + hit on IQ1_S / Q2_0 layer 0.
+        if (provider->api->begin(qtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        ssd_vram_request q_req = make_request(0, 0, 0.75f, iq1s_up_bytes, iq1s_gate_bytes, q2_0_down_bytes);
+        int q_slot = -1;
+        if (provider->format->prepare(qtier, &q_req, 1, &q_slot, err, sizeof(err))) { fail(err); }
+        if (provider->format->launch(qtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) { fail(err); }
+        if (provider->api->admit(qtier, &q_req, iq_up.data(), iq_gate.data(), q2_down.data(), 0, err, sizeof(err))) { fail(err); }
+        std::vector<float> q_out(size_t(latent), 0.0f);
+        if (provider->api->finish(qtier, q_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+        if (provider->api->begin(qtier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        q_slot = -1;
+        if (provider->format->prepare(qtier, &q_req, 1, &q_slot, err, sizeof(err))) { fail(err); }
+        if (q_slot < 0) { fail("expected IQ1_S/Q2_0 expert to hit on Vulkan VRAM tier"); }
+        if (provider->format->launch(qtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) { fail(err); }
+        q_out.assign(size_t(latent), 0.0f);
+        if (provider->api->finish(qtier, q_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        std::vector<float> q_ref_f32, q_ref_q8;
+        expert_ref(ref_up, ref_gate, ref_down, x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, q_ref_f32, false);
+        expert_ref(ref_up, ref_gate, ref_down, x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, q_ref_q8, true);
+        for (auto & v : q_ref_f32) { v *= q_req.weight; }
+        for (auto & v : q_ref_q8) { v *= q_req.weight; }
+        const double q_dec_err = std::min(
+            rel_l2(q_out.data(), q_ref_f32.data(), size_t(latent)),
+            rel_l2(q_out.data(), q_ref_q8.data(), size_t(latent)));
+        if (!std::isfinite(q_dec_err) || q_dec_err > 2e-2) {
+            std::fprintf(stderr, "IQ1_S/Q2_0 decode rel_l2=%g\n", q_dec_err);
+            fail("IQ1_S/Q2_0 Vulkan decode numerical mismatch");
+        }
+
+        // 12b: Grouped prefill on IQ1_S / Q2_0 layer 0.
+        if (provider->api->begin(qtier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(qtier, 8, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(qtier, 8, err, sizeof(err))) { fail(err); }
+        int qp_slot = -1;
+        if (provider->prefill->prepare(qtier, &q_req, 1, &qp_slot, err, sizeof(err))) { fail(err); }
+        if (qp_slot < 0) { fail("expected IQ1_S/Q2_0 prefill hit on Vulkan VRAM tier"); }
+        ssd_vram_prefill_lane qp_lane = {};
+        provider->prefill->lane(qtier, &qp_lane);
+        if (qp_lane.engine != SSD_VRAM_PREFILL_ENGINE_BATCHED) {
+            fail("expected batched prefill lane for IQ1_S/Q2_0");
+        }
+        std::vector<int32_t> qp_routes(8, 0);
+        std::vector<float> qp_weights(8, 0.5f);
+        ssd_vram_prefill_launch qp_opts = {};
+        qp_opts.activation.kind = SSD_VRAM_ACTIVATION_SWIGLU;
+        if (provider->prefill->launch(qtier, x_input.data(), size_t(latent) * sizeof(float),
+                qp_routes.data(), qp_weights.data(), 1, 8, nullptr, 0, &qp_opts, err, sizeof(err))) { fail(err); }
+        std::vector<float> qp_out(8 * size_t(latent), 0.0f);
+        if (provider->prefill->finish(qtier, qp_out.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+        for (int t = 0; t < 8; ++t) {
+            std::vector<float> tref;
+            expert_ref(ref_up, ref_gate, ref_down, x_input.data() + size_t(t) * latent,
+                SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, tref, false);
+            for (auto & v : tref) { v *= 0.5f; }
+            const double e = rel_l2(qp_out.data() + size_t(t) * latent, tref.data(), size_t(latent));
+            if (!std::isfinite(e) || e > 2e-2) {
+                std::fprintf(stderr, "IQ1_S/Q2_0 prefill tok=%d rel_l2=%g\n", t, e);
+                fail("IQ1_S/Q2_0 Vulkan prefill numerical mismatch");
+            }
+        }
+
+        // 12c: Unsupported layer 1 (TQ2_0) cleanly falls back to CPU/RAM in both prefill and decode.
+        ssd_vram_request unsup_req = make_request(1, 0, 1.0f, tq2_0_up_bytes, tq2_0_up_bytes, tq2_0_down_bytes);
+        int unsup_slot = 0;
+        if (provider->prefill->prepare(qtier, &unsup_req, 1, &unsup_slot, err, sizeof(err))) { fail(err); }
+        if (unsup_slot != -1) { fail("expected unsupported format prefill to fall back (slot=-1)"); }
+        ssd_vram_prefill_lane unsup_lane = {};
+        provider->prefill->lane(qtier, &unsup_lane);
+        if (unsup_lane.engine != SSD_VRAM_PREFILL_ENGINE_NONE) {
+            fail("expected unsupported format prefill lane to report engine=none");
+        }
+        if (provider->prefill->transient_available(qtier)) {
+            fail("expected no transient Vulkan prefill for unsupported format");
+        }
+        if (provider->api->begin(qtier, 1, 3, 1, err, sizeof(err))) { fail(err); }
+        unsup_slot = 0;
+        if (provider->format->prepare(qtier, &unsup_req, 1, &unsup_slot, err, sizeof(err))) { fail(err); }
+        if (unsup_slot != -1) { fail("expected unsupported format decode to fall back (slot=-1)"); }
+        std::printf("  PASS iq1_s_q2_0_and_fallback (decode_rel_l2=%.6f)\n", q_dec_err);
+        provider->api->destroy(qtier);
     }
 
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",

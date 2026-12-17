@@ -382,10 +382,11 @@ llama_kv_cache::llama_kv_cache(
               const char * name_tag,
                  uint32_t   n_grow,
        ggml_backend_dev_t   dev_override,
-                 uint32_t   cell_ratio) :
+                 uint32_t   cell_ratio,
+                     bool   keep_masked_swa) :
     model(model), hparams(hparams), orig_type_k(type_k), orig_type_v(type_v), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
-    size_max(kv_size), cell_ratio(std::max<uint32_t>(1u, cell_ratio)) {
+    keep_masked_swa(keep_masked_swa), size_max(kv_size), cell_ratio(std::max<uint32_t>(1u, cell_ratio)) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
 
@@ -4268,16 +4269,42 @@ uint32_t llama_kv_cache::max_stream_used() const {
     return used;
 }
 
+uint32_t llama_kv_cache::max_stream_live() const {
+    if (swa_type == LLAMA_SWA_TYPE_NONE || keep_masked_swa) {
+        return max_stream_used();
+    }
+
+    uint32_t live = 0;
+    for (const auto & cells : v_cells) {
+        uint32_t stream_live = 0;
+        const uint32_t n = cells.size();
+        for (uint32_t i = 0; i < n; ++i) {
+            if (cells.is_empty(i)) {
+                continue;
+            }
+            if (cells.seq_count(i) == 1) {
+                const llama_seq_id seq_id = cells.seq_get(i);
+                if (llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id) + 1)) {
+                    continue;
+                }
+            }
+            ++stream_live;
+        }
+        live = std::max(live, stream_live);
+    }
+    return live;
+}
+
 bool llama_kv_cache::cells_short(uint32_t n_tokens) const {
-    return needs_cells(max_stream_used() + n_tokens);
+    return needs_cells(max_stream_live() + n_tokens);
 }
 
 bool llama_kv_cache::reserve_cells(uint32_t n_tokens) {
-    return grow_cells(max_stream_used() + n_tokens);
+    return grow_cells(max_stream_live() + n_tokens);
 }
 
 bool llama_kv_cache::fit_cells(uint32_t n_tokens) {
-    const uint32_t needed = max_stream_used() + n_tokens;
+    const uint32_t needed = max_stream_live() + n_tokens;
     trim_cells(needed);
     return grow_cells(needed);
 }
@@ -6933,7 +6960,34 @@ void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    state_write_range(io, seq_id, flags, std::numeric_limits<llama_pos>::min(), std::numeric_limits<llama_pos>::max());
+    llama_pos p0 = std::numeric_limits<llama_pos>::min();
+    if (!keep_masked_swa && seq_id >= 0 &&
+            (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED)) {
+        const llama_pos pos_max = seq_pos_max(seq_id);
+        if (pos_max >= 0) {
+            p0 = pos_max;
+            while (p0 > 0 && !llama_hparams::is_masked_swa(n_swa, swa_type, p0 - 1, pos_max)) {
+                --p0;
+            }
+        }
+    }
+    state_write_range(io, seq_id, flags, p0, std::numeric_limits<llama_pos>::max());
+}
+
+llama_pos llama_kv_cache::state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const {
+    if (seq_id >= 0 && n_tokens == seq_pos_max(seq_id) + 1) {
+        const llama_pos pos_min = seq_pos_min(seq_id);
+        if (keep_masked_swa || pos_min < 0 || n_tokens <= 0 ||
+                (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
+            return pos_min;
+        }
+        llama_pos p0 = n_tokens - 1;
+        while (p0 > 0 && !llama_hparams::is_masked_swa(n_swa, swa_type, p0 - 1, n_tokens - 1)) {
+            --p0;
+        }
+        return std::max(pos_min, p0);
+    }
+    return n_tokens - 1;
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

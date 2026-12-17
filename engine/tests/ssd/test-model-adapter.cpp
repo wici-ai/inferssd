@@ -160,6 +160,7 @@ void qwen_experts(llm_arch arch, ggml_type up_gate, ggml_type down, int64_t n_em
     }
     const ggml_tensor gate_up = tensor(up_gate, n_embd, 2 * n_ff, n_expert);
     const ggml_tensor scale = tensor(GGML_TYPE_F32, n_expert, 1, 1);
+    const ggml_tensor bad_scale = tensor(GGML_TYPE_Q8_0, n_expert, 1, 1);
     auto fused = in; fused.up = nullptr; fused.gate = nullptr; fused.gate_up = &gate_up;
     const auto fused_ok = llama_ssd::validate_experts(llama_ssd::describe_experts(arch, llama_hparams{}, 0), fused);
     CHECK(fused_ok.accepted() && fused_ok.execution.activation == llama_ssd::expert_activation::swiglu);
@@ -170,7 +171,11 @@ void qwen_experts(llm_arch arch, ggml_type up_gate, ggml_type down, int64_t n_em
     for (member field : {&llama_ssd::expert_inputs::up_scale, &llama_ssd::expert_inputs::gate_scale,
             &llama_ssd::expert_inputs::down_scale}) {
         auto scaled = in; scaled.*field = &scale;
-        CHECK(!compare(arch, 0.0f, scaled));
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(arch, llama_hparams{}, 0), scaled).accepted());
+        auto invalid_scale = in; invalid_scale.*field = &bad_scale;
+        CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(arch, llama_hparams{}, 0), invalid_scale).refusal ==
+            llama_ssd::expert_refusal::layout);
+        comparisons += 2;
     }
     auto lora = in; lora.has_lora = true;
     CHECK(!compare(arch, 0.0f, lora));
@@ -246,7 +251,11 @@ void ungated_relu_sqr_admission() {
     const ggml_tensor scale = tensor(GGML_TYPE_F32, 4, 1, 1);
     auto with_up_scale = in;
     with_up_scale.up_scale = &scale;
-    CHECK(llama_ssd::validate_experts(nemotron_req, with_up_scale).refusal == refusal::extra_parameters);
+    with_up_scale.down_scale = &scale;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_up_scale).accepted());
+    auto with_gate_scale = in;
+    with_gate_scale.gate_scale = &scale;
+    CHECK(llama_ssd::validate_experts(nemotron_req, with_gate_scale).refusal == refusal::layout);
 
     const ggml_tensor bad_norm = tensor(GGML_TYPE_F32, 256, 3, 1);
     auto with_bad_norm = in;
@@ -372,7 +381,7 @@ void refusal_reasons() {
     in = good; in.up_bias = &f.up;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::extra_parameters);
     in = good; in.down_scale = &f.up;
-    CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::extra_parameters);
+    CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::layout);
     in = good; in.weight_before_ffn = true;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::extra_parameters);
     in = good; in.has_lora = true;
@@ -535,8 +544,12 @@ void standard_silu_moe_admission() {
                 &llama_ssd::expert_inputs::down_scale}) {
             auto scaled = base;
             scaled.*field = &scale;
-            CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+            CHECK(llama_ssd::validate_experts(req, scaled).accepted());
         }
+        const ggml_tensor wrong_len_scale = tensor(GGML_TYPE_F32, 7, 1, 1);
+        auto bad_scale = base;
+        bad_scale.down_scale = &wrong_len_scale;
+        CHECK(llama_ssd::validate_experts(req, bad_scale).refusal == refusal::layout);
         auto wrong_gate = base;
         wrong_gate.gate_matches_model = false;
         CHECK(llama_ssd::validate_experts(req, wrong_gate).refusal == refusal::incompatible_gate);
@@ -640,7 +653,10 @@ void geglu_and_reglu_admission() {
 
         auto scaled = merged;
         scaled.down_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
+        auto merged_gate_scale = merged;
+        merged_gate_scale.gate_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, merged_gate_scale).refusal == refusal::layout);
 
         auto wrong_gate = base;
         wrong_gate.gate_matches_model = false;
@@ -693,7 +709,7 @@ void minimax_m3_and_inkling2_admission() {
 
         auto scaled = base;
         scaled.down_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
 
         for (float bad : {0.0f, 1e-7f, -7.0f, INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {
             auto bad_req = req;
@@ -742,8 +758,12 @@ void minimax_m3_and_inkling2_admission() {
         CHECK(llama_ssd::validate_experts(req, biased).refusal == refusal::extra_parameters);
 
         auto scaled = merged;
+        scaled.up_scale = &scale;
         scaled.down_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
+        auto bad_merged_gate_scale = merged;
+        bad_merged_gate_scale.gate_scale = &scale;
+        CHECK(llama_ssd::validate_experts(req, bad_merged_gate_scale).refusal == refusal::layout);
 
         llama_hparams nonuniform = ink;
         nonuniform.n_ff_exp_arr[1] = 1024;
@@ -805,7 +825,7 @@ void batch6_and_openai_moe_admission() {
 
         auto scaled = in;
         scaled.down_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
 
         llama_hparams nonuniform = mc;
         nonuniform.n_ff_exp_arr[3] = 1024;
@@ -838,7 +858,7 @@ void batch6_and_openai_moe_admission() {
 
         auto scaled = base;
         scaled.gate_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
 
         llama_hparams nonuniform = bm;
         nonuniform.n_ff_exp_arr[2] = 1024;
@@ -859,7 +879,7 @@ void batch6_and_openai_moe_admission() {
         CHECK(llama_ssd::validate_experts(req, rbiased).refusal == refusal::extra_parameters);
         auto scaled = base;
         scaled.up_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
         comparisons += 3;
     }
 
@@ -931,11 +951,17 @@ void batch6_and_openai_moe_admission() {
         merged.gate_up = &gate_up;
         CHECK(llama_ssd::validate_experts(req, merged).refusal == refusal::layout);
 
-        for (member field : { &llama_ssd::expert_inputs::gate_up_bias, &llama_ssd::expert_inputs::up_scale,
-                &llama_ssd::expert_inputs::gate_scale, &llama_ssd::expert_inputs::down_scale }) {
+        {
             auto extra = biased_ok;
-            extra.*field = &scale;
+            extra.gate_up_bias = &scale;
             CHECK(llama_ssd::validate_experts(req, extra).refusal == refusal::extra_parameters);
+            ++comparisons;
+        }
+        for (member field : { &llama_ssd::expert_inputs::up_scale,
+                &llama_ssd::expert_inputs::gate_scale, &llama_ssd::expert_inputs::down_scale }) {
+            auto scaled = biased_ok;
+            scaled.*field = &scale;
+            CHECK(llama_ssd::validate_experts(req, scaled).accepted());
             ++comparisons;
         }
 
@@ -1062,7 +1088,7 @@ void round8_llama4_and_batch7_admission() {
         CHECK(llama_ssd::validate_experts(req, pre_w).refusal == refusal::extra_parameters);
         auto scaled = in;
         scaled.up_scale = &scale;
-        CHECK(llama_ssd::validate_experts(req, scaled).refusal == refusal::extra_parameters);
+        CHECK(llama_ssd::validate_experts(req, scaled).accepted());
         comparisons += 4;
     }
 

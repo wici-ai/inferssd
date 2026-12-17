@@ -2333,6 +2333,18 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
         gate_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, f.hidden, f.experts);
         gate = ggml_add_id(ctx, gate, gate_bias, selected);
     }
+    ggml_tensor * up_scale = nullptr;
+    ggml_tensor * gate_scale = nullptr;
+    if (activation.up_scale) {
+        up_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.experts);
+        ggml_tensor * s = ggml_get_rows(ctx, ggml_reshape_3d(ctx, up_scale, 1, f.experts, 1), selected);
+        up = ggml_mul(ctx, up, s);
+    }
+    if (activation.gate_scale) {
+        gate_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.experts);
+        ggml_tensor * s = ggml_get_rows(ctx, ggml_reshape_3d(ctx, gate_scale, 1, f.experts, 1), selected);
+        gate = ggml_mul(ctx, gate, s);
+    }
     ggml_tensor * act = nullptr;
     if (activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
         act = ggml_swiglu_clamp(ctx, gate, up, activation.swiglu_limit);
@@ -2360,6 +2372,12 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
     if (activation.down_bias) {
         down_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, f.latent, f.experts);
         down = ggml_add_id(ctx, down, down_bias, selected);
+    }
+    ggml_tensor * down_scale = nullptr;
+    if (activation.down_scale) {
+        down_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, f.experts);
+        ggml_tensor * s = ggml_get_rows(ctx, ggml_reshape_3d(ctx, down_scale, 1, f.experts, 1), selected);
+        down = ggml_mul(ctx, down, s);
     }
     ggml_tensor * norm_weight = nullptr;
     if (activation.post_exp_norm) {
@@ -2393,6 +2411,15 @@ static std::vector<float> reference_moe_graph(const fixture & f, int layer, cons
     }
     if (down_bias) {
         ggml_backend_tensor_set(down_bias, activation.down_bias, 0, size_t(f.latent) * size_t(f.experts) * sizeof(float));
+    }
+    if (up_scale) {
+        ggml_backend_tensor_set(up_scale, activation.up_scale, 0, size_t(f.experts) * sizeof(float));
+    }
+    if (gate_scale) {
+        ggml_backend_tensor_set(gate_scale, activation.gate_scale, 0, size_t(f.experts) * sizeof(float));
+    }
+    if (down_scale) {
+        ggml_backend_tensor_set(down_scale, activation.down_scale, 0, size_t(f.experts) * sizeof(float));
     }
     if (norm_weight) {
         ggml_backend_tensor_set(norm_weight, activation.post_exp_norm, 0, size_t(f.latent) * sizeof(float));
@@ -3359,6 +3386,61 @@ static void expert_bias_tests(fixture_inputs & inputs, int threads, int depth) {
     require(!ssd_cpu_prefill_run_activation(prefill.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 6, 2,
             &bad_ungated, pre_out.data(), &pre_stats, bias_err, sizeof(bias_err)),
         "ungated CPU prefill accepted non-null gate_bias");
+
+    // Per-expert F32 scales (as used by NVFP4 scale2 on merged gate_up and down experts) match the
+    // reference MoE graph across single-row decode, multi-row decode, and grouped CPU prefill.
+    std::vector<float> exp_up_scale(size_t(f.experts));
+    std::vector<float> exp_gate_scale(size_t(f.experts));
+    std::vector<float> exp_down_scale(size_t(f.experts));
+    for (int e = 0; e < f.experts; ++e) {
+        exp_up_scale[size_t(e)]   = 0.25f + 0.09f * float(e % 7);
+        exp_gate_scale[size_t(e)] = 0.40f + 0.07f * float((e + 2) % 7);
+        exp_down_scale[size_t(e)] = 0.30f + 0.11f * float((e + 4) % 7);
+    }
+    const ssd_cpu_sink_activation situ_unscaled = { SSD_CPU_SINK_ACTIVATION_SITU, 4.0f, 25.0f, 0.0f };
+    const ssd_cpu_sink_activation situ_scaled = {
+        SSD_CPU_SINK_ACTIVATION_SITU, 4.0f, 25.0f, 0.0f, nullptr, 0.0f,
+        nullptr, nullptr, nullptr, false,
+        exp_up_scale.data(), exp_gate_scale.data(), exp_down_scale.data(),
+    };
+    const auto situ_unscaled_out = activation_case(inputs, "mxfp4_situ_unscaled_ref",
+        f, sink.get(), 1, input, top6, w6, situ_unscaled);
+    const auto situ_scaled_out = activation_case(inputs, "mxfp4_situ_scaled",
+        f, sink.get(), 1, input, top6, w6, situ_scaled);
+    require(std::memcmp(situ_scaled_out.data(), situ_unscaled_out.data(), situ_scaled_out.size() * sizeof(float)) != 0,
+        "SiTU per-expert scales had no effect");
+    const auto situ_scaled_a = reference_moe_graph(f, 1, input, top6, w6_nonunit, situ_scaled, threads);
+    const auto situ_scaled_b = reference_moe_graph(f, 1, input2, top6_b, w6, situ_scaled, threads);
+    {
+        scoped_fixture_input rf(inputs, "ready_first", "1");
+        scoped_fixture_input eug(inputs, "early_up_gate", "1");
+        scoped_fixture_input rm(inputs, "role_major", "1");
+        scoped_fixture_input nbd(inputs, "nonblocking_down_sched", "1");
+        auto rows_sink = make_sink(inputs, f, threads, std::max(depth, 2));
+        require(ssd_cpu_sink_run_rows(rows_sink.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 6, 2,
+                &situ_scaled, rows_out.data(), &row_stats, bias_err, sizeof(bias_err)),
+            std::string("scaled run_rows failed: ") + bias_err);
+    }
+    require(std::memcmp(rows_out.data(), situ_scaled_a.data(), size_t(f.latent) * sizeof(float)) == 0 &&
+            std::memcmp(rows_out.data() + f.latent, situ_scaled_b.data(), size_t(f.latent) * sizeof(float)) == 0,
+        "scaled run_rows diverged from reference MoE graph");
+    require(ssd_cpu_prefill_run_activation(prefill.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 6, 2,
+            &situ_scaled, pre_out.data(), &pre_stats, bias_err, sizeof(bias_err)),
+        std::string("scaled CPU prefill failed: ") + bias_err);
+    require(std::memcmp(pre_out.data(), situ_scaled_a.data(), size_t(f.latent) * sizeof(float)) == 0 &&
+            std::memcmp(pre_out.data() + f.latent, situ_scaled_b.data(), size_t(f.latent) * sizeof(float)) == 0,
+        "scaled CPU prefill diverged from reference MoE graph");
+    const ssd_cpu_sink_activation bad_ungated_scale = {
+        SSD_CPU_SINK_ACTIVATION_RELU_SQR, 0.0f, 0.0f, 0.0f, nullptr, 0.0f,
+        nullptr, nullptr, nullptr, false,
+        nullptr, exp_gate_scale.data(), nullptr,
+    };
+    require(!ssd_cpu_sink_run_activation(sink.get(), 1, input.data(), top6.data(), w6.data(), 6,
+            &bad_ungated_scale, rows_out.data(), &row_stats, bias_err, sizeof(bias_err)),
+        "ungated CPU sink accepted non-null gate_scale");
+    require(!ssd_cpu_prefill_run_activation(prefill.get(), 1, two_in.data(), two_ids.data(), two_w.data(), 6, 2,
+            &bad_ungated_scale, pre_out.data(), &pre_stats, bias_err, sizeof(bias_err)),
+        "ungated CPU prefill accepted non-null gate_scale");
     std::printf("EXPERT_BIAS_TESTS_OK max_post_weight_err=%.4f\n", max_post_weight_err);
 }
 

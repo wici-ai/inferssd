@@ -24,6 +24,7 @@
 #include <array>
 #include <cfloat>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -2424,6 +2425,18 @@ static void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
     }
 }
 
+// Include exact half-scale ties and their neighbors in the first Q2_0 block.
+static void init_q2_0_rounding_block(ggml_tensor * src, float scale) {
+    const int64_t width = ggml_blck_size(GGML_TYPE_Q2_0);
+    if (src->type != GGML_TYPE_F32 || ggml_nelements(src) < width) {
+        return;
+    }
+    const float below = std::nextafter(0.5f * scale, 0.0f);
+    std::vector<float> block = { scale, 0.5f * scale, -0.5f * scale, -scale, below, -below };
+    block.resize(width);
+    ggml_backend_tensor_set(src, block.data(), 0, block.size() * sizeof(float));
+}
+
 // GGML_OP_SET_ROWS
 struct test_set_rows : public test_case {
     const ggml_type type_src;
@@ -2479,6 +2492,9 @@ struct test_set_rows : public test_case {
                 init_set_rows_row_ids(t, ne[1]);
             } else {
                 init_tensor_uniform(t);
+                if (type == GGML_TYPE_Q2_0) {
+                    init_q2_0_rounding_block(t, 1.0f);
+                }
             }
         }
     }
@@ -3138,6 +3154,9 @@ struct test_cpy : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             // test extended range of values to check if casting between f32 and i32 is consistent
             init_tensor_uniform(t, -150.f, 150.f);
+            if (type_dst == GGML_TYPE_Q2_0) {
+                init_q2_0_rounding_block(t, 128.0f);
+            }
         }
     }
 };

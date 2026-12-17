@@ -4798,6 +4798,209 @@ static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level 
     return all_ok ? 0 : 1;
 }
 
+// Regression test for merged gate_up per-expert scales (e.g. Inkling2 NVFP4 GGUFs with
+// blk.<i>.ffn_gate_up_exps.scale and blk.<i>.ffn_down_exps.scale): verifies all tensors load,
+// scales affect the model graph output, and the native SSD deferred-expert path (prefill + decode)
+// matches the non-deferred reference graph.
+static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+    struct restore_log {
+        user_data_t & ud;
+        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
+    } restore{ud};
+
+    const std::vector<llama_token> tokens = get_tokens(12, 128, seed);
+    bool all_ok = true;
+
+    for (llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP, LLM_ARCH_GEMMA4, LLM_ARCH_QWEN3NEXT,
+                           LLM_ARCH_METIS16, LLM_ARCH_ZAYA1, LLM_ARCH_OPENAI_MOE }) {
+        gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true);
+        auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
+        const llama_model * base_model = base.first.get();
+        const int n_phys = arch == LLM_ARCH_INKLING2_LOOP ? base_model->inkling2_n_phys
+                         : (arch == LLM_ARCH_METIS16 && base_model->metis_n_layer_phys > 0
+                            ? (int) base_model->metis_n_layer_phys
+                            : (int) base_model->hparams.n_layer);
+
+        const std::string stem = std::string("test-inkling2-exps-scale-") + llm_arch_name(arch);
+        const std::string path_plain  = stem + "-plain.gguf";
+        const std::string path_scaled = stem + "-scaled.gguf";
+        const std::string path_zeroed = stem + "-zeroed.gguf";
+        struct remove_files {
+            std::vector<std::string> paths;
+            ~remove_files() {
+                for (const auto & p : paths) { std::remove(p.c_str()); }
+            }
+        } cleanup{ { path_plain, path_scaled, path_zeroed } };
+
+        auto is_exps_scale = [](const std::string & name) {
+            auto ends_with = [&](const char * suffix) {
+                const size_t n = strlen(suffix);
+                return name.size() >= n && name.compare(name.size() - n, n, suffix) == 0;
+            };
+            return ends_with("exps.scale") || ends_with("exps.input_scale");
+        };
+
+        // Zaya1's router includes a virtual skip-expert at index n_expert; prevent random positive skip
+        // bias from zeroing out all MoE outputs for the entire batch on unlucky seeds.
+        if (arch == LLM_ARCH_ZAYA1) {
+            for (int il = 0; il < n_phys; ++il) {
+                const auto & layer = base_model->layers[il];
+                const ggml_tensor * primary = layer.ffn_gate_up_exps ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                if (primary && layer.ffn_exp_probs_b && layer.ffn_exp_probs_b->type == GGML_TYPE_F32 &&
+                        layer.ffn_exp_probs_b->ne[0] > primary->ne[2]) {
+                    static_cast<float *>(layer.ffn_exp_probs_b->data)[primary->ne[2]] = -10.0f;
+                }
+            }
+        }
+
+        // Write a plain GGUF with no per-expert scale tensors (llama_model_init_from_user populates
+        // optional tensors automatically when files are absent, so filter them out here).
+        {
+            gguf_context_ptr plain(gguf_init_empty());
+            gguf_set_kv(plain.get(), kv.get());
+            for (const auto & named : base_model->tensors_by_name) {
+                if (!is_exps_scale(named.first) && gguf_find_tensor(plain.get(), named.first.c_str()) < 0) {
+                    gguf_add_tensor(plain.get(), named.second);
+                }
+            }
+            if (!gguf_write_to_file(plain.get(), path_plain.c_str(), false)) {
+                throw std::runtime_error("failed to write " + path_plain);
+            }
+        }
+
+        // Write a variant with per-expert F32 scale tensors matching each physical layer's actual layout
+        // (merged ffn_gate_up_exps.scale + ffn_down_exps.scale, or separate ffn_{up,gate,down}_exps.scale).
+        auto write_scaled_variant = [&](const std::string & path, bool zero_primary_scale) {
+            gguf_context_ptr out(gguf_init_empty());
+            gguf_set_kv(out.get(), kv.get());
+            for (const auto & named : base_model->tensors_by_name) {
+                if (!is_exps_scale(named.first) && gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
+                    gguf_add_tensor(out.get(), named.second);
+                }
+            }
+            const size_t scale_bytes = size_t(n_phys) * 4 * (size_t(std::max<int64_t>(1, base_model->hparams.n_expert) + 4) * sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN);
+            const ggml_init_params scale_params = { scale_bytes, nullptr, false };
+            ggml_context_ptr scale_ctx(ggml_init(scale_params));
+            for (int il = 0; il < n_phys; ++il) {
+                const auto & layer = base_model->layers[il];
+                const ggml_tensor * primary = layer.ffn_gate_up_exps ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                if (!primary || !layer.ffn_down_exps) {
+                    continue;
+                }
+                const int64_t n_exp = primary->ne[2];
+                auto add_scale = [&](const char * suffix, float base_v, float step_v, bool zero_it) {
+                    ggml_tensor * s = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, n_exp);
+                    ggml_format_name(s, "blk.%d.%s", il, suffix);
+                    auto * ptr = static_cast<float *>(s->data);
+                    for (int64_t e = 0; e < n_exp; ++e) {
+                        ptr[e] = zero_it ? 0.0f : (base_v + step_v * float((e + il) % n_exp));
+                    }
+                    gguf_add_tensor(out.get(), s);
+                };
+                const float mag = arch == LLM_ARCH_METIS16 ? 25000.0f
+                                : (arch == LLM_ARCH_ZAYA1  ? 40.0f
+                                : ((arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_QWEN3NEXT) ? 6.0f
+                                : ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) ? 3.0f : 1.0f)));
+                if (layer.ffn_gate_up_exps) {
+                    add_scale("ffn_gate_up_exps.scale", 6.0f * mag, 2.5f * mag, zero_primary_scale);
+                    add_scale("ffn_down_exps.scale",    5.0f * mag, 2.0f * mag, false);
+                } else {
+                    add_scale("ffn_up_exps.scale",   6.0f * mag, 2.5f * mag, false);
+                    if (layer.ffn_gate_exps) {
+                        add_scale("ffn_gate_exps.scale", 4.0f * mag, 1.5f * mag, false);
+                    }
+                    add_scale("ffn_down_exps.scale", 5.0f * mag, 2.0f * mag, zero_primary_scale);
+                }
+            }
+            if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+                throw std::runtime_error("failed to write " + path);
+            }
+        };
+        write_scaled_variant(path_scaled, /*zero_primary_scale=*/false);
+        write_scaled_variant(path_zeroed, /*zero_primary_scale=*/true);
+
+        auto run_file = [&](const std::string & path, bool defer_experts, bool use_ssd) -> std::vector<float> {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            ggml_backend_dev_t no_devices[] = { nullptr };
+            mparams.devices = no_devices;
+            mparams.use_mmap = true;
+            mparams.defer_experts = defer_experts;
+            llama_model_ptr m(llama_model_load_from_file(path.c_str(), mparams));
+            if (!m) {
+                throw std::runtime_error("failed to load " + path);
+            }
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> ssd_opts(nullptr, llama_ssd_options_free);
+            if (use_ssd) {
+                char err[512] = {};
+                ssd_opts.reset(llama_ssd_options_create(nullptr, nullptr, 0, nullptr, err, sizeof(err)));
+                if (!ssd_opts) {
+                    throw std::runtime_error(std::string("failed to create SSD options: ") + err);
+                }
+            }
+            llama_context_params cparams = get_ctx_params(false);
+            cparams.n_threads       = 2;
+            cparams.n_threads_batch = 2;
+            cparams.ssd_options     = ssd_opts.get();
+            llama_context_ptr c(llama_init_from_model(m.get(), cparams));
+            if (!c) {
+                throw std::runtime_error("failed to create context for " + path);
+            }
+            // Exercise both multi-token prefill (tokens 0..7) and single-token decode (tokens 8..11).
+            if (use_ssd && !llama_ssd_prefill_phase(c.get(), true, 8, 8)) {
+                throw std::runtime_error("failed to begin SSD prefill phase");
+            }
+            std::vector<float> logits = decode_range(c.get(), tokens, 0, 8);
+            if (use_ssd && !llama_ssd_prefill_phase(c.get(), false, 0, 0)) {
+                throw std::runtime_error("failed to end SSD prefill phase");
+            }
+            for (size_t p = 8; p < tokens.size(); ++p) {
+                const std::vector<float> next = decode_range(c.get(), tokens, p, p + 1);
+                logits.insert(logits.end(), next.begin(), next.end());
+            }
+            return logits;
+        };
+
+        const std::vector<float> plain_logits  = run_file(path_plain,  false, false);
+        const std::vector<float> scaled_ref    = run_file(path_scaled, false, false);
+        const std::vector<float> zeroed_ref    = run_file(path_zeroed, false, false);
+        const double diff_plain = nmse(plain_logits, scaled_ref);
+        const double diff_zero_ref = nmse(scaled_ref, zeroed_ref);
+        bool arch_ok = std::isfinite(diff_plain) && diff_plain > 1e-4 &&
+                       std::isfinite(diff_zero_ref) && diff_zero_ref > 1e-4;
+        double diff_ssd = 0.0;
+        double diff_zero_ssd = 0.0;
+#if defined(LLAMA_SSD_STORE)
+        const std::vector<float> scaled_ssd = run_file(path_scaled, true, true);
+        const std::vector<float> zeroed_ssd = run_file(path_zeroed, true, true);
+        diff_ssd = nmse(scaled_ref, scaled_ssd);
+        diff_zero_ssd = nmse(scaled_ssd, zeroed_ssd);
+        const double diff_zero_agree = nmse(zeroed_ref, zeroed_ssd);
+        arch_ok = arch_ok &&
+                  std::isfinite(diff_ssd) && diff_ssd < 1e-6 &&
+                  std::isfinite(diff_zero_ssd) && diff_zero_ssd > 1e-4 &&
+                  std::isfinite(diff_zero_agree) && diff_zero_agree < 1e-6;
+#endif
+        printf("%s: %s plain_vs_scaled=%.3g zero_ref=%.3g zero_ssd=%.3g ref_vs_ssd=%.3g -> %s\n",
+            __func__, llm_arch_name(arch), diff_plain, diff_zero_ref, diff_zero_ssd, diff_ssd, arch_ok ? "OK" : "FAIL");
+        all_ok = all_ok && arch_ok;
+    }
+
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -4818,6 +5021,7 @@ int main(int argc, char ** argv) {
     bool gpu_splits = false;
     bool dump_ops = false;
     bool spec_drafts = false;
+    bool inkling2_exps_scale = false;
     bool inkling2_rel_bias_chunk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -4863,6 +5067,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--spec-drafts") == 0) {
             spec_drafts = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--inkling2-exps-scale") == 0) {
+            inkling2_exps_scale = true;
             continue;
         }
         if (strcmp(argv[i], "--inkling2-rel-bias-chunk") == 0) {
@@ -4935,6 +5143,9 @@ int main(int argc, char ** argv) {
         }
         if (spec_drafts) {
             return test_spec_drafts(arch, seed, dump_ops);
+        }
+        if (inkling2_exps_scale) {
+            return test_inkling2_exps_scale(seed, log_level);
         }
         if (inkling2_rel_bias_chunk) {
             return test_inkling2_rel_bias_chunk(seed, log_level);

@@ -484,7 +484,7 @@ static void openai_moe_and_batch6_facts(const std::filesystem::path & directory)
         { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
         { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
     }))["experts"].is_null(), "gpt-oss with merged gate_up weights must report null experts");
-    require(facts(write_gpt_oss("gpt-oss-scaled.gguf", {
+    require(!facts(write_gpt_oss("gpt-oss-scaled.gguf", {
         { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
         { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
         { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
@@ -493,7 +493,17 @@ static void openai_moe_and_batch6_facts(const std::filesystem::path & directory)
         { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
         { "blk.0.ffn_down_exps.bias", GGML_TYPE_F32, { 64, 4, 1 } },
         { "blk.0.ffn_down_exps.scale", GGML_TYPE_F32, { 4, 1, 1 } },
-    }))["experts"].is_null(), "gpt-oss with expert scales must report null experts");
+    }))["experts"].is_null(), "gpt-oss with valid 1D float expert scales must report experts");
+    require(facts(write_gpt_oss("gpt-oss-bad-scale.gguf", {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+        { "blk.0.ffn_up_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, { 32, 4, 1 } },
+        { "blk.0.ffn_down_exps.bias", GGML_TYPE_F32, { 64, 4, 1 } },
+        { "blk.0.ffn_down_exps.scale", GGML_TYPE_Q8_0, { 32, 1, 1 } },
+    }))["experts"].is_null(), "gpt-oss with invalid expert scales must report null experts");
 
     auto write_maion = [&](const char * filename, uint32_t ff3) {
         const std::filesystem::path path = directory / filename;

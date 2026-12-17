@@ -35,7 +35,7 @@ struct llama_ssd_cpu_sink_node {
     // SITU nodes keep the K3 entries (run, grouped prefill).
     // Other activations are decode-only through ssd_cpu_sink_run_activation; a decode step of several rows runs any
     // activation through ssd_cpu_sink_run_rows.
-    ssd_cpu_sink_activation activation = { SSD_CPU_SINK_ACTIVATION_SITU, 0.0f, 0.0f, 0.0f };
+    ssd_cpu_sink_activation activation = {};
     int layer; // a routed layer of the runtime's expert layout
     int slots = 0; // routes a token
     bool post_exp_norm = false;
@@ -43,6 +43,10 @@ struct llama_ssd_cpu_sink_node {
     bool up_bias = false;
     bool gate_bias = false;
     bool down_bias = false;
+    bool up_scale = false;
+    bool gate_scale = false;
+    bool down_scale = false;
+    bool merged_gate_up_scale = false;
     bool prefill = false;
 };
 
@@ -822,7 +826,29 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     activation.up_bias = bind_bias(node.up_bias, 5, hidden);
     activation.gate_bias = bind_bias(node.gate_bias, 6, hidden);
     activation.down_bias = bind_bias(node.down_bias, 7, latent);
-    const bool situ = node.activation.kind == SSD_CPU_SINK_ACTIVATION_SITU && !node.activation.weight_before_ffn;
+    const bool has_scales = node.up_scale || node.gate_scale || node.down_scale;
+    if (has_scales) {
+        const ggml_tensor * scales = dst->src[8];
+        const int n_cols = int(node.up_scale) + int(node.gate_scale && !node.merged_gate_up_scale) + int(node.down_scale);
+        GGML_ASSERT(scales && scales->type == GGML_TYPE_F32 && ggml_is_contiguous(scales));
+        GGML_ASSERT(ggml_nelements(scales) == experts * n_cols);
+        const auto * base = static_cast<const float *>(scales->data);
+        int col = 0;
+        if (node.up_scale) {
+            activation.up_scale = base + size_t(col++) * size_t(experts);
+        }
+        if (node.gate_scale) {
+            activation.gate_scale = node.merged_gate_up_scale
+                ? activation.up_scale
+                : base + size_t(col++) * size_t(experts);
+        }
+        if (node.down_scale) {
+            activation.down_scale = base + size_t(col++) * size_t(experts);
+        }
+    }
+    const bool has_bias = node.up_bias || node.gate_bias || node.down_bias;
+    const bool situ = node.activation.kind == SSD_CPU_SINK_ACTIVATION_SITU &&
+        !node.activation.weight_before_ffn && !node.post_exp_norm && !has_bias && !has_scales;
     if (node.prefill) {
         // the next layer's predicted experts for every token, for the sink's read-ahead
         if (const ggml_tensor * hint = dst->src[4]; hint && runtime.prefill_hint) {
@@ -872,8 +898,13 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             const size_t slot_offset = size_t(row) * size_t(nslots);
             if (rows > 1) {
                 // ssd_cpu_sink_run's activation for a SiTU node
-                const ssd_cpu_sink_activation rows_activation = situ ? ssd_cpu_sink_activation{
-                    SSD_CPU_SINK_ACTIVATION_SITU, node.situ_beta, node.situ_linear_beta, 0.0f, nullptr, 0.0f } : activation;
+                ssd_cpu_sink_activation rows_activation = activation;
+                if (situ) {
+                    rows_activation = {};
+                    rows_activation.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+                    rows_activation.situ_beta = node.situ_beta;
+                    rows_activation.situ_linear_beta = node.situ_linear_beta;
+                }
                 ok = runtime.run_rows(runtime.sink, node.layer, in + in_offset, id + slot_offset, wt + slot_offset, nslots,
                     rows, &rows_activation, out + in_offset, &row_stats, error, sizeof(error));
             } else {

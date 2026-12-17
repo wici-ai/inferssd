@@ -53,6 +53,12 @@ bool valid_expert_bias(const ggml_tensor * bias, int64_t rows, int64_t experts) 
         bias->ne[0] == rows && bias->ne[1] == experts;
 }
 
+bool valid_expert_scale(const ggml_tensor * scale, int64_t experts) noexcept {
+    if (!scale) { return true; }
+    const bool float_type = scale->type == GGML_TYPE_F32 || scale->type == GGML_TYPE_F16 || scale->type == GGML_TYPE_BF16;
+    return float_type && ggml_is_contiguous(scale) && ggml_n_dims(scale) == 1 && scale->ne[0] == experts;
+}
+
 } // namespace
 
 expert_requirements describe_experts(
@@ -267,7 +273,10 @@ bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_pos
         return false;
     }
     if (in.gate_up) {
-        if (ungated || !allow_merged_gate_up || require_expert_bias || in.up || in.gate) { return false; }
+        if (ungated || !allow_merged_gate_up || require_expert_bias || in.up || in.gate || in.gate_scale) { return false; }
+        if (!valid_expert_scale(in.up_scale, in.down->ne[2]) || !valid_expert_scale(in.down_scale, in.down->ne[2])) {
+            return false;
+        }
         return ggml_is_contiguous(in.gate_up) && in.gate_up->ne[3] == 1 &&
             in.gate_up->ne[0] > 0 && in.gate_up->ne[1] > 0 && in.gate_up->ne[2] > 0 &&
             in.gate_up->ne[0] == in.n_embd && (in.gate_up->ne[1] % 2) == 0 &&
@@ -275,7 +284,7 @@ bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_pos
     }
     if (!in.up) { return false; }
     if (ungated) {
-        if (in.gate || require_expert_bias || (require_post_norm && !in.post_norm)) { return false; }
+        if (in.gate || in.gate_scale || require_expert_bias || (require_post_norm && !in.post_norm)) { return false; }
         if (in.post_norm && (in.post_norm->ne[0] != in.n_embd ||
                 in.post_norm->ne[1] != in.up->ne[2] || !ggml_is_matrix(in.post_norm))) { return false; }
     } else if (!in.gate || !ggml_is_contiguous(in.gate) || !ggml_are_same_shape(in.up, in.gate)) {
@@ -284,6 +293,11 @@ bool contiguous_experts(const expert_inputs & in, bool ungated, bool require_pos
     if (!ggml_is_contiguous(in.up) || in.up->ne[3] != 1 ||
             in.down->ne[0] != in.up->ne[1] || in.up->ne[0] != in.n_embd ||
             in.down->ne[2] != in.up->ne[2]) {
+        return false;
+    }
+    if (!valid_expert_scale(in.up_scale, in.up->ne[2]) ||
+            (!ungated && !valid_expert_scale(in.gate_scale, in.gate->ne[2])) ||
+            !valid_expert_scale(in.down_scale, in.down->ne[2])) {
         return false;
     }
     if (require_expert_bias && (
@@ -299,7 +313,6 @@ bool has_extra_parameters(const expert_inputs & in, bool allow_expert_bias, bool
     const bool has_expert_bias = in.up_bias || in.gate_bias || in.down_bias;
     return in.gate_up_bias ||
         (!allow_expert_bias && (in.gate_input_bias || has_expert_bias)) ||
-        in.up_scale || in.gate_scale || in.down_scale ||
         (in.weight_before_ffn && (!allow_weight_before_ffn || has_expert_bias || in.post_norm != nullptr));
 }
 
@@ -343,7 +356,7 @@ std::string describe_refusal(expert_refusal refusal) {
         case expert_refusal::layout:
             return "routed experts must be contiguous separate up/gate/down tensors or merged gate_up/down tensors with matching shapes";
         case expert_refusal::extra_parameters:
-            return "routed experts with biases, scales or weights applied before the layer are not supported";
+            return "routed experts with unsupported biases, invalid scales, or weights applied before the layer are not supported";
         case expert_refusal::lora: return "LoRA adapters are not supported with SSD experts";
         case expert_refusal::incompatible_gate: return "routed expert activation does not match the model";
         case expert_refusal::invalid_clamp: return "the model's SwiGLU clamp must be finite and positive";

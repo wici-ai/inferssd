@@ -2417,7 +2417,8 @@ int main() {
     const float norm_eps = 1e-5f;
     const auto by_hand = [&](int kind, bool norm = false, bool quantize_activations = false,
             const float * up_bias = nullptr, const float * gate_bias = nullptr, const float * down_bias = nullptr,
-            bool weight_before_ffn = false) {
+            bool weight_before_ffn = false,
+            const float * up_scale = nullptr, const float * gate_scale = nullptr, const float * down_scale = nullptr) {
         std::vector<float> rows(size_t(tokens) * latent, 0.0f), u, g, d, h(hidden);
         const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
         const auto gelu = [](float v) {
@@ -2432,9 +2433,14 @@ int main() {
                 multiply(GGML_TYPE_Q8_0, up[exp_id].data(), hidden, latent, x, u, quantize_activations);
                 multiply(GGML_TYPE_Q8_0, gate[exp_id].data(), hidden, latent, x, g, quantize_activations);
                 const float rw = route_weights[route];
+                const float us = up_scale ? up_scale[size_t(exp_id)] : 1.0f;
+                const float gs = gate_scale ? gate_scale[size_t(exp_id)] : 1.0f;
+                const float ds = down_scale ? down_scale[size_t(exp_id)] : 1.0f;
                 for (int i = 0; i < hidden; ++i) {
-                    const float ui = weight_before_ffn ? u[i] * rw : (u[i] + (up_bias ? up_bias[size_t(exp_id) * hidden + i] : 0.0f));
-                    const float gi = weight_before_ffn ? g[i] * rw : (g[i] + (gate_bias ? gate_bias[size_t(exp_id) * hidden + i] : 0.0f));
+                    float ui = weight_before_ffn ? u[i] * rw : (u[i] + (up_bias ? up_bias[size_t(exp_id) * hidden + i] : 0.0f));
+                    float gi = weight_before_ffn ? g[i] * rw : (g[i] + (gate_bias ? gate_bias[size_t(exp_id) * hidden + i] : 0.0f));
+                    if (up_scale) { ui *= us; }
+                    if (gate_scale) { gi *= gs; }
                     if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(gi) * ui; }
                     else if (kind == SSD_VRAM_ACTIVATION_GEGLU) { h[i] = gelu(gi) * ui; }
                     else if (kind == SSD_VRAM_ACTIVATION_REGLU) { h[i] = (gi > 0.0f ? gi : 0.0f) * ui; }
@@ -2450,6 +2456,9 @@ int main() {
                 multiply(GGML_TYPE_Q8_0, down[exp_id].data(), latent, hidden, h.data(), d, quantize_activations);
                 if (down_bias) {
                     for (int i = 0; i < latent; ++i) { d[i] += down_bias[size_t(exp_id) * latent + i]; }
+                }
+                if (down_scale) {
+                    for (int i = 0; i < latent; ++i) { d[i] *= ds; }
                 }
                 if (norm) {
                     double sum = 0;
@@ -2624,6 +2633,27 @@ int main() {
     if (pre_w_ref == expected) {
         fail("swiglu_weight_before_ffn did not distinguish from post-FFN weighting");
     }
+    std::vector<float> exp_up_scale(static_cast<size_t>(experts));
+    std::vector<float> exp_gate_scale(static_cast<size_t>(experts));
+    std::vector<float> exp_down_scale(static_cast<size_t>(experts));
+    for (int e = 0; e < experts; ++e) {
+        exp_up_scale[size_t(e)]   = 0.30f + 0.13f * float(e);
+        exp_gate_scale[size_t(e)] = 0.45f + 0.09f * float(e);
+        exp_down_scale[size_t(e)] = 0.35f + 0.11f * float(e);
+    }
+    options.activation = {
+        SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f,
+        nullptr, nullptr, nullptr, 0,
+        exp_up_scale.data(), exp_gate_scale.data(), exp_down_scale.data(),
+    };
+    if (run(nullptr, output, stats)) { fail(error); }
+    const auto situ_scaled_ref = by_hand(SSD_VRAM_ACTIVATION_SITU, false, false,
+        nullptr, nullptr, nullptr, false, exp_up_scale.data(), exp_gate_scale.data(), exp_down_scale.data());
+    compare_with(output, situ_scaled_ref, by_hand(SSD_VRAM_ACTIVATION_SITU, false, true,
+        nullptr, nullptr, nullptr, false, exp_up_scale.data(), exp_gate_scale.data(), exp_down_scale.data()), "situ_scaled");
+    if (situ_scaled_ref == by_hand(SSD_VRAM_ACTIVATION_SITU)) {
+        fail("situ_scaled did not reflect per-expert scale tensors");
+    }
     options.activation = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
     {
         // Fill one batch with eight copied experts and all token rows. Spare weight slots in a smaller batch
@@ -2705,9 +2735,14 @@ int main() {
             multiply(GGML_TYPE_Q8_0, up[size_t(expert)].data(), hidden, latent, x, u, quantize_activations);
             multiply(GGML_TYPE_Q8_0, gate[size_t(expert)].data(), hidden, latent, x, g, quantize_activations);
             const bool wb = act.weight_before_ffn != 0;
+            const float us = act.up_scale ? act.up_scale[size_t(expert)] : 1.0f;
+            const float gs = act.gate_scale ? act.gate_scale[size_t(expert)] : 1.0f;
+            const float ds = act.down_scale ? act.down_scale[size_t(expert)] : 1.0f;
             for (int i = 0; i < hidden; ++i) {
-                const float ui = wb ? u[i] * weight : (u[i] + (act.up_bias ? act.up_bias[size_t(expert) * hidden + i] : 0.0f));
-                const float gi = wb ? g[i] * weight : (g[i] + (act.gate_bias ? act.gate_bias[size_t(expert) * hidden + i] : 0.0f));
+                float ui = wb ? u[i] * weight : (u[i] + (act.up_bias ? act.up_bias[size_t(expert) * hidden + i] : 0.0f));
+                float gi = wb ? g[i] * weight : (g[i] + (act.gate_bias ? act.gate_bias[size_t(expert) * hidden + i] : 0.0f));
+                if (act.up_scale) { ui *= us; }
+                if (act.gate_scale) { gi *= gs; }
                 if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(gi) * ui; }
                 else if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(gi, limit)) * std::clamp(ui, -limit, limit); }
                 else if (act.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
@@ -2719,7 +2754,8 @@ int main() {
             }
             multiply(GGML_TYPE_Q8_0, down[size_t(expert)].data(), latent, hidden, h.data(), d, quantize_activations);
             for (int i = 0; i < latent; ++i) {
-                const float di = d[size_t(i)] + (act.down_bias ? act.down_bias[size_t(expert) * latent + i] : 0.0f);
+                float di = d[size_t(i)] + (act.down_bias ? act.down_bias[size_t(expert) * latent + i] : 0.0f);
+                if (act.down_scale) { di *= ds; }
                 out[size_t(i)] = wb ? di : di * weight;
             }
             return out;
@@ -2793,6 +2829,12 @@ int main() {
                 SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, 1,
             };
             run_decode_one(dec_pre_w, "decode 1-row copied swiglu_weight_before_ffn", false);
+            const ssd_vram_activation dec_situ_scaled = {
+                SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f,
+                nullptr, nullptr, nullptr, 0,
+                exp_up_scale.data(), exp_gate_scale.data(), exp_down_scale.data(),
+            };
+            run_decode_one(dec_situ_scaled, "decode 1-row copied situ_scaled", false);
 
             // In-place registration (when supported by the driver) + multi-row speculative decode (4 rows, mixed
             // 1..4 routes/expert, duplicate expert on same input row, two separate host_launch batches, CPU-kept preserved).

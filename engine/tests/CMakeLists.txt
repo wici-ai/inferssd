@@ -1353,6 +1353,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # an MTP head drafting after an image, from the position the server gives: qwen4exp on the CPU alone
     llama_test(test-llama-archs NAME test-llama-archs-mtp-media ARGS --mtp-media -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-mtp-media)
+    llama_test(test-llama-archs NAME test-inkling2-exps-scale ARGS --inkling2-exps-scale -s 42)
+    inferssd_ci_test(test-llama-archs test-inkling2-exps-scale)
     llama_test(test-llama-archs NAME test-inkling2-rel-bias-chunk ARGS --inkling2-rel-bias-chunk -s 42)
     inferssd_ci_test(test-llama-archs test-inkling2-rel-bias-chunk)
 endif()

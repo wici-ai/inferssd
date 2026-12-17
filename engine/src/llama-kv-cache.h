@@ -143,7 +143,8 @@ public:
               const char * name_tag = "",
                  uint32_t   n_grow = n_grow_default,
        ggml_backend_dev_t   dev_override = nullptr,
-                 uint32_t   cell_ratio = 1);
+                 uint32_t   cell_ratio = 1,
+                     bool   keep_masked_swa = false);
 
     // read-only cross-context view sharing KV storage and cell metadata with kv_shared (must outlive this cache)
     llama_kv_cache(
@@ -237,6 +238,8 @@ public:
     bool needs_cells(uint32_t n) const;
     // the largest used cell count across streams
     uint32_t max_stream_used() const;
+    // the largest non-reusable cell count across streams (excludes single-owner SWA-masked cells unless keep_masked_swa)
+    uint32_t max_stream_live() const;
     // allocates n cells a stream (rounded up to n_grow, at most get_size_max()); false when there is no memory for them
     bool grow_cells(uint32_t n, bool restoring = false);
     // gives back the cells past the first n (rounded up to n_grow) that hold nothing
@@ -251,6 +254,7 @@ public:
     void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+    llama_pos state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
 
     //
     // llama_kv_cache specific API
@@ -601,6 +605,9 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // when true (--swa-full), preserve masked SWA cells across growth and state_write()
+    const bool keep_masked_swa = false;
 
     // the cells each stream may grow to
     const uint32_t size_max;

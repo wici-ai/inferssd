@@ -54,8 +54,15 @@ void llama_kv_cache_iswa::state_write_at(llama_io_write_i & io, llama_seq_id seq
     kv_swa->state_write_range(io, seq_id, flags, window_start(n_tokens), n_tokens - 1);
 }
 
-// the earlier state's window; the current state holds what the cache holds
+// the saved state's window: compact SWA caches trim masked cells on state_write(), while swa_full keeps what the cache holds
 llama_pos llama_kv_cache_iswa::state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const {
-    return n_tokens == seq_pos_max(seq_id) + 1 ? seq_pos_min(seq_id) : window_start(n_tokens);
+    if (n_tokens == seq_pos_max(seq_id) + 1) {
+        const llama_pos pos_min = seq_pos_min(seq_id);
+        if (swa_full || state_write_at_align() == 0 || pos_min < 0 || n_tokens <= 0) {
+            return pos_min;
+        }
+        return std::max(pos_min, window_start(n_tokens));
+    }
+    return window_start(n_tokens);
 }
 

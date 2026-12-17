@@ -94,6 +94,11 @@ struct ssd_vram_activation {
     // Non-zero applies each route's weight to up (and gate) before activation instead of after down.
     // Must not be combined with post-expert normalization or per-expert biases.
     int32_t weight_before_ffn;
+    // Optional borrowed per-expert F32 scales indexed by expert ID ([experts]).
+    // Launch copies all active expert scales before returning. Null means scale 1.0.
+    const float * up_scale;
+    const float * gate_scale;
+    const float * down_scale;
 };
 struct ssd_vram_format_api {
     uint32_t version, size;   // 5
