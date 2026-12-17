@@ -10782,6 +10782,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 1024, 130, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    // GQA ratio 2 for DKQ=576/512 and 512/512 across dense, range, dense-sparse, and sparse_idx masks:
+    // ensures backend supports_op agrees with kernel dispatch (e.g. tile requires gqa_ratio % 4 == 0)
+    // while preserving supported sparse dispatch.
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,  16, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,  16, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,  16, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 32));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {  2, 1},  256,  16, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0, 32));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {  2, 1},  256,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {  2, 1},  256,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
 
     // Direct sparse index mask FLASH_ATTN_EXT (GGML_FLASH_ATTN_MASK_SPARSE_IDX, I32 [n_idx, nb, 1, ne3]):
     // covers n_idx == 2 disambiguation from RANGE, small kv < sparse_min_kv, large n_idx > 2048 (multi-pass compaction),

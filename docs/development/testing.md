@@ -29,11 +29,11 @@ overrides when set. Native builds use `sccache`, supporting an optional GCS buck
 (`SCCACHE_GCS_BUCKET` / `INFERSSD_SCCACHE_GCS_BUCKET`) on self-hosted runners and Actions cache on hosted
 runners.
 
-The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2 build environments. A run
-from `main` publishes the images to GHCR and records their digests in the job summaries. Set
-`INFERSSD_CUDA_130_CI_IMAGE`, `INFERSSD_CUDA_134_CI_IMAGE`, and `INFERSSD_ROCM_CI_IMAGE` to those GHCR digest
-references to use preinstalled build dependencies; when unset, the jobs fall back to the pinned upstream
-images and install the same packages during CI.
+The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, ROCm 7.2, and Linux Vulkan build
+environments. A run from `main` publishes the images to GHCR and records their digests in the job summaries. Set
+`INFERSSD_CUDA_130_CI_IMAGE`, `INFERSSD_CUDA_134_CI_IMAGE`, `INFERSSD_ROCM_CI_IMAGE`, and
+`INFERSSD_VULKAN_CI_IMAGE` to those GHCR digest references to use preinstalled build dependencies; when unset,
+the jobs fall back to the pinned upstream images and install the same packages during CI.
 
 Left out of `ci`: tests that need a GPU, a model or the network; the store fixtures under
 `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime; and the bundled llama.cpp tests
@@ -46,8 +46,9 @@ The `unit` CTest label contains only model-free tests that require neither a GPU
 nor cgroup setup. Build the targets before running `ctest -L unit`; a missing
 executable, skipped test or zero selected tests is not a passing gate. The CUDA workflow (`cuda.yml` → `accelerator-build.yml`) compiles the
 server across CUDA 13.0/13.4 (`sm_120a` and `sm_121a`), Linux ROCm (`gfx1201`),
-and `windows-cuda` on `main` and on pull requests that change the
-engine or build configuration; it does not establish GPU runtime correctness.
+Linux Vulkan (`linux-vulkan`), and `windows-cuda` on `main` and on pull requests
+that change the engine or build configuration; it does not establish GPU runtime
+correctness.
 Device runs must record both the selected and actually executed tests.
 
 The generic SSD tests use `test-ssd-*` for source files and executables, and

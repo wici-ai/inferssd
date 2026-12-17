@@ -165,20 +165,28 @@ class llm_build_hy_v4_flash::llm_graph_input_pool : public llm_graph_input_i {
 public:
     llm_graph_input_pool(const llama_kv_cache_context * mctx, uint32_t kpool) :
         self_generation(mctx->get_generation()),
+        self_n_kv(mctx->get_n_kv()),
         mctx(mctx),
         kpool(kpool) {}
     ~llm_graph_input_pool() override = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, kpool);
+        mctx->set_input_kpool(pool_idxs, pool_pos, pool_mask, pool_visible, tail_idxs, tail_sentinel, ubatch, kpool);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_lid();
 
+        const bool want_visible = use_tiled_select && mctx->can_use_kpool_prefix_mask(params.ubatch);
+        if (want_visible != (pool_visible != nullptr)) {
+            return false;
+        }
+
         bool res = true;
         res &= self_generation == mctx->get_generation();
+        res &= self_n_kv == mctx->get_n_kv();
         res &= pool_idxs->ne[1] == n_pool(mctx, params.cparams.n_seq_max, kpool);
+        res &= (pool_visible ? pool_visible->ne[0] : pool_mask->ne[1]) == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
         return res;
     }
@@ -188,11 +196,16 @@ public:
         return mctx->get_n_kv()/kpool + n_seq_max;
     }
 
-    ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]
-    ggml_tensor * pool_pos  = nullptr; // I32 [n_pool*n_pos_per_embd]
-    ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
-    ggml_tensor * tail_idxs = nullptr; // I32 [kpool, n_tokens]
-    uint32_t      self_generation = 0;
+    ggml_tensor * pool_idxs    = nullptr; // I32 [kpool, n_pool]
+    ggml_tensor * pool_pos     = nullptr; // I32 [n_pool*n_pos_per_embd]
+    ggml_tensor * pool_mask    = nullptr; // F16 [n_pool, n_tokens] (multi-seq or fallback)
+    ggml_tensor * pool_visible = nullptr; // I32 [n_tokens] (compact prefix pool count)
+    ggml_tensor * tail_idxs    = nullptr; // I32 [kpool, n_tokens]
+    uint32_t      self_generation  = 0;
+    uint32_t      self_n_kv        = 0;
+    int64_t       n_tile           = 0;
+    bool          use_tiled_select = false;
+    bool          tail_sentinel    = false;
 
     const llama_kv_cache_context * mctx;
     const uint32_t kpool;
@@ -377,22 +390,76 @@ ggml_tensor * llm_build_hy_v4_flash::build_hc_head(
 
 llm_build_hy_v4_flash::llm_graph_input_pool * llm_build_hy_v4_flash::build_inp_pool(
         llm_graph_input_attn_k_dsa_iswa * inp_attn) {
+    const auto * mctx_mla = inp_attn->get_dsa()->mctx->get_mla();
     const auto * mctx_lid = inp_attn->get_dsa()->mctx->get_lid();
 
-    const uint32_t kpool  = hparams.indexer_kpool;
-    const int64_t  n_pool = llm_graph_input_pool::n_pool(mctx_lid, cparams.n_seq_max, kpool);
+    const uint32_t kpool      = hparams.indexer_kpool;
+    const int64_t  n_kv       = mctx_lid->get_n_kv();
+    const int64_t  n_pool     = llm_graph_input_pool::n_pool(mctx_lid, cparams.n_seq_max, kpool);
+    const int64_t  n_top_pool = std::min<int64_t>(n_pool, (int64_t) hparams.indexer_top_k / kpool - hparams.indexer_kpool_select_tail);
+    const int64_t  n_tail     = hparams.indexer_kpool_select_tail ? (int64_t) kpool : 0;
+    const int64_t  n_sel      = (int64_t) kpool * n_top_pool + n_tail;
+    const int64_t  n_tile     = indexer_tile_tokens(std::max<int64_t>(n_pool, n_kv / kpool), n_tokens);
+    const bool     want_vis   = mctx_lid->can_use_kpool_prefix_mask(ubatch);
+
+    // Pool ranks break temporal ties by cell id. For causal image inputs only the range
+    // mask guarantees that this order also respects (y, x). Otherwise keep the per-cell mask.
+    const bool needs_spatial_mask = cparams.causal_attn && ubatch.embd && ubatch.is_pos_2d() &&
+                                    inp_attn->get_dsa()->self_kq_mask_mla->type != GGML_TYPE_I32;
+    bool tiled_ok = !needs_spatial_mask && n_kv == mctx_mla->get_n_kv() && n_top_pool > 0 && n_sel > 0;
+    const int64_t dk = hparams.n_lora_kv + hparams.n_rot();
+    const int64_t dv = hparams.n_lora_kv;
+    for (int il = 0; tiled_ok && il < n_layer; ++il) {
+        if (hparams.is_swa(il)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        ggml_tensor * k_attn   = mctx_mla->get_k(ctx0, il);
+        if (!dev || !k_attn || k_attn->ne[3] != 1) {
+            tiled_ok = false;
+            break;
+        }
+        if (!can_use_fa_sparse_idx(dev, dk, dv, n_tokens, n_kv,
+                hparams.n_head(il), 1, 1, n_sel, k_attn->type, k_attn->type,
+                model.layers[il].attn_sinks != nullptr)) {
+            tiled_ok = false;
+            break;
+        }
+        if (!can_use_lightning_indexer_select(dev,
+                hparams.indexer_head_size, hparams.indexer_n_head, n_tokens, n_pool,
+                GGML_TYPE_F32, kpool, n_top_pool, n_tail, n_kv, 0,
+                GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, n_tile, want_vis,
+                /*per_token_weights=*/true)) {
+            tiled_ok = false;
+            break;
+        }
+    }
 
     auto inp = std::make_unique<llm_graph_input_pool>(mctx_lid, kpool);
+    inp->n_tile           = n_tile;
+    inp->use_tiled_select = tiled_ok;
+    inp->tail_sentinel    = tiled_ok;
 
     inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool*hparams.n_pos_per_embd());
-    inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    if (tiled_ok && want_vis) {
+        inp->pool_visible = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(inp->pool_visible, "hy_v4_flash_kpool_visible");
+        ggml_set_input(inp->pool_visible);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_set_name(inp->pool_mask, "hy_v4_flash_kpool_mask");
+        ggml_set_input(inp->pool_mask);
+    }
     inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_tokens);
 
     ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_pos);
-    ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
+    ggml_build_forward_expand(gf, inp->pool_idxs);
+    ggml_build_forward_expand(gf, inp->pool_pos);
+    ggml_build_forward_expand(gf, inp->pool_visible ? inp->pool_visible : inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->tail_idxs);
 
     return (llm_graph_input_pool *) res->add_input(std::move(inp));
 }
@@ -490,17 +557,30 @@ ggml_tensor * llm_build_hy_v4_flash::build_pool_select(
     weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_idx * n_idx_head)));
     cb(weights, "indexer_weights", il);
 
+    // When enabled, the token's own pool is kept separately from history picks.
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool - hparams.indexer_kpool_select_tail);
+    ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
+
+    if (inp_pool->use_tiled_select) {
+        ggml_tensor * mask_or_vis = inp_pool->pool_visible ? inp_pool->pool_visible : inp_pool->pool_mask;
+        ggml_tensor * sel = ggml_lightning_indexer_select(
+                ctx0, iq, pooled, weights, mask_or_vis, inp_pool->pool_idxs, tail,
+                (int32_t) n_top_pool, (int32_t) n_kv, 0,
+                GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, (int32_t) inp_pool->n_tile);
+        cb(sel, "indexer_sel", il);
+        ggml_build_forward_expand(gf, sel);
+        return sel;
+    }
+
+    ggml_tensor * dense_mask = (kq_mask->type == GGML_TYPE_I32) ? inp_dsa->self_kq_mask_lid : kq_mask;
     ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_pool->pool_mask);
     cb(score, "indexer_score", il);
 
-    // the token's own pool is always kept, so it does not take a pick
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool - hparams.indexer_kpool_select_tail);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
 
-    ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
     ggml_backend_dev_t dev = model.dev_layer(il);
 
-    ggml_tensor * fused = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
+    ggml_tensor * fused = ggml_top_k_mask(ctx0, dense_mask, top_k, score, inp_pool->pool_idxs, tail);
     if (dev != nullptr && ggml_backend_dev_supports_op(dev, fused)) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         cb(fused, "indexer_sel", il);
@@ -516,7 +596,7 @@ ggml_tensor * llm_build_hy_v4_flash::build_pool_select(
         cells = ggml_concat(ctx0, cells, tail, 0);
     }
 
-    ggml_tensor * sel = build_top_k_mask(kq_mask, cells, dev, il);
+    ggml_tensor * sel = build_top_k_mask(dense_mask, cells, dev, il);
     cb(sel, "indexer_sel", il);
 
     return sel;
@@ -614,7 +694,7 @@ ggml_tensor * llm_build_hy_v4_flash::build_attention(
         ggml_tensor * sel = build_pool_select(cur, qr, inp_pos, freq_base_l, layer,
                 inp_attn, inp_pool, inp_dsa->self_kq_mask_mla, il);
 
-        const int64_t n_sel = hparams.indexer_top_k;
+        const int64_t n_sel = sel->type == GGML_TYPE_I32 ? sel->ne[0] : (int64_t) hparams.indexer_top_k;
 
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);

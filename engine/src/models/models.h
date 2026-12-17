@@ -1395,6 +1395,10 @@ private:
     };
 
     bool can_use_fused_top_k_mask(int64_t n_kv, int64_t n_pool, int64_t n_top_pool) const;
+    bool can_use_tiled_select(
+            const llama_memory_hybrid_idx_context * mctx_hyb,
+            int64_t n_kv, int64_t n_pool, int64_t n_top_pool, int64_t n_sel,
+            int64_t n_tile, bool use_visible) const;
 
     ggml_tensor * build_hc_mean(ggml_tensor * x) const;
     ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * weights, int il) const;

@@ -46,7 +46,8 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, pool_visible, tail_idxs,
+                new_pool_idxs, new_pool_rep, nullptr, ubatch, sel_mask);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -57,13 +58,19 @@ public:
             return false;
         }
 
+        const bool want_visible = use_tiled_select && mctx->get_kpool_prefix_mask();
+        if (want_visible != (pool_visible != nullptr)) {
+            return false;
+        }
+
         bool ok = true;
         ok &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         ok &= pool_cells->ne[0] == mctx->get_n_kpool();
-        ok &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        ok &= (pool_visible ? pool_visible->ne[0] : pool_mask->ne[1]) == params.ubatch.n_tokens;
         ok &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
-        // The scatter mask shape follows n_kv.
+        // The selection and scatter shapes follow n_kv and stream count.
         ok &= n_kv              == idx->get_n_kv();
+        ok &= n_stream          == mctx->get_n_stream();
         ok &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
 
         return ok;
@@ -72,7 +79,8 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] (multi-seq or fallback)
+    ggml_tensor * pool_visible  = nullptr; // I32 [n_tokens] (compact prefix pool count)
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32 [n_sel, 1, 1, n_tokens] (unfused fallback only)
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool * n_new]
@@ -80,9 +88,12 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0;
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t n_new    = 0;
+    uint32_t n_sel    = 0;
+    uint32_t n_kv     = 0;
+    uint32_t n_stream = 1;
+    int64_t  n_tile   = 0;
+    bool use_tiled_select     = false;
     bool use_fused_top_k_mask = false;
 };
 
@@ -122,6 +133,45 @@ bool llm_build_glm5_next::can_use_fused_top_k_mask(int64_t n_kv, int64_t n_pool,
     return supported;
 }
 
+bool llm_build_glm5_next::can_use_tiled_select(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        int64_t n_kv, int64_t n_pool, int64_t n_top_pool, int64_t n_sel,
+        int64_t n_tile, bool use_visible) const {
+    if (mctx_hyb->get_n_stream() != 1 || n_kv <= 0 || n_pool <= 0 || n_top_pool <= 0 || n_sel <= 0 || n_tokens <= 0) {
+        return false;
+    }
+
+    const auto * mctx_mla = mctx_hyb->get_attn();
+    const int64_t kpool   = hparams.indexer_kpool;
+    const int64_t n_tail  = hparams.indexer_kpool_select_tail ? (kpool - 1) : 0;
+    const int64_t dv      = hparams.n_lora_kv;
+
+    for (int il = 0; il < n_layer; ++il) {
+        if (hparams.is_recurrent(il)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        ggml_tensor * k_attn   = mctx_mla->get_k(ctx0, il);
+        if (!dev || !k_attn || k_attn->ne[3] != 1) {
+            return false;
+        }
+        if (!can_use_fa_sparse_idx(dev, dv, dv, n_tokens, n_kv, n_head, 1, 1, n_sel,
+                k_attn->type, k_attn->type, false)) {
+            return false;
+        }
+        if (hparams.is_indexer_full(il)) {
+            if (!can_use_lightning_indexer_select(dev,
+                    hparams.indexer_head_size, hparams.indexer_n_head, n_tokens, n_pool,
+                    GGML_TYPE_F32, kpool, n_top_pool, n_tail, n_kv, 0,
+                    GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, n_tile, use_visible,
+                    /*per_token_weights=*/true)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 llm_build_glm5_next::llm_graph_input_kpool * llm_build_glm5_next::build_inp_kpool(
         const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
@@ -134,32 +184,47 @@ llm_build_glm5_next::llm_graph_input_kpool * llm_build_glm5_next::build_inp_kpoo
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
+    const int64_t n_top_pool  = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    const int64_t n_sel       = kpool * n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
+    const int64_t n_pool_tile = std::max<int64_t>(n_pool, (int64_t) n_kv / kpool);
+    const int64_t n_tile      = indexer_tile_tokens(n_pool_tile, n_tokens);
+    const bool    want_vis    = mctx_hyb->get_kpool_prefix_mask();
+
+    inp->n_kv     = n_kv;
+    inp->n_stream = mctx_hyb->get_n_stream();
+    inp->n_sel    = (uint32_t) n_sel;
+    inp->n_tile   = n_tile;
+    inp->use_tiled_select = can_use_tiled_select(mctx_hyb, n_kv, n_pool, n_top_pool, n_sel, n_tile, want_vis);
+
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    if (inp->use_tiled_select && want_vis) {
+        inp->pool_visible = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(inp->pool_visible, "glm5_kpool_visible");
+        ggml_set_input(inp->pool_visible);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_set_name(inp->pool_mask, "glm5_kpool_mask");
+        ggml_set_input(inp->pool_mask);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->pool_visible ? inp->pool_visible : inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv = n_kv;
-
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    const int64_t n_sel      = kpool * n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
-    inp->n_sel = (uint32_t) n_sel;
-    inp->use_fused_top_k_mask = can_use_fused_top_k_mask(n_kv, n_pool, n_top_pool);
-
-    if (!inp->use_fused_top_k_mask) {
-        inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
-        ggml_set_input(inp->sel_mask);
-        ggml_build_forward_expand(gf, inp->sel_mask);
+    if (!inp->use_tiled_select) {
+        inp->use_fused_top_k_mask = can_use_fused_top_k_mask(n_kv, n_pool, n_top_pool);
+        if (!inp->use_fused_top_k_mask) {
+            inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
+            ggml_set_input(inp->sel_mask);
+            ggml_build_forward_expand(gf, inp->sel_mask);
+        }
     }
 
     inp->n_new = n_new;
@@ -468,7 +533,7 @@ ggml_tensor * llm_build_glm5_next::build_kda_layer(
     return cur;
 }
 
-// Scores pools of kpool consecutive tokens, expands the selected pools and optional incomplete tail into an additive mask.
+// Expand the selected pools and optional incomplete tail into sparse cell indices or an additive mask.
 ggml_tensor * llm_build_glm5_next::build_kpool_select(
         ggml_tensor * cur,
         ggml_tensor * qr,
@@ -534,10 +599,24 @@ ggml_tensor * llm_build_glm5_next::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
+        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+        if (inp_kpool->use_tiled_select) {
+            ggml_tensor * mask_or_vis = inp_kpool->pool_visible ? inp_kpool->pool_visible : inp_kpool->pool_mask;
+            ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
+            GGML_ASSERT(kpool * n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
+
+            ggml_tensor * sel = ggml_lightning_indexer_select(
+                    ctx0, iq, pooled, weights, mask_or_vis, inp_kpool->pool_idxs, tail,
+                    (int32_t) n_top_pool, (int32_t) n_kv, 0,
+                    GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, (int32_t) inp_kpool->n_tile);
+            cb(sel, "indexer_sel", il);
+            ggml_build_forward_expand(gf, sel);
+            return sel;
+        }
+
         ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
         cb(score, "indexer_score", il);
 
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
 
         if (inp_kpool->use_fused_top_k_mask) {
@@ -644,7 +723,11 @@ llm_build_glm5_next::dsa_out llm_build_glm5_next::build_dsa_layer(
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
         const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        if (sel->type == GGML_TYPE_I32) {
+            GGML_ASSERT(sel->ne[0] == (int64_t) inp_kpool->n_sel && sel->ne[1] % n_stream == 0);
+        } else {
+            GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        }
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1] / n_stream, 1, n_stream);
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");

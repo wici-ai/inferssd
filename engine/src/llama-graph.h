@@ -58,13 +58,19 @@ class llama_kv_cache_dsv4_context;
 //   per-head bias masks) re-read K/V once per query tile; 1/12 up to 2048 MiB keeps <=4K prompts
 //   single-pass and >=128-query tiles at 74K on 24+ GiB machines while avoiding multi-GiB single-op
 //   allocations (10+ GiB untiled). No artificial floor is enforced on small-memory devices.
-// - Backend single-buffer limit: keep total bias workspace <= min_max_buf / 2 so each 4 B/elem tensor
-//   stays <= min_max_buf / 4 (respecting Vulkan maxStorageBufferRange / Metal maxBufferLength).
+// - Measured exhaustion vs. missing telemetry: when `has_mem` is true and `mem_bytes == 0` (for
+//   example a finite host arbiter envelope with zero surplus), return 1 byte so query tiling selects
+//   the minimum tile (q_tile = 1) rather than falling back to the 2048 MiB ceiling.
+// - Backend single-buffer / shader binding limit: keep total bias workspace <= max_buf_bytes / 2 so
+//   each 4 B/elem tensor stays <= max_buf_bytes / 4.
 static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 2048ull << 20;
 
-inline uint64_t llama_inkling2_rel_bias_budget_for_memory(uint64_t mem_bytes, uint64_t max_buf_bytes) {
+inline uint64_t llama_inkling2_rel_bias_budget_for_memory(bool has_mem, uint64_t mem_bytes, uint64_t max_buf_bytes) {
+    if (has_mem && mem_bytes == 0) {
+        return 1ull;
+    }
     uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
-    if (mem_bytes > 0) {
+    if (has_mem) {
         budget = std::min(budget, std::max<uint64_t>(1ull, mem_bytes / 12ull));
     }
     if (max_buf_bytes > 0) {
@@ -530,7 +536,7 @@ public:
     ggml_tensor * self_k_idxs_mla     = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid     = nullptr; // I64 [n_batch]
 
-    ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid    = nullptr; // F16     [n_kv, n_batch/n_stream, 1, n_stream]
     int64_t       self_n_kv_mla       = 0;
     int64_t       self_n_kv_lid       = 0;
@@ -1373,6 +1379,27 @@ struct llm_graph_context {
             ggml_type type_k,
             ggml_type type_v,
             bool      has_sinks) const;
+
+    static int64_t indexer_tile_tokens(
+            int64_t n_pool,
+            int64_t n_tokens);
+
+    static bool can_use_lightning_indexer_select(
+            ggml_backend_dev_t dev,
+            int64_t   idx_dim,
+            int64_t   n_idx_h,
+            int64_t   n_tokens,
+            int64_t   n_pool,
+            ggml_type type_k_idx,
+            int64_t   n_blk,
+            int64_t   n_top,
+            int64_t   n_extra,
+            int64_t   n_kv,
+            int64_t   idx_offset,
+            int32_t   flags,
+            int64_t   n_tile,
+            bool      use_visible,
+            bool      per_token_weights);
 
     // same as above, plus n_kv_max: when > 0, the flash attention op is told that the mask keeps at most
     // n_kv_max finite entries per query (sparse K/V set, see ggml_flash_attn_ext_set_n_kv_max)

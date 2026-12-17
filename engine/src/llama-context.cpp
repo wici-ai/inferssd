@@ -6170,24 +6170,35 @@ uint64_t llama_context::inkling2_rel_bias_budget_bytes() const {
     if (inkling2_rel_bias_budget_cached > 0) {
         return inkling2_rel_bias_budget_cached;
     }
-    uint64_t host_room = 0;
+    bool     has_host_room = false;
+    uint64_t host_room     = 0;
     if (ssd_runtime && ssd_runtime->host) {
         const auto measured = ssd_runtime->host->measure(0);
         if (measured) {
-            host_room = measured.value.envelope_surplus();
+            has_host_room = true;
+            host_room     = measured.value.envelope_surplus();
         }
     }
-    if (host_room == 0 && backend_cpu) {
+    if (!has_host_room && backend_cpu) {
         if (ggml_backend_dev_t cpu_dev = ggml_backend_get_device(backend_cpu)) {
             size_t free_b = 0, total_b = 0;
             ggml_backend_dev_memory(cpu_dev, &free_b, &total_b);
-            host_room = uint64_t(total_b);
+            if (total_b > 0) {
+                has_host_room = true;
+                host_room     = uint64_t(total_b);
+            }
         }
     }
-    uint64_t min_dev_total = 0;
-    uint64_t min_max_buf   = 0;
-    bool has_non_host      = false;
-    bool any_shared_host   = false;
+    bool     has_dev_total   = false;
+    uint64_t min_dev_total   = 0;
+    uint64_t min_max_buf     = 0;
+    bool     has_non_host    = false;
+    bool     any_shared_host = false;
+    const auto update_max_buf = [&](size_t limit) {
+        if (limit > 0 && limit < SIZE_MAX) {
+            min_max_buf = min_max_buf == 0 ? uint64_t(limit) : std::min(min_max_buf, uint64_t(limit));
+        }
+    };
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (i < backend_buft.size() && ggml_backend_buft_is_host(backend_buft[i])) {
             continue;
@@ -6201,34 +6212,34 @@ uint64_t llama_context::inkling2_rel_bias_budget_bytes() const {
             size_t free_b = 0, total_b = 0;
             ggml_backend_dev_memory(dev, &free_b, &total_b);
             if (total_b > 0) {
-                min_dev_total = min_dev_total == 0 ? uint64_t(total_b) : std::min(min_dev_total, uint64_t(total_b));
+                min_dev_total = has_dev_total ? std::min(min_dev_total, uint64_t(total_b)) : uint64_t(total_b);
+                has_dev_total = true;
             }
+            update_max_buf(ggml_backend_dev_shader_tensor_limit(dev));
         }
         if (i < backend_buft.size() && backend_buft[i]) {
-            const size_t max_b = ggml_backend_buft_get_max_size(backend_buft[i]);
-            if (max_b > 0 && max_b < SIZE_MAX) {
-                min_max_buf = min_max_buf == 0 ? uint64_t(max_b) : std::min(min_max_buf, uint64_t(max_b));
-            }
+            update_max_buf(ggml_backend_buft_get_max_size(backend_buft[i]));
         }
     }
-    uint64_t binding_mem = 0;
+    bool     has_binding_mem = false;
+    uint64_t binding_mem     = 0;
     if (!has_non_host) {
-        binding_mem = host_room;
+        has_binding_mem = has_host_room;
+        binding_mem     = host_room;
         for (size_t i = 0; i < backend_buft.size(); ++i) {
             if (backend_buft[i]) {
-                const size_t max_b = ggml_backend_buft_get_max_size(backend_buft[i]);
-                if (max_b > 0 && max_b < SIZE_MAX) {
-                    min_max_buf = min_max_buf == 0 ? uint64_t(max_b) : std::min(min_max_buf, uint64_t(max_b));
-                }
+                update_max_buf(ggml_backend_buft_get_max_size(backend_buft[i]));
             }
         }
     } else {
-        binding_mem = min_dev_total;
-        if (any_shared_host && host_room > 0) {
-            binding_mem = binding_mem == 0 ? host_room : std::min(binding_mem, host_room);
+        has_binding_mem = has_dev_total;
+        binding_mem     = min_dev_total;
+        if (any_shared_host && has_host_room) {
+            binding_mem     = has_binding_mem ? std::min(binding_mem, host_room) : host_room;
+            has_binding_mem = true;
         }
     }
-    inkling2_rel_bias_budget_cached = llama_inkling2_rel_bias_budget_for_memory(binding_mem, min_max_buf);
+    inkling2_rel_bias_budget_cached = llama_inkling2_rel_bias_budget_for_memory(has_binding_mem, binding_mem, min_max_buf);
     return inkling2_rel_bias_budget_cached;
 }
 
@@ -6236,6 +6247,7 @@ void llama_context::set_inkling2_rel_bias_budget_for_test(uint64_t bytes) {
     inkling2_rel_bias_budget_override = bytes;
     inkling2_rel_bias_budget_cached   = 0;
     clear_gf_cache();
+    sched_need_reserve = true;
     sched_reserve();
 }
 
@@ -6332,13 +6344,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
                 // Upper bound on extra tensors per tiled layer in llm_graph_context::build_attn():
                 //   per layer outside loop: permute + cont of bias table (2 tensors)
                 //   per tile: 4 views (q_t, bias_table_t, idxs_t, mask_t)
+                //           + up to 4 alignment conts when a view offset is not 256-byte aligned
                 //           + 4 bias expansion ops (get_rows, reshape_4d, permute, cont)
                 //           + up to 3 mask ops (f32 cast, add_inplace, f16 FA cast)
                 //           + up to 15 build_attn_mha ops (view_4d + 3 permute + up to 11 non-FA/softcap/v_trans ops)
                 //           + 1 concat_tree reduction node (n_tiles - 1 concats total)
-                //   = 27 <= 28 per tile, plus 2 <= 16 layer-level headroom.
+                //   = 31 <= 32 per tile, plus 2 <= 16 layer-level headroom.
                 const uint64_t n_tiles = (uint64_t(n_tokens) + uint64_t(q_tile) - 1ull) / uint64_t(q_tile);
-                total += n_tiles * 28ull + 16ull;
+                total += n_tiles * 32ull + 16ull;
             }
         }
         return uint32_t(std::min<uint64_t>(total, UINT32_MAX));

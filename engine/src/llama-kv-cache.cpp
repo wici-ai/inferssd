@@ -6414,11 +6414,20 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
     }
 }
 
+bool llama_kv_cache::can_use_kpool_prefix_mask(const llama_ubatch & ubatch) const {
+    if (kv_shared) {
+        return kv_shared->can_use_kpool_prefix_mask(ubatch);
+    }
+    return n_stream == 1 && ubatch.n_seqs_unq == 1;
+}
+
 void llama_kv_cache::set_input_kpool(
         ggml_tensor * pool_idxs,
         ggml_tensor * pool_pos,
         ggml_tensor * pool_mask,
+        ggml_tensor * pool_visible,
         ggml_tensor * tail_idxs,
+        bool          tail_sentinel,
         const llama_ubatch * ubatch,
         const slot_info & sinfo,
         uint32_t kpool,
@@ -6427,13 +6436,16 @@ void llama_kv_cache::set_input_kpool(
     GGML_ASSERT(kpool >= 2);
     GGML_ASSERT(ubatch != nullptr && ubatch->n_tokens > 0);
     GGML_ASSERT(n_kv > 0);
+    GGML_ASSERT((pool_mask != nullptr) != (pool_visible != nullptr));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_idxs->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_pos->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(pool_mask == nullptr || ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(pool_visible == nullptr || ggml_backend_buffer_is_host_accessible(pool_visible->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(tail_idxs->buffer));
     GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32);
     GGML_ASSERT(pool_pos->type  == GGML_TYPE_I32);
-    GGML_ASSERT(pool_mask->type == GGML_TYPE_F16 || pool_mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_mask == nullptr || pool_mask->type == GGML_TYPE_F16 || pool_mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_visible == nullptr || pool_visible->type == GGML_TYPE_I32);
     GGML_ASSERT(tail_idxs->type == GGML_TYPE_I32);
 
     const uint32_t n_tokens       = ubatch->n_tokens;
@@ -6441,7 +6453,8 @@ void llama_kv_cache::set_input_kpool(
     const uint32_t n_pos_per_embd = hparams.n_pos_per_embd();
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool);
     GGML_ASSERT(pool_pos->ne[0]  == n_pool * n_pos_per_embd);
-    GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask == nullptr || (pool_mask->ne[0] == n_pool && pool_mask->ne[1] == (int64_t) n_tokens));
+    GGML_ASSERT(pool_visible == nullptr || pool_visible->ne[0] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(!sinfo.idxs.empty() && sinfo.idxs[0].size() == n_tokens);
 
@@ -6524,9 +6537,24 @@ void llama_kv_cache::set_input_kpool(
 
         const size_t p_start = (rank / kpool) * kpool;
         const size_t n_tail  = (rank % kpool) + 1;
+        const int32_t pad_cell = tail_sentinel ? (int32_t) n_kv : (int32_t) cell_i;
         for (uint32_t k = 0; k < kpool; ++k) {
-            tidx[(size_t) i * kpool + k] = k < n_tail ? (int32_t) sq[p_start + k].second : (int32_t) cell_i;
+            tidx[(size_t) i * kpool + k] = k < n_tail ? (int32_t) sq[p_start + k].second : pad_cell;
         }
+    }
+
+    if (pool_visible != nullptr) {
+        GGML_ASSERT(active_seqs.size() == 1);
+        const auto & pids = seq_pool_ids.at(active_seqs[0]);
+        for (size_t pi = 0; pi < pids.size(); ++pi) {
+            GGML_ASSERT(pids[pi] == (int32_t) pi);
+        }
+        int32_t * vis = (int32_t *) pool_visible->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const size_t nv = std::min(pids.size(), (ranks[i] + (select_tail ? 0u : 1u)) / kpool);
+            vis[i] = (int32_t) nv;
+        }
+        return;
     }
 
     auto fill_mask = [&](auto * data) {
@@ -7891,14 +7919,20 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
     kv->set_input_pos_bucket(dst, ubatch);
 }
 
+bool llama_kv_cache_context::can_use_kpool_prefix_mask(const llama_ubatch & ubatch) const {
+    return kv->can_use_kpool_prefix_mask(ubatch);
+}
+
 void llama_kv_cache_context::set_input_kpool(
         ggml_tensor * pool_idxs,
         ggml_tensor * pool_pos,
         ggml_tensor * pool_mask,
+        ggml_tensor * pool_visible,
         ggml_tensor * tail_idxs,
+        bool          tail_sentinel,
         const llama_ubatch * ubatch,
         uint32_t kpool) const {
-    kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+    kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, pool_visible, tail_idxs, tail_sentinel, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

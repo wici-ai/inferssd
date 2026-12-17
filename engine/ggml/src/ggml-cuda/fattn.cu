@@ -316,7 +316,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16  = 400,
 };
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -555,6 +555,37 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return BEST_FATTN_KERNEL_TILE;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel best = ggml_cuda_select_fattn_kernel(device, dst);
+    if (best == BEST_FATTN_KERNEL_NONE) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // Sparse execution (GGML_FLASH_ATTN_MASK_SPARSE_IDX or dense mask with n_kv_max > 0)
+    // dispatches to ggml_cuda_flash_attn_ext_sparse(), which supports arbitrary gqa_ratio via its fallback.
+    if (ggml_cuda_flash_attn_sparse_n_kv_max(dst) > 0) {
+        return best;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+    const int cc = ggml_cuda_info().devices[device].cc;
+
+    // fattn-tile.cuh only dispatches multiples of 4 for DKQ >= 512 (DV == 512).
+    if (best == BEST_FATTN_KERNEL_TILE && (Q->ne[0] == 512 || Q->ne[0] == 576) && gqa_ratio % 4 != 0) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // MMA_F16 dispatch for DKQ == 512 requires gqa_ratio % 4 == 0 on Volta and gqa_ratio > 2 elsewhere.
+    if (best == BEST_FATTN_KERNEL_MMA_F16 && Q->ne[0] == 512 &&
+            (cc == GGML_CUDA_CC_VOLTA ? (gqa_ratio % 4 != 0) : (gqa_ratio <= 2))) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    return best;
 }
 
 static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

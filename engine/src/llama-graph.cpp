@@ -94,7 +94,7 @@ static bool want_range_kq_mask(
     // DSA architectures feed the dense causal mask directly into the lightning indexer and top-k mask.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
         arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
-        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_MINIMAX_M3 ||
+        arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
@@ -3271,6 +3271,67 @@ bool llm_graph_context::can_use_fa_sparse_idx(
     return supported;
 }
 
+int64_t llm_graph_context::indexer_tile_tokens(
+        int64_t n_pool,
+        int64_t n_tokens) {
+    // Reuse the 64 MiB fused score-tile budget and 64-token alignment from qwen4exp / deepseek41
+    // (64 * sizeof(int32_t) == 256 B satisfies Vulkan minStorageBufferOffsetAlignment).
+    const int64_t budget    = int64_t(64) << 20;
+    const int64_t per_token = n_pool * int64_t(sizeof(float));
+    const int64_t fit       = budget / std::max<int64_t>(per_token, 1);
+    if (fit >= n_tokens) {
+        return n_tokens;
+    }
+    return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit / 64 * 64));
+}
+
+bool llm_graph_context::can_use_lightning_indexer_select(
+        ggml_backend_dev_t dev,
+        int64_t   idx_dim,
+        int64_t   n_idx_h,
+        int64_t   n_tokens,
+        int64_t   n_pool,
+        ggml_type type_k_idx,
+        int64_t   n_blk,
+        int64_t   n_top,
+        int64_t   n_extra,
+        int64_t   n_kv,
+        int64_t   idx_offset,
+        int32_t   flags,
+        int64_t   n_tile,
+        bool      use_visible,
+        bool      per_token_weights) {
+    if (!dev || idx_dim <= 0 || n_idx_h <= 0 || n_tokens <= 0 || n_pool <= 0 ||
+            n_top <= 0 || n_top > n_pool || n_blk < 0 || n_extra < 0 ||
+            n_kv < 0 || idx_offset < 0 || n_tile <= 0 ||
+            n_tokens > INT32_MAX || n_pool > INT32_MAX || n_top > INT32_MAX ||
+            n_kv > INT32_MAX || idx_offset > INT32_MAX || n_tile > INT32_MAX) {
+        return false;
+    }
+    if ((flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0 && n_kv != n_pool) {
+        return false;
+    }
+    const int64_t w_rows = per_token_weights ? n_tokens : std::min<int64_t>(n_tile, n_tokens);
+    alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+    ggml_init_params p = { sizeof(buf), buf, true };
+    ggml_context * pctx = ggml_init(p);
+    ggml_tensor * pq  = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_tokens);
+    ggml_tensor * pk  = ggml_new_tensor_3d(pctx, type_k_idx, idx_dim, 1, n_pool);
+    ggml_tensor * pw  = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_idx_h, w_rows);
+    ggml_tensor * pm  = use_visible
+            ? ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_tokens)
+            : ggml_new_tensor_2d(pctx, GGML_TYPE_F16, n_pool, n_tokens);
+    ggml_tensor * pb  = n_blk > 0 ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_blk, n_pool) : nullptr;
+    ggml_tensor * pe  = n_extra > 0 ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_extra, n_tokens) : nullptr;
+    ggml_tensor * pop = ggml_lightning_indexer_select(
+            pctx, pq, pk, pw, pm, pb, pe,
+            (int32_t) n_top, (int32_t) n_kv, (int32_t) idx_offset,
+            flags, (int32_t) n_tile);
+    const bool ok = ggml_backend_dev_supports_op(dev, pop);
+    ggml_free(pctx);
+    return ok;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -4567,24 +4628,47 @@ ggml_tensor * llm_graph_context::build_attn(
             // Permute the compact relative-position table once: [n_rel, n_head_q, n_tps] -> [n_head_q, n_rel, n_tps].
             ggml_tensor * bias_table_all = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
 
+            // Vulkan requires storage-buffer view offsets for GET_ROWS (and other non-misalign ops) to
+            // satisfy minStorageBufferOffsetAlignment (worst-case 256 bytes); materialize a contiguous
+            // slice via GGML_OP_CPY (which supports misaligned source views) whenever a tile offset
+            // falls off a 256-byte boundary (for example q_tile < 16 on arbitrary n_rel / n_kv).
+            constexpr size_t k_storage_align = 256;
+
             std::vector<ggml_tensor *> tile_outs;
             tile_outs.reserve(size_t((n_tps + q_tile - 1) / q_tile));
             for (int64_t t0 = 0; t0 < n_tps; t0 += q_tile) {
                 const int64_t nt = std::min<int64_t>(q_tile, n_tps - t0);
 
+                const size_t q_offs          = size_t(t0) * q_cur->nb[2];
+                const size_t bias_table_offs = size_t(t0) * bias_table_all->nb[2];
+                const size_t idxs_offs       = size_t(t0) * bias_idxs->nb[1];
+                const size_t mask_offs       = size_t(t0) * kq_mask->nb[1];
+
                 ggml_tensor * q_t = ggml_view_3d(ctx0, q_cur,
                         q_cur->ne[0], q_cur->ne[1], nt,
-                        q_cur->nb[1], q_cur->nb[2], t0 * q_cur->nb[2]);
+                        q_cur->nb[1], q_cur->nb[2], q_offs);
+                if (q_offs % k_storage_align != 0) {
+                    q_t = ggml_cont(ctx0, q_t);
+                }
                 ggml_tensor * bias_table_t = ggml_view_3d(ctx0, bias_table_all,
                         bias_table_all->ne[0], bias_table_all->ne[1], nt,
-                        bias_table_all->nb[1], bias_table_all->nb[2], t0 * bias_table_all->nb[2]);
+                        bias_table_all->nb[1], bias_table_all->nb[2], bias_table_offs);
+                if (bias_table_offs % k_storage_align != 0) {
+                    bias_table_t = ggml_cont(ctx0, bias_table_t);
+                }
                 ggml_tensor * idxs_t = ggml_view_2d(ctx0, bias_idxs,
                         bias_idxs->ne[0], nt,
-                        bias_idxs->nb[1], t0 * bias_idxs->nb[1]);
+                        bias_idxs->nb[1], idxs_offs);
+                if (idxs_offs % k_storage_align != 0) {
+                    idxs_t = ggml_cont(ctx0, idxs_t);
+                }
                 ggml_tensor * mask_t = ggml_view_4d(ctx0, kq_mask,
                         kq_mask->ne[0], nt, 1, 1,
                         kq_mask->nb[1], nt * kq_mask->nb[1], nt * kq_mask->nb[1],
-                        t0 * kq_mask->nb[1]);
+                        mask_offs);
+                if (mask_offs % k_storage_align != 0) {
+                    mask_t = ggml_cont(ctx0, mask_t);
+                }
 
                 ggml_tensor * bias_dense_t = ggml_get_rows(ctx0, bias_table_t, idxs_t);
                 bias_dense_t = ggml_reshape_4d(ctx0, bias_dense_t, n_head_q, n_kv, nt, 1);
