@@ -1554,6 +1554,7 @@ llama_build_and_test(ssd/test-graph-overhead.cpp)
 set_tests_properties(test-graph-overhead PROPERTIES LABELS unit)
 inferssd_ci_test(test-graph-overhead test-graph-overhead)
 llama_build_and_test(ssd/test-growable-graph.cpp)
+target_include_directories(test-growable-graph PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 set_tests_properties(test-growable-graph PROPERTIES LABELS unit)
 inferssd_ci_test(test-growable-graph test-growable-graph)
 

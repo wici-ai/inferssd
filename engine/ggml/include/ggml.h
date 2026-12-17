@@ -824,8 +824,12 @@ extern "C" {
     GGML_API bool    ggml_get_no_alloc(struct ggml_context * ctx);
     GGML_API void    ggml_set_no_alloc(struct ggml_context * ctx, bool no_alloc);
 
+    // ggml_get_mem_buffer and ggml_get_mem_size always describe the initial contiguous pool.
+    // ggml_get_total_mem_size returns the aggregate capacity across the initial pool and any
+    // chained growth slabs allocated for owned no_alloc contexts (released on ggml_reset/ggml_free).
     GGML_API void *  ggml_get_mem_buffer     (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
+    GGML_API size_t  ggml_get_total_mem_size (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
 
     GGML_API struct ggml_tensor * ggml_new_tensor(

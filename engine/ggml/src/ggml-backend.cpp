@@ -949,6 +949,39 @@ struct ggml_backend_sched {
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
 
+static inline int ggml_backend_sched_find_backend_id(const ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (tensor == NULL) {
+        return -1;
+    }
+    const size_t pos = ggml_hash_find(&sched->hash_set, tensor);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, pos)) {
+        return -1;
+    }
+    return sched->hv_tensor_backend_ids[pos];
+}
+
+static inline int ggml_backend_sched_find_alloc_backend_id(const ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (tensor == NULL) {
+        return -1;
+    }
+    const size_t pos = ggml_hash_find(&sched->hash_set, tensor);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, pos)) {
+        return -1;
+    }
+    return sched->hv_tensor_alloc_backend_ids[pos];
+}
+
+static inline const char * ggml_backend_sched_get_cause(const ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (sched->debug_causes == nullptr || tensor == NULL) {
+        return "";
+    }
+    const size_t pos = ggml_hash_find(&sched->hash_set, tensor);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, pos)) {
+        return "";
+    }
+    return sched->debug_causes[pos];
+}
+
 static size_t ggml_backend_sched_hash_set_used(const struct ggml_hash_set * hash_set) {
     size_t count = 0;
     const size_t n_words = ggml_bitset_size(hash_set->size);
@@ -1076,7 +1109,7 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
         snprintf(sched->debug_causes[hash_id(node)], sizeof(sched->debug_causes[0]), __VA_ARGS__); \
     } \
 } while (0)
-#define GET_CAUSE(node) (sched->debug_causes != nullptr ? sched->debug_causes[hash_id(node)] : "")
+#define GET_CAUSE(node) ggml_backend_sched_get_cause(sched, node)
 
 static int ggml_backend_sched_backend_from_non_weight_src(
         ggml_backend_sched_t sched,
@@ -1160,9 +1193,9 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         // activations are on (the layer's) when that one supports it, else the first that does
         if (tensor->op == GGML_OP_MUL_MAT && i == 0 && ggml_backend_sched_stream_home(sched, src) != nullptr) {
             ggml_tensor * x = tensor->src[1];
-            int b = x ? tensor_backend_id(x) : -1;
-            if (b == -1 && x && x->view_src) {
-                b = tensor_backend_id(x->view_src);
+            int b = ggml_backend_sched_find_backend_id(sched, x);
+            if (b == -1 && x != NULL) {
+                b = ggml_backend_sched_find_backend_id(sched, x->view_src);
             }
             if (b < 0 || b >= sched->n_backends - 1 || !ggml_backend_supports_op(sched->backends[b], tensor)) {
                 for (b = 0; b < sched->n_backends - 1; b++) {
@@ -1346,9 +1379,9 @@ static int ggml_backend_sched_backend_from_non_weight_src(
             continue;
         }
 
-        int src_backend_id = tensor_backend_id(src);
-        if (src_backend_id == -1 && src->view_src != nullptr) {
-            src_backend_id = tensor_backend_id(src->view_src);
+        int src_backend_id = ggml_backend_sched_find_backend_id(sched, src);
+        if (src_backend_id == -1) {
+            src_backend_id = ggml_backend_sched_find_backend_id(sched, src->view_src);
         }
         if (src_backend_id < 0 || src_backend_id >= max_backend_id) {
             continue;
@@ -1373,9 +1406,9 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
         buft = buf->buft;
     } else {
         // see if the tensor already has a backend assigned, and use the buffer type of that backend
-        int tensor_backend_id = tensor_backend_id(t);
-        if (tensor_backend_id == -1 && t->view_src) {
-            tensor_backend_id = tensor_backend_id(t->view_src);
+        int tensor_backend_id = ggml_backend_sched_find_backend_id(sched, t);
+        if (tensor_backend_id == -1) {
+            tensor_backend_id = ggml_backend_sched_find_backend_id(sched, t->view_src);
         }
         if (tensor_backend_id != -1) {
             buft = sched->bufts[tensor_backend_id];
@@ -1394,9 +1427,9 @@ static ggml_backend_buffer_type_t ggml_backend_sched_tensor_buft(
         }
         return base->buffer->buft;
     }
-    int alloc_id = tensor_alloc_backend_id(base);
+    int alloc_id = ggml_backend_sched_find_alloc_backend_id(sched, base);
     if (alloc_id == -1) {
-        alloc_id = tensor_backend_id(base);
+        alloc_id = ggml_backend_sched_find_backend_id(sched, base);
     }
     if (out_alloc_backend_id != nullptr) {
         *out_alloc_backend_id = alloc_id;
@@ -4600,7 +4633,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                         if (src == NULL) {
                             continue;
                         }
-                        if ((tensor_backend_id(src) != -1 || tensor_backend_id(src->view_src) != -1) && ggml_backend_sched_buffer_supported(sched, src, b)) {
+                        if ((ggml_backend_sched_find_backend_id(sched, src) != -1 || ggml_backend_sched_find_backend_id(sched, src->view_src) != -1) && ggml_backend_sched_buffer_supported(sched, src, b)) {
                             n_supported++;
                         }
                     }
@@ -4641,7 +4674,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         struct ggml_tensor * node = graph->nodes[i];
         int * cur_backend_id = &tensor_backend_id(node);
         if (node->view_src != NULL && *cur_backend_id == -1) {
-            *cur_backend_id = tensor_backend_id(node->view_src);
+            *cur_backend_id = ggml_backend_sched_find_backend_id(sched, node->view_src);
             SET_CAUSE(node, "4.vsrc");
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -4653,7 +4686,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
             if (*src_backend_id == -1) {
                 if (src->view_src != NULL) {
                     // views are always on the same backend as the source
-                    *src_backend_id = tensor_backend_id(src->view_src);
+                    *src_backend_id = ggml_backend_sched_find_backend_id(sched, src->view_src);
                     SET_CAUSE(src, "4.vsrc");
                 } else {
                     *src_backend_id = *cur_backend_id;
@@ -4676,8 +4709,12 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         if (node->view_src == NULL || ggml_is_view_op(node->op)) {
             continue;
         }
+        const size_t view_src_pos = ggml_hash_find(&sched->hash_set, node->view_src);
+        if (view_src_pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, view_src_pos)) {
+            continue;
+        }
         int * node_backend_id = &tensor_backend_id(node);
-        int * view_src_backend_id = &tensor_backend_id(node->view_src);
+        int * view_src_backend_id = &sched->hv_tensor_backend_ids[view_src_pos];
         if (*view_src_backend_id == -1 || *view_src_backend_id == *node_backend_id) {
             continue;
         }
@@ -4744,12 +4781,12 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                         ((base->flags & GGML_TENSOR_FLAG_INPUT) != 0 && !is_uma_input)) {
                         continue;
                     }
-                    const int base_exec_id = tensor_backend_id(base);
+                    const int base_exec_id = ggml_backend_sched_find_backend_id(sched, base);
                     if (base_exec_id < 0 || base_exec_id == consumer_backend_id ||
                         !ggml_backend_buft_is_host(sched->bufts[base_exec_id])) {
                         continue;
                     }
-                    if (tensor_alloc_backend_id(base) != base_exec_id) {
+                    if (ggml_backend_sched_find_alloc_backend_id(sched, base) != base_exec_id) {
                         continue;
                     }
                     const size_t nbytes = ggml_nbytes(base);
@@ -4764,7 +4801,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
             for (int i = 0; i < graph->n_nodes; i++) {
                 struct ggml_tensor * node = graph->nodes[i];
                 if (node->view_src != NULL) {
-                    tensor_alloc_backend_id(node) = tensor_alloc_backend_id(node->view_src);
+                    tensor_alloc_backend_id(node) = ggml_backend_sched_find_alloc_backend_id(sched, node->view_src);
                 }
             }
         }

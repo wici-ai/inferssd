@@ -1758,6 +1758,10 @@ void * ggml_get_mem_buffer(const struct ggml_context * ctx) {
 }
 
 size_t ggml_get_mem_size(const struct ggml_context * ctx) {
+    return ctx->mem_size;
+}
+
+size_t ggml_get_total_mem_size(const struct ggml_context * ctx) {
     return ctx->total_mem_size;
 }
 
@@ -7571,7 +7575,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         // already visited
 
         if (compute) {
-            const size_t saved_hash_size = cgraph->visited_hash_set.size;
+            struct ggml_tensor ** const saved_hash_keys = cgraph->visited_hash_set.keys;
             // update the compute flag regardless
             for (int i = 0; i < GGML_MAX_SRC; ++i) {
                 struct ggml_tensor * src = node->src[i];
@@ -7579,7 +7583,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
                     ggml_visit_parents_graph(cgraph, src, true);
                 }
             }
-            if (cgraph->visited_hash_set.size != saved_hash_size) {
+            if (cgraph->visited_hash_set.keys != saved_hash_keys) {
                 node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
                 GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
                 GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos));
@@ -7602,7 +7606,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
     ggml_bitset_set(cgraph->visited_hash_set.used, node_hash_pos);
     cgraph->use_counts[node_hash_pos] = 0;
 
-    const size_t saved_hash_size = cgraph->visited_hash_set.size;
+    struct ggml_tensor ** const saved_hash_keys = cgraph->visited_hash_set.keys;
 
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
         const int k =
@@ -7646,7 +7650,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         cgraph->n_nodes++;
     }
 
-    if (cgraph->visited_hash_set.size != saved_hash_size) {
+    if (cgraph->visited_hash_set.keys != saved_hash_keys) {
         node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
         GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
         GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos));
