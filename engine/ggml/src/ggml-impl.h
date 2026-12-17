@@ -351,6 +351,10 @@ struct ggml_cgraph {
     // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
     // a value of 0 means it is not set and should be ignored
     uint64_t uid;
+
+    // owning context for dynamically growable no_alloc graphs (NULL for non-owning graph views)
+    struct ggml_context * ctx;
+    size_t n_visited;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)
