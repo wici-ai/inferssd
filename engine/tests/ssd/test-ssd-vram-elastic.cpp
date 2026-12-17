@@ -304,6 +304,45 @@ int main() {
                 "a free slot did not follow the priced rule in the second decode token");
         t.finish(output.data(),256);
     }
+    if (!unified) {
+        // On a discrete GPU with synchronous VRAM->RAM demotion, evicting a VRAM-only entry pays a
+        // synchronous D2H copy (~upload_us_per_expert) on the decode critical path even when decode has
+        // seen no drive misses (drive_us == 0). Price drive_saving at least ram_saving + upload_us_per_expert.
+        tier t(20*stride, inputs.tier_policy());int slot=-1;
+        auto noop_demote=[](void *,const ssd_vram_request *,const ssd_vram_request *,
+                ssd_vram_demote_copy_fn,void *) -> int { return 0; };
+        policy_set_ram_demote(&t,noop_demote,nullptr);
+        auto r=key;
+        t.begin(21,1,true);
+        const double hit=100,ram=400,upload=1000;
+        for (int layer = 1; layer <= 40; ++layer) {
+            r.layer=layer;lifecycle_prepare(t,&r,1,&slot);
+            t.finish(output.data(),256);
+            policy_set_miss_cost(&t,ram,0.0);
+        }
+        {std::lock_guard<std::mutex> lock(t.mutex);t.resident_us_per_expert=hit;t.upload_us_per_expert=upload;}
+        t.begin(21,2,true);
+        require(t.adaptive_admission &&
+                std::fabs(t.table->ram_saving-(ram-hit))<1e-6 &&
+                std::fabs(t.table->candidate_saving-(ram-hit))<1e-6 &&
+                std::fabs(t.table->drive_saving-((ram-hit)+upload))<1e-6,
+                "zero-SSD-miss discrete demotion did not floor drive_saving by ram_saving + upload_us");
+        policy_set_ram_demote(&t,nullptr,nullptr);
+        t.begin(21,3,true);
+        require(std::fabs(t.table->drive_saving-(ram-hit))<1e-6,
+                "disabling ram_demote did not drop the discrete demotion floor");
+        policy_set_ram_demote(&t,noop_demote,nullptr);
+        for (int layer = 1; layer <= 40; ++layer) {
+            r.layer=layer;lifecycle_prepare(t,&r,1,&slot);
+            t.finish(output.data(),256);
+            policy_set_miss_cost(&t,ram,5000.0);
+        }
+        t.begin(21,4,true);
+        require(t.table->drive_saving>(ram-hit)+upload &&
+                std::fabs(t.table->drive_saving/(5000.0-hit)-1.0)<0.1,
+                "measured drive_saving above the demotion floor was overwritten");
+        std::printf("case=discrete_zero_drive_demotion_floor status=PASS\n");
+    }
     inputs.set("tier.policy", "lru");
     inputs.set("tier.min_count", "0");
 

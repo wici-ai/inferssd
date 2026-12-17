@@ -440,17 +440,25 @@ struct tier {
     // the drive (the sink reports both for each decode layer), one the tier serves its resident cost. A candidate's
     // uses outside the tier come from the RAM cache where the sink has one (it has served a use from it), else from
     // the drive. Starts at the token boundary after the sink has reported a cost, and follows the costs at every later
-    // token; a source the sink has not used costs what the other does.
+    // token; a source the sink has not used costs what the other does. On a discrete GPU with synchronous VRAM->RAM
+    // demotion (ram_demote), evicting a VRAM-only entry also incurs a synchronous D2H transfer (~upload_us_per_expert)
+    // on the decode critical path, so drive_saving stays at least ram_saving + upload_us_per_expert even before any
+    // decode drive miss has occurred.
     void update_admission(){
         if(!configuration.adaptive_admission || !table || !table->count_decay)return;
-        double ram=0,drive=0,hit=0; // the sink and the worker write them under mutex
-        {std::lock_guard<std::mutex> lock(mutex);ram=ram_us;drive=drive_us;hit=resident_us_per_expert;}
+        double ram=0,drive=0,hit=0,upload=0; // the sink and the worker write them under mutex
+        {std::lock_guard<std::mutex> lock(mutex);ram=ram_us;drive=drive_us;hit=resident_us_per_expert;upload=upload_us_per_expert;}
         if(!(ram>0) && !(drive>0))return;
         const bool ram_cache=ram>0;
         if(!(ram>0))ram=drive;
         if(!(drive>0))drive=ram;
         if(ram>drive)ram=drive;
-        table->ram_saving=std::max(0.0,ram-hit);table->drive_saving=std::max(0.0,drive-hit);
+        table->ram_saving=std::max(0.0,ram-hit);
+        double drv_saving=std::max(0.0,drive-hit);
+        if(ram_cache && !unified && ram_demote && upload>0){
+            drv_saving=std::max(drv_saving,table->ram_saving+upload);
+        }
+        table->drive_saving=drv_saving;
         table->candidate_saving=ram_cache?table->ram_saving:table->drive_saving;
         adaptive_admission=true;++admission_updates;last_evictions=table->evictions;
         if(admission_updates==1 || admission_updates%256==0)admission_log("");
@@ -2058,8 +2066,7 @@ struct tier {
             cuda_check(cudaStreamSynchronize(upload_stream));
             us=micros(t);
         }
-        upload_us_per_expert=us;
-        {std::lock_guard<std::mutex> lock(mutex);pageable_copies.add(double(F.bytes)/1e6,us);}
+        {std::lock_guard<std::mutex> lock(mutex);upload_us_per_expert=us;pageable_copies.add(double(F.bytes)/1e6,us);}
         std::fprintf(stderr,"[ssd_vram_admission] event=upload_probe upload_us=%.1f bytes=%zu\n",us,F.bytes);
     }
     void copy_upload(const upload_job & job){
