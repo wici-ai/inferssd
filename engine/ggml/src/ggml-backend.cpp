@@ -6188,8 +6188,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
 
-    // initialize hash table
-    // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
+    // Graph splitting grows this initial table to fit the live entries, nodes and leaves.
     sched->hash_set    = ggml_hash_set_new(graph_size);
     sched->hv_tensor_backend_ids       = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_alloc_backend_ids = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_alloc_backend_ids[0]));

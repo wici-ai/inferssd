@@ -245,10 +245,20 @@ void test_growable_graph_cpy_and_add_node() {
     GGML_ASSERT(ggml_graph_n_nodes(src) == 200);
 
     ggml_cgraph * dst = ggml_new_graph_custom(ctx, 8, false);
+    // The destination shares a prefix with src and also has a branch of its own.
+    ggml_tensor * prefix = ggml_graph_node(src, 0);
+    ggml_tensor * old_branch = ggml_scale(ctx, x, 2.0f);
+    ggml_build_forward_expand(dst, prefix);
+    ggml_build_forward_expand(dst, old_branch);
     ggml_graph_cpy(src, dst);
     GGML_ASSERT(ggml_graph_n_nodes(dst) == 200);
     GGML_ASSERT(ggml_graph_size(dst) >= 200);
     GGML_ASSERT(ggml_graph_node(dst, 199) == cur);
+    GGML_ASSERT(!ggml_hash_contains(&dst->visited_hash_set, old_branch));
+    GGML_ASSERT(ggml_hash_contains(&dst->visited_hash_set, prefix));
+    GGML_ASSERT(dst->use_counts[ggml_hash_find(&dst->visited_hash_set, prefix)] == 1);
+    ggml_build_forward_expand(dst, old_branch);
+    GGML_ASSERT(ggml_graph_n_nodes(dst) == 201);
 
     // Grow via ggml_graph_add_node beyond current capacity.
     ggml_cgraph * manual = ggml_new_graph_custom(ctx, 4, false);
@@ -307,8 +317,7 @@ void test_non_growable_contexts_preserve_fixed_pool() {
     ggml_free(alloc_ctx);
 }
 
-// Verifies geometric slab sizing without an artificial floor (F1), exact-capacity growth without
-// premature rehashing (F2), and contiguous mem_buffer/mem_size vs aggregate total_mem_size (F5).
+// Verify geometric slab sizing, growth at capacity, and contiguous vs aggregate memory sizes.
 void test_sizing_contracts() {
     constexpr size_t small_pool = 4096;
     ggml_init_params params = { small_pool, nullptr, true };
@@ -364,7 +373,7 @@ void test_sizing_contracts() {
     ggml_free(gctx);
 }
 
-// Regression for F3: growing a graph from size 9 to 18 keeps the same prime hash size (37)
+// Growing a graph from size 9 to 18 keeps the same prime hash size (37)
 // while reallocating visited_hash_set.keys and reinserting entries in slot order.
 // With a wraparound collision at slot 36 -> 0 between scale 9 and scale 10, rehashing swaps
 // their slots; traversal must re-lookup by saved keys pointer so use_counts remain exact.
@@ -461,7 +470,7 @@ void test_rehash_wraparound_same_prime() {
     ggml_free(ctx);
 }
 
-// Regression for F4: starting from graph_size = 2, split graphs that previously aborted on
+// Starting from graph_size = 2, split graphs that previously aborted on
 // (a) Pass 3 probing NULL src->view_src for unassigned leaves, and
 // (b) Pass 4b probing an out-of-graph preallocated view_src base on inplace ops.
 void test_sched_split_size2_edge_cases() {

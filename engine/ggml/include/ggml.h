@@ -75,18 +75,15 @@
 //
 // The actual computation is performed in the ggml_graph_compute() function.
 //
-// The ggml_new_tensor_...() functions create new tensors. They are allocated in the memory buffer provided to the
-// ggml_init() function. You have to be careful not to exceed the memory buffer size. Therefore, you have to know
-// in advance how much memory you need for your computation. Alternatively, you can allocate a large enough memory
-// and after defining the computation graph, call the ggml_used_mem() function to find out how much memory was
-// actually needed.
+// The ggml_new_tensor_...() functions create tensors in the context's memory pool. Caller-provided pools and
+// contexts that allocate tensor data have fixed capacity. An owned no_alloc context can grow its metadata pool
+// while keeping tensor addresses stable. ggml_used_mem() reports the bytes used across all slabs.
 //
 // The ggml_set_param() function marks a tensor as an input variable. This is used by the automatic
 // differentiation and optimization algorithms.
 //
 // The described approach allows to define the function graph once and then compute its forward or backward graphs
-// multiple times. All computations will use the same memory buffer allocated in the ggml_init() function. This way
-// the user can avoid the memory allocation overhead at runtime.
+// multiple times, reusing the memory allocated for the graph.
 //
 // The library supports multi-dimensional tensors - up to 4 dimensions. The FP16 and FP32 data types are first class
 // citizens, but in theory the library can be extended to support FP8 and integer data types.
@@ -2946,6 +2943,7 @@ extern "C" {
 
     GGML_API int                   ggml_graph_size   (struct ggml_cgraph * cgraph);
     GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
+    // Fetch the array again after growing the graph. Growth can move the array while preserving tensor addresses.
     GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
     GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
 

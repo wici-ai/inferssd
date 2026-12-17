@@ -1859,7 +1859,6 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
         ctx->total_mem_size  += next_size;
 
         active_buffer = (char *) new_buf;
-        active_size   = next_size;
         cur_end       = 0;
     }
 
@@ -7999,6 +7998,16 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
 }
 
 void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
+    if (src == dst) {
+        return;
+    }
+
+    // Copy replaces the destination. Drop old keys before growth can rehash them,
+    // otherwise shared tensors yield GGML_HASHSET_ALREADY_EXISTS instead of a slot.
+    if (dst->n_nodes || dst->n_leafs) {
+        ggml_graph_clear(dst);
+    }
+
     if ((dst->size < src->n_leafs || dst->size < src->n_nodes || dst->visited_hash_set.size < src->visited_hash_set.size) &&
         ggml_graph_can_grow(dst)) {
         const size_t need = MAX((size_t) src->size, MAX((size_t) src->n_nodes, (size_t) src->n_leafs));
