@@ -1953,7 +1953,8 @@ struct expert_cache {
         return reserve_slot(layer_id, expert, roles, nullptr, reserve_mode::empty_only);
     }
     int reserve_slot(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
-            const std::vector<uint8_t> * keep, reserve_mode mode, prefetch_prior * prior = nullptr, bool fresh = false) {
+            const std::vector<uint8_t> * keep, reserve_mode mode, prefetch_prior * prior = nullptr,
+            bool fresh = false, bool backups_ready = false, bool cold = false) {
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end() || !found->count || !found->stride) { return -1; }
         for (int role = 0; role < 3; ++role) {
@@ -1964,7 +1965,8 @@ struct expert_cache {
         for (int role = 0; role < 3; ++role) { keys[role] = key(roles[role]); }
         // an empty slot, else a backup (even of an expert `keep` names: the tier serves that one), else the coldest
         // (when mode == any), else (fresh) one without pages: a resident slot costs no memory and no page-in
-        if (mode == reserve_mode::empty_only) { backup_slots.assign(found->count, 0); } else { find_backups(*found, layer_index); }
+        if (mode == reserve_mode::empty_only) { backup_slots.assign(found->count, 0); }
+        else if (!backups_ready) { find_backups(*found, layer_index); }
         int victim = -1, victim_rank = 4;
         for (size_t i = found->begin; i < found->begin + found->count; ++i) {
             const auto & e = entries[i];
@@ -1991,8 +1993,11 @@ struct expert_cache {
         if (victim < 0) { return -1; }
         auto & e = entries[size_t(victim)];
         take_victim(size_t(victim), prior);
+        if (size_t(victim) >= found->begin && size_t(victim) - found->begin < backup_slots.size()) {
+            backup_slots[size_t(victim) - found->begin] = 0;
+        }
         e.id = expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
-        e.generation = generation; e.last_touch = ++clock;
+        e.generation = generation; e.last_touch = cold ? 0 : ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = keys[role]; }
         return victim;
     }
@@ -2138,7 +2143,7 @@ struct expert_cache {
     // read-ahead or demand admission publishes an ordinary entry). When `admitted` is provided on a direct cache-fill
     // read, updates admitted_bytes and the pass's cache_admitted counters alongside valid_bytes.
     void prefetch_done(int index, uint64_t reserved_generation, bool ok, bool prefetched = true,
-            ssd_cpu_sink_stats * admitted = nullptr) {
+            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.generation != reserved_generation) { return; }
@@ -2149,7 +2154,7 @@ struct expert_cache {
         }
         if (ok && e.enabled && e.resident) {
             const uint64_t bytes = slot_bytes(size_t(index));
-            e.valid = true; e.prefetched = prefetched; e.last_touch = ++clock;
+            e.valid = true; e.prefetched = prefetched; e.last_touch = cold ? 0 : ++clock;
             stats.valid_bytes += bytes;
             if (admitted) {
                 stats.admitted_bytes += bytes;
@@ -2216,19 +2221,37 @@ struct expert_cache {
             [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end() || !found->count || found->homed || !found->stride) { return generation; }
 
-        std::vector<size_t> remaining;
-        remaining.reserve(requests.size());
-        for (size_t ri = 0; ri < requests.size(); ++ri) {
-            auto & r = requests[ri];
-            if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
-            bool fits_roles = true;
-            for (int role = 0; role < 3; ++role) {
-                if (r.role[role].nbytes > found->role_bytes[role]) { fits_roles = false; break; }
+        // Order CPU-lane misses before GPU-streamed SSD transients so scarce spare slots serve
+        // zero-copy CPU direct fills first without displacing GPU ring buffers. Compute VRAM backup
+        // membership once per layer rather than once per miss, and admit with cold last_touch=0 so
+        // one-off prefill misses evict before preloaded or decode-hit entries under later pressure.
+        const size_t layer_index = size_t(found - layers.begin());
+        if (arena) { find_backups(*found, layer_index); }
+        else { backup_slots.assign(found->count, 0); }
+
+        std::vector<size_t> candidates;
+        candidates.reserve(requests.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool want_gpu = (pass == 1);
+            for (size_t ri = 0; ri < requests.size(); ++ri) {
+                const auto & r = requests[ri];
+                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
+                if (r.vram_ssd_transient != want_gpu) { continue; }
+                bool fits_roles = true;
+                for (int role = 0; role < 3; ++role) {
+                    if (r.role[role].nbytes > found->role_bytes[role]) { fits_roles = false; break; }
+                }
+                if (fits_roles) { candidates.push_back(ri); }
             }
-            if (!fits_roles) { continue; }
+        }
+
+        std::vector<size_t> remaining;
+        remaining.reserve(candidates.size());
+        for (const size_t ri : candidates) {
+            auto & r = requests[ri];
             if (arena) {
                 const int slot = reserve_slot(layer_id, r.id, r.role, nullptr,
-                    reserve_mode::protect_unique, nullptr, /*fresh=*/false);
+                    reserve_mode::protect_unique, nullptr, /*fresh=*/false, /*backups_ready=*/true, /*cold=*/true);
                 if (slot >= 0) { r.cache_admit = slot; continue; }
                 if (slot == -2) { continue; }
             }
@@ -2257,7 +2280,7 @@ struct expert_cache {
                 auto & r = requests[ri];
                 prefetch_prior prior;
                 const int slot = reserve_slot(layer_id, r.id, r.role, nullptr,
-                    reserve_mode::protect_unique, &prior, /*fresh=*/true);
+                    reserve_mode::protect_unique, &prior, /*fresh=*/true, /*backups_ready=*/true, /*cold=*/true);
                 if (slot == -2) { continue; }
                 if (slot < 0) { break; }
                 if (entries[size_t(slot)].resident) {
@@ -2308,7 +2331,7 @@ struct expert_cache {
         if (ok && reserved_gen == generation && size_t(slot) < entries.size() && !entries[size_t(slot)].resident) {
             paged_in(slot, reserved_gen, count_new_bytes && stats_out ? &stats_out->cache_new_slot_bytes : nullptr);
         }
-        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr);
+        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true);
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
         for (auto & request : requests) {

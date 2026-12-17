@@ -558,11 +558,72 @@ int main() {
         std::vector<sink_request> reqs2 = { req_overflow };
         const uint64_t gen2 = c.prepare_prefill_admit(reqs2, 1, 4, cur);
         require(reqs2[0].cache_admit == 1);
-        c.prefetch_done(reqs2[0].cache_admit, gen2, true, false);
+        c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, false, nullptr);
         require(!c.entries[1].inflight && c.entries[1].valid && c.entries[1].id == 8 &&
-                cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+                c.entries[1].last_touch == 0 && cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+        // Cold prefill-admitted entry (last_touch=0) must sort colder than preloaded unique slot 0 (last_touch=1).
+        require(c.colder(1, 0) && !c.colder(0, 1));
         c.tier_held = nullptr;
         c.arena = nullptr;
+    }
+    {
+        // prepare_prefill_admit() must query tier_held at most once per layer, prioritize CPU-lane misses
+        // ahead of GPU-streamed transients when spare slots are scarce, and publish cold last_touch=0 so
+        // later shrink_to evicts one-off prefill admissions before preloaded unique entries.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        sink_cache::layer l; l.id = 1; l.count = 3;
+        c.layers.push_back(l);
+        c.entries.resize(3);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 3 * c.stride;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 3));
+        for (size_t i = 0; i < 3; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].layer_index = 0;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = 3 * c.stride;
+        // Slots 0 and 1 hold preloaded unique experts (last_touch >= 1); slot 2 is the single empty slot.
+        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 1;
+        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 2;
+        for (int role = 0; role < 3; ++role) {
+            c.entries[0].source[role] = sink_cache::key({ fd, uint64_t(role) * c.page_size, c.page_size });
+            c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(4 + role) * c.page_size, c.page_size });
+        }
+        c.stats.valid_bytes = 2 * c.stride;
+        int tier_held_calls = 0;
+        c.tier_held_arg = &tier_held_calls;
+        c.tier_held = [](void * arg, int32_t, const int32_t *, int count, uint8_t * held) {
+            ++(*static_cast<int *>(arg));
+            std::fill(held, held + count, uint8_t(0));
+        };
+        sink_request gpu_miss; gpu_miss.id = 20; gpu_miss.vram_ssd_transient = true;
+        sink_request cpu_miss; cpu_miss.id = 21; cpu_miss.vram_ssd_transient = false;
+        for (int role = 0; role < 3; ++role) {
+            gpu_miss.role[role] = { fd, uint64_t(8 + role) * c.page_size, c.page_size };
+            cpu_miss.role[role] = { fd, uint64_t(12 + role) * c.page_size, c.page_size };
+        }
+        // GPU-streamed transient appears before CPU miss, yet the sole spare slot must go to the CPU miss.
+        std::vector<sink_request> reqs = { gpu_miss, cpu_miss };
+        ssd_cpu_sink_stats cur = {};
+        const uint64_t gen = c.prepare_prefill_admit(reqs, 1, 2, cur);
+        require(tier_held_calls == 1);
+        require(reqs[0].cache_admit == -1 && reqs[1].cache_admit == 2);
+        c.commit_prefill_admit(reqs[1].cache_admit, gen, true, true, &cur);
+        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == 0);
+        // Shrinking from 3 -> 2 slots must discard the cold prefill admission (slot 2), preserving preloaded slots 0 & 1.
+        require(c.shrink_to(2, false, "test_cold_prefill", true) == 2);
+        require(c.entries[0].enabled && c.entries[0].valid && c.entries[1].enabled && c.entries[1].valid && !c.entries[2].enabled);
+        c.tier_held = nullptr;
+        c.tier_held_arg = nullptr;
+        c.release();
     }
     {
         // Guard-reclaim empty-slot shedding with a VRAM tier (shrink_to) must balance discards across

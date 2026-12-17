@@ -1867,21 +1867,35 @@ static void try_take_free_never_reclaims_decode_entry() {
         client->clear_reclaimer();
     }
 
-    // 2. Two-client interleaving on prepare_prefill_admit(): peer takes prefill pages at the second
-    //    tier_held query (between fit_fresh_slots() and take_fresh()), leaving enough room for the
-    //    existing valid decode entry but not for the fresh slot. Must refuse with cache_admit=-1 and
-    //    preserve the unique decode entry with zero evictions and zero reclaimed bytes.
+    // 2. Two-client / external-pressure interleaving on prepare_prefill_admit(): memory pressure
+    //    consumes free room right after fit_fresh_slots() measures headroom and before take_fresh()
+    //    calls try_take_free(), leaving enough room for the existing valid decode entry but not for
+    //    the fresh slot. Must refuse with cache_admit=-1, query tier_held only once, and preserve the
+    //    unique decode entry with zero evictions and zero reclaimed bytes.
     {
         files f;
         f.limit = 8 * GiB;
         f.available = 8 * GiB;
         f.current = 4 * GiB;
-        auto owner = std::make_shared<process_arbiter>(f.reader());
+        struct race_hook {
+            std::atomic<bool> armed{ false };
+            std::atomic<int> triggered{ 0 };
+            std::atomic<uint64_t> steal_bytes{ 0 };
+        } hook;
+        auto base_reader = f.reader();
+        auto hooked_reader = [&](const std::string & path, std::string & out) {
+            const bool ok = base_reader(path, out);
+            if (ok && path == "/sys/fs/cgroup/fixture/memory.current" &&
+                    hook.armed.exchange(false, std::memory_order_acq_rel)) {
+                f.current.fetch_add(hook.steal_bytes.load(std::memory_order_acquire), std::memory_order_acq_rel);
+                hook.triggered.fetch_add(1, std::memory_order_acq_rel);
+            }
+            return ok;
+        };
+        auto owner = std::make_shared<process_arbiter>(hooked_reader);
         auto client = checked(owner->make_client());
-        auto peer = checked(owner->make_client());
         auto conf = config(false);
         conf.reclaimable_file = false;
-        checked(peer->configure(conf));
 
         expert_cache_options options;
         options.host = client.get();
@@ -1945,20 +1959,16 @@ static void try_take_free_never_reclaims_decode_entry() {
         };
         checked(client->set_reclaimer(act));
 
-        struct race_state {
-            context_client * peer = nullptr;
-            uint64_t steal_bytes = 0;
-            int queries = 0;
-        } race{ peer.get(), (5 * slot_cost) / 2, 0 }; // leaves 0.5 * slot_cost: enough for hot, short for fresh
-        cache.tier_held_arg = &race;
+        int tier_queries = 0;
+        cache.tier_held_arg = &tier_queries;
         cache.tier_held = [](void * arg, int32_t, const int32_t *, int count, uint8_t * held) {
-            auto * st = static_cast<race_state *>(arg);
             std::memset(held, 0, size_t(count));
-            ++st->queries;
-            if (st->queries == 2) {
-                checked(st->peer->set_prefill_pages(st->steal_bytes));
-            }
+            ++(*static_cast<int *>(arg));
         };
+
+        // Leave 0.5 * slot_cost after fit_fresh_slots() measures: enough for hot, short for fresh.
+        hook.steal_bytes.store((5 * slot_cost) / 2, std::memory_order_release);
+        hook.armed.store(true, std::memory_order_release);
 
         expert_request req;
         req.id = 11;
@@ -1970,7 +1980,9 @@ static void try_take_free_never_reclaims_decode_entry() {
         allocation_ticket out_ticket;
         (void) cache.prepare_prefill_admit(reqs, 1, 2, cur, &out_ticket);
 
-        require(race.queries == 2, "prefill_admit_race: did not hit the second tier_held interleaving point");
+        require(hook.triggered.load(std::memory_order_acquire) == 1,
+            "prefill_admit_race: did not hit the fit_fresh_slots -> take_fresh interleaving point");
+        require(tier_queries == 1, "prefill_admit_race: expected single per-layer tier_held query");
         require(reqs[0].cache_admit == -1 && !out_ticket,
             "prefill_admit_race: admitted fresh slot despite peer consuming free room");
         require(reclaim_calls == 0,
