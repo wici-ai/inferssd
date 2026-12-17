@@ -560,14 +560,12 @@ int main() {
         require(reqs2[0].cache_admit == 1);
         c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, false, nullptr);
         require(!c.entries[1].inflight && c.entries[1].valid && c.entries[1].id == 8 &&
-                c.entries[1].last_touch == sink_cache::prefill_touch &&
-                cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
-        // Prefill-admitted entry (prefill_touch=1) sorts colder than decode slot (last_touch >= 2)
-        // and warmer than unrouted preload (preload_touch=0).
-        c.entries[0].last_touch = 2;
+                c.entries[1].last_touch == 0 && cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+        // Cold prefill-admitted entry (last_touch=0) sorts colder than preloaded unique slot 0 (last_touch=1).
         require(c.colder(1, 0) && !c.colder(0, 1));
-        c.entries[0].last_touch = sink_cache::preload_touch;
-        require(c.colder(0, 1) && !c.colder(1, 0));
+        // If preload_reserve later covers a cold warmup-admitted expert, it promotes its last_touch
+        // into the monotonic preload order while returning -2 (already cached).
+        require(c.preload_reserve(1, 8, req_overflow.role) == -2 && c.entries[1].last_touch > 0);
         c.tier_held = nullptr;
         c.arena = nullptr;
     }
@@ -595,9 +593,9 @@ int main() {
             c.entries[i].layer_index = 0;
         }
         c.stats.enabled_bytes = c.stats.committed_bytes = 3 * c.stride;
-        // Slots 0 and 1 hold decode-touched unique experts (last_touch >= 2); slot 2 is the single empty slot.
-        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 2;
-        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 3;
+        // Slots 0 and 1 hold preloaded unique experts (last_touch >= 1); slot 2 is the single empty slot.
+        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 1;
+        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 2;
         for (int role = 0; role < 3; ++role) {
             c.entries[0].source[role] = sink_cache::key({ fd, uint64_t(role) * c.page_size, c.page_size });
             c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(4 + role) * c.page_size, c.page_size });
@@ -622,8 +620,8 @@ int main() {
         require(tier_held_calls == 1);
         require(reqs[0].cache_admit == -1 && reqs[1].cache_admit == 2);
         c.commit_prefill_admit(reqs[1].cache_admit, gen, true, true, &cur);
-        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == sink_cache::prefill_touch);
-        // Shrinking from 3 -> 2 slots must discard the prefill admission (slot 2) before decode-touched slots 0 & 1.
+        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == 0);
+        // Shrinking from 3 -> 2 slots must discard the cold prefill admission (slot 2) before preloaded slots 0 & 1.
         require(c.shrink_to(2, false, "test_cold_prefill", true) == 2);
         require(c.entries[0].enabled && c.entries[0].valid && c.entries[1].enabled && c.entries[1].valid && !c.entries[2].enabled);
         c.tier_held = nullptr;

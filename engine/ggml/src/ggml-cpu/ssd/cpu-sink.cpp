@@ -2353,7 +2353,7 @@ struct ssd_cpu_sink {
             try { read_bytes += preload_all(reads, depth, batch); }
             catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
             for (const auto & r : batch) {
-                cache.prefetch_done(r.entry, cache.generation, !r.failed, false, nullptr, sink_cache::preload_touch);
+                cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
                 if (r.failed) { ++failed; } else { ++ram_experts; }
             }
         }
