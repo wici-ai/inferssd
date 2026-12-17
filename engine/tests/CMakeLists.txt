@@ -1349,6 +1349,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     inferssd_ci_test(test-llama-archs test-llama-archs-mtp-media)
     llama_test(test-llama-archs NAME test-inkling2-exps-scale ARGS --inkling2-exps-scale -s 42)
     inferssd_ci_test(test-llama-archs test-inkling2-exps-scale)
+    # Not on Windows: exercises llama internal graph-builder classes not exported by llama.dll.
+    if (UNIX)
+        target_include_directories(test-llama-archs PRIVATE ../src)
+        target_compile_definitions(test-llama-archs PRIVATE INFERSSD_TEST_LONG_CONTEXT_GRAPH=1)
+        llama_test(test-llama-archs NAME test-long-context-graph ARGS --long-context-graph -s 42 LABEL unit)
+        inferssd_ci_test(test-llama-archs test-long-context-graph)
+    endif()
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
