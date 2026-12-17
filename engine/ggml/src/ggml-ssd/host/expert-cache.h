@@ -1612,8 +1612,10 @@ struct expert_cache {
     // (adopt: at load, or by the request's prefill read-ahead), "prefill".
     // A room-sized cache grows here past the size it had, up to every slot of its arena, so a cache that started
     // short of memory takes the room that frees up later; one that had no room for its metadata learns its geometry
-    // again at this request. A grow leaves one slot of room unused: the cache changes by whole slots, and a slot
-    // enabled into the last of the room would be taken back by the next dip smaller than a slot, when it is filled.
+    // again at this request. A grow leaves a cushion of room unused: one largest slot when bootstrapping from zero
+    // enabled slots, or the maximum of one largest slot and OS working-set headroom (arena_regrow_headroom_bytes())
+    // when enabled slots already exist, because the cache changes by whole slots and a slot enabled into the last of
+    // the room would be taken back or refaulted on the next dip.
     // `after` "decode": a later decode token of a room-sized cache; quiet: no line unless it grew.
     uint64_t regrow_cushion_bytes(size_t before) const noexcept {
         return before > 0
@@ -1643,8 +1645,8 @@ struct expert_cache {
                     }
                 }
             }
-            // the room past the metadata, the slots owed, and the regrowth cushion (at least one largest slot,
-            // plus OS working-set headroom when regrowing an already-populated cache)
+            // the room past the metadata, the slots owed, and the regrowth cushion (the maximum of one largest slot
+            // and OS working-set headroom when enabled slots already exist, or one largest slot when before == 0)
             const uint64_t room = surplus > metadata_bytes ? surplus - metadata_bytes : 0;
             const uint64_t cushion = regrow_cushion_bytes(before);
             const uint64_t spare = room > add(owed_bytes, cushion) ? room - owed_bytes - cushion : 0;
@@ -1920,7 +1922,8 @@ struct expert_cache {
         return stride != 0 && !entries.empty();
     }
     // Maximum number of fresh slots (up to `want`) that fit within free host-ledger headroom without reclaim.
-    // keep_cushion leaves one largest slot of headroom for room-sized caches so admission stays below regrow's floor.
+    // keep_cushion leaves one largest slot of headroom for room-sized caches; fresh prefill admission keeps that
+    // single-slot floor rather than regrow's OS working-set headroom so bootstrap admission is not blocked.
     size_t fit_fresh_slots(size_t want, uint64_t slot_touch, bool keep_cushion) {
         if (!want || !stride || entries.empty() || !slot_touch) { return 0; }
         uint64_t surplus = 0;
