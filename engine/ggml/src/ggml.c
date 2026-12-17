@@ -998,9 +998,20 @@ struct ggml_object {
 
 static const size_t GGML_OBJECT_SIZE = sizeof(struct ggml_object);
 
+static inline void * ggml_object_data(struct ggml_object * obj) {
+    return (char *) obj + GGML_OBJECT_SIZE;
+}
+
 //
 // ggml context
 //
+
+struct ggml_mem_slab {
+    void *                 mem_buffer;
+    size_t                 mem_size;
+    size_t                 used;
+    struct ggml_mem_slab * next;
+};
 
 struct ggml_context {
     size_t mem_size;
@@ -1012,6 +1023,14 @@ struct ggml_context {
 
     struct ggml_object * objects_begin;
     struct ggml_object * objects_end;
+
+    // Extra aligned slabs chained on demand for owned no_alloc contexts so
+    // graph metadata pools grow transparently and release back to the OS on reset/free.
+    size_t                 mem_used;
+    size_t                 total_mem_size;
+    size_t                 total_mem_used;
+    struct ggml_mem_slab * extra_slabs_head;
+    struct ggml_mem_slab * extra_slabs_tail;
 };
 
 //
@@ -1665,6 +1684,11 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.n_objects          =*/ 0,
         /*.objects_begin      =*/ NULL,
         /*.objects_end        =*/ NULL,
+        /*.mem_used           =*/ 0,
+        /*.total_mem_size     =*/ mem_size,
+        /*.total_mem_used     =*/ 0,
+        /*.extra_slabs_head   =*/ NULL,
+        /*.extra_slabs_tail   =*/ NULL,
     };
 
     GGML_ASSERT(ctx->mem_buffer != NULL);
@@ -1676,20 +1700,39 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
     return ctx;
 }
 
+static void ggml_context_free_extra_slabs(struct ggml_context * ctx) {
+    struct ggml_mem_slab * slab = ctx->extra_slabs_head;
+    while (slab != NULL) {
+        struct ggml_mem_slab * next = slab->next;
+        ggml_aligned_free(slab->mem_buffer, slab->mem_size);
+        GGML_FREE(slab);
+        slab = next;
+    }
+    ctx->extra_slabs_head = NULL;
+    ctx->extra_slabs_tail = NULL;
+    ctx->total_mem_size   = ctx->mem_size;
+}
+
 void ggml_reset(struct ggml_context * ctx) {
     if (ctx == NULL) {
         return;
     }
 
-    ctx->n_objects     = 0;
-    ctx->objects_begin = NULL;
-    ctx->objects_end   = NULL;
+    ggml_context_free_extra_slabs(ctx);
+
+    ctx->n_objects      = 0;
+    ctx->objects_begin  = NULL;
+    ctx->objects_end    = NULL;
+    ctx->mem_used       = 0;
+    ctx->total_mem_used = 0;
 }
 
 void ggml_free(struct ggml_context * ctx) {
     if (ctx == NULL) {
         return;
     }
+
+    ggml_context_free_extra_slabs(ctx);
 
     if (ctx->mem_buffer_owned) {
         ggml_aligned_free(ctx->mem_buffer, ctx->mem_size);
@@ -1699,7 +1742,7 @@ void ggml_free(struct ggml_context * ctx) {
 }
 
 size_t ggml_used_mem(const struct ggml_context * ctx) {
-    return ctx->objects_end == NULL ? 0 : ctx->objects_end->offs + ctx->objects_end->size;
+    return ctx->total_mem_used;
 }
 
 bool ggml_get_no_alloc(struct ggml_context * ctx) {
@@ -1716,6 +1759,10 @@ void * ggml_get_mem_buffer(const struct ggml_context * ctx) {
 
 size_t ggml_get_mem_size(const struct ggml_context * ctx) {
     return ctx->mem_size;
+}
+
+size_t ggml_get_total_mem_size(const struct ggml_context * ctx) {
+    return ctx->total_mem_size;
 }
 
 size_t ggml_get_max_tensor_size(const struct ggml_context * ctx) {
@@ -1735,36 +1782,87 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
     // always insert objects at the end of the context's memory pool
     struct ggml_object * obj_cur = ctx->objects_end;
 
-    const size_t cur_offs = obj_cur == NULL ? 0 : obj_cur->offs;
-    const size_t cur_size = obj_cur == NULL ? 0 : obj_cur->size;
-    const size_t cur_end  = cur_offs + cur_size;
-
     // align to GGML_MEM_ALIGN
     GGML_ASSERT(size <= SIZE_MAX - (GGML_MEM_ALIGN - 1));
-    size_t size_needed = GGML_PAD(size, GGML_MEM_ALIGN);
-
-    char * const mem_buffer = ctx->mem_buffer;
-    struct ggml_object * const obj_new = (struct ggml_object *)(mem_buffer + cur_end);
-
-    // integer overflow checks
-    if (cur_end > SIZE_MAX - size_needed) {
-        GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + size_needed (%zu)\n", __func__, cur_end, size_needed);
+    const size_t size_needed = GGML_PAD(size, GGML_MEM_ALIGN);
+    if (size_needed > SIZE_MAX - GGML_OBJECT_SIZE) {
+        GGML_LOG_WARN("%s: overflow detected in size_needed (%zu) + GGML_OBJECT_SIZE (%zu)\n", __func__,
+                size_needed, (size_t) GGML_OBJECT_SIZE);
         return NULL;
     }
-    if (cur_end + size_needed > SIZE_MAX - GGML_OBJECT_SIZE) {
-        GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + size_needed (%zu) + GGML_OBJECT_SIZE (%zu)\n", __func__,
-                cur_end, size_needed, (size_t) GGML_OBJECT_SIZE);
-        return NULL;
-    }
+    const size_t obj_total = GGML_OBJECT_SIZE + size_needed;
 
-    if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
-        GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
-                __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+    char * active_buffer = ctx->extra_slabs_tail != NULL
+        ? (char *) ctx->extra_slabs_tail->mem_buffer
+        : (char *) ctx->mem_buffer;
+    size_t active_size = ctx->extra_slabs_tail != NULL
+        ? ctx->extra_slabs_tail->mem_size
+        : ctx->mem_size;
+    size_t cur_end = ctx->extra_slabs_tail != NULL
+        ? ctx->extra_slabs_tail->used
+        : ctx->mem_used;
+
+    if (cur_end > active_size || obj_total > active_size - cur_end) {
+        if (!ctx->mem_buffer_owned || !ctx->no_alloc) {
+            if (cur_end > SIZE_MAX - obj_total) {
+                GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + obj_total (%zu)\n", __func__, cur_end, obj_total);
+                return NULL;
+            }
+            GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
+                    __func__, cur_end + obj_total, active_size);
 #ifndef NDEBUG
-        GGML_ABORT("not enough space in the context's memory pool");
+            GGML_ABORT("not enough space in the context's memory pool");
 #endif
-        return NULL;
+            return NULL;
+        }
+
+        size_t next_size = active_size <= SIZE_MAX / 2 ? active_size * 2 : SIZE_MAX;
+        if (next_size < obj_total) {
+            next_size = obj_total;
+        }
+        if (next_size > SIZE_MAX - (GGML_MEM_ALIGN - 1)) {
+            GGML_LOG_WARN("%s: overflow sizing growth slab for %zu bytes\n", __func__, obj_total);
+            return NULL;
+        }
+        next_size = GGML_PAD(next_size, GGML_MEM_ALIGN);
+        if (ctx->total_mem_size > SIZE_MAX - next_size) {
+            GGML_LOG_WARN("%s: overflow tracking total context size (%zu + %zu)\n",
+                    __func__, ctx->total_mem_size, next_size);
+            return NULL;
+        }
+
+        struct ggml_mem_slab * slab = GGML_MALLOC(sizeof(struct ggml_mem_slab));
+        if (slab == NULL) {
+            GGML_LOG_WARN("%s: failed to allocate slab header\n", __func__);
+            return NULL;
+        }
+        void * new_buf = ggml_aligned_malloc(next_size);
+        if (new_buf == NULL) {
+            GGML_FREE(slab);
+            GGML_LOG_WARN("%s: failed to allocate growth slab of %zu bytes\n", __func__, next_size);
+            return NULL;
+        }
+        GGML_ASSERT_ALIGNED(new_buf);
+
+        *slab = (struct ggml_mem_slab) {
+            /*.mem_buffer =*/ new_buf,
+            /*.mem_size   =*/ next_size,
+            /*.used       =*/ 0,
+            /*.next       =*/ NULL,
+        };
+        if (ctx->extra_slabs_tail != NULL) {
+            ctx->extra_slabs_tail->next = slab;
+        } else {
+            ctx->extra_slabs_head = slab;
+        }
+        ctx->extra_slabs_tail = slab;
+        ctx->total_mem_size  += next_size;
+
+        active_buffer = (char *) new_buf;
+        cur_end       = 0;
     }
+
+    struct ggml_object * const obj_new = (struct ggml_object *)(active_buffer + cur_end);
 
     *obj_new = (struct ggml_object) {
         .offs = cur_end + GGML_OBJECT_SIZE,
@@ -1773,7 +1871,14 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
         .type = type,
     };
 
-    GGML_ASSERT_ALIGNED(mem_buffer + obj_new->offs);
+    GGML_ASSERT_ALIGNED(ggml_object_data(obj_new));
+
+    if (ctx->extra_slabs_tail != NULL) {
+        ctx->extra_slabs_tail->used = cur_end + obj_total;
+    } else {
+        ctx->mem_used = cur_end + obj_total;
+    }
+    ctx->total_mem_used += obj_total;
 
     if (obj_cur != NULL) {
         obj_cur->next = obj_new;
@@ -1830,7 +1935,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     struct ggml_object * const obj_new = ggml_new_object(ctx, GGML_OBJECT_TYPE_TENSOR, GGML_TENSOR_SIZE + obj_alloc_size);
     GGML_ASSERT(obj_new);
 
-    struct ggml_tensor * const result = (struct ggml_tensor *)((char *)ctx->mem_buffer + obj_new->offs);
+    struct ggml_tensor * const result = (struct ggml_tensor *) ggml_object_data(obj_new);
 
     *result = (struct ggml_tensor) {
         /*.type         =*/ type,
@@ -1914,8 +2019,11 @@ struct ggml_tensor * ggml_new_tensor_4d(
 
 void * ggml_new_buffer(struct ggml_context * ctx, size_t nbytes) {
     struct ggml_object * obj = ggml_new_object(ctx, GGML_OBJECT_TYPE_WORK_BUFFER, nbytes);
+    if (obj == NULL) {
+        return NULL;
+    }
 
-    return (uint8_t *)ctx->mem_buffer + obj->offs;
+    return ggml_object_data(obj);
 }
 
 struct ggml_tensor * ggml_dup_tensor(struct ggml_context * ctx, const struct ggml_tensor * src) {
@@ -2002,11 +2110,9 @@ struct ggml_tensor * ggml_view_tensor(
 struct ggml_tensor * ggml_get_first_tensor(const struct ggml_context * ctx) {
     struct ggml_object * obj = ctx->objects_begin;
 
-    char * const mem_buffer = ctx->mem_buffer;
-
     while (obj != NULL) {
         if (obj->type == GGML_OBJECT_TYPE_TENSOR) {
-            return (struct ggml_tensor *)(mem_buffer + obj->offs);
+            return (struct ggml_tensor *) ggml_object_data(obj);
         }
 
         obj = obj->next;
@@ -2016,14 +2122,13 @@ struct ggml_tensor * ggml_get_first_tensor(const struct ggml_context * ctx) {
 }
 
 struct ggml_tensor * ggml_get_next_tensor(const struct ggml_context * ctx, struct ggml_tensor * tensor) {
+    GGML_UNUSED(ctx);
     struct ggml_object * obj = (struct ggml_object *) ((char *)tensor - GGML_OBJECT_SIZE);
     obj = obj->next;
 
-    char * const mem_buffer = ctx->mem_buffer;
-
     while (obj != NULL) {
         if (obj->type == GGML_OBJECT_TYPE_TENSOR) {
-            return (struct ggml_tensor *)(mem_buffer + obj->offs);
+            return (struct ggml_tensor *) ggml_object_data(obj);
         }
 
         obj = obj->next;
@@ -2035,11 +2140,9 @@ struct ggml_tensor * ggml_get_next_tensor(const struct ggml_context * ctx, struc
 struct ggml_tensor * ggml_get_tensor(struct ggml_context * ctx, const char * name) {
     struct ggml_object * obj = ctx->objects_begin;
 
-    char * const mem_buffer = ctx->mem_buffer;
-
     while (obj != NULL) {
         if (obj->type == GGML_OBJECT_TYPE_TENSOR) {
-            struct ggml_tensor * cur = (struct ggml_tensor *)(mem_buffer + obj->offs);
+            struct ggml_tensor * cur = (struct ggml_tensor *) ggml_object_data(obj);
             if (strcmp(cur->name, name) == 0) {
                 return cur;
             }
@@ -7452,18 +7555,26 @@ static void ggml_compute_backward(
     GGML_ASSERT(!src2_needs_grads || ggml_are_same_shape(src2, cgraph->grads[isrc2]));
 }
 
+static bool ggml_graph_can_grow(const struct ggml_cgraph * cgraph) {
+    return cgraph != NULL &&
+           cgraph->ctx != NULL &&
+           cgraph->ctx->mem_buffer_owned &&
+           cgraph->ctx->no_alloc;
+}
+
+static bool ggml_graph_grow(struct ggml_cgraph * cgraph, size_t min_size);
+
 static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
     if (node->op != GGML_OP_NONE && compute) {
         node->flags |= GGML_TENSOR_FLAG_COMPUTE;
     }
 
-    const size_t node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
-    GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
-
-    if (ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos)) {
+    size_t node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
+    if (node_hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos)) {
         // already visited
 
         if (compute) {
+            struct ggml_tensor ** const saved_hash_keys = cgraph->visited_hash_set.keys;
             // update the compute flag regardless
             for (int i = 0; i < GGML_MAX_SRC; ++i) {
                 struct ggml_tensor * src = node->src[i];
@@ -7471,15 +7582,30 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
                     ggml_visit_parents_graph(cgraph, src, true);
                 }
             }
+            if (cgraph->visited_hash_set.keys != saved_hash_keys) {
+                node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
+                GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
+                GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos));
+            }
         }
 
         return node_hash_pos;
     }
 
+    if (node_hash_pos == GGML_HASHSET_FULL && ggml_graph_can_grow(cgraph)) {
+        const size_t base_size = cgraph->size > 0 ? (size_t) cgraph->size * 2 : 16;
+        const size_t min_size = MAX(base_size, cgraph->visited_hash_set.size / 2 + 1);
+        ggml_graph_grow(cgraph, min_size);
+        node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
+    }
+    GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
+
     // This is the first time we see this node in the current graph.
     cgraph->visited_hash_set.keys[node_hash_pos] = node;
     ggml_bitset_set(cgraph->visited_hash_set.used, node_hash_pos);
     cgraph->use_counts[node_hash_pos] = 0;
+
+    struct ggml_tensor ** const saved_hash_keys = cgraph->visited_hash_set.keys;
 
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
         const int k =
@@ -7498,6 +7624,9 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
     if (node->op == GGML_OP_NONE && !(node->flags & GGML_TENSOR_FLAG_PARAM)) {
         // reached a leaf node, not part of the gradient graph (e.g. a constant)
+        if (cgraph->n_leafs >= cgraph->size) {
+            ggml_graph_grow(cgraph, (size_t) cgraph->n_leafs + 1);
+        }
         GGML_ASSERT(cgraph->n_leafs < cgraph->size);
 
         if (strlen(node->name) == 0) {
@@ -7507,6 +7636,9 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         cgraph->leafs[cgraph->n_leafs] = node;
         cgraph->n_leafs++;
     } else {
+        if (cgraph->n_nodes >= cgraph->size) {
+            ggml_graph_grow(cgraph, (size_t) cgraph->n_nodes + 1);
+        }
         GGML_ASSERT(cgraph->n_nodes < cgraph->size);
 
         if (strlen(node->name) == 0) {
@@ -7515,6 +7647,12 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
         cgraph->nodes[cgraph->n_nodes] = node;
         cgraph->n_nodes++;
+    }
+
+    if (cgraph->visited_hash_set.keys != saved_hash_keys) {
+        node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
+        GGML_ASSERT(node_hash_pos != GGML_HASHSET_FULL);
+        GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, node_hash_pos));
     }
 
     return node_hash_pos;
@@ -7647,11 +7785,16 @@ void ggml_build_backward_expand(
         grads_needed[ihash] = true;
     }
 
+    // ggml_compute_backward caches hash slots (isrc0..2) and indexes grads_needed by visited_hash_set slot,
+    // so suspend cgraph rehashing while backward expansion is in progress.
+    struct ggml_context * saved_graph_ctx = cgraph->ctx;
+    cgraph->ctx = NULL;
     for (int i = n_nodes_f - 1; i >= 0; --i) {
         // inplace operations to add gradients are not created by ggml_compute_backward except for gradient accumulation
         // use allocator to automatically make inplace operations
         ggml_compute_backward(ctx, cgraph, i, grads_needed);
     }
+    cgraph->ctx = saved_graph_ctx;
 
     free(grads_needed);
 }
@@ -7662,6 +7805,22 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     // Also used to measure a layout from address zero; do not add to a null pointer.
     *p = (void *) ((uintptr_t) ptr + size);
     return ptr;
+}
+
+static size_t ggml_graph_arrays_nbytes(size_t size, bool grads) {
+    size_t hash_size = ggml_hash_size(size * 2);
+    void * p = 0;
+    incr_ptr_aligned(&p, size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)); // nodes
+    incr_ptr_aligned(&p, size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)); // leafs
+    incr_ptr_aligned(&p, hash_size * sizeof(int32_t), sizeof(int32_t)); // use_counts
+    incr_ptr_aligned(&p, hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)); // hash keys
+    if (grads) {
+        incr_ptr_aligned(&p, hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)); // grads
+        incr_ptr_aligned(&p, hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)); // grad_accs
+    }
+    incr_ptr_aligned(&p, ggml_bitset_size(hash_size) * sizeof(ggml_bitset_t), sizeof(ggml_bitset_t));
+
+    return (size_t) p;
 }
 
 static size_t ggml_graph_nbytes(size_t size, bool grads) {
@@ -7682,6 +7841,82 @@ static size_t ggml_graph_nbytes(size_t size, bool grads) {
     return nbytes;
 }
 
+static bool ggml_graph_grow(struct ggml_cgraph * cgraph, size_t min_size) {
+    if (!ggml_graph_can_grow(cgraph)) {
+        return false;
+    }
+
+    const size_t max_graph_size = (size_t) INT_MAX / 2;
+    if (min_size > max_graph_size) {
+        return false;
+    }
+
+    size_t new_size = cgraph->size > 0 ? (size_t) cgraph->size : 16;
+    while (new_size < min_size) {
+        if (new_size > max_graph_size / 2) {
+            new_size = max_graph_size;
+            break;
+        }
+        new_size *= 2;
+    }
+
+    const bool has_grads = cgraph->grads != NULL;
+    const size_t new_hash_size = ggml_hash_size(new_size * 2);
+    const size_t obj_size = ggml_graph_arrays_nbytes(new_size, has_grads);
+    struct ggml_object * obj = ggml_new_object(cgraph->ctx, GGML_OBJECT_TYPE_WORK_BUFFER, obj_size);
+    if (obj == NULL) {
+        return false;
+    }
+
+    void * base = ggml_object_data(obj);
+    void * p = base;
+
+    struct ggml_tensor ** new_nodes      =             incr_ptr_aligned(&p, new_size      * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *));
+    struct ggml_tensor ** new_leafs      =             incr_ptr_aligned(&p, new_size      * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *));
+    int32_t             * new_use_counts =             incr_ptr_aligned(&p, new_hash_size * sizeof(int32_t), sizeof(int32_t));
+    struct ggml_tensor ** new_hash_keys  =             incr_ptr_aligned(&p, new_hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *));
+    struct ggml_tensor ** new_grads      = has_grads ? incr_ptr_aligned(&p, new_hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)) : NULL;
+    struct ggml_tensor ** new_grad_accs  = has_grads ? incr_ptr_aligned(&p, new_hash_size * sizeof(struct ggml_tensor *), sizeof(struct ggml_tensor *)) : NULL;
+    ggml_bitset_t       * new_hash_used  =             incr_ptr_aligned(&p, ggml_bitset_size(new_hash_size) * sizeof(ggml_bitset_t), sizeof(ggml_bitset_t));
+
+    assert(obj_size == (size_t)((char *) p - (char *) base));
+
+    if (cgraph->n_nodes > 0) {
+        memcpy(new_nodes, cgraph->nodes, (size_t) cgraph->n_nodes * sizeof(struct ggml_tensor *));
+    }
+    if (cgraph->n_leafs > 0) {
+        memcpy(new_leafs, cgraph->leafs, (size_t) cgraph->n_leafs * sizeof(struct ggml_tensor *));
+    }
+
+    struct ggml_hash_set new_hash_set = { new_hash_size, new_hash_used, new_hash_keys };
+    ggml_hash_set_reset(&new_hash_set);
+    if (has_grads) {
+        memset(new_grads,     0, new_hash_size * sizeof(struct ggml_tensor *));
+        memset(new_grad_accs, 0, new_hash_size * sizeof(struct ggml_tensor *));
+    }
+
+    for (size_t i = 0; i < cgraph->visited_hash_set.size; ++i) {
+        if (ggml_bitset_get(cgraph->visited_hash_set.used, i)) {
+            const size_t new_pos = ggml_hash_insert(&new_hash_set, cgraph->visited_hash_set.keys[i]);
+            new_use_counts[new_pos] = cgraph->use_counts[i];
+            if (has_grads) {
+                new_grads[new_pos]     = cgraph->grads[i];
+                new_grad_accs[new_pos] = cgraph->grad_accs[i];
+            }
+        }
+    }
+
+    cgraph->size             = (int) new_size;
+    cgraph->nodes            = new_nodes;
+    cgraph->leafs            = new_leafs;
+    cgraph->use_counts       = new_use_counts;
+    cgraph->grads            = new_grads;
+    cgraph->grad_accs        = new_grad_accs;
+    cgraph->visited_hash_set = new_hash_set;
+
+    return true;
+}
+
 size_t ggml_graph_overhead_custom(size_t size, bool grads) {
     return GGML_OBJECT_SIZE + GGML_PAD(ggml_graph_nbytes(size, grads), GGML_MEM_ALIGN);
 }
@@ -7693,7 +7928,10 @@ size_t ggml_graph_overhead(void) {
 struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t size, bool grads) {
     const size_t obj_size = ggml_graph_nbytes(size, grads);
     struct ggml_object * obj = ggml_new_object(ctx, GGML_OBJECT_TYPE_GRAPH, obj_size);
-    struct ggml_cgraph * cgraph = (struct ggml_cgraph *) ((char *) ctx->mem_buffer + obj->offs);
+    if (obj == NULL) {
+        return NULL;
+    }
+    struct ggml_cgraph * cgraph = (struct ggml_cgraph *) ggml_object_data(obj);
 
     // the size of the hash table is doubled since it needs to hold both nodes and leafs
     size_t hash_size = ggml_hash_size(size * 2);
@@ -7724,6 +7962,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.hash_table   =*/ { hash_size, hash_used, hash_keys_ptr },
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
+        /*.ctx          =*/ ctx,
     };
 
     ggml_hash_set_reset(&cgraph->visited_hash_set);
@@ -7751,13 +7990,30 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
         /*.use_counts       =*/ cgraph0->use_counts,
         /*.visited_hash_set =*/ cgraph0->visited_hash_set,
         /*.order            =*/ cgraph0->order,
-        /*.uid              =*/ 0
+        /*.uid              =*/ 0,
+        /*.ctx              =*/ NULL,
     };
 
     return cgraph;
 }
 
 void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
+    if (src == dst) {
+        return;
+    }
+
+    // Copy replaces the destination. Drop old keys before growth can rehash them,
+    // otherwise shared tensors yield GGML_HASHSET_ALREADY_EXISTS instead of a slot.
+    if (dst->n_nodes || dst->n_leafs) {
+        ggml_graph_clear(dst);
+    }
+
+    if ((dst->size < src->n_leafs || dst->size < src->n_nodes || dst->visited_hash_set.size < src->visited_hash_set.size) &&
+        ggml_graph_can_grow(dst)) {
+        const size_t need = MAX((size_t) src->size, MAX((size_t) src->n_nodes, (size_t) src->n_leafs));
+        ggml_graph_grow(dst, need);
+    }
+
     GGML_ASSERT(dst->size >= src->n_leafs);
     GGML_ASSERT(dst->size >= src->n_nodes);
     GGML_ASSERT(dst->visited_hash_set.size >= src->visited_hash_set.size);
@@ -7888,6 +8144,9 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
 }
 
 void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
+    if (cgraph->n_nodes >= cgraph->size) {
+        ggml_graph_grow(cgraph, (size_t) cgraph->n_nodes + 1);
+    }
     GGML_ASSERT(cgraph->size > cgraph->n_nodes);
     cgraph->nodes[cgraph->n_nodes] = tensor;
     cgraph->n_nodes++;

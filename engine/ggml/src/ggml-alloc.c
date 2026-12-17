@@ -1588,7 +1588,18 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
 static void ggml_gallocr_plan_graph(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    size_t min_hash_size = graph->n_nodes + graph->n_leafs;
+    size_t n_view_srcs = 0;
+    for (int i = 0; i < graph->n_leafs; i++) {
+        if (graph->leafs[i]->view_src != NULL) {
+            n_view_srcs++;
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (graph->nodes[i]->view_src != NULL) {
+            n_view_srcs++;
+        }
+    }
+    size_t min_hash_size = (size_t) graph->n_nodes + (size_t) graph->n_leafs + n_view_srcs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
 

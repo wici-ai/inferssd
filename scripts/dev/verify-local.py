@@ -27,6 +27,9 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      asserts uncached prefill tokens (`total_input - cached > 32,768`), and checks zero multi-token `ubatch<=1`
      fallback in `ssd.prefill.graph`.
   5. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
+
+Use `--memory-gib N` to test a smaller memory budget. As in `scripts/bench/run.py`, every launch in both
+phases plans and runs within N GiB. The launcher rejects budgets above the machine's limit.
 """
 
 import argparse
@@ -35,6 +38,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import select
@@ -1967,7 +1971,8 @@ def _run_e2e_session(cfg):
 
 def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_path, prompt_text,
             output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
-            numeric_context=4096, explicit_resources=None, explicit_engine=None, draft_model=None):
+            numeric_context=4096, explicit_resources=None, explicit_engine=None, draft_model=None,
+            memory_budget=0):
     """One side's measured run: scripts/bench's measure() with this side's build and framework."""
     return BENCH.measure(
         model=model_path, out_dir=out_dir, prompt_text=prompt_text, output_tokens=output_tokens, config=config,
@@ -1975,14 +1980,14 @@ def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_
         venv=Path(out_dir).parent / f".venv-{side_name}", machine=machine_path, port=port, sets=extra_sets or (),
         launch_args=["--draft-model", str(draft_model)] if draft_model else (),
         context=numeric_context if config == "numeric" else None, context_flag="--numeric-context",
-        timeout=timeout, drop_cache=drop_cache,
+        timeout=timeout, memory_budget=memory_budget, drop_cache=drop_cache,
     )
 
 
 def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
             e2e_context, e2e_output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
             explicit_resources=None, explicit_engine=None, skip_scenarios=(),
-            run_mtp=False, draft_model=None, mmproj=None):
+            run_mtp=False, draft_model=None, mmproj=None, memory_budget=0):
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     resources, res_err = BENCH.prepare_side_resources(
@@ -2028,6 +2033,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
         },
         out_dir=out_path,
         timeout=overall_timeout,
+        memory_budget=memory_budget,
         drop_cache=drop_cache,
     )
     if saved.get("error"):
@@ -2127,6 +2133,8 @@ def main(argv=None):
     parser.add_argument("--set", dest="extra_sets", action="append", help="Extra --set key=value override (repeatable)")
     parser.add_argument("--timeout", type=int, default=600, help="Per-phase server/request timeout in seconds")
     parser.add_argument("--no-drop-caches", action="store_true", help="Do not attempt Linux page-cache drops")
+    parser.add_argument("--memory-gib", type=float,
+                        help="Limit planning and execution to this many GiB for every launch")
     parser.add_argument("--fail-on-numeric-diff", action="store_true",
                         help="Exit non-zero if Phase 1 numeric config outputs differ")
     args = parser.parse_args(argv)
@@ -2136,6 +2144,12 @@ def main(argv=None):
     run_phase2 = mode in ("all", "e2e")
     if run_phase1 and not args.base_build:
         raise SystemExit(f"--base-build is required for --mode {mode}")
+    memory_budget = 0  # Only an omitted option selects the machine's full budget.
+    if args.memory_gib is not None:
+        requested_bytes = args.memory_gib * 2 ** 30
+        if not math.isfinite(requested_bytes) or requested_bytes < 1:
+            raise SystemExit("--memory-gib must be finite and specify at least one byte")
+        memory_budget = int(requested_bytes)
 
     trace_paths = {}
     trace_sha256 = {}
@@ -2187,6 +2201,7 @@ def main(argv=None):
                 extra_sets=args.extra_sets, timeout=args.timeout, drop_cache=not args.no_drop_caches,
                 numeric_context=numeric_ctx, explicit_resources=args.base_resources,
                 explicit_engine=args.base_engine, draft_model=args.draft_model,
+                memory_budget=memory_budget,
             )
             runs[f"{cfg}-candidate"] = run_one(
                 "candidate", cfg, build_dir=args.candidate_build, framework_src=args.candidate_framework,
@@ -2195,6 +2210,7 @@ def main(argv=None):
                 extra_sets=args.extra_sets, timeout=args.timeout, drop_cache=not args.no_drop_caches,
                 numeric_context=numeric_ctx, explicit_resources=args.candidate_resources,
                 explicit_engine=args.candidate_engine, draft_model=args.draft_model,
+                memory_budget=memory_budget,
             )
             comparisons[cfg] = compare_runs(runs[f"{cfg}-base"], runs[f"{cfg}-candidate"])
 
@@ -2207,6 +2223,7 @@ def main(argv=None):
                 extra_sets=args.extra_sets, timeout=args.timeout, drop_cache=not args.no_drop_caches,
                 numeric_context=numeric_ctx, explicit_resources=args.candidate_resources,
                 explicit_engine=args.candidate_engine, draft_model=args.draft_model,
+                memory_budget=memory_budget,
             )
             runs["default-base-reversed"] = run_one(
                 "base", "default", build_dir=args.base_build, framework_src=args.base_framework,
@@ -2215,6 +2232,7 @@ def main(argv=None):
                 extra_sets=args.extra_sets, timeout=args.timeout, drop_cache=not args.no_drop_caches,
                 numeric_context=numeric_ctx, explicit_resources=args.base_resources,
                 explicit_engine=args.base_engine, draft_model=args.draft_model,
+                memory_budget=memory_budget,
             )
             comparisons["default-reversed"] = compare_runs(
                 runs["default-base-reversed"], runs["default-candidate-reversed"]
@@ -2243,6 +2261,7 @@ def main(argv=None):
             run_mtp=args.mtp,
             draft_model=args.draft_model,
             mmproj=args.mmproj,
+            memory_budget=memory_budget,
         )
 
     cand_res_path = (
@@ -2277,6 +2296,7 @@ def main(argv=None):
         "mode": mode,
         "metadata": metadata,
         "machine_profile": str(machine_path),
+        "memory_budget_bytes": memory_budget or None,
         "prompt_path": str(prompt_path) if prompt_path else None,
         "prompt_sha256": prompt_sha,
         "trace_sha256": trace_sha256 or None,

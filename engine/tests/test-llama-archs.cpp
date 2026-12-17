@@ -8,6 +8,12 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "llama-ssd.h"
+#if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
+#include "ggml-impl.h"
+#include "llama-adapter.h"
+#include "llama-graph.h"
+#include "llama-memory.h"
+#endif
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
@@ -87,7 +93,12 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow]"
+           " [--kpool-tiled-select] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
+#if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
+           " [--long-context-graph]"
+#endif
+           "\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -4900,6 +4911,491 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
     return all_ok ? 0 : 1;
 }
 
+#if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
+// Cross-model long-context no_alloc graph contract test.
+// Build graphs up to 1M tokens within a fixed metadata budget per model. Require equal
+// node counts at 64K, 256K and 1M and check for dense attention/indexer tensors at 64K.
+static int test_long_context_graph(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
+    struct arch_contract {
+        llm_arch     arch;
+        bool         allow_quadratic_tensor;
+        const char * exemption;
+    };
+
+    const std::vector<arch_contract> contracts = {
+        // Strict fixtures must have no tensors with two axes of at least 64K at the scan point.
+        { LLM_ARCH_LLAMA,          false, nullptr },
+        { LLM_ARCH_GEMMA4,         false, nullptr },
+        { LLM_ARCH_QWEN35,         false, nullptr },
+        { LLM_ARCH_QWEN35MOE,      false, nullptr },
+        { LLM_ARCH_QWEN3NEXT,      false, nullptr },
+        { LLM_ARCH_GLM_DSA,        false, nullptr },
+        { LLM_ARCH_QWEN4EXP,       false, nullptr },
+        { LLM_ARCH_DEEPSEEK41,     false, nullptr },
+        { LLM_ARCH_GLM5_NEXT,      false, nullptr },
+        { LLM_ARCH_HY_V4_FLASH,    false, nullptr },
+        // Temporary exemptions for sparse-indexer architectures not yet unified onto GGML_OP_LIGHTNING_INDEXER_SELECT.
+        // Each exemption is checked for non-staleness: once migrated, flip to false in the same PR.
+        { LLM_ARCH_DEEPSEEK32,     true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_DEEPSEEK4,      true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_HY_V4,          true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_MISTRAL_LARGE4, true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_DOTS3NOTE,      true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_KIMI_K31,       true,  "unmigrated DSA indexer (self_kq_mask_lid / untiled score)" },
+        { LLM_ARCH_MINIMAX_M3,     true,  "unmigrated MSA indexer (pos_mask / dense kq_mask)" },
+    };
+
+    struct log_ud {
+        ggml_log_callback cb;
+        void *            ud;
+        ggml_log_level    min_level;
+    } lud;
+    llama_log_get(&lud.cb, &lud.ud);
+    lud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        auto * l = (log_ud *) user_data;
+        if (level >= l->min_level) {
+            l->cb(level, text, l->ud);
+        }
+    }, &lud);
+    struct restore_log {
+        log_ud & l;
+        ~restore_log() { llama_log_set(l.cb, l.ud); }
+    } log_guard{lud};
+
+    constexpr uint32_t kCtx = 1048576;
+    const std::vector<uint32_t> token_counts = { 1, 4, 65536, 262144, 1048576 };
+    constexpr int64_t kQuadCheckTokens = 65536;
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!cpu_dev || !cpu) {
+        if (cpu) {
+            ggml_backend_free(cpu);
+        }
+        fprintf(stderr, "FAIL: CPU backend unavailable\n");
+        return 1;
+    }
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu);
+    ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu, &cpu_buft, 1, 1024, false, false);
+
+    int failures = 0;
+    int checked = 0;
+    for (const auto & spec : contracts) {
+        if (target_arch != LLM_ARCH_UNKNOWN && spec.arch != target_arch) {
+            continue;
+        }
+        checked++;
+        const char * aname = llm_arch_name(spec.arch);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(spec.arch, moe_mandatory(spec.arch), kCtx);
+        // Synthetic get_gguf_ctx() defaults sliding_window to n_ctx/8 (131072 at 1M) and
+        // indexer_top_k to 131072 for DSA/MSA parity fixtures. Cap both to production-scale
+        // fixed windows so the contract reflects real long-context model configurations.
+        const LLM_KV kv(spec.arch);
+        const std::string swa_key = kv(LLM_KV_ATTENTION_SLIDING_WINDOW);
+        const int64_t swa_id = gguf_find_key(gguf_ctx.get(), swa_key.c_str());
+        if (swa_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), swa_id) == GGUF_TYPE_UINT32 &&
+                gguf_get_val_u32(gguf_ctx.get(), swa_id) > 4096u) {
+            gguf_set_val_u32(gguf_ctx.get(), swa_key.c_str(), 4096u);
+        }
+        const std::string topk_key = kv(LLM_KV_ATTENTION_INDEXER_TOP_K);
+        const int64_t topk_id = gguf_find_key(gguf_ctx.get(), topk_key.c_str());
+        if (topk_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), topk_id) == GGUF_TYPE_UINT32 &&
+                gguf_get_val_u32(gguf_ctx.get(), topk_id) > 2048u) {
+            gguf_set_val_u32(gguf_ctx.get(), topk_key.c_str(), 2048u);
+        }
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { cpu_dev, nullptr };
+        mparams.devices = devs.data();
+        mparams.n_gpu_layers = 0;
+        size_t tmp_seed = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp_seed, mparams));
+        if (!model) {
+            fprintf(stderr, "FAIL [%s]: failed to initialize synthetic model\n", aname);
+            failures++;
+            continue;
+        }
+
+        auto & hparams_mut = const_cast<llama_hparams &>(model->hparams);
+        const bool prev_no_alloc = hparams_mut.no_alloc;
+        hparams_mut.no_alloc = true;
+
+        llama_cparams cparams = {};
+        cparams.n_ctx           = kCtx;
+        cparams.n_ctx_seq       = kCtx;
+        cparams.n_batch         = kCtx;
+        cparams.n_ubatch        = kCtx;
+        cparams.n_seq_max       = 1;
+        cparams.flash_attn      = true;
+        cparams.offload_kqv     = false;
+        cparams.fused_gdn_ar    = true;
+        cparams.fused_gdn_ch    = true;
+        cparams.auto_fgdn       = false;
+        cparams.kv_unified      = false;
+        cparams.causal_attn     = true;
+
+        llama_memory_params mem_params = {};
+        mem_params.type_k   = GGML_TYPE_F16;
+        mem_params.type_v   = GGML_TYPE_F16;
+        mem_params.swa_full = true;
+
+        std::unique_ptr<llama_memory_i> mem(model->create_memory(mem_params, cparams));
+        hparams_mut.no_alloc = prev_no_alloc;
+        if (!mem) {
+            fprintf(stderr, "FAIL [%s]: create_memory failed at n_ctx=%u\n", aname, kCtx);
+            failures++;
+            continue;
+        }
+        auto mctx = mem->init_full();
+        if (!mctx) {
+            fprintf(stderr, "FAIL [%s]: mem->init_full failed\n", aname);
+            failures++;
+            continue;
+        }
+
+        // Use the fused Qwen GDN baseline from llama_context::graph_max_nodes() for all
+        // fixtures. Production limits vary by architecture and can grow with n_tokens.
+        const uint32_t init_max_nodes = std::max<uint32_t>(1024u, 32u * model->n_tensors());
+        std::vector<int> node_counts;
+        std::vector<std::string> quad_samples;
+        int quad_count_at_64k = 0;
+        bool arch_ok = true;
+
+        for (uint32_t n_tokens : token_counts) {
+            cparams.n_ubatch = n_tokens;
+            llm_graph_result res(init_max_nodes);
+            llama_ubatch ub = {};
+            ub.n_tokens     = n_tokens;
+            ub.n_seq_tokens = n_tokens;
+            ub.n_seqs       = 1;
+            ub.n_seqs_unq   = 1;
+            llama_token tok0 = 0;
+            ub.token        = &tok0;
+            ub.b_equal_seqs = true;
+
+            llama_adapter_cvec  cvec;
+            llama_adapter_loras loras;
+
+            llm_graph_params gp = {};
+            gp.arch        = model->arch;
+            gp.hparams     = model->hparams;
+            gp.cparams     = cparams;
+            gp.ubatch      = ub;
+            gp.gtype       = LLM_GRAPH_TYPE_DEFAULT;
+            gp.sched       = sched;
+            gp.backend_cpu = cpu;
+            gp.cvec        = &cvec;
+            gp.loras       = &loras;
+            gp.mctx        = mctx.get();
+            gp.n_outputs   = 1;
+            gp.res         = &res;
+
+            ggml_cgraph * gf = model->build_graph(gp);
+            if (!gf || ggml_graph_n_nodes(gf) <= 0) {
+                fprintf(stderr, "FAIL [%s]: build_graph failed at n_tokens=%u\n", aname, n_tokens);
+                arch_ok = false;
+                break;
+            }
+            node_counts.push_back(ggml_graph_n_nodes(gf));
+
+            if ((int64_t) n_tokens == kQuadCheckTokens) {
+                // Dense [n_kv, n_tokens] masks and scores have two axes at least this large.
+                // The synthetic hidden, vocabulary, window and top-k dimensions are all smaller.
+                auto check_tensor = [&](const ggml_tensor * t) {
+                    if (!t) {
+                        return;
+                    }
+                    int large_dims = 0;
+                    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                        if (t->ne[d] >= kQuadCheckTokens) {
+                            large_dims++;
+                        }
+                    }
+                    if (large_dims >= 2) {
+                        quad_count_at_64k++;
+                        if (quad_samples.size() < 4) {
+                            char buf[192];
+                            snprintf(buf, sizeof(buf), "%s(%s[%lld,%lld,%lld,%lld])",
+                                t->name[0] ? t->name : ggml_op_name(t->op),
+                                ggml_type_name(t->type),
+                                (long long) t->ne[0], (long long) t->ne[1],
+                                (long long) t->ne[2], (long long) t->ne[3]);
+                            quad_samples.emplace_back(buf);
+                        }
+                    }
+                };
+                for (int i = 0; i < gf->n_leafs; ++i) {
+                    check_tensor(gf->leafs[i]);
+                }
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    check_tensor(gf->nodes[i]);
+                }
+            }
+        }
+
+        if (arch_ok && node_counts.size() == token_counts.size()) {
+            // Indices: 0->1, 1->4, 2->65536, 3->262144, 4->1048576
+            if (node_counts[3] != node_counts[2] || node_counts[4] != node_counts[2]) {
+                fprintf(stderr, "FAIL [%s]: graph node count changed with n_tokens: 65536=%d 262144=%d 1048576=%d\n",
+                        aname, node_counts[2], node_counts[3], node_counts[4]);
+                arch_ok = false;
+            }
+            if (!spec.allow_quadratic_tensor && quad_count_at_64k > 0) {
+                fprintf(stderr, "FAIL [%s]: emitted %d quadratic O(n_kv*n_tokens) tensor(s) at n_tokens=65536:",
+                        aname, quad_count_at_64k);
+                for (const auto & s : quad_samples) {
+                    fprintf(stderr, " %s", s.c_str());
+                }
+                fprintf(stderr, "\n");
+                arch_ok = false;
+            }
+            if (spec.allow_quadratic_tensor && quad_count_at_64k == 0) {
+                fprintf(stderr, "FAIL [%s]: stale allow_quadratic_tensor exemption (%s) -- remove it now that the model emits 0 quadratic tensors\n",
+                        aname, spec.exemption ? spec.exemption : "");
+                arch_ok = false;
+            }
+        }
+
+        if (node_counts.size() == token_counts.size()) {
+            printf("long-context-graph [%-15s]: %s nodes(1/4/64k/256k/1M)=%d/%d/%d/%d/%d quad=%d%s",
+                    aname, arch_ok ? "PASS" : "FAIL",
+                    node_counts[0], node_counts[1], node_counts[2], node_counts[3], node_counts[4],
+                    quad_count_at_64k,
+                    spec.allow_quadratic_tensor ? " (exempt:" : "");
+            if (spec.allow_quadratic_tensor) {
+                for (const auto & s : quad_samples) {
+                    printf(" %s", s.c_str());
+                }
+                printf(")");
+            }
+            printf("\n");
+        }
+        if (!arch_ok) {
+            failures++;
+        }
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+
+    if (checked == 0) {
+        fprintf(stderr, "FAIL: no architectures matched target_arch\n");
+        return 1;
+    }
+    return failures == 0 ? 0 : 1;
+}
+#endif
+
+
+// Parity test for kpool tiled select (glm5-next, hy_v4_flash): verifies that the fused
+// GGML_OP_LIGHTNING_INDEXER_SELECT + compact pool_visible + sparse FA path matches the
+// unfused dense pool_mask reference across single-seq prefill/decode, multi-seq switching,
+// multi-stream fallback (glm5-next), and both indexer_kpool_select_tail modes (hy_v4_flash).
+static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
+    struct log_ud {
+        ggml_log_callback cb;
+        void *            ud;
+        ggml_log_level    min_level;
+    } lud;
+    llama_log_get(&lud.cb, &lud.ud);
+    lud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        auto * l = (log_ud *) user_data;
+        if (level >= l->min_level) {
+            l->cb(level, text, l->ud);
+        }
+    }, &lud);
+    struct restore_log {
+        log_ud & l;
+        ~restore_log() { llama_log_set(l.cb, l.ud); }
+    } log_guard{lud};
+
+    struct parity_case {
+        llm_arch arch;
+        bool     select_tail;
+        bool     kv_unified;
+        bool     expect_tiled;
+    };
+    const std::vector<parity_case> cases = {
+        { LLM_ARCH_GLM5_NEXT,   true,  true,  true },
+        { LLM_ARCH_GLM5_NEXT,   true,  false, true }, // single-stream tiled + 2-stream equal-seq fallback
+        { LLM_ARCH_HY_V4_FLASH, true,  true,  true },
+        { LLM_ARCH_HY_V4_FLASH, false, true,  true },
+    };
+
+    int failures = 0;
+    int checked  = 0;
+
+    for (const auto & tc : cases) {
+        if (target_arch != LLM_ARCH_UNKNOWN && tc.arch != target_arch) {
+            continue;
+        }
+        checked++;
+        const char * aname = llm_arch_name(tc.arch);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(tc.arch, /*moe=*/true, /*n_ctx=*/256);
+        const LLM_KV kv(tc.arch);
+        gguf_set_val_u32(gguf_ctx.get(), kv(LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8u);
+        gguf_set_val_bool(gguf_ctx.get(), kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL).c_str(), tc.select_tail);
+
+        auto run_workload = [&](bool flash_attn, int & tiled_select_ops) -> std::vector<float> {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            mparams.n_gpu_layers = 0;
+            size_t tmp_seed = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp_seed, mparams));
+            GGML_ASSERT(model != nullptr);
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = tc.kv_unified;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams.offload_kqv     = false;
+
+            struct eval_ud {
+                int * count;
+            } eud{ &tiled_select_ops };
+            cparams.cb_eval = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+                if (ask && t && t->op == GGML_OP_LIGHTNING_INDEXER_SELECT) {
+                    (*static_cast<eval_ud *>(ud)->count)++;
+                }
+                return false;
+            };
+            cparams.cb_eval_user_data = &eud;
+
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            GGML_ASSERT(ctx != nullptr);
+
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const auto toks = get_tokens(48, n_vocab, seed + (tc.select_tail ? 1 : 2));
+            std::vector<float> all_logits;
+
+            auto append_logits = [&](int32_t idx) {
+                const float * l = llama_get_logits_ith(ctx.get(), idx);
+                GGML_ASSERT(l != nullptr);
+                all_logits.insert(all_logits.end(), l, l + n_vocab);
+            };
+
+            // 1) Single-sequence prefill (22 tokens: 5 complete pools of 4 + partial tail of 2)
+            {
+                llama_batch batch = llama_batch_init(22, 0, 1);
+                for (int i = 0; i < 22; ++i) {
+                    common_batch_add(batch, toks[i], i, { 0 }, i == 21);
+                }
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(21);
+                llama_batch_free(batch);
+            }
+
+            // 2) Single-sequence decode across a pool boundary (pos 22..27)
+            for (int step = 0; step < 6; ++step) {
+                llama_batch batch = llama_batch_init(1, 0, 1);
+                common_batch_add(batch, toks[22 + step], 22 + step, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                llama_batch_free(batch);
+            }
+
+            // 3) Multi-sequence ubatch (switches compact pool_visible -> dense pool_mask)
+            {
+                llama_batch batch = llama_batch_init(11, 0, 1);
+                for (int i = 0; i < 10; ++i) {
+                    common_batch_add(batch, toks[28 + i], i, { 1 }, i == 9);
+                }
+                common_batch_add(batch, toks[38], 28, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(9);
+                append_logits(10);
+                llama_batch_free(batch);
+            }
+
+            // 4) Equal-length multi-sequence decode (exercises n_stream=2 fallback when kv_unified=false)
+            {
+                llama_batch batch = llama_batch_init(2, 0, 1);
+                common_batch_add(batch, toks[39], 29, { 0 }, true);
+                common_batch_add(batch, toks[40], 10, { 1 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                append_logits(1);
+                llama_batch_free(batch);
+            }
+
+            // 5) Single-sequence decode on seq 0 (switches back to compact pool_visible / single stream)
+            {
+                llama_batch batch = llama_batch_init(1, 0, 1);
+                common_batch_add(batch, toks[41], 30, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                append_logits(0);
+                llama_batch_free(batch);
+            }
+
+            if (tc.arch == LLM_ARCH_HY_V4_FLASH) {
+                // One image pool at a tied temporal position. The last patch (0, 2) must
+                // not attend to (1, 0), even though that cell comes earlier in the pool.
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                std::vector<float> embd(4 * llama_model_n_embd_inp(model.get()));
+                std::mt19937 gen(seed);
+                std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+                for (float & v : embd) {
+                    v = dis(gen);
+                }
+                llama_pos pos[] = { 0, 0, 0, 0,  0, 0, 1, 0,  0, 1, 0, 2,  0, 0, 0, 0 };
+                int32_t n_seq_id[] = { 1, 1, 1, 1 };
+                llama_seq_id seq = 0;
+                llama_seq_id * seq_id[] = { &seq, &seq, &seq, &seq, nullptr };
+                int8_t logits[] = { 0, 0, 0, 1 };
+                llama_batch image = { 4, nullptr, embd.data(), pos, n_seq_id, seq_id, logits };
+                const int ops_before = tiled_select_ops;
+                GGML_ASSERT(llama_decode(ctx.get(), image) == 0);
+                append_logits(3);
+                GGML_ASSERT(tiled_select_ops == ops_before);
+            }
+
+            return all_logits;
+        };
+
+        int ops_ref = 0;
+        int ops_new = 0;
+        const std::vector<float> ref_logits = run_workload(false, ops_ref);
+        const std::vector<float> new_logits = run_workload(true,  ops_new);
+
+        GGML_ASSERT(ref_logits.size() == new_logits.size());
+        double max_abs  = 0.0;
+        double sum_err2 = 0.0;
+        double sum_ref2 = 0.0;
+        for (size_t i = 0; i < ref_logits.size(); ++i) {
+            const double r = ref_logits[i];
+            const double n = new_logits[i];
+            const double d = std::fabs(n - r);
+            if (d > max_abs) {
+                max_abs = d;
+            }
+            sum_err2 += d * d;
+            sum_ref2 += r * r;
+        }
+        const double nmse = sum_ref2 > 0.0 ? sum_err2 / sum_ref2 : sum_err2;
+        const bool ops_ok = tc.expect_tiled ? (ops_new > 0) : (ops_new == 0);
+        const bool ok = ops_ok && (ops_ref == 0) && std::isfinite(nmse) && nmse < 1e-4 && max_abs < 2e-2;
+        printf("kpool-tiled-select [%-12s tail=%d unified=%d]: %s tiled_ops=%d nmse=%.3e max_abs=%.3e\n",
+                aname, (int) tc.select_tail, (int) tc.kv_unified, ok ? "PASS" : "FAIL", ops_new, nmse, max_abs);
+        if (!ok) {
+            failures++;
+        }
+    }
+
+    if (checked == 0) {
+        fprintf(stderr, "FAIL: no kpool architectures matched target_arch\n");
+        return 1;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -4921,6 +5417,8 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
     bool spec_drafts = false;
     bool inkling2_exps_scale = false;
+    bool long_context_graph = false;
+    bool kpool_tiled_select = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -4969,6 +5467,14 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--inkling2-exps-scale") == 0) {
             inkling2_exps_scale = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--long-context-graph") == 0) {
+            long_context_graph = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--kpool-tiled-select") == 0) {
+            kpool_tiled_select = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -5040,6 +5546,17 @@ int main(int argc, char ** argv) {
         }
         if (inkling2_exps_scale) {
             return test_inkling2_exps_scale(seed, log_level);
+        }
+        if (kpool_tiled_select) {
+            return test_kpool_tiled_select(arch, seed, log_level);
+        }
+        if (long_context_graph) {
+#if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
+            return test_long_context_graph(arch, seed, log_level);
+#else
+            fprintf(stderr, "long-context-graph is only built on UNIX\n");
+            return 1;
+#endif
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);
