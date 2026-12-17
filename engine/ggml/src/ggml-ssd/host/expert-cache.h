@@ -1880,12 +1880,15 @@ struct expert_cache {
     // a take that is short runs the reclaimer, which would give back slots the pass is about to read, so a shortage
     // refuses it (an empty ticket) and changes nothing. The ticket stays open until the slots are paged in and counted
     // (paged_in), as an admission's stays open over its first touches.
-    allocation_ticket take_fresh(uint64_t slots, uint64_t per_slot_touch = 0) {
+    allocation_ticket take_fresh(uint64_t slots, uint64_t per_slot_touch = 0, bool check = true) {
         if (!slots || !stride || entries.empty()) { return {}; }
         const uint64_t touch = per_slot_touch ? multiply(slots, per_slot_touch) : first_touch_bytes(slots);
         const uint64_t extra = add(touch, arena ? 0 : 64 * 1024);
-        if (check_room(extra, nullptr, nullptr, true) != room_ok) { return {}; }
-        auto ticket = take_guard(extra);
+        if (check && check_room(extra, nullptr, nullptr, true) != room_ok) { return {}; }
+        stats.last_guard_extra_bytes = extra;
+        stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
+        auto ticket = ledger.client->take(extra, 0, ssd::host::requester::ram_cache, false, ssd::host::allocation_class::tracked);
+        last_room = ticket.value.observation();
         if (!ticket) { return {}; }
         if (!arena) {
             if (map_arena()) { release(); return {}; }
@@ -2163,12 +2166,19 @@ struct expert_cache {
         }
     }
     // Admit grouped-prefill SSD misses through the shared reservation and first-touch lifecycle
-    // (reserve_slot with protect_unique, fit_fresh_slots + take_fresh, page_in + paged_in).
+    // (reserve_slot with protect_unique, fit_fresh_slots + take_fresh, commit_slots + paged_in).
     // Never evicts unique non-backup valid entries and never triggers host reclaim; returns the cache
-    // generation that callers pass to prefetch_done() for publication or cancellation.
+    // generation that callers pass to commit_prefill_admit() / prefetch_done().
+    // When `out_ticket` is provided, fresh slots commit virtual memory here without synchronous
+    // zero-page touching on the sink thread; the caller keeps `*out_ticket` open until the layer's
+    // SSD reads / ring copies fault those pages in and publish them via commit_prefill_admit().
     uint64_t prepare_prefill_admit(std::vector<expert_request> & requests, int32_t layer_id, size_t max_requests,
-            ssd_cpu_sink_stats & current) {
-        if (!ensure_prefill_geometry(max_requests) || requests.empty()) { return generation; }
+            ssd_cpu_sink_stats & current, allocation_ticket * out_ticket = nullptr) {
+        if (!prefill_admit || !prefill_read || !keep_across_requests || !gives_room_back() || elastic || paused ||
+                !stats.budget_bytes || layers.empty() || requests.empty()) {
+            return generation;
+        }
+        if ((!stride || entries.empty()) && !ensure_prefill_geometry(max_requests)) { return generation; }
         const auto found = std::find_if(layers.begin(), layers.end(),
             [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end() || !found->count || found->homed || !found->stride) { return generation; }
@@ -2214,28 +2224,47 @@ struct expert_cache {
                 reserved.push_back({ ri, slot, prior });
             }
             if (!reserved.empty()) {
-                auto ticket = take_fresh(reserved.size(), found->slot_touch);
+                auto ticket = take_fresh(reserved.size(), found->slot_touch, /*check=*/false);
                 if (!ticket) {
                     for (const auto & item : reserved) { prefetch_restore(item.slot, reserved_gen, item.prior); }
                 } else {
-                    size_t paged = 0;
+                    size_t committed = 0;
                     for (const auto & item : reserved) {
                         auto & r = requests[item.request];
-                        if (page_in(size_t(item.slot))) {
+                        if (out_ticket) {
+                            if (commit_slots(size_t(item.slot), 1)) {
+                                prefetch_issued(item.prior);
+                                r.cache_admit = item.slot;
+                                ++committed;
+                            } else {
+                                prefetch_restore(item.slot, reserved_gen, item.prior);
+                            }
+                        } else if (page_in(size_t(item.slot))) {
                             prefetch_issued(item.prior);
                             paged_in(item.slot, reserved_gen,
                                 r.vram_ssd_transient ? nullptr : &current.cache_new_slot_bytes);
                             r.cache_admit = item.slot;
-                            ++paged;
+                            ++committed;
                         } else {
                             prefetch_restore(item.slot, reserved_gen, item.prior);
                         }
                     }
-                    if (paged > 0) { ticket.commit(); }
+                    if (committed > 0) {
+                        if (out_ticket) { *out_ticket = std::move(ticket); }
+                        else { ticket.commit(); }
+                    }
                 }
             }
         }
         return generation;
+    }
+    void commit_prefill_admit(int slot, uint64_t reserved_gen, bool ok, bool count_new_bytes,
+            ssd_cpu_sink_stats * stats_out) {
+        if (slot < 0) { return; }
+        if (ok && reserved_gen == generation && size_t(slot) < entries.size() && !entries[size_t(slot)].resident) {
+            paged_in(slot, reserved_gen, count_new_bytes && stats_out ? &stats_out->cache_new_slot_bytes : nullptr);
+        }
+        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr);
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
         for (auto & request : requests) {

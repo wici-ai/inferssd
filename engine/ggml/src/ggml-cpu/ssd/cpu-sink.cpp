@@ -3798,7 +3798,8 @@ struct ssd_cpu_sink {
                     --slots[index].remaining;
                     return;
                 }
-                const bool cache_fill = request.cache_admit >= 0 && !request.vram_ssd_transient;
+                const bool cache_fill = request.cache_admit >= 0 &&
+                    (!request.vram_ssd_transient || (request.vram_ssd_streaming && !vram.ring_locked));
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
@@ -5192,16 +5193,18 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                     slot.request != size_t(request_index)) { return 0; }
             if (request.cache_admit >= 0 && owner->cache.arena &&
                     owner->io_error.empty() && !owner->io_cancel) {
-                lock.unlock();
-                for (int role = 0; role < 3; ++role) {
-                    const size_t nbytes = request.role[role].nbytes;
-                    if (!nbytes) { continue; }
-                    const size_t copy_bytes = owner->payload_align_zero && request.role[role].payload_nbytes
-                        ? request.role[role].payload_nbytes : nbytes;
-                    std::memcpy(owner->cache.data(request.cache_admit, role),
-                        slot.role[role].data, copy_bytes);
+                if (owner->vram.ring_locked) {
+                    lock.unlock();
+                    for (int role = 0; role < 3; ++role) {
+                        const size_t nbytes = request.role[role].nbytes;
+                        if (!nbytes) { continue; }
+                        const size_t copy_bytes = owner->payload_align_zero && request.role[role].payload_nbytes
+                            ? request.role[role].payload_nbytes : nbytes;
+                        std::memcpy(owner->cache.data(request.cache_admit, role),
+                            slot.role[role].data, copy_bytes);
+                    }
+                    lock.lock();
                 }
-                lock.lock();
                 if (size_t(request_index) < owner->prefill_admit_copied.size()) {
                     owner->prefill_admit_copied[size_t(request_index)] = 1;
                 }
@@ -5256,8 +5259,11 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
         // Populate idle/backup/fresh RAM cache slots for SSD misses so subsequent passes and looped
-        // layers reuse host RAM instead of re-reading the same experts from SSD.
-        prefill_admit_gen = sink->cache.prepare_prefill_admit(sink->requests, layer, size_t(batch->nslots), sink->current);
+        // layers reuse host RAM instead of re-reading the same experts from SSD. Fresh-slot
+        // reservations stay open on prefill_admit_ticket until the layer's reads/copies finish.
+        ssd::host::allocation_ticket prefill_admit_ticket;
+        prefill_admit_gen = sink->cache.prepare_prefill_admit(
+            sink->requests, layer, size_t(batch->nslots), sink->current, &prefill_admit_ticket);
         sink->prefill_admit_copied.assign(sink->requests.size(), 0);
 
         size_t ssd_transient_count = 0;
@@ -5294,15 +5300,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         auto append_io_request = [&](size_t i) {
             auto & request = sink->requests[i];
             request.io_slot = sink->io_requests.size() % sink->slots.size();
-            if (!request.vram_ssd_transient) {
+            const bool direct_admit = request.cache_admit >= 0 &&
+                (!request.vram_ssd_transient || (request.vram_ssd_streaming && !sink->vram.ring_locked));
+            if (!request.vram_ssd_transient || request.vram_ssd_streaming) {
                 for (int role = 0; role < 3; ++role) {
-                    request.read_target[role] = request.cache_admit >= 0
+                    request.read_target[role] = direct_admit
                         ? sink->cache.data(request.cache_admit, role)
                         : sink->slots[request.io_slot].role[role].data;
-                }
-            } else if (request.vram_ssd_streaming) {
-                for (int role = 0; role < 3; ++role) {
-                    request.read_target[role] = sink->slots[request.io_slot].role[role].data;
                 }
             }
             sink->io_requests.push_back(i);
@@ -5455,7 +5459,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 slot->state = sink_slot::empty;
             }
             if (request.cache_admit >= 0) {
-                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, true, false, &sink->current);
+                sink->cache.commit_prefill_admit(request.cache_admit, prefill_admit_gen, true, true, &sink->current);
                 request.cache_admit = -1;
             }
             // Every waiter: with streamed GPU transients the tier's worker waits on io_cv for its read beside the
@@ -5480,10 +5484,11 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (request.cache_admit >= 0) {
                 const bool copied = request.vram_ssd_transient &&
                     i < sink->prefill_admit_copied.size() && sink->prefill_admit_copied[i];
-                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, copied, false);
+                sink->cache.commit_prefill_admit(request.cache_admit, prefill_admit_gen, copied, false, nullptr);
                 request.cache_admit = -1;
             }
         }
+        if (prefill_admit_ticket) { prefill_admit_ticket.commit(); }
         sink->slot_import_release_pass();
         sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
             sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
