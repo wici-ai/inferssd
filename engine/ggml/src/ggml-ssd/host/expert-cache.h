@@ -1701,9 +1701,16 @@ struct expert_cache {
     // of victim.layer (never evicting a unique RAM-only expert). copy_d2h(up, gate, down) must synchronously complete
     // the D2H transfer and return true before this method publishes the RAM entry; on failure the slot is left empty
     // so partially overwritten payload bytes are never served.
-    template <class CopyFn>
-    bool demote_from_tier(const ssd_vram_request & victim, bool payload_align_zero, CopyFn && copy_d2h,
+    struct demote_reservation {
+        int slot = -1;
+        uint64_t generation = 0;
+        int32_t layer = -1;
+        int32_t expert = -1;
+    };
+    bool begin_demote(const ssd_vram_request & victim, bool payload_align_zero,
+            demote_reservation & out, void * dst_roles[3],
             int32_t exclude_layer = -1, const int32_t * exclude_experts = nullptr, size_t exclude_count = 0) {
+        out = {};
         if ((!active && !keep_across_requests) || paused || !arena || !stride) { return false; }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == victim.layer; });
         if (found == layers.end() || !found->count || found->homed) { return false; }
@@ -1734,22 +1741,50 @@ struct expert_cache {
         e.id = victim.expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
         e.generation = reserved_gen; e.last_touch = ++clock;
         for (int r = 0; r < 3; ++r) { e.source[r] = key_from_vram(victim.role[r]); }
-        void * dst_roles[3] = {
-            data(dst, 0) + data_off[0],
-            data(dst, 1) + data_off[1],
-            data(dst, 2) + data_off[2],
-        };
+        dst_roles[0] = data(dst, 0) + data_off[0];
+        dst_roles[1] = data(dst, 1) + data_off[1];
+        dst_roles[2] = data(dst, 2) + data_off[2];
+        prefetch_issued(prior);
+        out = { dst, reserved_gen, victim.layer, victim.expert };
+        return true;
+    }
+    bool end_demote(const demote_reservation & res, bool ok) {
+        if (res.slot < 0) { return false; }
+        const bool same_gen = res.generation == generation;
+        if (ok && same_gen && size_t(res.slot) < entries.size()) {
+            const size_t layer_index = entries[size_t(res.slot)].layer_index;
+            if (layer_index < layers.size()) {
+                const auto & l = layers[layer_index];
+                const size_t end = std::min(l.begin + l.count, entries.size());
+                for (size_t i = l.begin; i < end; ++i) {
+                    if (i == size_t(res.slot)) { continue; }
+                    const auto & e = entries[i];
+                    if (e.enabled && (e.valid || e.reserved || e.inflight) &&
+                            e.layer_index == layer_index && e.id == res.expert) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        prefetch_done(res.slot, res.generation, ok, false);
+        return ok && same_gen;
+    }
+    template <class CopyFn>
+    bool demote_from_tier(const ssd_vram_request & victim, bool payload_align_zero, CopyFn && copy_d2h,
+            int32_t exclude_layer = -1, const int32_t * exclude_experts = nullptr, size_t exclude_count = 0) {
+        demote_reservation res;
+        void * dst_roles[3] = {};
+        if (!begin_demote(victim, payload_align_zero, res, dst_roles, exclude_layer, exclude_experts, exclude_count)) {
+            return false;
+        }
         bool ok = false;
         try {
             ok = copy_d2h(dst_roles[0], dst_roles[1], dst_roles[2]);
         } catch (...) {
-            prefetch_issued(prior);
-            prefetch_done(dst, reserved_gen, false, false);
-            return false;
+            ok = false;
         }
-        prefetch_issued(prior);
-        prefetch_done(dst, reserved_gen, ok, false);
-        return ok;
+        return end_demote(res, ok);
     }
     // Completes a staged swap-on-promote by replacing the now-idle RAM backup slot of `expected_id` (already published
     // in VRAM) with the demoted `victim` payload stored in `src[0..2]`.

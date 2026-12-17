@@ -80,6 +80,12 @@ struct sink_vram {
         size_t role_off[3] = {};
         std::vector<char> bytes;
     } pending_swap;
+    struct pending_async_demote {
+        uint64_t token = 0;
+        sink_cache::demote_reservation res = {};
+    };
+    std::vector<pending_async_demote> pending_async_demotes;
+    uint64_t next_demote_token = 0;
     uint64_t ram_demotions = 0, ram_swap_staged = 0, ram_swap_committed = 0;
     // The CPUs the tier's threads were given (policy set_thread_cpus): the process's other than those of the run's
     // coordinator, read at the first layer on the tier after each begin, once ggml has placed the graph's threads. The
@@ -213,11 +219,12 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 8 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 9 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
                     !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
-                    !policy_api->device_bytes || !policy_api->release_storage || !policy_api->set_ram_demote) {
+                    !policy_api->device_bytes || !policy_api->release_storage || !policy_api->set_ram_demote ||
+                    !policy_api->set_ram_demote_async) {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
@@ -238,7 +245,10 @@ struct sink_vram {
                 (unsigned long long) ram_demotions, (unsigned long long) ram_swap_staged,
                 (unsigned long long) ram_swap_committed);
         }
-        if (context && policy_api) { policy_api->set_ram_demote(context, nullptr, nullptr); }
+        if (context && policy_api) {
+            policy_api->set_ram_demote(context, nullptr, nullptr);
+            policy_api->set_ram_demote_async(context, nullptr, nullptr, nullptr);
+        }
         if (context) { api->destroy(context); }
         if (deferred_upload) { GGML_LOG_INFO("[ssd_vram_deferred_sink] queued=%llu collected=%llu aborted=%llu stale_leases=%llu\n",
             (unsigned long long) deferred_queued, (unsigned long long) deferred_collected, (unsigned long long) deferred_aborted,
@@ -388,14 +398,11 @@ struct sink_vram {
         demote_exclude_ids.reserve(requests.size());
         for (const auto & r : requests) { demote_exclude_ids.push_back(r.expert); }
         demote_exclude_layer = layer;
-        struct exclude_guard {
-            int32_t & l;
-            ~exclude_guard() { l = -1; }
-        } guard{ demote_exclude_layer };
         const int result = rows ?
             format->prepare_rows(context, requests.data(), int(requests.size()), int(counted), slots.data(), error, sizeof(error)) :
             format->prepare(context, requests.data(), int(requests.size()), slots.data(), error, sizeof(error));
         format_path = true;
+        if (result) { demote_exclude_layer = -1; demote_exclude_ids.clear(); }
         check(result, error);
         for (size_t i = 0; i < source.size(); ++i) { source[i].vram_slot = slots[i]; hits += slots[i] >= 0; }
     }
@@ -409,6 +416,8 @@ struct sink_vram {
     // The tier's engines take the f32 input row.
     void launch(const float * input, size_t bytes, const ssd_cpu_sink_activation & activation) {
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
+        demote_exclude_layer = -1;
+        demote_exclude_ids.clear();
         char error[512] = {};
         int result;
         if (format_path) {
@@ -542,6 +551,34 @@ struct sink_vram {
         }
         return 0;
     }
+    uint64_t handle_ram_demote_begin(const ssd_vram_request * victim, void * dst_out[3]) {
+        if (!demote_cache || !victim || !dst_out) { return 0; }
+        sink_cache::demote_reservation res;
+        if (!demote_cache->begin_demote(*victim, payload_align_zero, res, dst_out,
+                demote_exclude_layer, demote_exclude_ids.data(), demote_exclude_ids.size())) {
+            return 0;
+        }
+        const uint64_t tok = ++next_demote_token ? next_demote_token : ++next_demote_token;
+        pending_async_demotes.push_back({ tok, res });
+        return tok;
+    }
+    void handle_ram_demote_end(uint64_t token, int ok) {
+        const auto it = std::find_if(pending_async_demotes.begin(), pending_async_demotes.end(),
+            [&](const pending_async_demote & d) { return d.token == token; });
+        if (it == pending_async_demotes.end()) { return; }
+        const auto res = it->res;
+        pending_async_demotes.erase(it);
+        if (demote_cache && demote_cache->end_demote(res, ok != 0)) {
+            ++ram_demotions;
+        }
+    }
+    void abandon_async_demotes() {
+        while (!pending_async_demotes.empty()) {
+            const auto res = pending_async_demotes.back().res;
+            pending_async_demotes.pop_back();
+            if (demote_cache) { demote_cache->end_demote(res, false); }
+        }
+    }
     void set_ram_demote(sink_cache & cache) {
         demote_cache = &cache;
         if (!context || !policy_api) { return; }
@@ -549,6 +586,13 @@ struct sink_vram {
                 const ssd_vram_request * promoted, ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg) {
             return static_cast<sink_vram *>(p)->handle_ram_demote(victim, promoted, copy_d2h, copy_arg);
         }, this);
+        policy_api->set_ram_demote_async(context,
+            [](void * p, const ssd_vram_request * victim, void * dst_out[3]) {
+                return static_cast<sink_vram *>(p)->handle_ram_demote_begin(victim, dst_out);
+            },
+            [](void * p, uint64_t token, int ok) {
+                static_cast<sink_vram *>(p)->handle_ram_demote_end(token, ok);
+            }, this);
     }
     void commit_pending_swap(sink_cache & cache, int ram_slot) {
         if (!pending_swap.active) { return; }
@@ -608,6 +652,8 @@ struct sink_vram {
     }
     void finish(float * contributions, size_t stride, sink_cache & cache, const std::vector<sink_request> & source) {
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
+        demote_exclude_layer = -1;
+        demote_exclude_ids.clear();
         char error[512] = {};
         const int result = api->finish(context, contributions, stride, error, sizeof(error));
         check(result, error);
@@ -1018,6 +1064,7 @@ struct sink_vram {
             if (e.leases && !e.reserved) { cache.release_lease(d.lease); }
         }
         deferred.clear();
+        abandon_async_demotes();
         pending_swap.active = false;
     }
     // Called by the RAM cache before it unmaps its arena.
@@ -1039,6 +1086,8 @@ struct sink_vram {
         }
         ram_leases.clear(); // caller releases RAM only after this drain
         deferred.clear(); upload_queued.clear();
+        demote_exclude_layer = -1; demote_exclude_ids.clear();
+        abandon_async_demotes();
         pending_swap.active = false;
         prefill_open = false;
     }

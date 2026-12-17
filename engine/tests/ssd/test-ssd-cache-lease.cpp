@@ -393,6 +393,7 @@ int main() {
         lay_out(c, 3 * role_sz, role_sz);
         std::vector<char> arena(2 * c.stride, 0);
         c.arena = arena.data();
+        struct arena_guard { char * & a; ~arena_guard() { a = nullptr; } } clear_arena{ c.arena };
         c.stats.budget_bytes = c.stride * 2;
         c.stats.enabled_bytes = c.stats.committed_bytes = c.stride * 2;
         for (size_t i = 0; i < 2; ++i) {
@@ -469,6 +470,38 @@ int main() {
                 static_cast<unsigned char>(c.data(0, 0)[0]) == 0x44 &&
                 static_cast<unsigned char>(c.data(0, 1)[0]) == 0x55 &&
                 static_cast<unsigned char>(c.data(0, 2)[0]) == 0x66);
+        // Split async demote lifecycle: begin_demote reserves inflight slot; end_demote(false) rolls back;
+        // end_demote(true) publishes and guards against duplicates if the expert entered another slot meanwhile.
+        c.tier_held = [](void *, int32_t layer, const int32_t * ids, int n, uint8_t * out) {
+            for (int i = 0; i < n; ++i) { out[i] = (layer == 3 && (ids[i] == 14 || ids[i] == 9)) ? 1 : 0; }
+        };
+        ssd_vram_request victim3 = victim;
+        victim3.expert = 21;
+        sink_cache::demote_reservation res;
+        void * dst3[3] = {};
+        require(c.begin_demote(victim3, true, res, dst3) && res.slot >= 0);
+        require(c.entries[size_t(res.slot)].inflight && !c.entries[size_t(res.slot)].valid);
+        require(!c.end_demote(res, false));
+        require(!c.entries[size_t(res.slot)].inflight && !c.entries[size_t(res.slot)].valid);
+        require(c.begin_demote(victim3, true, res, dst3));
+        std::memset(dst3[0], 0x77, payload_n);
+        std::memset(dst3[1], 0x88, payload_n);
+        std::memset(dst3[2], 0x99, payload_n);
+        require(c.end_demote(res, true) && c.holds_retained(3, 21) &&
+                static_cast<unsigned char>(c.data(res.slot, 0)[0]) == 0x77 &&
+                static_cast<unsigned char>(c.data(res.slot, 1)[0]) == 0x88 &&
+                static_cast<unsigned char>(c.data(res.slot, 2)[0]) == 0x99);
+        // Duplicate guard: if victim4 enters another valid slot before end_demote(true), end_demote refuses duplicate.
+        ssd_vram_request victim4 = victim;
+        victim4.expert = 22;
+        c.tier_held = [](void *, int32_t layer, const int32_t * ids, int n, uint8_t * out) {
+            for (int i = 0; i < n; ++i) { out[i] = (layer == 3 && ids[i] == 21) ? 1 : 0; }
+        };
+        require(c.begin_demote(victim4, true, res, dst3));
+        const int other = res.slot == 0 ? 1 : 0;
+        c.entries[size_t(other)].valid = true;
+        c.entries[size_t(other)].id = 22;
+        require(!c.end_demote(res, true) && !c.entries[size_t(res.slot)].valid && !c.entries[size_t(res.slot)].inflight);
         c.tier_held = nullptr;
         c.arena = nullptr;
     }

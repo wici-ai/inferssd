@@ -411,12 +411,20 @@ struct ssd_vram_host_api {
 // tier overwrites a valid VRAM slot whose evicted expert has no RAM copy. copy_d2h synchronously copies the victim's
 // three role payloads into caller-supplied host buffers and returns nonzero on success. demote returns nonzero when
 // the victim was rescued into RAM (directly into an empty/backup slot or staged for swap-on-promote).
+// set_ram_demote_async (version 9): optional non-blocking begin/end callbacks for a discrete tier's deferred-upload
+// worker. begin reserves a host RAM slot on the sink thread and returns its three destination role pointers and an
+// opaque token (> 0); the tier copies the victim D2H on its deferred stream before overwriting the VRAM slot with
+// the promoted expert's H2D copy; end runs on the sink thread (from collect or release) to publish (ok != 0) or
+// roll back (ok == 0) the reserved RAM slot.
 typedef int (*ssd_vram_copy_d2h_fn)(void * copy_arg, void * up, void * gate, void * down);
 typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request * victim,
                                       const struct ssd_vram_request * promoted,
                                       ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg);
+typedef uint64_t (*ssd_vram_ram_demote_begin_fn)(void * arg, const struct ssd_vram_request * victim,
+                                                 void * dst_out[3]);
+typedef void (*ssd_vram_ram_demote_end_fn)(void * arg, uint64_t token, int ok);
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 8
+    uint32_t version, size;   // 9
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
@@ -428,6 +436,8 @@ struct ssd_vram_policy_api {
     uint64_t (*device_bytes)(void * context);
     int (*release_storage)(void * context);
     void (*set_ram_demote)(void * context, ssd_vram_ram_demote_fn demote, void * arg);
+    void (*set_ram_demote_async)(void * context, ssd_vram_ram_demote_begin_fn begin,
+                                 ssd_vram_ram_demote_end_fn end, void * arg);
 };
 #ifdef __cplusplus
 extern "C" {

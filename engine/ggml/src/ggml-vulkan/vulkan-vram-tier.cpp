@@ -4437,6 +4437,7 @@ void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) 
     t->ram_demote = demote;
     t->ram_demote_arg = arg;
 }
+void policy_set_ram_demote_async(void *, ssd_vram_ram_demote_begin_fn, ssd_vram_ram_demote_end_fn, void *) {}
 void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
@@ -4562,10 +4563,11 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    8, sizeof(ssd_vram_policy_api),
+    9, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
     policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,
+    policy_set_ram_demote_async,
 };
 const settings_api settings_table = {
     2, sizeof(settings_api), sizeof(runtime_services), create_configured_tier,

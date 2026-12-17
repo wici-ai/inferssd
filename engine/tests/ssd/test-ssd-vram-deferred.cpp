@@ -148,6 +148,83 @@ int main() {
     t.collect(-1, collected, aborted, 4, &count);
     require(count == 2, "collect(-1) did not publish both uploads");
 
+    // On discrete GPUs, deferred decode evictions chain D2H victim rescue onto deferred_stream before
+    // H2D overwrites the slot, avoiding synchronous D2H stalls in prepare() while preserving rescued bytes.
+    if (!t.unified) {
+        tier td(stride, inputs.tier_policy()); // 1 slot so the 2nd admission evicts the 1st
+        td.deferred_hook = upload_gate;
+        std::vector<unsigned char> victim_bytes(stride), promoted_bytes(stride), rescued_bytes(stride, 0);
+        for (size_t i = 0; i < stride; ++i) {
+            victim_bytes[i] = uint8_t(i * 73 + 19);
+            promoted_bytes[i] = uint8_t(i * 29 + 101);
+        }
+        const void * v_data[] = {victim_bytes.data(), victim_bytes.data() + role, victim_bytes.data() + 2 * role};
+        const void * p_data[] = {promoted_bytes.data(), promoted_bytes.data() + role, promoted_bytes.data() + 2 * role};
+        struct async_state {
+            int sync_calls = 0, begin_calls = 0, end_calls = 0, end_ok = 0;
+            uint64_t last_token = 0;
+            unsigned char * dst = nullptr;
+        } st;
+        st.dst = rescued_bytes.data();
+        policy_set_ram_demote(&td, [](void * p, const ssd_vram_request *, const ssd_vram_request *,
+                ssd_vram_copy_d2h_fn, void *) -> int { ++static_cast<async_state *>(p)->sync_calls; return 0; }, &st);
+        policy_set_ram_demote_async(&td,
+            [](void * p, const ssd_vram_request *, void * dst_out[3]) -> uint64_t {
+                auto * s = static_cast<async_state *>(p);
+                ++s->begin_calls;
+                dst_out[0] = s->dst;
+                dst_out[1] = s->dst + role;
+                dst_out[2] = s->dst + 2 * role;
+                return ++s->last_token;
+            },
+            [](void * p, uint64_t, int ok) {
+                auto * s = static_cast<async_state *>(p);
+                ++s->end_calls;
+                if (ok) { ++s->end_ok; }
+            }, &st);
+        // Populate slot 0 with victim.
+        const auto v_key = key(5, 1);
+        const auto p_key = key(5, 2);
+        td.begin(33, 1, true);
+        lifecycle_prepare(td, &v_key, 1, slots);
+        td.admit_deferred(v_key, v_data, &queued);
+        require(queued == 1, "async-demote setup upload did not queue");
+        td.finish(out.data(), 256);
+        td.collect(-1, collected, aborted, 4, &count);
+        require(count == 1 && !aborted[0], "async-demote setup upload did not collect");
+        // Next token evicts v_key with p_key: prepare() must not invoke sync demote; D2H runs on upload_thread.
+        hold();
+        td.begin(33, 2, true);
+        lifecycle_prepare(td, &p_key, 1, slots);
+        require(st.sync_calls == 0 && st.begin_calls == 0, "prepare() ran synchronous or premature demotion");
+        td.admit_deferred(p_key, p_data, &queued);
+        require(queued == 1 && st.begin_calls == 1 && st.end_calls == 0 && copy_started(),
+                "admit_deferred did not start async demotion");
+        td.finish(out.data(), 256);
+        open_gate();
+        td.collect(-1, collected, aborted, 4, &count);
+        require(count == 1 && !aborted[0] && st.sync_calls == 0 && st.end_calls == 1 && st.end_ok == 1,
+                "collect() did not finalize async demotion cleanly");
+        require(!std::memcmp(rescued_bytes.data(), victim_bytes.data(), stride),
+                "async D2H demotion corrupted rescued victim bytes");
+        std::vector<unsigned char> vram_now(stride);
+        cuda_check(cudaMemcpy(vram_now.data(), td.slot_base(0), stride, cudaMemcpyDeviceToHost));
+        require(!std::memcmp(vram_now.data(), promoted_bytes.data(), stride),
+                "promoted H2D bytes did not overwrite VRAM slot after async D2H");
+        // Verify release() rolls back an uncollected async demotion cleanly (end_ok unchanged).
+        const auto r_key = key(5, 3);
+        hold();
+        td.begin(33, 3, true);
+        lifecycle_prepare(td, &r_key, 1, slots);
+        td.admit_deferred(r_key, v_data, &queued);
+        require(queued == 1 && st.begin_calls == 2 && copy_started(), "release-rollback async demote did not start");
+        td.finish(out.data(), 256);
+        open_gate();
+        td.release();
+        require(st.end_calls == 2 && st.end_ok == 1, "release() did not roll back uncollected async demote token");
+        std::printf("case=deferred_async_demote status=PASS\n");
+    }
+
     // Normal server shutdown can race the final collect: the copy is allowed
     // to finish while its table entry is still reserved as uploading. The
     // destructor must wait, abort that unpublished reservation, and free the
