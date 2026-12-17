@@ -13,7 +13,6 @@
 #include "llama-adapter.h"
 #include "llama-graph.h"
 #include "llama-memory.h"
-#include "llama-model.h"
 #endif
 
 // TODO: replace with #include "llama-ext.h" in the future
@@ -94,7 +93,12 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow]"
+           " [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
+#if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
+           " [--long-context-graph]"
+#endif
+           "\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -4909,9 +4913,8 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
 
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
 // Cross-model long-context no_alloc graph contract test.
-// Verifies that every covered architecture builds compute graphs cleanly up to 1M tokens
-// without metadata/graph overflow, keeps O(1) graph node count across large ubatches,
-// and emits no unexempted O(n_kv * n_tokens) dense attention/indexer tensors.
+// Build graphs up to 1M tokens within a fixed metadata budget per model. Require equal
+// node counts at 64K, 256K and 1M and check for dense attention/indexer tensors at 64K.
 static int test_long_context_graph(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
     struct arch_contract {
         llm_arch     arch;
@@ -4920,7 +4923,7 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
     };
 
     const std::vector<arch_contract> contracts = {
-        // Dense, SWA, hybrid GDN, and migrated sparse-indexer architectures: strict O(1) nodes & zero quadratic tensors.
+        // Strict fixtures must have no tensors with two axes of at least 64K at the scan point.
         { LLM_ARCH_LLAMA,          false, nullptr },
         { LLM_ARCH_GEMMA4,         false, nullptr },
         { LLM_ARCH_QWEN35,         false, nullptr },
@@ -5052,7 +5055,8 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
             continue;
         }
 
-        // Match llama_context::graph_max_nodes()'s O(1) fused-graph baseline capacity.
+        // Use the fused Qwen GDN baseline from llama_context::graph_max_nodes() for all
+        // fixtures. Production limits vary by architecture and can grow with n_tokens.
         const uint32_t init_max_nodes = std::max<uint32_t>(1024u, 32u * model->n_tensors());
         std::vector<int> node_counts;
         std::vector<std::string> quad_samples;
@@ -5097,8 +5101,8 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
             node_counts.push_back(ggml_graph_n_nodes(gf));
 
             if ((int64_t) n_tokens == kQuadCheckTokens) {
-                // At n_tokens = 65536 (larger than all synthetic hidden/vocab/window/top-k dimensions),
-                // any tensor with >= 2 dimensions >= n_tokens has >= O(n_tokens^2) elements.
+                // Dense [n_kv, n_tokens] masks and scores have two axes at least this large.
+                // The synthetic hidden, vocabulary, window and top-k dimensions are all smaller.
                 auto check_tensor = [&](const ggml_tensor * t) {
                     if (!t) {
                         return;
@@ -5134,7 +5138,7 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
         if (arch_ok && node_counts.size() == token_counts.size()) {
             // Indices: 0->1, 1->4, 2->65536, 3->262144, 4->1048576
             if (node_counts[3] != node_counts[2] || node_counts[4] != node_counts[2]) {
-                fprintf(stderr, "FAIL [%s]: graph node count grew with n_tokens: 65536=%d 262144=%d 1048576=%d\n",
+                fprintf(stderr, "FAIL [%s]: graph node count changed with n_tokens: 65536=%d 262144=%d 1048576=%d\n",
                         aname, node_counts[2], node_counts[3], node_counts[4]);
                 arch_ok = false;
             }
