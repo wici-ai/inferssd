@@ -5282,8 +5282,12 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         const auto p1_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
         require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_multi_pass: pass 1 output mismatch");
         require(p1_l1.ram_experts == 0 && p1_l1.ssd_experts == uint64_t(f.experts) &&
-                p1_l2.ram_experts == 0 && p1_l2.ssd_experts == uint64_t(f.experts),
-                "prefill_admit_multi_pass: expected cold SSD misses on pass 1");
+                p1_l1.stream.cache_admitted == uint64_t(f.experts) &&
+                p1_l1.stream.cache_fill_read_requests == 3 * p1_l1.stream.cache_admitted &&
+                p1_l2.ram_experts == 0 && p1_l2.ssd_experts == uint64_t(f.experts) &&
+                p1_l2.stream.cache_admitted == uint64_t(f.experts) &&
+                p1_l2.stream.cache_fill_read_requests == 3 * p1_l2.stream.cache_admitted,
+                "prefill_admit_multi_pass: expected cold SSD misses admitted on pass 1");
         const auto p2_l1 = run_layer(prefill.get(), meta1, ids, x, o1, uint64_t(f.experts));
         const auto p2_l2 = run_layer(prefill.get(), meta2, ids, o1, o2, uint64_t(f.experts));
         require(same_bits(o1, y1) && same_bits(o2, y2), "prefill_admit_multi_pass: pass 2 output mismatch");
@@ -5379,6 +5383,65 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         require(p1.ram_experts == 0 && p2.ram_experts == 0 && snap.mapped_bytes == 0 && snap.committed_bytes == 0,
                 "prefill_admit_no_room: committed RAM despite zero free headroom");
         std::printf("case=prefill_admit_no_room status=PASS\n");
+    }
+
+    // Case 5: Partial headroom admits only the fresh slots that fit without over-committing or reclaiming.
+    // Use ~1.6 MiB experts so process scratch allocations stay far below the partial headroom window.
+    {
+        scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
+        fixture big;
+        big.type = big.down_type = GGML_TYPE_Q8_0; big.latent = 1024; big.hidden = 512; big.experts = 16;
+        big.layer_ids = { 1 };
+        make_synthetic(big, 20261217);
+        tensors big_meta(big, 1);
+        uint64_t big_stride = 0;
+        for (int role = 0; role < 3; ++role) {
+            const auto * t = big_meta.role[role];
+            big_stride += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+        }
+        big_stride = cache_slot_bytes(inputs, big_stride);
+        constexpr int big_tokens = 16, big_nslots = 4;
+        std::vector<int32_t> big_ids(size_t(big_tokens) * big_nslots);
+        std::vector<float> big_w(big_ids.size()), big_x(size_t(big_tokens) * big.latent);
+        for (int t = 0; t < big_tokens; ++t) {
+            for (int s = 0; s < big_nslots; ++s) {
+                big_ids[size_t(t) * big_nslots + s] = int32_t((t + s * 4) % big.experts);
+                big_w[size_t(t) * big_nslots + s] = 0.25f;
+            }
+        }
+        for (size_t i = 0; i < big_x.size(); ++i) { big_x[i] = 0.25f * std::sin(float(i) * 0.13f); }
+        auto sink = make_sink(inputs, big, threads, depth);
+        configure_cache(sink.get(), uint64_t(big.experts) * big_stride, { 1 }, big.experts);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        std::vector<float> o1(big_x.size(), 0.0f), o2(big_x.size(), 0.0f);
+        probe_ledger probe;
+        inputs.configure(probe, false);
+        const uint64_t room = probe.measure(0).surplus();
+        const uint64_t partial_room = 8 * big_stride;
+        require(room != UINT64_MAX && room > partial_room, "prefill_admit_partial_room: no finite room to measure");
+        require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - partial_room, 0, 0),
+                "prefill_admit_partial_room: prefill room hold failed");
+        ssd_cpu_prefill_stats p1 = {}, p2 = {};
+        require(ssd_cpu_prefill_run_activation(prefill.get(), big_meta.layer, big_x.data(),
+            big_ids.data(), big_w.data(), big_nslots, big_tokens, &swiglu, o1.data(), &p1, error, sizeof(error)),
+            std::string("prefill_admit_partial_room pass 1: ") + error);
+        const auto snap1 = cache_snapshot(sink.get());
+        require(p1.stream.cache_admitted > 0 && p1.stream.cache_admitted < uint64_t(big.experts) &&
+                p1.stream.cache_fill_read_requests == 3 * p1.stream.cache_admitted &&
+                snap1.committed_bytes <= partial_room && snap1.shrink_ops == 0,
+                "prefill_admit_partial_room: did not admit a strict subset within partial headroom (admitted=" +
+                std::to_string(p1.stream.cache_admitted) + " committed=" + std::to_string(snap1.committed_bytes) + ")");
+        require(ssd_cpu_prefill_run_activation(prefill.get(), big_meta.layer, big_x.data(),
+            big_ids.data(), big_w.data(), big_nslots, big_tokens, &swiglu, o2.data(), &p2, error, sizeof(error)),
+            std::string("prefill_admit_partial_room pass 2: ") + error);
+        require(same_bits(o1, o2), "prefill_admit_partial_room: pass 1 vs pass 2 output mismatch");
+        require(p2.ram_experts == p1.stream.cache_admitted &&
+                p2.ssd_experts == uint64_t(big.experts) - p1.stream.cache_admitted,
+                "prefill_admit_partial_room: pass 2 did not reuse the exact admitted subset");
+        std::printf("case=prefill_admit_partial_room admitted=%llu committed=%llu status=PASS\n",
+            (unsigned long long) p1.stream.cache_admitted, (unsigned long long) snap1.committed_bytes);
     }
 
     std::printf("CPU_SINK_PREFILL_ADMIT_OK threads=%d ring_experts=%d\n", threads, depth);

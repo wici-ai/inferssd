@@ -4697,107 +4697,6 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     return all_ok ? 0 : 1;
 }
 
-// Regression test for query-token tiled relative-position attention bias on Inkling2:
-// verifies that tiling queries (> 256 MiB dense bias, including partial trailing tiles)
-// matches the untiled attention path under both flash_attn enabled and disabled.
-static int test_inkling2_rel_bias_chunk(const size_t seed, const ggml_log_level log_level) {
-    struct user_data_t {
-        ggml_log_callback callback;
-        void * user_data;
-        ggml_log_level min_level;
-    };
-    user_data_t ud;
-    llama_log_get(&ud.callback, &ud.user_data);
-    ud.min_level = log_level;
-    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        const user_data_t * ud = (const user_data_t *) user_data;
-        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
-    }, &ud);
-    struct restore_log {
-        user_data_t & ud;
-        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
-    } restore{ud};
-
-    auto set_budget_env = [](const char * val) {
-#if defined(_WIN32)
-        _putenv_s("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES", val ? val : "");
-#else
-        if (val) {
-            setenv("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES", val, 1);
-        } else {
-            unsetenv("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES");
-        }
-#endif
-    };
-    struct restore_env {
-        decltype(set_budget_env) fn;
-        ~restore_env() { fn(nullptr); }
-    } env_guard{set_budget_env};
-
-    bool all_ok = true;
-    auto run_case = [&](uint32_t n_ctx, uint32_t n_ubatch, const char * tiled_budget, bool flash_attn, const char * label) {
-        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, n_ctx);
-        llama_model_params mparams = llama_model_default_params();
-        mparams.progress_callback = silent_model_load_progress;
-        ggml_backend_dev_t no_devices[] = { nullptr };
-        mparams.devices = no_devices;
-        size_t s = seed;
-        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
-        if (!model) {
-            throw std::runtime_error("failed to init inkling2_loop model");
-        }
-        const std::vector<llama_token> tokens = get_tokens(n_ubatch + 4, 128, seed);
-
-        auto eval = [&](const char * budget_env) -> std::vector<float> {
-            set_budget_env(budget_env);
-            llama_context_params cparams = llama_context_default_params();
-            cparams.n_ctx           = n_ctx;
-            cparams.n_batch         = n_ubatch;
-            cparams.n_ubatch        = n_ubatch;
-            cparams.n_seq_max       = 1;
-            cparams.kv_unified      = true;
-            cparams.swa_full        = false;
-            cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cparams.n_threads       = 4;
-            cparams.n_threads_batch = 4;
-            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
-            if (!ctx) {
-                throw std::runtime_error("failed to init context for rel-bias chunk test");
-            }
-            std::vector<float> out = decode_range(ctx.get(), tokens, 0, n_ubatch);
-            for (size_t p = n_ubatch; p < tokens.size(); ++p) {
-                const auto next = decode_range(ctx.get(), tokens, p, p + 1);
-                out.insert(out.end(), next.begin(), next.end());
-            }
-            return out;
-        };
-
-        const std::vector<float> ref  = eval("268435456"); // 256 MiB -> untiled for n_ubatch <= 256
-        const std::vector<float> cand = eval(tiled_budget);
-        const double err = nmse(ref, cand);
-        // Untiled vs tiled FA on CPU can cross Q_TILE_SZ (32) when a tile is < 32 tokens, giving ~3e-7 F16 rounding;
-        // exact multiples >= 32 (and all non-FA cases) are bit-exact (nmse == 0).
-        const double tol = flash_attn ? 1e-5 : 1e-10;
-        const bool ok = std::isfinite(err) && err < tol;
-        printf("%s: %s (fa=%d n_ctx=%u ub=%u budget=%s) nmse=%.3g -> %s\n",
-            __func__, label, flash_attn ? 1 : 0, n_ctx, n_ubatch, tiled_budget, err, ok ? "OK" : "FAIL");
-        all_ok = all_ok && ok;
-    };
-
-    // n_kv=256, n_head=4 -> 8 KiB/tok:
-    // ub=128, budget=524288 -> q_tile=64 (tiles: 64+64, both >= Q_TILE_SZ -> exact for fa=1 too)
-    // ub=140, budget=524288 -> q_tile=64 (tiles: 64+64+12, exercises partial trailing tile)
-    // ub=140, budget=131072 -> q_tile=16 (tiles: 8*16+12), budget=32768 -> q_tile=4
-    run_case(1024, 128, "524288", true,  "q-tile-64-even");
-    run_case(1024, 140, "524288", true,  "q-tile-64-tail");
-    run_case(1024, 140, "524288", false, "q-tile-64-tail");
-    run_case(1024, 140, "131072", true,  "q-tile-16-tail");
-    run_case(1024, 140, "131072", false, "q-tile-16-tail");
-    run_case(1024, 140, "32768",  true,  "q-tile-4-tail");
-
-    return all_ok ? 0 : 1;
-}
-
 // Regression test for merged gate_up per-expert scales (e.g. Inkling2 NVFP4 GGUFs with
 // blk.<i>.ffn_gate_up_exps.scale and blk.<i>.ffn_down_exps.scale): verifies all tensors load,
 // scales affect the model graph output, and the native SSD deferred-expert path (prefill + decode)
@@ -5022,7 +4921,6 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
     bool spec_drafts = false;
     bool inkling2_exps_scale = false;
-    bool inkling2_rel_bias_chunk = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -5071,10 +4969,6 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--inkling2-exps-scale") == 0) {
             inkling2_exps_scale = true;
-            continue;
-        }
-        if (strcmp(argv[i], "--inkling2-rel-bias-chunk") == 0) {
-            inkling2_rel_bias_chunk = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -5146,9 +5040,6 @@ int main(int argc, char ** argv) {
         }
         if (inkling2_exps_scale) {
             return test_inkling2_exps_scale(seed, log_level);
-        }
-        if (inkling2_rel_bias_chunk) {
-            return test_inkling2_rel_bias_chunk(seed, log_level);
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);

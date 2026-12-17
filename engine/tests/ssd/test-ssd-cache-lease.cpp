@@ -489,5 +489,80 @@ int main() {
         c.age_steps = 32; // +30 tokens -> < 1.0
         require(c.score(0, 7).second < 1.0);
     }
+    {
+        // Shared grouped-prefill admission lifecycle (reserve_mode::protect_unique + prefetch_done):
+        // - duplicate suppression compares all three source_keys (same expert with a different role offset is admitted);
+        // - takes resident empty first, then redundant VRAM backup (tier_held), never evicting unique valid entries;
+        // - direct publish updates cache_admitted stats, copy publish updates valid_bytes only, cancel clears inflight.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        sink_cache::layer l; l.id = 1; l.count = 3;
+        c.layers.push_back(l);
+        c.entries.resize(3);
+        lay_out(c, 12288, 4096);
+        c.stats.budget_bytes = 3 * c.stride;
+        std::vector<char> arena(3 * c.stride);
+        c.arena = arena.data();
+        for (size_t i = 0; i < 3; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].layer_index = 0;
+        }
+        // Slot 0: unique valid expert 5 with source A; Slot 1: VRAM-backed valid expert 6; Slot 2: resident empty.
+        sink_request src_a; src_a.id = 5;
+        sink_request src_b; src_b.id = 5;
+        for (int role = 0; role < 3; ++role) {
+            src_a.role[role] = { fd, uint64_t(role) * 4096, 4096 };
+            src_b.role[role] = { fd, uint64_t(role == 2 ? 12 : role) * 4096, 4096 };
+            c.entries[0].source[role] = sink_cache::key(src_a.role[role]);
+            c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(20 + role) * 4096, 4096 });
+        }
+        c.entries[0].id = 5; c.entries[0].valid = true; c.entries[0].last_touch = 1;
+        c.entries[1].id = 6; c.entries[1].valid = true; c.entries[1].last_touch = 2;
+        c.stats.valid_bytes = 2 * c.stride;
+        c.tier_held = [](void *, int32_t layer, const int32_t * experts, int count, uint8_t * held) {
+            for (int i = 0; i < count; ++i) { held[i] = layer == 1 && experts[i] == 6; }
+        };
+
+        sink_request req_new; req_new.id = 7;
+        sink_request req_overflow; req_overflow.id = 8;
+        for (int role = 0; role < 3; ++role) {
+            req_new.role[role] = { fd, uint64_t(30 + role) * 4096, 4096 };
+            req_overflow.role[role] = { fd, uint64_t(40 + role) * 4096, 4096 };
+        }
+        // Order: exact duplicate of slot 0 (suppressed), same id=5 with different role-2 offset (takes empty slot 2),
+        // expert 7 (takes VRAM backup slot 1), expert 8 (unique slot 0 protected -> not admitted).
+        std::vector<sink_request> reqs = { src_a, src_b, req_new, req_overflow };
+        ssd_cpu_sink_stats cur = {};
+        const uint64_t gen = c.prepare_prefill_admit(reqs, 1, 4, cur);
+        require(reqs[0].cache_admit == -1);
+        require(reqs[1].cache_admit == 2 && c.entries[2].inflight && c.entries[2].id == 5);
+        require(reqs[2].cache_admit == 1 && c.entries[1].inflight && c.entries[1].id == 7);
+        require(reqs[3].cache_admit == -1 && c.entries[0].valid && c.entries[0].id == 5 && !c.entries[0].inflight);
+
+        // Direct publish on slot 2 updates valid_bytes + admitted stats; cancel on slot 1 clears inflight.
+        c.prefetch_done(reqs[1].cache_admit, gen, true, false, &cur);
+        require(!c.entries[2].inflight && c.entries[2].valid && !c.entries[2].prefetched &&
+                cur.cache_admitted == 1 && cur.cache_admitted_bytes == c.stride &&
+                c.stats.admitted_bytes == c.stride && c.stats.valid_bytes == 2 * c.stride);
+        c.prefetch_done(reqs[2].cache_admit, gen, false, false);
+        require(!c.entries[1].inflight && !c.entries[1].valid && c.entries[1].id == -1 &&
+                c.stats.valid_bytes == 2 * c.stride);
+
+        // Streamed-copy publish on slot 1 updates valid_bytes without incrementing direct cache_admitted.
+        std::vector<sink_request> reqs2 = { req_overflow };
+        const uint64_t gen2 = c.prepare_prefill_admit(reqs2, 1, 4, cur);
+        require(reqs2[0].cache_admit == 1);
+        c.prefetch_done(reqs2[0].cache_admit, gen2, true, false);
+        require(!c.entries[1].inflight && c.entries[1].valid && c.entries[1].id == 8 &&
+                cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+        c.tier_held = nullptr;
+        c.arena = nullptr;
+    }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

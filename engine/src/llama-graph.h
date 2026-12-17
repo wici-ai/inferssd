@@ -33,39 +33,6 @@ namespace ssd { class ple_reader; }
 
 struct llama_memory_context_i;
 
-// Peak live bytes per query element during Inkling2 dense relative-position bias materialization:
-// get_rows output F32 [n_head_q, n_kv, nt] + permute copy F32 [n_kv, nt, n_head_q] = 8 B/el.
-inline uint64_t llama_inkling2_rel_bias_budget_bytes() {
-    static constexpr uint64_t k_default = 256ull << 20;
-    const char * env = std::getenv("LLAMA_INKLING2_REL_BIAS_BUDGET_BYTES");
-    if (env && env[0] != '\0') {
-        const unsigned long long v = std::strtoull(env, nullptr, 10);
-        if (v > 0) {
-            return uint64_t(v);
-        }
-    }
-    return k_default;
-}
-
-inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, int64_t n_tps, uint64_t budget_bytes) {
-    if (n_kv <= 0 || n_head_q <= 0 || n_tps <= 1) {
-        return n_tps;
-    }
-    const uint64_t per_tok_bytes = uint64_t(n_kv) * uint64_t(n_head_q) * 8ull;
-    if (per_tok_bytes == 0 || per_tok_bytes * uint64_t(n_tps) <= budget_bytes) {
-        return n_tps;
-    }
-    int64_t q_tile = int64_t(budget_bytes / per_tok_bytes);
-    if (q_tile >= 64) {
-        q_tile = (q_tile / 64) * 64;
-    } else if (q_tile >= 16) {
-        q_tile = (q_tile / 16) * 16;
-    } else if (q_tile < 1) {
-        q_tile = 1;
-    }
-    return q_tile < n_tps ? q_tile : n_tps;
-}
-
 class llama_kv_cache_context;
 class llama_kv_cache_iswa_context;
 class llama_kv_cache_dsa_context;

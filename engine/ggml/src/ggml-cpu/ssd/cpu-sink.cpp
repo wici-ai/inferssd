@@ -5104,6 +5104,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->current = {};
     sink->requests.clear();
     sink->begin_observation(layer, false);
+    uint64_t prefill_admit_gen = sink->cache.generation;
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
@@ -5157,7 +5158,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             throw std::runtime_error("CPU expert stream requires nonnegative expert IDs");
         }
         // Ensure RAM cache slots exist for unhomed layers before planning lookahead or prefill admissions.
-        sink->cache.ensure_prefill_slots(size_t(batch->nslots));
+        sink->cache.ensure_prefill_geometry(size_t(batch->nslots));
         // The next layer's read-ahead plan and its RAM cache slots, taken here: the read-ahead is stopped, and neither
         // this layer's reads nor its GPU work has started.
         sink->lookahead_measure(layer, *batch);
@@ -5254,7 +5255,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             sink->place_table(batch->ntokens, route_bytes));
         // Populate idle/backup/fresh RAM cache slots for SSD misses so subsequent passes and looped
         // layers reuse host RAM instead of re-reading the same experts from SSD.
-        sink->cache.prepare_prefill_admit(sink->requests, layer, size_t(batch->nslots), sink->current);
+        prefill_admit_gen = sink->cache.prepare_prefill_admit(sink->requests, layer, size_t(batch->nslots), sink->current);
         sink->prefill_admit_copied.assign(sink->requests.size(), 0);
 
         size_t ssd_transient_count = 0;
@@ -5452,7 +5453,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 slot->state = sink_slot::empty;
             }
             if (request.cache_admit >= 0) {
-                sink->cache.admit(request, sink->current);
+                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, true, false, &sink->current);
                 request.cache_admit = -1;
             }
             // Every waiter: with streamed GPU transients the tier's worker waits on io_cv for its read beside the
@@ -5474,13 +5475,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         }
         for (size_t i = 0; i < sink->requests.size(); ++i) {
             auto & request = sink->requests[i];
-            if (request.vram_ssd_transient && request.cache_admit >= 0 &&
-                    i < sink->prefill_admit_copied.size() && sink->prefill_admit_copied[i]) {
-                sink->cache.publish_prefill_copy(request);
+            if (request.cache_admit >= 0) {
+                const bool copied = request.vram_ssd_transient &&
+                    i < sink->prefill_admit_copied.size() && sink->prefill_admit_copied[i];
+                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, copied, false);
                 request.cache_admit = -1;
             }
         }
-        sink->cache.cancel_prefill_admits(sink->requests);
         sink->slot_import_release_pass();
         sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
             sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
@@ -5533,7 +5534,12 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->slot_import_release_all_regions();
         // the read-ahead stops and the pass ends
         sink->lookahead_quiesce();
-        sink->cache.cancel_prefill_admits(sink->requests);
+        for (auto & request : sink->requests) {
+            if (request.cache_admit >= 0) {
+                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, false, false);
+                request.cache_admit = -1;
+            }
+        }
         sink->cache.release_prefill_leases(sink->requests);
         sink->cache.release();
         sink->vram.set_host_demand(sink->host_demand());
