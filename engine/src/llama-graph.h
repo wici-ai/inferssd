@@ -44,6 +44,70 @@ class llama_memory_hybrid_iswa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 
+// Inkling2 relative-position bias query-tiling policy shared by llm_graph_context::build_attn()
+// and llama_context::graph_max_nodes().
+//
+// Each dense bias tile keeps bias_f32 (4 B/elem) and permuted bias_t (4 B/elem) live simultaneously
+// before ggml_add_inplace folds in the causal mask (8 B/elem peak across [n_head_q, n_kv, q_tile]).
+//
+// Budget derivation (llama_inkling2_rel_bias_budget_for_device):
+// - Backend single-buffer limit: keep total bias workspace <= min_max_buf / 2 so each 4 B/elem tensor
+//   stays <= min_max_buf / 4 (respecting Vulkan maxStorageBufferRange / Metal maxBufferLength).
+// - Device memory proportion: cap bias scratch at 1/64 (~1.56%) of the smallest non-host device's
+//   total memory, bounded to [64 MiB, 256 MiB]:
+//   * 256 MiB ceiling matches Metal's sparse FlashAttention scratch cap (METAL_FA_SPARSE_MAX_BYTES),
+//     preventing dense bias scratch from crowding out KV or expert caches on 16-32 GiB GPUs (<= 1.6%
+//     VRAM) and 48-192 GiB UMA systems (where compute buffer growth triggers host RAM cache eviction).
+//   * 64 MiB floor ensures smaller GPUs still keep a full 64-query tile up to ~4K KV (or a 16-query
+//     warp tile up to ~16K KV) without excessive graph node overhead.
+//   * CPU-only contexts (dev_total_bytes == 0) use the 256 MiB architectural cap.
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES =  64ull << 20;
+static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 256ull << 20;
+
+inline uint64_t llama_inkling2_rel_bias_budget_for_device(uint64_t dev_total_bytes, uint64_t max_buf_bytes) {
+    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+    if (dev_total_bytes > 0) {
+        const uint64_t share = dev_total_bytes / 64ull;
+        budget = std::clamp(share, LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES, LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES);
+    }
+    if (max_buf_bytes > 0) {
+        budget = std::min(budget, std::max<uint64_t>(1ull, max_buf_bytes / 2ull));
+    }
+    return budget;
+}
+
+// Query-tile size aligned to backend FlashAttention query-block granularities:
+// - >= 64: multiple of 64 (GGML_KQ_MASK_PAD = 64, Vulkan VK_FA_ROW_GRANULE = 64, CUDA/ROCm MMA max
+//   ncols1 = 64, Metal FA block <= 64, and 2x CPU ggml_fa_tile_config::Q = 32), so every non-trailing
+//   tile fills complete FlashAttention query blocks across all backends.
+// - >= 32: 32 (CPU ggml_fa_tile_config::Q = 32 and 32-row GPU FA tiles).
+// - >= 16: 16 (GPU MMA/FlashAttention warp query tile ncols1 = 16).
+// - <  16: exact token count (>= 1) for extreme context lengths (e.g. 1M tokens).
+inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, int64_t n_tps, uint64_t budget_bytes) {
+    if (n_tps <= 1 || n_kv <= 0 || n_head_q <= 0 || budget_bytes == 0) {
+        return std::max<int64_t>(1, n_tps);
+    }
+    const uint64_t elems_per_q = uint64_t(n_kv) * uint64_t(n_head_q);
+    if (elems_per_q > UINT64_MAX / 8ull) {
+        return 1;
+    }
+    const uint64_t bytes_per_q = elems_per_q * 8ull;
+    const uint64_t total_bytes = uint64_t(n_tps) > UINT64_MAX / bytes_per_q
+        ? UINT64_MAX : uint64_t(n_tps) * bytes_per_q;
+    if (total_bytes <= budget_bytes) {
+        return n_tps;
+    }
+    int64_t q_tile = std::max<int64_t>(1, int64_t(std::min<uint64_t>(uint64_t(n_tps), budget_bytes / bytes_per_q)));
+    if (q_tile >= 64) {
+        q_tile = (q_tile / 64) * 64;
+    } else if (q_tile >= 32) {
+        q_tile = 32;
+    } else if (q_tile >= 16) {
+        q_tile = 16;
+    }
+    return std::max<int64_t>(1, std::min<int64_t>(q_tile, n_tps));
+}
+
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
@@ -872,6 +936,9 @@ struct llm_graph_params {
     // owning model pointer so shared builders (e.g. build_moe_ffn) can resolve optional per-layer tensors
     const llama_model * model = nullptr;
 
+    // per-attention dense workspace budget for Inkling2 relative-position bias query tiling
+    uint64_t inkling2_rel_bias_budget_bytes = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -946,6 +1013,7 @@ struct llm_graph_params {
             kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
             ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&
+            inkling2_rel_bias_budget_bytes == other.inkling2_rel_bias_budget_bytes &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1087,6 +1155,7 @@ struct llm_graph_context {
     const bool mtp_argmax;
     const llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs;
     ssd::ple_reader * const ple_reader;
+    const uint64_t inkling2_rel_bias_budget_bytes;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
     // token's for its prefetch, every token's of a sink prefill for its read-ahead.
     ggml_tensor * cpu_sink_prefetch_hint = nullptr;
