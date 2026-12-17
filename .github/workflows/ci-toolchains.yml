@@ -48,7 +48,7 @@ jobs:
           if [[ "$TARGET" == rocm-* ]]; then
             docker run --rm "$image" sh -ec 'dpkg-query -W hipblas-dev rocblas-dev; /opt/rocm/llvm/bin/clang++ --version'
           elif [[ "$TARGET" == vulkan ]]; then
-            docker run --rm "$image" sh -ec 'dpkg-query -W libvulkan-dev; glslc --version; g++ --version'
+            docker run --rm "$image" sh -ec 'dpkg-query -W libvulkan-dev spirv-headers; glslc --version; g++ --version; printf "#include <vulkan/vulkan.hpp>\n#include <spirv/unified1/spirv.hpp>\nunsigned x = spv::OpCodeMask;\n" | g++ -std=gnu++17 -fsyntax-only -x c++ -'
           else
             docker run --rm "$image" nvcc --version
           fi
