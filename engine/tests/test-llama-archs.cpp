@@ -4913,22 +4913,24 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
 
     bool all_ok = true;
 
-    // 1. Verify derived budget policy across device sizes and per-buffer max_size caps.
+    // 1. Verify derived budget policy across memory sizes and per-buffer max_size caps.
     {
         const uint64_t mib = 1ull << 20;
         const uint64_t gib = 1ull << 30;
         const bool policy_ok =
-            llama_inkling2_rel_bias_budget_for_device(0, 0) == 256 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(512 * mib, 0) == 64 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(12 * gib, 0) == 1024 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(24 * gib, 0) == 2048 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(48 * gib, 0) == 2048 * mib &&
-            llama_inkling2_rel_bias_budget_for_device(24 * gib, 200 * mib) == 100 * mib &&
-            // Alignment boundaries for n_head_q=24, budget=2048 MiB (24 GiB GPU) and 256 MiB (CPU):
+            llama_inkling2_rel_bias_budget_for_memory(0, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(512 * mib, 0) == (512 * mib) / 12 &&
+            llama_inkling2_rel_bias_budget_for_memory(8 * gib, 0) == (8 * gib) / 12 &&
+            llama_inkling2_rel_bias_budget_for_memory(12 * gib, 0) == 1024 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(24 * gib, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(48 * gib, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(24 * gib, 200 * mib) == 100 * mib &&
+            // Alignment boundaries for n_head_q=24: >=64 aligns to GGML_FA_TILE_Q (64),
+            // 32..63 -> 32, 16..31 -> 16, <16 -> exact.
             llama_inkling2_rel_bias_q_tile(4096,    24, 2048, 2048 * mib) == 2048 &&
             llama_inkling2_rel_bias_q_tile(74641,   24, 2048, 2048 * mib) == 128 &&
-            llama_inkling2_rel_bias_q_tile(90000,   24, 2048, 2048 * mib) == 96 &&
-            llama_inkling2_rel_bias_q_tile(16384,   24, 2048, 256 * mib) == 64 &&
+            llama_inkling2_rel_bias_q_tile(90000,   24, 2048, 2048 * mib) == 64 &&
+            llama_inkling2_rel_bias_q_tile(32768,   24, 2048, (8 * gib) / 12) == 64 &&
             llama_inkling2_rel_bias_q_tile(32768,   24, 2048, 256 * mib) == 32 &&
             llama_inkling2_rel_bias_q_tile(65536,   24, 2048, 256 * mib) == 16 &&
             llama_inkling2_rel_bias_q_tile(131072,  24, 2048, 256 * mib) == 10 &&
@@ -5002,8 +5004,8 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         const std::vector<float> ref  = eval(LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES, ref_max_nodes);
         const std::vector<float> cand = eval(tiled_budget, cand_max_nodes);
         const double err = nmse(ref, cand);
-        // Untiled vs tiled FA on CPU crosses Q_TILE_SZ (32) when a tile has < 32 tokens (~3e-7 F16 rounding);
-        // exact multiples >= 32 (and all non-FA cases) are bit-exact (nmse == 0).
+        // Untiled vs tiled FA on CPU crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~3e-7 F16
+        // rounding vs one_chunk); exact multiples >= 64 (and all non-FA cases) are bit-exact (nmse == 0).
         const double tol = flash_attn ? 1e-5 : 1e-10;
         const bool ok = std::isfinite(err) && err < tol && cand_max_nodes > ref_max_nodes;
         printf("%s: %s (fa=%d n_ctx=%u ub=%u budget=%llu nodes=%u->%u) nmse=%.3g -> %s\n",
@@ -5012,14 +5014,45 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         all_ok = all_ok && ok;
     };
 
-    // Synthetic Inkling2-loop fixture has n_head=4, n_kv=1024 (full) / 256 (SWA) -> 32 KiB/tok (full), 8 KiB/tok (SWA):
-    run_case(1024, 128, 524288, true,  "q-tile-64-even");
-    run_case(1024, 140, 524288, true,  "q-tile-64-tail");
-    run_case(1024, 140, 524288, false, "q-tile-64-tail");
-    run_case(1024, 140, 262144, true,  "q-tile-32-tail");
-    run_case(1024, 140, 131072, true,  "q-tile-16-tail");
-    run_case(1024, 140, 131072, false, "q-tile-16-tail");
-    run_case(1024, 140,  32768, true,  "q-tile-4-tail");
+    // Synthetic Inkling2-loop fixture has n_head=4, DV=32 (eligible for CPU tiled FA GGML_FA_TILE_Q=64),
+    // n_kv=1024 (full) / 256 (SWA) -> 32 KiB/tok (full), 8 KiB/tok (SWA):
+    //   budget=2097152 -> q_tile=64 (full, CPU tiled FA)
+    //   budget=1048576 -> q_tile=32 (full, CPU one_chunk fallback)
+    //   budget= 524288 -> q_tile=16 (full) / 64 (SWA)
+    //   budget= 131072 -> q_tile= 4 (full) / 16 (SWA)
+    run_case(1024, 128, 2097152, true,  "full-q-tile-64-even");
+    run_case(1024, 140, 2097152, true,  "full-q-tile-64-tail");
+    run_case(1024, 140, 2097152, false, "full-q-tile-64-tail");
+    run_case(1024, 140, 1048576, true,  "full-q-tile-32-tail");
+    run_case(1024, 140,  524288, true,  "full-q-tile-16-swa-64-tail");
+    run_case(1024, 140,  524288, false, "full-q-tile-16-swa-64-tail");
+    run_case(1024, 140,  131072, true,  "full-q-tile-4-swa-16-tail");
+
+    // Verify CPU-only context derives a stable host-memory budget (no fixed 256 MiB cap).
+    {
+        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, 1024);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 1024;
+        cparams.n_batch = 128;
+        cparams.n_ubatch = 128;
+        cparams.n_seq_max = 1;
+        cparams.kv_unified = true;
+        cparams.swa_full = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        const uint64_t b1 = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const uint64_t b2 = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const bool ok = ctx && b1 > 0 && b1 == b2 && b1 <= LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+        printf("%s: cpu-derived-budget (budget=%llu MiB) -> %s\n",
+            __func__, (unsigned long long) (b1 >> 20), ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    }
 
     return all_ok ? 0 : 1;
 }

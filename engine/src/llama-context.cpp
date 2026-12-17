@@ -6167,14 +6167,37 @@ uint64_t llama_context::inkling2_rel_bias_budget_bytes() const {
     if (inkling2_rel_bias_budget_override > 0) {
         return inkling2_rel_bias_budget_override;
     }
+    if (inkling2_rel_bias_budget_cached > 0) {
+        return inkling2_rel_bias_budget_cached;
+    }
+    uint64_t host_room = 0;
+    if (ssd_runtime && ssd_runtime->host) {
+        const auto measured = ssd_runtime->host->measure(0);
+        if (measured) {
+            host_room = measured.value.envelope_surplus();
+        }
+    }
+    if (host_room == 0 && backend_cpu) {
+        if (ggml_backend_dev_t cpu_dev = ggml_backend_get_device(backend_cpu)) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(cpu_dev, &free_b, &total_b);
+            host_room = uint64_t(total_b);
+        }
+    }
     uint64_t min_dev_total = 0;
     uint64_t min_max_buf   = 0;
+    bool has_non_host      = false;
+    bool any_shared_host   = false;
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (i < backend_buft.size() && ggml_backend_buft_is_host(backend_buft[i])) {
             continue;
         }
+        has_non_host = true;
         ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
         if (dev) {
+            if (ssd::gpu::shares_host_memory(dev)) {
+                any_shared_host = true;
+            }
             size_t free_b = 0, total_b = 0;
             ggml_backend_dev_memory(dev, &free_b, &total_b);
             if (total_b > 0) {
@@ -6188,11 +6211,30 @@ uint64_t llama_context::inkling2_rel_bias_budget_bytes() const {
             }
         }
     }
-    return llama_inkling2_rel_bias_budget_for_device(min_dev_total, min_max_buf);
+    uint64_t binding_mem = 0;
+    if (!has_non_host) {
+        binding_mem = host_room;
+        for (size_t i = 0; i < backend_buft.size(); ++i) {
+            if (backend_buft[i]) {
+                const size_t max_b = ggml_backend_buft_get_max_size(backend_buft[i]);
+                if (max_b > 0 && max_b < SIZE_MAX) {
+                    min_max_buf = min_max_buf == 0 ? uint64_t(max_b) : std::min(min_max_buf, uint64_t(max_b));
+                }
+            }
+        }
+    } else {
+        binding_mem = min_dev_total;
+        if (any_shared_host && host_room > 0) {
+            binding_mem = binding_mem == 0 ? host_room : std::min(binding_mem, host_room);
+        }
+    }
+    inkling2_rel_bias_budget_cached = llama_inkling2_rel_bias_budget_for_memory(binding_mem, min_max_buf);
+    return inkling2_rel_bias_budget_cached;
 }
 
 void llama_context::set_inkling2_rel_bias_budget_for_test(uint64_t bytes) {
     inkling2_rel_bias_budget_override = bytes;
+    inkling2_rel_bias_budget_cached   = 0;
     clear_gf_cache();
     sched_reserve();
 }
@@ -6287,6 +6329,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             const int64_t n_kv = int64_t(model.hparams.is_swa(il) ? n_kv_swa : n_kv_full);
             const int64_t q_tile = llama_inkling2_rel_bias_q_tile(n_kv, n_head_q, int64_t(n_tokens), budget_bytes);
             if (q_tile > 0 && q_tile < int64_t(n_tokens)) {
+                // Upper bound on extra tensors per tiled layer in llm_graph_context::build_attn():
+                //   per layer outside loop: permute + cont of bias table (2 tensors)
+                //   per tile: 4 views (q_t, bias_table_t, idxs_t, mask_t)
+                //           + 4 bias expansion ops (get_rows, reshape_4d, permute, cont)
+                //           + up to 3 mask ops (f32 cast, add_inplace, f16 FA cast)
+                //           + up to 15 build_attn_mha ops (view_4d + 3 permute + up to 11 non-FA/softcap/v_trans ops)
+                //           + 1 concat_tree reduction node (n_tiles - 1 concats total)
+                //   = 27 <= 28 per tile, plus 2 <= 16 layer-level headroom.
                 const uint64_t n_tiles = (uint64_t(n_tokens) + uint64_t(q_tile) - 1ull) / uint64_t(q_tile);
                 total += n_tiles * 28ull + 16ull;
             }
@@ -7197,7 +7247,10 @@ llm_graph_params llama_context::graph_params(
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     params.ple_reader = ple_reader.get();
     params.model = &model;
-    params.inkling2_rel_bias_budget_bytes = inkling2_rel_bias_budget_bytes();
+    params.inkling2_rel_bias_budget_bytes =
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)
+            ? inkling2_rel_bias_budget_bytes()
+            : 0;
     if (ssd_runtime) {
         if (const auto * costs = ssd_runtime->settings.costs()) {
             const auto lookup = [&](const char * key) -> double {

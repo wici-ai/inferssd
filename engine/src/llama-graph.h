@@ -50,27 +50,22 @@ class llama_kv_cache_dsv4_context;
 // Each dense bias tile keeps bias_f32 (4 B/elem) and permuted bias_t (4 B/elem) live simultaneously
 // before ggml_add_inplace folds in the causal mask (8 B/elem peak across [n_head_q, n_kv, q_tile]).
 //
-// Budget derivation (llama_inkling2_rel_bias_budget_for_device):
+// Budget derivation (llama_inkling2_rel_bias_budget_for_memory):
+// - Working-memory share: cap bias scratch at 1/12 (~8.3%) of the binding backend's memory
+//   (smallest non-host device total VRAM on discrete GPUs, min(device total, host working room) on
+//   unified-memory GPUs, or measured host working room on CPU-only contexts), capped at 2048 MiB.
+//   Unfused attention backends (e.g. CUDA/ROCm, whose FlashAttention kernels do not support 3D
+//   per-head bias masks) re-read K/V once per query tile; 1/12 up to 2048 MiB keeps <=4K prompts
+//   single-pass and >=128-query tiles at 74K on 24+ GiB machines while avoiding multi-GiB single-op
+//   allocations (10+ GiB untiled). No artificial floor is enforced on small-memory devices.
 // - Backend single-buffer limit: keep total bias workspace <= min_max_buf / 2 so each 4 B/elem tensor
 //   stays <= min_max_buf / 4 (respecting Vulkan maxStorageBufferRange / Metal maxBufferLength).
-// - Device memory proportion: cap bias scratch at 1/12 (~8.3%) of the smallest non-host device's
-//   total memory, bounded to [64 MiB, 2048 MiB]:
-//   * Unfused attention backends (e.g. CUDA/ROCm, whose FlashAttention kernels do not support 3D
-//     per-head bias masks) re-read K/V from VRAM once per query tile; keeping the tile budget at
-//     ~8.3% of VRAM (up to 2 GiB on 24+ GiB GPUs) preserves a single pass on <=4K prompts and
-//     >=128-query tiles at 74K context (~8x fewer K/V scans than a 256 MiB cap) while bounding
-//     peak dense-bias + score workspace well below multi-GiB OOM allocations (10+ GiB untiled).
-//   * 64 MiB floor ensures smaller GPUs still keep workable tiles without excessive graph nodes.
-//   * CPU-only contexts (dev_total_bytes == 0) keep a 256 MiB cap for host cache locality.
-static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES =   64ull << 20;
-static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_CPU_BYTES =  256ull << 20;
 static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 2048ull << 20;
 
-inline uint64_t llama_inkling2_rel_bias_budget_for_device(uint64_t dev_total_bytes, uint64_t max_buf_bytes) {
-    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_CPU_BYTES;
-    if (dev_total_bytes > 0) {
-        const uint64_t share = dev_total_bytes / 12ull;
-        budget = std::clamp(share, LLAMA_INKLING2_REL_BIAS_BUDGET_MIN_BYTES, LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES);
+inline uint64_t llama_inkling2_rel_bias_budget_for_memory(uint64_t mem_bytes, uint64_t max_buf_bytes) {
+    uint64_t budget = LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+    if (mem_bytes > 0) {
+        budget = std::min(budget, std::max<uint64_t>(1ull, mem_bytes / 12ull));
     }
     if (max_buf_bytes > 0) {
         budget = std::min(budget, std::max<uint64_t>(1ull, max_buf_bytes / 2ull));
@@ -79,9 +74,10 @@ inline uint64_t llama_inkling2_rel_bias_budget_for_device(uint64_t dev_total_byt
 }
 
 // Query-tile size aligned to backend attention/GEMM query-block granularities:
-// - >= 32: multiple of 32 (CUDA/ROCm warp MMA & GEMM tile, CPU ggml_fa_tile_config::Q = 32, and
-//   divides 64-row FA blocks without discarding up to half the tile budget between powers of two).
-// - >= 16: 16 (GPU MMA/FlashAttention warp query tile ncols1 = 16).
+// - >= 64: multiple of 64 (matches CPU tiled FlashAttention threshold GGML_FA_TILE_Q = 64 in
+//   ggml-cpu/common.h & ggml-cpu/ops.cpp, plus GPU 64-row FA / 32-row GEMM tiles).
+// - >= 32: 32 (GPU warp MMA / GEMM query tile when budget fits 32..63 queries).
+// - >= 16: 16 (GPU MMA / FlashAttention warp query tile ncols1 = 16).
 // - <  16: exact token count (>= 1) for extreme context lengths (e.g. 1M tokens).
 inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, int64_t n_tps, uint64_t budget_bytes) {
     if (n_tps <= 1 || n_kv <= 0 || n_head_q <= 0 || budget_bytes == 0) {
@@ -98,8 +94,10 @@ inline int64_t llama_inkling2_rel_bias_q_tile(int64_t n_kv, int64_t n_head_q, in
         return n_tps;
     }
     int64_t q_tile = std::max<int64_t>(1, int64_t(std::min<uint64_t>(uint64_t(n_tps), budget_bytes / bytes_per_q)));
-    if (q_tile >= 32) {
-        q_tile = (q_tile / 32) * 32;
+    if (q_tile >= 64) {
+        q_tile = (q_tile / 64) * 64;
+    } else if (q_tile >= 32) {
+        q_tile = 32;
     } else if (q_tile >= 16) {
         q_tile = 16;
     }
