@@ -560,9 +560,14 @@ int main() {
         require(reqs2[0].cache_admit == 1);
         c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, false, nullptr);
         require(!c.entries[1].inflight && c.entries[1].valid && c.entries[1].id == 8 &&
-                c.entries[1].last_touch == 0 && cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
-        // Cold prefill-admitted entry (last_touch=0) must sort colder than preloaded unique slot 0 (last_touch=1).
+                c.entries[1].last_touch == sink_cache::prefill_touch &&
+                cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+        // Prefill-admitted entry (prefill_touch=1) sorts colder than decode slot (last_touch >= 2)
+        // and warmer than unrouted preload (preload_touch=0).
+        c.entries[0].last_touch = 2;
         require(c.colder(1, 0) && !c.colder(0, 1));
+        c.entries[0].last_touch = sink_cache::preload_touch;
+        require(c.colder(0, 1) && !c.colder(1, 0));
         c.tier_held = nullptr;
         c.arena = nullptr;
     }
@@ -590,9 +595,9 @@ int main() {
             c.entries[i].layer_index = 0;
         }
         c.stats.enabled_bytes = c.stats.committed_bytes = 3 * c.stride;
-        // Slots 0 and 1 hold preloaded unique experts (last_touch >= 1); slot 2 is the single empty slot.
-        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 1;
-        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 2;
+        // Slots 0 and 1 hold decode-touched unique experts (last_touch >= 2); slot 2 is the single empty slot.
+        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 2;
+        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 3;
         for (int role = 0; role < 3; ++role) {
             c.entries[0].source[role] = sink_cache::key({ fd, uint64_t(role) * c.page_size, c.page_size });
             c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(4 + role) * c.page_size, c.page_size });
@@ -617,12 +622,78 @@ int main() {
         require(tier_held_calls == 1);
         require(reqs[0].cache_admit == -1 && reqs[1].cache_admit == 2);
         c.commit_prefill_admit(reqs[1].cache_admit, gen, true, true, &cur);
-        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == 0);
-        // Shrinking from 3 -> 2 slots must discard the cold prefill admission (slot 2), preserving preloaded slots 0 & 1.
+        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == sink_cache::prefill_touch);
+        // Shrinking from 3 -> 2 slots must discard the prefill admission (slot 2) before decode-touched slots 0 & 1.
         require(c.shrink_to(2, false, "test_cold_prefill", true) == 2);
         require(c.entries[0].enabled && c.entries[0].valid && c.entries[1].enabled && c.entries[1].valid && !c.entries[2].enabled);
         c.tier_held = nullptr;
         c.tier_held_arg = nullptr;
+        c.release();
+    }
+    {
+        // A layer temporarily evicted from GPU homes (homed -> !homed) must not commit fresh
+        // uncommitted (!resident) OS pages during prefill, avoiding commit-and-discard churn when
+        // hold_expert_layers() re-homes it right after prefill. Once decode observes the layer
+        // still unhomed, fresh prefill admission resumes normally.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 2); l.count = 2;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(4);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = sink_cache::auto_budget;
+        c.epoch = 1;
+        require(!c.map_arena());
+        // Initially layer 0 is GPU-homed and layer 1 holds 2 resident preloaded slots.
+        const int32_t homed0[1] = { 0 };
+        c.set_homed_layers(homed0, 1);
+        require(c.layers[0].homed && !c.layers[0].homed_evicted);
+        require(c.commit_slots(2, 2));
+        for (size_t i = 2; i < 4; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].valid = true;
+            c.entries[i].id = int32_t(i);
+            c.entries[i].layer_index = 1;
+            c.entries[i].last_touch = 1;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 2 * c.stride;
+        // Temporarily evict layer 0 from GPU homes during prefill: layer 0 gets an uncommitted slot.
+        c.set_homed_layers(nullptr, 0);
+        require(!c.layers[0].homed && c.layers[0].homed_evicted);
+        require(c.entries[0].enabled && !c.entries[0].resident);
+        const uint64_t released_before = c.stats.released_bytes;
+        sink_request miss0; miss0.id = 30;
+        for (int role = 0; role < 3; ++role) {
+            miss0.role[role] = { fd, uint64_t(16 + role) * c.page_size, c.page_size };
+        }
+        std::vector<sink_request> reqs = { miss0 };
+        ssd_cpu_sink_stats cur = {};
+        (void) c.prepare_prefill_admit(reqs, 0, 2, cur);
+        require(reqs[0].cache_admit == -1 && !c.entries[0].resident);
+        // Re-homing layer 0 right after prefill discards zero extra bytes and clears homed_evicted.
+        c.set_homed_layers(homed0, 1);
+        require(c.layers[0].homed && !c.layers[0].homed_evicted);
+        require(c.stats.released_bytes == released_before);
+        // If layer 0 is evicted and stays unhomed into decode, decode clears homed_evicted so later
+        // prefills can commit fresh slots on it normally.
+        c.set_homed_layers(nullptr, 0);
+        require(!c.layers[0].homed && c.layers[0].homed_evicted);
+        c.begin(1, 0, true);
+        require(!c.layers[0].homed && !c.layers[0].homed_evicted);
+        c.begin(0, 0, false);
+        std::vector<sink_request> reqs2 = { miss0 };
+        const uint64_t gen2 = c.prepare_prefill_admit(reqs2, 0, 2, cur);
+        require(reqs2[0].cache_admit >= 0 && c.entries[size_t(reqs2[0].cache_admit)].resident);
+        c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, true, &cur);
+        require(c.entries[size_t(reqs2[0].cache_admit)].valid);
         c.release();
     }
     {
