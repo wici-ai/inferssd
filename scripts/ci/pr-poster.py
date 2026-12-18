@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture the bilingual highlights from a self-contained release poster."""
+"""Capture the English and Simplified Chinese release posters separately."""
 import argparse
 from pathlib import Path
 
@@ -12,10 +12,12 @@ def capture(folder, executable):
         try:
             page = browser.new_page(viewport={"width": 1200, "height": 720}, device_scale_factor=2,
                                     locale="zh-CN", offline=True)
-            page.goto((folder / "index.html").resolve().as_uri())
-            page.evaluate("document.fonts.ready")
-            page.add_style_tag(content="nav .tools, .controls {display:none} body{padding-bottom:0}")
-            page.screenshot(path=str(folder / "poster.png"), full_page=True)
+            for lang in ("en", "zh-CN"):
+                page.goto((folder / f"poster.{lang}.html").resolve().as_uri())
+                page.evaluate("document.fonts.ready")
+                if page.locator("html").get_attribute("lang") != lang:
+                    raise ValueError("Poster language mismatch")
+                page.screenshot(path=str(folder / f"poster.{lang}.png"), full_page=True)
         finally:
             browser.close()
 

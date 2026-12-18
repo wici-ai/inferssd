@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_translations:
-        description: Optional translations for this GitHub release only (JSON keyed by PR number)
+        description: Optional JSON with grouped English release summaries and Chinese poster translations
         type: string
         default: '{}'
       github_release:
@@ -390,7 +390,6 @@ jobs:
           jq -r '.inputs.pr_translations // "{}"' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/translations.json"
           python3 digest-tools/scripts/ci/pr-digest.py --notes release-notes.md --tag "$TAG" \
             --repository "$GH_REPO" --copy "$RUNNER_TEMP/translations.json" --out out/release-digest
-          cp out/release-digest/pr-digest*.md release-assets/
       - name: Publish the release
         shell: bash
         run: |
@@ -414,11 +413,11 @@ jobs:
           created=no
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$RELEASE_REVISION"
           echo "Released $TAG ($RELEASE_REVISION)."
-      - name: Save the external poster source after publication
+      - name: Save both poster sources after publication
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-poster-html
-          path: out/release-digest/index.html
+          path: out/release-digest/poster.*.html
           if-no-files-found: error
           retention-days: 30
 
@@ -441,7 +440,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - name: Render the published release poster
+      - name: Render the English and Chinese release posters
         run: |
           python3 -m pip install playwright==1.55.0
           python3 -m playwright install --with-deps chromium --only-shell
@@ -451,7 +450,7 @@ jobs:
         with:
           name: release-poster
           path: |
-            out/release-digest/index.html
-            out/release-digest/poster.png
+            out/release-digest/poster.*.html
+            out/release-digest/poster.*.png
           if-no-files-found: error
           retention-days: 30

@@ -69,9 +69,10 @@ all three are published, the release job attaches the archives, manifests and pi
 the GitHub release named by the version, which tags the commit when it is published. A version
 that is already a tag stops the run before anything is built. `APP_VERSIONING_TOKEN` is required.
 
-The release's notes list the pull requests merged since the last release, by their titles; a
-release with highlights of its own has a section in [CHANGELOG.md](../../CHANGELOG.md), which comes
-first.
+The [English release notes](../development/pr-digest.md) group the merged pull requests under
+Highlights and Performance, followed by Contributors. They include the version's introduction
+from [CHANGELOG.md](../../CHANGELOG.md) when available. The release workflow also saves separate
+English and Simplified Chinese posters as an Actions artifact.
 
 With `github_release` off, a run builds, checks and signs the same packages and points the package
 lists at them, which the installers from `main` and the desktop app follow, but makes no GitHub

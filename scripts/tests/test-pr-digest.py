@@ -49,60 +49,87 @@ class DigestTests(unittest.TestCase):
         digest.render(self.notes, TAG, REPO, copy or {}, self.out)
         return self.notes.read_text(encoding="utf-8")
 
-    def test_only_the_selected_release_is_listed(self):
-        text = self.render(changes((7, TITLE), (8, "docs: update the guide")),
-                           {"7": {"title": TITLE, "zh": "优化预填充"},
-                            "9": {"title": TITLE, "zh": "不在本版"}})
-        self.assertIn("优化预填充", text)
-        self.assertIn("docs: update the guide", text)
-        self.assertNotIn("不在本版", text)
-        self.assertNotIn("精选", text)
-        self.assertNotIn("<details", text)
-        for filename in [self.notes, *(self.out / f for f in digest.EDITIONS.values()), self.out / "index.html"]:
-            page = filename.read_text(encoding="utf-8")
-            self.assertEqual(sorted(re.findall(r"/pull/(\d+)", page)), ["7", "8"])
-            self.assertNotIn("Drafts", page)
-            self.assertNotIn("Sprint", page)
-        self.assertNotIn("优化预填充", (self.out / "pr-digest.en.md").read_text(encoding="utf-8"))
+    def test_grouped_english_and_localized_posters(self):
+        second = "docs: update the guide"
+        copy = {
+            "highlights": [{"prs": {"7": TITLE, "8": second}, "en": "Improve prefill and its guide",
+                            "zh": "优化预填充并更新文档"}],
+            "performance": [{"prs": {"9": TITLE}, "en": "Reduce peak memory", "zh": "降低峰值内存"}],
+        }
+        raw = changes((7, TITLE), (8, second), (9, TITLE)).replace("@author in " + BASE + "/pull/9",
+                                                                  "@second in " + BASE + "/pull/9")
+        text = self.render(raw, copy)
+        self.assertEqual(re.findall(r"^## (.*)$", text, re.M), ["Highlights", "Performance", "Contributors"])
+        self.assertIn(f"- Improve prefill and its guide ([#7]({BASE}/pull/7), [#8]({BASE}/pull/8))", text)
+        self.assertIn("## Performance\n\n- Reduce peak memory", text)
+        self.assertEqual(text.split("## Contributors", 1)[1].strip().splitlines()[0], "@author, @second")
+        self.assertNotIn("What's Changed", text)
+        en = (self.out / "poster.en.html").read_text(encoding="utf-8")
+        zh = (self.out / "poster.zh-CN.html").read_text(encoding="utf-8")
+        self.assertIsNone(digest.HAN.search(en + text))
+        self.assertIn("Reduce peak memory", en)
+        self.assertNotIn("Reduce peak memory", zh)
+        self.assertIn("优化预填充并更新文档", zh)
+        self.assertIn("降低峰值内存", zh)
+        for page in (text, en, zh):
+            self.assertEqual(sorted(re.findall(r"/pull/(\d+)", page)), ["7", "8", "9"])
 
     def test_preserve_release_sections_and_credits(self):
         raw = changes((1, TITLE), (2, TITLE)).replace("**Full", "* an unfamiliar entry\n\n**Full")
         text = self.render(raw)
-        for marker in ("Release highlights", "Install or upgrade", "install.sh", "install.ps1",
-                       "## Contributors", "@author", "an unfamiliar entry", "**Full Changelog**"):
+        for marker in ("Release highlights", "<summary>Install or upgrade</summary>", "install.sh",
+                       "install.ps1", "## Contributors", "@author", "an unfamiliar entry", "**Full Changelog**"):
             self.assertEqual(text.count(marker), 1)
-        self.assertLess(text.index("Install or upgrade"), text.index("What's Changed"))
-        self.assertLess(text.index("What's Changed"), text.index("## Contributors"))
+        self.assertLess(text.index("## Contributors"), text.index("Install or upgrade"))
+        self.assertIn("No benchmark figures reported.", text)
 
-    def test_stale_copy_and_empty_release(self):
-        self.assertNotIn("旧标题", self.render(changes((7, TITLE)), {"7": {"title": "docs: test", "zh": "旧标题"}}))
-        raw = "No pull requests."
-        self.assertEqual(self.render(raw), assets.release_notes(self.root, TAG, REPO, raw))
+    def test_stale_or_incomplete_group_drops_the_entire_claim(self):
+        for other in ("docs: old title", TITLE):
+            item = {"prs": {"7": TITLE, "8": other}, "en": "Combined claim", "zh": "组合摘要"}
+            raw = changes((7, TITLE), (8, TITLE)) if other != TITLE else changes((7, TITLE))
+            text = self.render(raw, {"performance": [item]})
+            self.assertNotIn("Combined claim", text)
+            self.assertIn(TITLE, text)
+            self.assertEqual(text.count("/pull/8"), int(other != TITLE))
+            self.assertNotIn("组合摘要", (self.out / "poster.zh-CN.html").read_text(encoding="utf-8"))
+
+    def test_empty_release_and_custom_changelog(self):
+        (self.root / "CHANGELOG.md").write_text(
+            f"## {TAG} Changes\n\n### Highlights\n\nSummary\n\n### Performance\n\nTest results\n", encoding="utf-8")
+        text = self.render("No pull requests.")
+        self.assertIn("## Highlights\n\nSummary\n\nNo pull requests.", text)
+        self.assertIn("## Performance\n\nTest results", text)
+        self.assertNotIn("No benchmark", text)
+        self.assertNotIn("/pull/", text)
+        with self.assertRaises(ValueError):
+            self.render("中文内容")
 
     def test_queue_matches_squash_subjects_and_discards_duplicates(self):
-        rows = digest.prepare([f"* {TITLE} (#42)", "ordinary commit", f"* {TITLE} (#42)"], {})
-        self.assertEqual(digest.pending(rows), {"42": {"title": TITLE, "topic": "engine", "zh": ""}})
+        path = self.root / "subjects.txt"
+        path.write_text(f"{TITLE} (#42)\nordinary commit\n{TITLE} (#42)\n", encoding="utf-8")
+        result = subprocess.check_output([sys.executable, str(SCRIPT), "--subjects", str(path)])
+        self.assertEqual(json.loads(result), {"highlights": [{"prs": {"42": TITLE}, "en": "", "zh": ""}],
+                                              "performance": []})
 
     def test_invalid_and_blank_copy(self):
         path = self.root / "input.json"
         path.write_text("\n", encoding="utf-8")
         self.assertEqual(digest.load_translations(path), {})
-        for obj in [[], {"1": {"zh": "x"}}, {"1": {"title": "x", "zh": ""}},
-                    {"1": {"title": "x", "zh": "x", "topic": "unknown"}}]:
+        item = {"prs": {"7": TITLE}, "en": "Improve prefill", "zh": "优化预填充"}
+        for obj in [[], {"7": item}, {"highlights": item}, {"highlights": [item], "performance": [item]},
+                    {"performance": [dict(item, prs={})]}, {"highlights": [dict(item, en="中文")]},
+                    {"highlights": [dict(item, zh="English")]}, {"performance": [dict(item, en=" ")]}]:
             path.write_text(json.dumps(obj), encoding="utf-8")
             with self.assertRaises(ValueError):
                 digest.load_translations(path)
 
     def test_blocked_title_and_later_correction(self):
         title = "docs: mention /" + "home/" + "private-fixture" + "/file"
-        text = self.render(changes((17, title)), {"17": {"title": title, "zh": "不应发布"}})
+        text = self.render(changes((17, title)))
         self.assertIn("Title withheld", text)
         self.assertIn("/pull/17", text)
         for path in [self.notes, *self.out.iterdir()]:
-            page = path.read_text(encoding="utf-8")
-            self.assertNotIn("private-fixture", page)
-            self.assertNotIn("不应发布", page)
-        self.assertFalse(digest.pending(digest.prepare([f"* {title} (#17)"], {})))
+            self.assertNotIn("private-fixture", path.read_text(encoding="utf-8"))
         self.assertIn(TITLE, self.render(changes((17, TITLE))))
 
     def test_escape_markup(self):
@@ -110,7 +137,7 @@ class DigestTests(unittest.TestCase):
         md = self.render(changes((31, title)))
         self.assertIn("&lt;script&gt;", md)
         self.assertNotIn("[x](url)", md)
-        self.assertIn("&lt;script&gt;", (self.out / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("&lt;script&gt;", (self.out / "poster.en.html").read_text(encoding="utf-8"))
 
     def test_untrusted_autolinks_keep_their_visible_text(self):
         for title in ("docs: see https://example.org/tutorial", "docs: see www.example.org",
@@ -123,27 +150,26 @@ class DigestTests(unittest.TestCase):
                 import cmarkgfm
                 from cmarkgfm.cmark import Options
 
-                rows = digest.prepare([f"* {title} (#23)"], {})
-                for language in digest.EDITIONS:
-                    md = digest.markdown(rows, BASE, language)
-                    html = cmarkgfm.github_flavored_markdown_to_html(md, options=Options.CMARK_OPT_UNSAFE)
-                    self.assertEqual(html.count("<a "), 1)
-                    self.assertIn("/pull/23", html)
-                    self.assertIn(title, re.sub(r"<[^>]+>", "", html))
+                md = self.render(changes((23, title))).split("## Performance")[0]
+                html = cmarkgfm.github_flavored_markdown_to_html(md, options=Options.CMARK_OPT_UNSAFE)
+                self.assertEqual(html.count("<a "), 1)
+                self.assertIn("/pull/23", html)
+                self.assertIn(title, re.sub(r"<[^>]+>", "", html))
 
-    def test_cli_handoff_and_poster(self):
+    def test_cli_handoff_and_posters(self):
         raw = changes((42, TITLE))
         self.notes.write_text(assets.release_notes(self.root, TAG, REPO, raw), encoding="utf-8")
         copy = self.root / "copy.json"
-        copy.write_text(json.dumps({"42": {"title": TITLE, "zh": "优化预填充"}}), encoding="utf-8")
+        item = {"prs": {"42": TITLE}, "en": "Improve prefill", "zh": "优化预填充"}
+        copy.write_text(json.dumps({"performance": [item]}), encoding="utf-8")
         subprocess.run([sys.executable, str(SCRIPT), "--tag", TAG, "--notes", str(self.notes),
                         "--copy", str(copy), "--repository", REPO, "--out", str(self.out)], check=True)
-        self.assertIn("优化预填充", self.notes.read_text(encoding="utf-8"))
-        self.assertEqual({p.name for p in self.out.iterdir()}, {*digest.EDITIONS.values(), "index.html"})
-        self.assertIn(TAG, (self.out / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("Improve prefill", self.notes.read_text(encoding="utf-8"))
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"poster.en.html", "poster.zh-CN.html"})
         if "--browser" in sys.argv:
             subprocess.run([sys.executable, str(SCRIPT.with_name("pr-poster.py")), str(self.out)], check=True)
-            self.assertTrue((self.out / "poster.png").read_bytes().startswith(b"\x89PNG"))
+            for language in ("en", "zh-CN"):
+                self.assertTrue((self.out / f"poster.{language}.png").read_bytes().startswith(b"\x89PNG"))
 
 
 if __name__ == "__main__":

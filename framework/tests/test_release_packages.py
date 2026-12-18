@@ -378,7 +378,10 @@ def test_every_published_package_is_a_release_of_main():
     assert 'previous_tag_name="$PREVIOUS"' in notes
     assert ".inputs.pr_translations" in notes
     assert 'pr-digest.py --notes release-notes.md --tag "$TAG"' in notes
-    assert "git push" not in notes
+    assert "git push" not in notes and "release-assets/" not in notes
+    assert release["steps"][-1]["with"]["path"] == "out/release-digest/poster.*.html"
+    poster_files = jobs["poster"]["steps"][-1]["with"]["path"].splitlines()
+    assert poster_files == ["out/release-digest/poster.*.html", "out/release-digest/poster.*.png"]
     check = next(s for s in jobs["validate"]["steps"] if "--check-copy" in s.get("run", ""))
     assert check["if"] == "inputs.github_release"
     assert jobs["poster"]["needs"] == "release"
