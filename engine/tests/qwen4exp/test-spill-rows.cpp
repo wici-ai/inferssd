@@ -1,6 +1,10 @@
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
 #include "llama-attn-spill.h"
+#include "llama-kv-working-set.h"
+#ifdef TEST_CUDA_GATHER
+#include "ggml-cuda.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -329,7 +333,139 @@ static bool check_flash_attn_parity() {
     return ok;
 }
 
-int main() {
+// Run the real planner and custom node with host buffers standing in for the
+// device. The reference graph uses the original spill packer on every pass.
+static bool gather_on_host(ggml_backend_t, const ggml_tensor * k, const ggml_tensor * v,
+        ggml_tensor * hot_k, ggml_tensor * hot_v, ggml_tensor * out_k, ggml_tensor * out_v,
+        ggml_tensor *, const int32_t * plan, int32_t count) {
+    const int64_t padded = out_k->ne[2];
+    auto gather = [&](const ggml_tensor * src, ggml_tensor * cache, ggml_tensor * dst) {
+        const size_t bytes = src->nb[2];
+        std::memset(dst->data, 0, ggml_nbytes(dst));
+        for (int i = 0; i < count; ++i) {
+            const int slot = plan[padded + i];
+            GGML_ASSERT(slot >= 0 && slot < cache->ne[2]);
+            auto * hit = static_cast<char *>(cache->data) + slot*bytes;
+            if (plan[i] >= 0) {
+                GGML_ASSERT(plan[i] < src->ne[2]);
+                std::memcpy(hit, static_cast<const char *>(src->data) + plan[i]*bytes, bytes);
+            }
+            std::memcpy(static_cast<char *>(dst->data) + i*bytes, hit, bytes);
+        }
+    };
+    gather(k, hot_k, out_k);
+    gather(v, hot_v, out_v);
+    return true;
+}
+
+static bool check_hot_rows(ggml_backend_t backend = nullptr) {
+    auto gather = gather_on_host;
+    auto host = ggml_backend_cpu_buffer_type();
+    auto device = host;
+    if (backend) {
+        auto dev = ggml_backend_get_device(backend);
+        device = ggml_backend_dev_buffer_type(dev);
+        host = ggml_backend_dev_host_buffer_type(dev);
+        gather = reinterpret_cast<ggml_kv_gather_fn>(
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), GGML_KV_GATHER_PROC));
+        if (!gather || !host) {
+            return false;
+        }
+    }
+    constexpr int cells = 16384, top = 2048, tail = 3;
+    constexpr int capacity = 2*top, padded = GGML_PAD(top + tail, GGML_FLASH_ATTN_KQ_STRIDE);
+    ggml_context_ptr ctx(ggml_init({8*1024*1024, nullptr, false}));
+    ggml_context_ptr storage(ggml_init({ggml_tensor_overhead()*2, nullptr, true}));
+    auto * k = ggml_new_tensor_3d(storage.get(), GGML_TYPE_F16, 256, 2, cells);
+    auto * v = ggml_dup_tensor(storage.get(), k);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(storage.get(), host));
+    if (!buf || (backend && !gather(backend, k, v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0))) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+    for (int i = 0; i < ggml_nelements(k); ++i) {
+        static_cast<uint16_t *>(k->data)[i] = uint16_t(i ^ (i >> 16));
+        static_cast<uint16_t *>(v->data)[i] = uint16_t(~i ^ (i >> 16));
+    }
+    auto * sel = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, top + tail);
+    auto * ids = static_cast<int32_t *>(sel->data);
+    llama_kv_working_set ws(backend, gather, k, capacity, padded);
+    ws.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ws.ctx.get(), device));
+    ggml_tensor * args[] = {k, v, sel};
+    auto * mask = ggml_custom_4d(ctx.get(), GGML_TYPE_F16, padded, 1, 1, 1, args, 3,
+                                 llama_kv_working_set::pack, 1, &ws);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, mask);
+    auto * reference = llm_build_spilled_kv_rows(ctx.get(), top + tail, k, v, sel);
+    GGML_ASSERT(reference);
+    ggml_build_forward_expand(graph, reference);
+    std::vector<uint8_t> bytes(ggml_nbytes(ws.out_k));
+    auto equal_rows = [&](ggml_tensor * out, ggml_tensor * ref) {
+        ggml_backend_tensor_get(out, bytes.data(), 0, bytes.size());
+        return !std::memcmp(bytes.data(), ref->data, bytes.size());
+    };
+    auto check = [&]() {
+        return ggml_graph_compute_with_ctx(ctx.get(), graph, 4) == GGML_STATUS_SUCCESS &&
+               !std::memcmp(mask->data, sel->data, ggml_nbytes(mask)) &&
+               equal_rows(ws.out_k, k) && equal_rows(ws.out_v, v);
+    };
+
+    // Reverse order, invalid sentinels, repeated row and an incomplete pool.
+    for (int i = 0; i < top; ++i) {
+        ids[i] = top - i - 1;
+    }
+    ids[top] = -1;
+    ids[top + 1] = cells;
+    ids[top + 2] = 0;
+    if (!check() || ws.misses != top || !check() || ws.misses != top) {
+        return false;
+    }
+    // Simultaneous hits that collide in the directory must be independently removable.
+    ids[top] = 2*capacity + 1;
+    if (!check() || ws.misses != top + 1) {
+        return false;
+    }
+    auto * input = static_cast<uint16_t *>(mask->src[0]->data);
+    input[0] ^= 1;
+    ws.clock.invalidate(0);
+    if (!check() || ws.misses != top + 2) {
+        return false;
+    }
+    // Reuse some rows, pin hits near the end and force multiple CLOCK wraps.
+    for (int step = 1; step < 24; ++step) {
+        for (int i = 0; i < top + tail; ++i) {
+            ids[i] = (step*1024 + i*3) % cells;
+        }
+        if (!check()) {
+            return false;
+        }
+    }
+    std::fill_n(ids, top + tail, -1);
+    if (!check()) {
+        return false;
+    }
+    ws.clock.clear();
+    ids[0] = 0;
+    const auto previous = ws.misses;
+    return check() && ws.misses == previous + 1;
+}
+
+int main(int argc, char ** argv) {
+#ifdef TEST_CUDA_GATHER
+    if (argc == 2 && !std::strcmp(argv[1], "--cuda")) {
+        ggml_backend_ptr backend(ggml_backend_cuda_init(0));
+        return backend && check_hot_rows(backend.get()) ? 0 : 1;
+    }
+#else
+    GGML_UNUSED(argv);
+#endif
+    if (argc != 1) {
+        return 1;
+    }
+    if (!check_hot_rows()) {
+        std::fprintf(stderr, "CLOCK gather differs from the original FP16 spill path\n");
+        return 1;
+    }
     if (!check_rows(3, 3) || !check_rows(4, 2)) {
         std::fprintf(stderr, "Qwen4 compact K/V or mask differs from the selected source rows\n");
         return 1;

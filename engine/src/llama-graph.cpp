@@ -3388,7 +3388,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * sparse_prefix_vis,
              int64_t   sparse_prefix_offset,
-             int64_t   sparse_prefix_max) const {
+             int64_t   sparse_prefix_max,
+         const llama_kv_cache_context * row_cache) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const bool is_spilled_fa = use_flash_attn &&
@@ -3411,7 +3412,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         : 0;
     if (!cpu_spilled_decode && !sparse_prefix_vis && use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
             sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
-        if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
+        auto * packed = row_cache ? row_cache->build_hot_rows(ctx0, sched, il, k, v, kq_mask) : nullptr;
+        if (!packed) {
+            packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask);
+        }
+        if (packed) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
             // Rows are compacted to [0..count) within capacity (<= n_kv_max + KQ_STRIDE - 1);
             // dispatch dense FlashAttention directly without redundant GPU sparse compaction.

@@ -229,6 +229,12 @@ Elsewhere under engine/, engine/LICENSE covers the llama.cpp and ggml code and
 the code adapted from the projects listed above. InferSSD changes and additions
 there are licensed under Apache-2.0.
 
+7. BasinKV
+   https://github.com/zellige-ai/basinkv
+   The selected-row CLOCK working set and pinned host gather design are
+   adapted from revision f5262a7d978e392f50db947af8769dd1ac7e10c1.
+   Copyright 2026 Zellige. Licensed under Apache-2.0 (see LICENSE).
+
 Historical note: reference float math
 -------------------------------------
 

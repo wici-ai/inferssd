@@ -8323,6 +8323,10 @@ static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_ab
     cuda_ctx->abort_callback_data = abort_callback_data;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "kv-gather.cuh"
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -8331,6 +8335,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, GGML_KV_GATHER_PROC) == 0) {
+        return (void *) (ggml_kv_gather_fn) ggml_backend_cuda_kv_gather;
+    }
+#endif
     if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_kv_stream_v1;
     }

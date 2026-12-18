@@ -65,6 +65,14 @@ window using available host RAM even when `kv.spill_directory` is empty: the cac
 resident in VRAM and spills only the overflow layers to host RAM as context grows, staging
 their attention inputs back to the layer's GPU and restoring them when context shrinks.
 
+For Qwen4-35B-A3B with F16 K and V, `LLAMA_KV_DYNAMIC_Q8=0` disables automatic KV
+compression. On a single sequence without MTP, CUDA can keep 4,096 selected rows per
+spilled attention layer in a CLOCK cache during single-token decode. This requires
+pinned host KV, sparse index output, GPU FlashAttention and enough free KV budget
+for both the mirror and compact inputs. The CPU keeps every row. At release,
+`[ssd_kv_hot]` reports hits, misses and allocated device bytes. Prefill, CPU attention,
+quantized caches and SSD-backed layers use their existing paths.
+
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
 has room for the cache and the original devices can stage the active layers. The

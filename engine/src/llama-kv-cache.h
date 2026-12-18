@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+struct llama_kv_working_set;
 struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
@@ -208,6 +209,9 @@ public:
     bool reserve_cells(uint32_t n_tokens) override;
     bool fit_cells(uint32_t n_tokens) override;
     uint32_t get_generation() const override;
+
+    ggml_tensor * build_hot_rows(ggml_context * ctx, ggml_backend_sched_t sched, int32_t il,
+                                 ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & sel);
 
     // layer residency inspection (for telemetry and tests)
     kv_tier  get_layer_tier(int32_t il) const;
@@ -748,6 +752,10 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+    std::unordered_map<int32_t, std::unique_ptr<llama_kv_working_set>> working_sets;
+    void release_working_set(const kv_layer & layer);
+    void reclaim_working_sets();
+    void invalidate_working_sets();
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -835,6 +843,11 @@ public:
     //
     // llama_kv_cache_context specific API
     //
+
+    ggml_tensor * build_hot_rows(ggml_context * ctx, ggml_backend_sched_t sched, int32_t il,
+                                 ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & sel) const {
+        return kv->build_hot_rows(ctx, sched, il, k, v, sel);
+    }
 
     uint32_t get_n_kv() const;
     uint32_t get_generation() const;

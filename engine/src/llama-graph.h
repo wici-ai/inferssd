@@ -1422,7 +1422,8 @@ struct llm_graph_context {
                     int   il,
             ggml_tensor * sparse_prefix_vis = nullptr,
                 int64_t   sparse_prefix_offset = 0,
-                int64_t   sparse_prefix_max = 0) const;
+                int64_t   sparse_prefix_max = 0,
+            const llama_kv_cache_context * row_cache = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

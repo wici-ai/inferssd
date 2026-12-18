@@ -1004,7 +1004,10 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, n_sel, kq_scale, il);
+    const bool hot_rows = model.type == LLM_TYPE_35B_A3B && hparams.indexer_top_k == 2048 &&
+            hparams.indexer_kpool == 4 && hparams.n_mtp == 0 && sel->type == GGML_TYPE_I32;
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, n_sel, kq_scale, il,
+                                       nullptr, 0, 0, hot_rows ? mctx_cur : nullptr);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

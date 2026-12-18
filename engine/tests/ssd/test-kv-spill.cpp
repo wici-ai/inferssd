@@ -25,6 +25,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-kv-gather.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
@@ -168,6 +169,13 @@ struct fake_gpu_growable {
         return s_cpu_get_committed(buf);
     }
     static void * get_proc_address(ggml_backend_reg_t, const char * name) {
+        if (std::strcmp(name, GGML_KV_GATHER_PROC) == 0) {
+            // The placement test only probes support, it never runs the graph.
+            static ggml_kv_gather_fn probe = [](ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+                    ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                    const int32_t * plan, int32_t) { return plan == nullptr; };
+            return reinterpret_cast<void *>(probe);
+        }
         if (std::strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
             return reinterpret_cast<void *>(&get_growable);
         }
@@ -648,6 +656,63 @@ bool test_shared_multi_cache_budget(ggml_backend_t cpu, fake_gpu_growable & gpu,
     ok = require(budget->device_used[&gpu.device] == 0 && budget->host_used == 0 && budget->total_spilled_layers == 0,
         "shared budget unregistered cleanly on cache destruction") && ok;
     return ok;
+}
+
+// The indexer and attention share a device limit. It fits the next bucket exactly
+// with two resident attention layers, one indexer layer and the staging reserve.
+bool test_hot_rows_growth(ggml_backend_t cpu, fake_gpu_growable & gpu) {
+    using T = llama_kv_cache::kv_tier;
+    constexpr uint32_t step = 256, before = 8 * step, after = before + step;
+    constexpr size_t bytes = 2 * row * sizeof(ggml_fp16_t);
+    auto attn_model = make_model(4);
+    auto idx_model = make_model(1);
+    attn_model->hparams.indexer_top_k = step;
+    auto budget = std::make_shared<llama_kv_spill_budget>();
+    budget->host_spill = true;
+    budget->host_buft = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+    budget->driver_host_buft = ggml_backend_cpu_buffer_type();
+    budget->dynamic_q8 = false;
+    budget->host_limit = SIZE_MAX;
+    budget->device_limit[&gpu.device] = after * (3 * bytes + bytes + sizeof(float));
+    auto & used = budget->device_used[&gpu.device];
+    size_t at_sync = 0;
+    budget->synchronize = [&](int32_t) { if (!at_sync) { at_sync = used; } };
+    ggml_backend_t backends[] = { &gpu.backend, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 128, false, false));
+    bool ok = true;
+    {
+        llama_kv_cache idx(*idx_model, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true,
+                           after, 1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "", step, &gpu.device);
+        llama_kv_cache attn(*attn_model, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true,
+                            after, 1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "", step, &gpu.device);
+        if (!require(idx.set_kv_spill(budget) && attn.set_kv_spill(budget) &&
+                    idx.grow_cells(before) && attn.grow_cells(before) &&
+                    attn.get_n_layers_in_tier(T::HOST) == 2 && used == before * 3 * bytes,
+                    "two pinned layers before mirror allocation")) {
+            return false;
+        }
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 32, nullptr, true }));
+        auto mirror = [&](uint32_t n) {
+            auto * k = view(ctx.get(), attn, 0, 3, n);
+            auto * v = view(ctx.get(), attn, 1, 3, n);
+            auto * sel = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, step);
+            return attn.build_hot_rows(ctx.get(), sched.get(), 3, k, v, sel);
+        };
+        ok = require(mirror(before) && used > before * 3 * bytes, "charge the optional mirror") && ok;
+        const size_t charged = used;
+        at_sync = 0;
+        ok = require(idx.grow_cells(before) && used == charged && !at_sync, "no-op growth retains the mirror") && ok;
+        ok = require(idx.grow_cells(after) && at_sync == charged && idx.get_layer_tier(0) == T::RESIDENT &&
+                     used == (after + 2 * before) * bytes, "reclaim before indexer placement") && ok;
+        ok = require(attn.grow_cells(after) && attn.get_n_layers_in_tier(T::RESIDENT) == 2 &&
+                     budget->total_spilled_layers == 2 && budget->host_used == after * 2 * bytes &&
+                     used == after * 3 * bytes, "attention growth keeps both resident layers") && ok;
+        ok = require(!mirror(after) && used == after * 3 * bytes, "reserve staging before readmitting a mirror") && ok;
+        idx.trim_cells(before);
+        attn.trim_cells(before);
+        ok = require(mirror(before) && used == charged, "readmit from space released by trim") && ok;
+    }
+    return require(!used && !budget->host_used && !budget->total_spilled_layers, "mirror teardown balanced") && ok;
 }
 
 // Test 8: Real discrete GPU hardware VMM -> Host RAM -> SSD -> VMM + real GPU scheduler graph execution.
@@ -3984,6 +4049,7 @@ int main() {
         ok = test_reused_layer_priority(directory) && ok;
         ok = test_mixed_tier_scheduler_graph(cpu, gpu, directory) && ok;
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
+        ok = test_hot_rows_growth(cpu, gpu) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;

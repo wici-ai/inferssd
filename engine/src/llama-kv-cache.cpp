@@ -1,4 +1,6 @@
 #include "llama-kv-cache.h"
+#include "ggml-attn-sparse.h"
+#include "llama-kv-working-set.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -871,12 +873,14 @@ llama_kv_cache::~llama_kv_cache() {
             old_spill = std::move(spill);
         }
         for (const auto & layer : layers) {
+            release_working_set(layer);
             budget_account(layer, layer.tier, layer.n_committed, kv_tier::RESIDENT, 0);
         }
     }
 }
 
 void llama_kv_cache::clear(bool data) {
+    invalidate_working_sets();
     if (kv_shared) {
         return;
     }
@@ -1377,6 +1381,8 @@ void llama_kv_cache::budget_account(const kv_layer & layer, kv_tier old_tier, ui
 }
 
 void llama_kv_cache::rebind_layer_views(kv_layer & layer) {
+    // The layer's host allocation may have moved or changed tier.
+    release_working_set(layer);
     layer.k        = layer.k_store.t;
     layer.v        = layer.v_store.t;
     layer.k_stream = layer.k_store.streams;
@@ -1821,6 +1827,123 @@ uint32_t llama_kv_cache::get_n_layers_in_tier(kv_tier tier) const {
         }
     }
     return count;
+}
+
+void llama_kv_cache::invalidate_working_sets() {
+    for (auto & item : working_sets) {
+        item.second->clock.clear();
+    }
+}
+
+void llama_kv_cache::release_working_set(const kv_layer & layer) {
+    auto it = working_sets.find(layer.il);
+    if (it == working_sets.end()) {
+        return;
+    }
+    auto & ws = *it->second;
+    const size_t bytes = ggml_backend_buffer_get_size(ws.buffer.get());
+    auto & used = spill_budget->device_used.at(layer.home_dev);
+    GGML_ASSERT(used >= bytes);
+    used -= bytes;
+    LLAMA_LOG_INFO("[ssd_kv_hot] layer=%u hits=%llu misses=%llu bytes=%zu\n", layer.il,
+                   (unsigned long long) ws.hits, (unsigned long long) ws.misses, bytes);
+    working_sets.erase(it);
+}
+
+// The indexer can grow before attention. Reclaim mirrors across their shared
+// budget before either planner decides which full layers can stay resident.
+void llama_kv_cache::reclaim_working_sets() {
+    if (!spill_budget || !spill_budget->total_spilled_layers) {
+        return;
+    }
+    std::vector<llama_kv_cache *> owners;
+    {
+        std::lock_guard<std::mutex> lock(g_spill_registry_mutex);
+        for (auto * cache : g_spill_registry.at(spill_budget.get())) {
+            if (!cache->working_sets.empty()) {
+                owners.push_back(cache);
+            }
+        }
+    }
+    if (owners.empty()) {
+        return;
+    }
+    // Drain graphs holding the output tensors and pack userdata. The sync
+    // callback may itself access the spill registry.
+    spill_budget->synchronize(0);
+    for (auto * cache : owners) {
+        for (const auto & layer : cache->layers) {
+            cache->release_working_set(layer);
+        }
+        ++cache->generation;
+    }
+}
+
+ggml_tensor * llama_kv_cache::build_hot_rows(ggml_context * ctx, ggml_backend_sched_t sched, int32_t il,
+        ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & sel) {
+    if (kv_shared || !spill_budget || !spill_budget->synchronize || can_dynamic_q8() ||
+            n_stream != 1 || n_seq_max != 1 || hparams.no_alloc ||
+            !sel || !ggml_is_vector(sel) || sel->type != GGML_TYPE_I32 || !ggml_is_contiguous(sel) ||
+            k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || !ggml_are_same_shape(k, v) ||
+            k->ne[3] != 1 || k->nb[2] % 16 != 0 || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
+            !is_tensor_host_pinned(k) || !is_tensor_host_pinned(v)) {
+        return nullptr;
+    }
+
+    // Two complete top-k selections leave room for turnover between queries.
+    const int64_t capacity = 2LL*hparams.indexer_top_k;
+    const int64_t packed = GGML_PAD(sel->ne[0], GGML_FLASH_ATTN_KQ_STRIDE);
+    const auto & layer = layers[map_layer_ids.at(il)];
+    if (layer.tier != kv_tier::HOST || layer.quantized || layer.reuse_count != 1 ||
+            packed > capacity || capacity + packed >= k->ne[2] || k->ne[2] > INT32_MAX) {
+        return nullptr;
+    }
+
+    auto it = working_sets.find(il);
+    if (it == working_sets.end()) {
+        const auto dev = layer.home_dev;
+        ggml_backend_t backend = nullptr;
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            auto * candidate = ggml_backend_sched_get_backend(sched, i);
+            if (ggml_backend_get_device(candidate) == dev) {
+                backend = candidate;
+                break;
+            }
+        }
+        auto gather = reinterpret_cast<ggml_kv_gather_fn>(
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), GGML_KV_GATHER_PROC));
+        if (!backend || !gather || !gather(backend, k, v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0)) {
+            return nullptr;
+        }
+
+        auto ws = std::make_unique<llama_kv_working_set>(backend, gather, k, capacity, packed);
+        auto buft = ggml_backend_dev_buffer_type(dev);
+        const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ws->ctx.get(), buft);
+        auto & used = spill_budget->device_used[dev];
+        const auto limit = spill_budget->device_limit.find(dev);
+        const size_t reserve = device_stage_reserve(dev, layer.n_committed);
+        if (limit == spill_budget->device_limit.end() || used > limit->second ||
+                reserve > limit->second - used || bytes > limit->second - used - reserve) {
+            return nullptr;
+        }
+        ws->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ws->ctx.get(), buft));
+        if (!ws->buffer || ggml_backend_buffer_get_size(ws->buffer.get()) > limit->second - used - reserve) {
+            return nullptr;
+        }
+        used += ggml_backend_buffer_get_size(ws->buffer.get());
+        it = working_sets.emplace(il, std::move(ws)).first;
+    }
+
+    auto & ws = *it->second;
+    if (packed != ws.out_k->ne[2] || ws.out_k->nb[2] != k->nb[2]) {
+        return nullptr;
+    }
+    ggml_tensor * args[] = { k, v, sel };
+    sel = ggml_custom_4d(ctx, GGML_TYPE_F16, packed, 1, 1, 1, args, 3, llama_kv_working_set::pack, 1, &ws);
+    ggml_set_name(sel, "spilled_kv_hot_mask");
+    k = ws.out_k;
+    v = ws.out_v;
+    return sel;
 }
 
 bool llama_kv_cache::is_tensor_host_pinned(const ggml_tensor * t) const noexcept {
@@ -4114,6 +4237,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     const uint32_t n_old = get_size();
     if (spill_budget) {
+        reclaim_working_sets();
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
         spill_budget->active_cells = std::max(spill_budget->active_cells, logical_n);
         plan_and_apply_spills(n_old, n, restoring);
@@ -4479,6 +4603,8 @@ void llama_kv_cache::trim_cells(uint32_t n) {
         return;
     }
 
+    // Even a same-size fit can promote layers after a change in headroom.
+    reclaim_working_sets();
     for (const auto & cells : v_cells) {
         n = std::max(n, cells.used_max_p1());
     }
@@ -4801,6 +4927,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    invalidate_working_sets();
     if (kv_shared) {
         return;
     }
@@ -4923,6 +5050,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    invalidate_working_sets();
     if (kv_shared) {
         return;
     }
@@ -4971,6 +5099,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    invalidate_working_sets();
     if (kv_shared) {
         return;
     }
@@ -5050,6 +5179,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         }
     }
 
+    for (auto & item : working_sets) {
+        auto * buf = item.second->buffer.get();
+        ret[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
+    }
     return ret;
 }
 
@@ -5972,6 +6105,12 @@ ggml_tensor * llama_kv_cache::get_v_rot(int32_t il) const {
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
     if (kv_shared) {
         return;
+    }
+    // Also covers writes by prefill and CPU-routed decode, including graph replay.
+    for (auto & item : working_sets) {
+        for (uint32_t row : sinfo.idxs[0]) {
+            item.second->clock.invalidate(row);
+        }
     }
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
@@ -7365,6 +7504,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    invalidate_working_sets();
     GGML_UNUSED(flags);
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
