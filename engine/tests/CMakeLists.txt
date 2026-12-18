@@ -1582,7 +1582,7 @@ endif()
 # unit: model-free tests that require neither a GPU nor cgroup setup.
 # Keep this list explicit: other synthetic tests may still require Linux I/O facilities.
 foreach(unit_test ssd_prefill_cost test-reasoning-budget
-                  test-server-runtime-routing test-server-reasoning-effort test-server-usage-events
+                  test-server-runtime-routing test-server-reasoning-effort
                   test-dsv41-engram
                   kv_cache_iswa_state_at kv_cache_ple_image)
     if (TEST ${unit_test})

@@ -1604,6 +1604,7 @@ static void test_shutdown_keeps_only_foreground_states(const fs::path & work) {
     params.model.path = (work / "model.gguf").string();
     // three slots of the model's 512 tokens in one cache: the slots never run out of shared space
     params.n_ctx = 3 * 512;
+    params.ctx_shift = true;
     params.n_batch = params.n_ubatch = 128;
     params.n_parallel = 3;
     params.kv_unified = true;
@@ -1629,10 +1630,13 @@ static void test_shutdown_keeps_only_foreground_states(const fs::path & work) {
             server_task task(SERVER_TASK_TYPE_COMPLETION);
             task.id = reader.get_new_id();
             task.tokens = server_tokens(prompt, false);
-            task.params.n_predict = 4000;
+            // Keep generating even if the reader is descheduled for a whole context.
+            task.params.n_predict = -1;
+            task.params.n_keep = (int) prompt.size();
             task.params.stream = true;
             task.params.sampling.temp = 0;
             if (marked) {
+                task.id_slot = 1;
                 task.params.cache_prompt = false;
                 task.side_job_ready_ms = ggml_time_ms();
             }
@@ -1652,6 +1656,10 @@ static void test_shutdown_keeps_only_foreground_states(const fs::path & work) {
         generate(background_reader, background, true);
         generate(foreground_reader, foreground, false);
         run.stop();
+        // A completed background job clears its rows and would make the cold restart check pass trivially.
+        const auto mem = llama_get_memory(run.server.get_llama_context());
+        require(llama_memory_seq_pos_max(mem, 1) >= (llama_pos) background.size() - 1,
+                "the background slot must still hold its prompt when keep_states runs");
         run.server.keep_states();
     }
     server_run restarted(params);

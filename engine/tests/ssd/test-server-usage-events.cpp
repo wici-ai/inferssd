@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -80,6 +81,7 @@ static std::vector<json> events(const std::filesystem::path & directory) {
     std::ifstream      in(directory / "usage-events.jsonl", std::ios::binary);
     std::vector<json>  result;
     for (std::string line; std::getline(in, line);) {
+        require(!in.eof(), "a usage record must end with a newline");
         result.push_back(json::parse(line));
     }
     return result;
@@ -254,8 +256,11 @@ static exchange call(const server_http_context::handler_t & route, const std::st
 
 // a response's body, all of a stream's chunks included
 static std::string body_of(server_http_res & res) {
-    std::string data = res.data;
-    for (bool more = res.is_stream(); more;) {
+    if (!res.is_stream()) {
+        return res.data;
+    }
+    std::string data;
+    for (bool more = true; more;) {
         std::string chunk;
         more = res.next(chunk);
         data += chunk;
@@ -315,15 +320,20 @@ static std::pair<json, json> single_request(const std::vector<json> & lines) {
     const json & received = lines[0];
     const json & finalized = lines[1];
     require(received.at("request_id") == finalized.at("request_id"), "the two events name one request");
-    for (const auto & [key, value] : received.items()) {
-        static const std::vector<std::string> keys = { "event_id", "type", "request_id", "occurred_at", "route",
-                                                       "client", "user_agent" };
-        require(std::find(keys.begin(), keys.end(), key) != keys.end(), "unexpected field " + key);
-    }
-    for (const char * key : { "event_id", "type", "request_id", "occurred_at", "token_count", "input_tokens",
-                              "output_tokens", "cached_tokens", "prompt_ms", "output_ms", "outcome" }) {
-        require(finalized.contains(key), std::string("usage_finalized lacks ") + key);
-    }
+    const auto check_fields = [](const json & event, std::initializer_list<const char *> required,
+                                 std::initializer_list<const char *> optional) {
+        size_t expected = required.size();
+        for (const char * key : required) {
+            require(event.contains(key), std::string("missing field ") + key);
+        }
+        for (const char * key : optional) {
+            expected += event.contains(key);
+        }
+        require(event.size() == expected, "unexpected fields in " + event.dump());
+    };
+    check_fields(received, { "event_id", "type", "request_id", "occurred_at", "route" }, { "client", "user_agent" });
+    check_fields(finalized, { "event_id", "type", "request_id", "occurred_at", "token_count", "input_tokens",
+                              "output_tokens", "cached_tokens", "prompt_ms", "output_ms", "outcome" }, { "error" });
     require(finalized.contains("error") == (finalized.at("outcome") == "failed"), "only a failed request has an error");
     const std::string id = received.at("event_id");
     const auto colon = id.rfind(':');
@@ -354,7 +364,7 @@ static exchange endless_stream(usage_server & server, int chunks) {
             json{ { "prompt", "Once upon a time" }, { "n_predict", -1 }, { "ignore_eos", true }, { "stream", true } });
     require(res->status == 200 && res->is_stream(), "the endless completion did not stream");
     int seen = 0;
-    std::string data = res->data;
+    std::string data;
     while (seen < chunks) {
         std::string chunk;
         require(res->next(chunk), "the endless stream ended");

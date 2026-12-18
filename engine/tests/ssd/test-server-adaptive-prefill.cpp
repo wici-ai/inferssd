@@ -15,8 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <map>
 #include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1620,7 +1620,7 @@ int main(int argc, char ** argv) {
                 server_http_req hreq{ {}, headers, "/v1/messages", "", body.dump(), {}, keep_going };
                 auto resp = s.routes->post_anthropic_messages(hreq);
                 require(resp != nullptr, "background test: no response");
-                std::string data = resp->data;
+                std::string data = resp->is_stream() ? std::string() : resp->data;
                 for (bool more = resp->is_stream(); more;) {
                     std::string chunk;
                     more = resp->next(chunk);
