@@ -38,10 +38,10 @@ class CheckLayoutTests(unittest.TestCase):
         for path in bad:
             self.assertTrue(any(path in err for err in errors), f"expected rejection for {path}: {errors}")
 
-    def test_rejects_unexpected_root_and_native_tests_outside_engine(self):
-        errors = check_layout.check_paths(["CONTRIBUTING.md", "tests/foo.cpp"])
-        self.assertTrue(any("unexpected root item: CONTRIBUTING.md" in e for e in errors))
-        self.assertTrue(any("native test outside engine/tests: tests/foo.cpp" in e for e in errors))
+    def test_rejects_unexpected_root_items(self):
+        errors = check_layout.check_paths(["CONTRIBUTING.md", "tests/foo.cpp", "tests/test-foo.py"])
+        for path in ("CONTRIBUTING.md", "tests/foo.cpp", "tests/test-foo.py"):
+            self.assertIn("unexpected root item: " + path, errors)
 
 
 if __name__ == "__main__":
