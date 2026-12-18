@@ -2,9 +2,9 @@
 
 ## Where a test goes
 
-Place each test where you can reproduce the behavior it checks, and check each behavior once, in the cheapest place
-that reproduces it: a test that repeats another adds run time and no coverage. The table shows when it runs during the
-author's [pre-PR self-check](../../AGENTS.md#pre-pr-self-check), the
+Place each test where you can reproduce the behavior it checks. The table gives every behavior one place, so it
+is checked there and not again in another row: a second copy adds run time and no coverage. The table also shows when
+a test runs during the author's [pre-PR self-check](../../AGENTS.md#pre-pr-self-check), the
 [automated review](../../AGENTS.md#review-workflow-and-responsibility-boundaries) with Hosted CI, and the release
 check. The release check runs the candidate commit on each device and model listed together on the release page.
 
