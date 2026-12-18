@@ -1882,9 +1882,11 @@ def _read_tool_call(events, done):
 
 
 def _e2e_chat_completions(cfg):
-    """A Chat Completions client's tool round trip: list the model, stream one forced tool call, send the call
-    back with its result. The second request differs from the first only by those two messages, so the first is
-    its prefix under every chat template and must be reused."""
+    """List the model, stream one forced tool call, then replay it with its result.
+
+    Keep the tool settings fixed because templates can render them before the user message.
+    The trailing generation prompt can change when the assistant turn becomes history.
+    """
     url, timeout = cfg["base_url"], cfg["timeout"]
     path = "/v1/chat/completions"
     props = cfg["props"]
@@ -1902,9 +1904,10 @@ def _e2e_chat_completions(cfg):
                    stream_options={"include_usage": True})
     events, done = _http_post_sse_events(url, path, request, timeout)
     assistant, usage = _read_tool_call(events, done)
-    body["messages"].extend([assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"],
-                                       "content": "7294"}])
-    _, reply = _http_post_json(url, path, dict(body, stream=False, max_tokens=cfg["e2e_output_tokens"]), timeout)
+    result = {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "content": "7294"}
+    replay = dict(body, messages=body["messages"] + [assistant, result], stream=False,
+                  max_tokens=cfg["e2e_output_tokens"])
+    _, reply = _http_post_json(url, path, replay, timeout)
     # What the model does with the result, and whether it finishes within the limit, is the model's.
     finish = reply["choices"][0]["finish_reason"]
     if finish not in ("stop", "length", "tool_calls"):

@@ -98,8 +98,8 @@ class VerifyLocalTests(unittest.TestCase):
                     unittest.mock.patch.object(verify_local, "_http_post_json", return_value=(200, reply)) as second:
                 result = verify_local._e2e_chat_completions(cfg)
             sent, replay = first.call_args.args[2], second.call_args.args[2]
-            # Only the generated call and its result are added, so every template renders the same prefix.
-            self.assertEqual(replay["messages"][:1], sent["messages"][:1])
+            self.assertEqual([m["role"] for m in sent["messages"]], ["user"])
+            self.assertEqual(replay["messages"][:1], sent["messages"])
             self.assertEqual([m["role"] for m in replay["messages"][1:]], ["assistant", "tool"])
             for key in ("tools", "tool_choice", "parallel_tool_calls", "model", "temperature"):
                 self.assertEqual(replay[key], sent[key])
