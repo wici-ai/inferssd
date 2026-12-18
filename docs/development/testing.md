@@ -2,18 +2,18 @@
 
 ## Where a test goes
 
-Tests are there to cover many scenarios. Each one goes where the behavior it checks can be reproduced, and that
-place decides which of the three stages runs it: the author's [pre-PR self-check](../../AGENTS.md#pre-pr-self-check),
-the [automated review](../../AGENTS.md#review-workflow-and-responsibility-boundaries) with Hosted CI, and the release
-check, which runs the commit to release on every device and model a release page shows.
+Place each test where you can reproduce the behavior it checks. The table shows when it runs during the
+author's [pre-PR self-check](../../AGENTS.md#pre-pr-self-check), the
+[automated review](../../AGENTS.md#review-workflow-and-responsibility-boundaries) with Hosted CI, and the release
+check. The release check runs the candidate commit on each device and model listed together on the release page.
 
 | Reproducing the behavior needs | Write | Pre-PR self-check | Automated review | Release check |
 | --- | --- | --- | --- | --- |
 | Engine code and what a hosted runner offers (CPU, files, a memory limit), with no downloaded model or external network access | A native test in [engine/tests](../../engine/tests), registered with `inferssd_ci_test` | `check-native.py` | [Hosted CI](#hosted-ci) when native jobs run, on each OS that registers the test | Not run |
-| A GPU or other hardware a hosted runner lacks, with no downloaded model | A native test executable kept out of CTest so it never takes a shared device on its own | The author, on an owned device, who names it in the PR description | The reviewer can run it on a matching device | Not run |
-| A real model on a real device, to show that outputs, routes, launch and speed are what the base gives | Nothing: the comparison of two builds covers every change | [verify-local.py](../../scripts/dev/verify-local.py) Phase 1, base against candidate | Base against the pull request, on the reviewer's devices for the backends the change touches | The commit's reproducible and default runs and the benchmark figures |
+| A GPU or other hardware a hosted runner lacks, with no downloaded model | A native test executable kept out of CTest so it never takes a shared device on its own | The author runs it on an owned device and names the test in the PR description | The reviewer can run it on a matching device | Not run |
+| A real model on a real device to compare outputs, routes, launch settings and speed against the base | No new test. Use the existing comparison requests. | [verify-local.py](../../scripts/dev/verify-local.py) Phase 1, base against candidate | Base against the pull request on the devices selected for the change | The commit's reproducible and default runs and the benchmark figures |
 | A real model on a real device, for a client workflow that no fixture reproduces | A scenario of the [end-to-end suite](pr-verification.md) in `verify-local.py` | `verify-local.py` Phase 2 | Not run | The suite |
-| Python code | A Python test in [framework/tests](../../framework/tests) for `framework/` or [scripts/tests](../../scripts/tests) for `scripts/` | `preflight.py`, with `--python` for the framework | The Python jobs discover framework tests with pytest. A new script test file is listed in the [lint job](../../.github/workflows/ci.yml) and in `SCRIPT_TESTS` of [preflight.py](../../scripts/dev/preflight.py). | Not run |
+| Python code | A Python test in [framework/tests](../../framework/tests) for `framework/` or [scripts/tests](../../scripts/tests) for `scripts/` | [preflight.py](../../scripts/dev/preflight.py) with `--python` for the framework. Add new script test files to `SCRIPT_TESTS`. | The Python jobs discover framework tests with pytest. List new script test files in the [lint job](../../.github/workflows/ci.yml) too. | Not run |
 
 - A GGUF that the test writes itself, or a vocabulary bundled under [engine/models](../../engine/models), is not a
   downloaded model. Server, slot and chat behavior built on one belongs in the first row: `test-server-anthropic-stream`
@@ -24,11 +24,11 @@ check, which runs the commit to release on every device and model a release page
 - Add a case to the existing test executable for the code it covers. Start a new executable only for code that no test
   covers yet. Each extra target adds a link step on every platform that builds it.
 - A model run does not replace the [regression test for a behavior fix](pr-verification.md#evidence-by-kind-of-change).
-  Put that test in the first row that reproduces the defect. The comparison rows only compare two builds, so a check
-  of one behavior does not go into their requests.
-- An end-to-end scenario is a client workflow, not a check for one bug, and it runs on every model of a release. It
-  asserts what holds for all of them (the protocol, token counts, cache reuse), not the wording of an answer, and
-  it does not repeat what a first-row test already checks.
+  Put that test in the first row that reproduces the defect. Keep checks for individual bugs out of the requests
+  used to compare two builds.
+- In an end-to-end scenario, avoid repeating checks that a native test already covers. The release check runs the
+  core scenarios on every model. Optional scenarios such as vision require the corresponding inputs. Check protocol
+  behavior, token accounting and cache reuse across models. Avoid assertions about the wording of an answer.
 - Register each test executable with CTest or document how to run it in a comment beside its target in
   [engine/tests/CMakeLists.txt](../../engine/tests/CMakeLists.txt).
 - The Python HTTP suite under `engine/tools/server/tests` comes with `llama.cpp` and downloads its models, so no gate
