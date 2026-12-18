@@ -117,6 +117,67 @@ static void test_oaicompat_chat_final_contains_reasoning() {
             "final chat response should keep post-thinking content separate");
 }
 
+static void test_chat_tool_stream_and_usage() {
+    server_task_result_cmpl_partial part{};
+    part.n_decoded = 1;
+    part.oaicompat_cmpl_id = "chatcmpl-tools";
+    part.oaicompat_msg_diffs = {
+        {"plan", "", std::string::npos, {}},
+        {"", "", 0, {"read", "{\"x\":", "a"}},
+        {"", "text", std::string::npos, {}},
+        {"", "", 1, {"list", "{\"y\":", "b"}},
+        {"", "", 0, {"", "42}", ""}},
+        {"", "", 1, {"", "3}", ""}},
+    };
+    const auto chunks = part.to_json_oaicompat_chat();
+    require(chunks.size() == 7 && chunks[0]["choices"][0]["delta"]["role"] == "assistant",
+            "chat stream must start with the assistant role");
+    std::string args[2];
+    for (const auto & chunk : chunks) {
+        const auto & choice = chunk.at("choices").at(0);
+        require(chunk.at("id") == part.oaicompat_cmpl_id && choice.at("finish_reason").is_null() &&
+                !chunk.contains("usage"), "partial chunk finalized a chat or changed id");
+        const auto & delta = choice.at("delta");
+        if (!delta.contains("tool_calls")) {
+            continue;
+        }
+        const auto & call = delta.at("tool_calls").at(0);
+        const size_t i = call.at("index");
+        require(i < 2, "unknown tool index");
+        if (args[i].empty()) {
+            require(call.at("id") == (i ? "b" : "a") && call.at("function").at("name") == (i ? "list" : "read"),
+                    "tool header bound to the wrong index");
+        }
+        args[i] += call.at("function").at("arguments").get<std::string>();
+    }
+    require(chunks[1]["choices"][0]["delta"] == json{{"reasoning_content", "plan"}} &&
+            chunks[3]["choices"][0]["delta"] == json{{"content", "text"}} &&
+            args[0] == "{\"x\":42}" && args[1] == "{\"y\":3}", "interleaved deltas crossed streams");
+
+    server_task_result_cmpl_final final{};
+    final.oaicompat_cmpl_id = part.oaicompat_cmpl_id;
+    final.oaicompat_msg.tool_calls = {{"read", args[0], "a"}, {"list", args[1], "b"}};
+    final.include_usage = true;
+    final.n_decoded = 9;
+    final.n_prompt_tokens = 50;
+    final.n_prompt_tokens_cache = 30;
+    final.stop = STOP_TYPE_EOS;
+    const auto end = final.to_json_oaicompat_chat_stream();
+    require(end.size() == 2 && end[0]["choices"][0]["finish_reason"] == "tool_calls" &&
+            !end[0].contains("usage") && end[1]["choices"].empty(), "expected tool finish then usage");
+    const auto & usage = end[1].at("usage");
+    require(usage.at("prompt_tokens") == 50 && usage.at("completion_tokens") == 9 &&
+            usage.at("total_tokens") == 59 && usage.at("prompt_tokens_details").at("cached_tokens") == 30,
+            "cached tokens count once in total usage");
+    final.stop = STOP_TYPE_LIMIT;
+    final.oaicompat_msg.tool_calls.back().arguments = "{";
+    final.include_usage = false;
+    const auto cut = final.to_json_oaicompat_chat_stream();
+    require(cut.size() == 1 && cut[0]["choices"][0]["finish_reason"] == "length" &&
+            final.to_json_oaicompat_chat()["choices"][0]["finish_reason"] == "length",
+            "a truncated tool call must not be reported as complete");
+}
+
 static void test_full_removal_keeps_exact_shorter_without_checkpoint() {
     server_prompt_cache cache(0, 0);
 
@@ -1600,6 +1661,7 @@ int main() {
     test_find_checkpoint_before_tail_truncation_pos();
     test_oaicompat_chat_streams_reasoning_delta();
     test_oaicompat_chat_final_contains_reasoning();
+    test_chat_tool_stream_and_usage();
     test_full_removal_keeps_exact_shorter_without_checkpoint();
     test_memory_refusal_is_local_to_the_request();
     test_adaptive_lookup_compares_reusable_lengths();

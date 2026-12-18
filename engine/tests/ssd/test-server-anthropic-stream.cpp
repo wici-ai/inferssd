@@ -238,15 +238,6 @@ static void check_slot_start_preserves_first_delta() {
 static void check_cli_first_result(common_params params) {
     server_context context;
     require(context.load_model(params), "could not load CLI fixture");
-    auto reader = context.get_response_reader();
-    server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.id = reader.get_new_id();
-    task.cli = true;
-    task.cli_prompt = "Hello";
-    task.params.stream = true;
-    task.params.n_predict = 1;
-    reader.post_task(std::move(task));
-
     struct worker {
         server_context & context;
         std::thread thread;
@@ -255,6 +246,29 @@ static void check_cli_first_result(common_params params) {
             thread.join();
         }
     } run{context, std::thread([&] { context.start_loop(); })};
+
+    // Fill the fixture's single 128-token slot exactly, then exceed it. Neither prompt
+    // leaves room for a generated token. The CLI request below must reuse the slot.
+    for (int count : {128, 129}) {
+        auto rejected = context.get_response_reader();
+        server_task over(SERVER_TASK_TYPE_COMPLETION);
+        over.id = rejected.get_new_id();
+        over.tokens = server_tokens(llama_tokens(count, 42), false);
+        over.params.n_predict = 1;
+        rejected.post_task(std::move(over));
+        auto result = rejected.next([] { return false; });
+        auto * error = dynamic_cast<server_task_result_error *>(result.get());
+        require(error && error->err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE &&
+                error->n_ctx == 128 && error->n_prompt_tokens == count, "wrong context boundary error");
+    }
+    auto reader = context.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.cli = true;
+    task.cli_prompt = "Hello";
+    task.params.stream = true;
+    task.params.n_predict = 1;
+    reader.post_task(std::move(task));
     auto first = reader.next([] { return false; });
     auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(first.get());
     require((partial && !partial->tokens.empty()) || dynamic_cast<server_task_result_cmpl_final *>(first.get()),

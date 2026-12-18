@@ -107,6 +107,22 @@ static void test_queue_cancel_tracking() {
     require(q.should_abort_tasks({}), "terminate aborts even empty batch");
 }
 
+static void test_disconnect_before_first_token() {
+    server_queue q;
+    server_response replies;
+    server_response_reader reader(q, replies, 1);
+    const int id = reader.get_new_id();
+    reader.post_task(make_completion_task(id));
+    reader.stop(); // Close while still queued, before a worker can produce a delta.
+    require(!reader.has_next() && q.should_abort_tasks({id}), "early disconnect did not cancel its task");
+    const auto seq = q.cancel_sequence();
+    reader.stop();
+    require(q.cancel_sequence() == seq, "closing the same stream posted a second cancel");
+    const int next = q.get_new_id();
+    q.post(make_completion_task(next));
+    require(!q.should_abort_tasks({next}), "cancellation leaked to the next request");
+}
+
 static void test_queue_mid_decode_cancel_wakeup() {
     server_queue q;
     const int    running_id = q.get_new_id();
@@ -245,6 +261,7 @@ static void test_sched_abort_callback() {
 int main() {
     try {
         test_queue_cancel_tracking();
+        test_disconnect_before_first_token();
         test_queue_mid_decode_cancel_wakeup();
         test_sched_abort_callback();
     } catch (const std::exception & e) {
