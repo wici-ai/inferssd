@@ -235,20 +235,10 @@ static void check_slot_start_preserves_first_delta() {
             "slot-start consumed part of the first chat delta");
 }
 
-static void check_cli_first_result(common_params params) {
-    server_context context;
-    require(context.load_model(params), "could not load CLI fixture");
-    struct worker {
-        server_context & context;
-        std::thread thread;
-        ~worker() {
-            context.terminate();
-            thread.join();
-        }
-    } run{context, std::thread([&] { context.start_loop(); })};
-
-    // Fill the fixture's single 128-token slot exactly, then exceed it. Neither prompt
-    // leaves room for a generated token. The CLI request below must reuse the slot.
+// A request that does not fit the slot is refused with the counts a client needs to shorten it, in the body
+// the HTTP layer sends with status 400, and the slot serves the next request. The fixture's slot holds 128
+// tokens: 128 leaves no room for a generated token and 129 does not fit at all.
+static void check_context_limit_keeps_slot(server_context & context) {
     for (int count : {128, 129}) {
         auto rejected = context.get_response_reader();
         server_task over(SERVER_TASK_TYPE_COMPLETION);
@@ -260,7 +250,26 @@ static void check_cli_first_result(common_params params) {
         auto * error = dynamic_cast<server_task_result_error *>(result.get());
         require(error && error->err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE &&
                 error->n_ctx == 128 && error->n_prompt_tokens == count, "wrong context boundary error");
+        const json body = error->to_json();
+        require(body.at("code") == 400 && body.at("type") == "exceed_context_size_error" &&
+                body.at("n_ctx") == 128 && body.at("n_prompt_tokens") == count,
+                "context boundary error lost its HTTP status or counts");
     }
+    auto reader = context.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.tokens = server_tokens(llama_tokens(4, 42), false);
+    task.params.n_predict = 1;
+    reader.post_task(std::move(task));
+    auto served = reader.next([] { return false; });
+    require(dynamic_cast<server_task_result_cmpl_final *>(served.get()) != nullptr,
+            "the slot did not serve a request after context boundary errors");
+}
+
+// The cases that need a slot of the fixture model: one loaded context and one loop for both.
+static void check_slot(common_params params) {
+    server_context context;
+    require(context.load_model(params), "could not load slot fixture");
     auto reader = context.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id = reader.get_new_id();
@@ -269,10 +278,20 @@ static void check_cli_first_result(common_params params) {
     task.params.stream = true;
     task.params.n_predict = 1;
     reader.post_task(std::move(task));
+
+    struct worker {
+        server_context & context;
+        std::thread thread;
+        ~worker() {
+            context.terminate();
+            thread.join();
+        }
+    } run{context, std::thread([&] { context.start_loop(); })};
     auto first = reader.next([] { return false; });
     auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(first.get());
     require((partial && !partial->tokens.empty()) || dynamic_cast<server_task_result_cmpl_final *>(first.get()),
             "CLI received a header marker before model output");
+    check_context_limit_keeps_slot(context);
 }
 
 static void test_wire(const fs::path & model) {
@@ -288,7 +307,7 @@ static void test_wire(const fs::path & model) {
     params.port = 0;
     params.sse_ping_interval = 1;
 
-    check_cli_first_result(params);
+    check_slot(params);
     server_context context;
     require(context.load_model(params), "could not load stream fixture");
     auto channel = context.get_response_reader();
