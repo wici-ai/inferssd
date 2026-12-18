@@ -540,7 +540,7 @@ def test_ci_changes_classifier_and_simulator_coverage():
     def is_native(path: str) -> bool:
         return any(p.search(path) for p in patterns)
 
-    # Docs-only and pure-Python simulator changes skip native builds (python-check covers them).
+    # Docs-only and pure-Python simulator changes skip native builds.
     assert not is_native("docs/README.md")
     assert not is_native("scripts/moe-copy-lru-sim.py")
     assert not is_native("scripts/dev/moe-copy-lru-sim.py")
