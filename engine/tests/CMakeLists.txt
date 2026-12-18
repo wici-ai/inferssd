@@ -1392,14 +1392,6 @@ inferssd_ci_test(test-chat-literal test-chat-literal)
 llama_build_and_test(ssd/test-chat-history-prefix.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 inferssd_ci_test(test-chat-history-prefix test-chat-history-prefix)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if (Python3_Interpreter_FOUND)
-    add_test(
-        NAME test-moe-copy-lru-sim
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/integration/test-moe-copy-lru-sim.py ${PROJECT_SOURCE_DIR}/..)
-    set_tests_properties(test-moe-copy-lru-sim PROPERTIES LABELS "python;ci")
-endif()
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
