@@ -26,9 +26,11 @@ check. The release check runs the candidate commit on each device and model list
 - A model run does not replace the [regression test for a behavior fix](pr-verification.md#evidence-by-kind-of-change).
   Put that test in the first row that reproduces the defect. Keep checks for individual bugs out of the requests
   used to compare two builds.
-- In an end-to-end scenario, avoid repeating checks that a native test already covers. The release check runs the
-  core scenarios on every model. Optional scenarios such as vision require the corresponding inputs. Check protocol
-  behavior, token accounting and cache reuse across models. Avoid assertions about the wording of an answer.
+- An end-to-end scenario is there to expose engine problems that only a run with a real model shows. The release
+  check runs the core scenarios on every model. Optional scenarios such as vision require the corresponding inputs.
+  Check what the engine does as strictly as the client workflow allows: the stream as a client reads it, token
+  accounting, cache reuse. What a model is able to say must not decide a result, so do not assert the wording of an
+  answer. A check that fails is a finding to examine. Do not loosen it until it passes.
 - Register each test executable with CTest or document how to run it in a comment beside its target in
   [engine/tests/CMakeLists.txt](../../engine/tests/CMakeLists.txt).
 - The Python HTTP suite under `engine/tools/server/tests` comes with `llama.cpp` and downloads its models, so no gate

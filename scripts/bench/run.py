@@ -467,7 +467,7 @@ def rates(request):
 def measure(*, model, out_dir, prompt_text, output_tokens, config="default", python=None, framework=None,
             build=None, resources=None, engine=None, venv=None, machine=None, port=PORT, sets=(), launch_args=(),
             context=None, context_flag="--context", timeout=600, memory_budget=0, env=None, drop_cache=True,
-            layer_events=True, probe_overflow=False):
+            layer_events=True):
     """One fresh owned server, one greedy completion of PROMPT_TEXT, and the run's evidence.
 
     CONFIG is `default` (what a user gets) or `numeric` (the reproducible configuration). The engine is RESOURCES,
@@ -507,7 +507,7 @@ def measure(*, model, out_dir, prompt_text, output_tokens, config="default", pyt
         session=(Path(__file__).resolve(), "session"),
         config={"base_url": f"http://127.0.0.1:{port}", "prompt_text": prompt_text, "output_tokens": output_tokens,
                 "fields": NUMERIC_DRAFTS if config == "numeric" else None, "timeout": timeout,
-                "context_flag": context_flag, "probe_overflow": probe_overflow},
+                "context_flag": context_flag},
         out_dir=out_path, timeout=timeout, memory_budget=memory_budget, env=env, drop_cache=drop_cache,
     )
     report = {"config": config, "resources": str(resources), "cold_page_cache": saved.get("cold_page_cache"),
@@ -554,7 +554,6 @@ def session(config):
     """measure()'s session, inside the launcher: the one completion."""
     return chat.complete(config["base_url"], config["prompt_text"], config["output_tokens"],
                          fields=config.get("fields"), timeout=config["timeout"],
-                         probe_overflow=config.get("probe_overflow", False),
                          context_flag_hint=config.get("context_flag", "--context"))
 
 

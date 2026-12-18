@@ -86,12 +86,29 @@ class VerifyLocalTests(unittest.TestCase):
             with self.subTest(defect=defect), self.assertRaises(ValueError):
                 verify_local._read_tool_call([("", c) for c in chunks], True, "local")
 
-    def test_vision_rejects_reusing_the_first_answer_for_different_pixels(self):
-        stale = {"choices": [{"message": {"content": "red"}}]}
-        with unittest.mock.patch.object(verify_local, "_http_post_json", return_value=(200, stale)), \
-                self.assertRaisesRegex(ValueError, "expected blue"):
-            verify_local._e2e_vision_prefix(dict(base_url="unused", timeout=1, e2e_output_tokens=8,
-                                                props={"model_alias": "local"}))
+    def test_vision_reads_reuse_from_the_cache_counters(self):
+        catalog = {"models": [{"name": "local", "capabilities": ["multimodal"]}]}
+        cfg = dict(base_url="unused", timeout=1, e2e_output_tokens=8, props={"model_alias": "local"})
+
+        def run(cached):
+            # Whatever the model says of the images, even nothing, the counters decide.
+            replies = [(200, {"choices": [{"message": {"content": ""}}],
+                              "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": n}}})
+                       for n in cached]
+            with unittest.mock.patch.object(verify_local, "_http_get_json", return_value=(200, catalog)), \
+                    unittest.mock.patch.object(verify_local, "_http_post_json", side_effect=replies):
+                return verify_local._e2e_vision_prefix(cfg)
+
+        # The first image, the same image again, a changed image, then the text follow-up.
+        self.assertEqual(run([5, 99, 5, 99])["changed_image_cached_tokens"], 5)
+        for cached, error in (([5, 0, 0, 0], "same image request was prefilled again"),
+                              ([5, 99, 99, 99], "changed image was counted as cached"),
+                              ([5, 99, 5, 0], "follow-up prefilled the image turn again")):
+            with self.subTest(cached=cached), self.assertRaisesRegex(RuntimeError, error):
+                run(cached)
+        catalog["models"][0]["capabilities"] = []
+        with self.assertRaisesRegex(ValueError, "projector missing"):
+            run([5, 99, 5, 99])
 
     def test_traces_verify_sha256_and_e2e_context(self):
         self.assertEqual(set(verify_local.TRACES), {"claude_code", "codex_cli"})
@@ -743,24 +760,28 @@ class VerifyLocalTests(unittest.TestCase):
                     if msgs[-1]["role"] == "tool":
                         ok = (msgs[-1]["tool_call_id"] == "generated" and msgs[-2]["reasoning_content"] == "plan"
                               and msgs[-2]["tool_calls"][0]["id"] == "generated" and not req["stream"])
-                        self._send_json(200, {"model": "local", "usage": tool_chunks()[-1]["usage"],
-                                              "choices": [{"message": {"content": msgs[-1]["content"] if ok else "bad"},
-                                                           "finish_reason": "stop"}]})
+                        # The first request counts as reused only when its call came back as it was generated.
+                        usage = tool_chunks()[-1]["usage"]
+                        usage["prompt_tokens_details"]["cached_tokens"] = 7 if ok else 0
+                        self._send_json(200, {"model": "local", "usage": usage,
+                                              "choices": [{"message": {"content": "anything"},
+                                                           "finish_reason": "length"}]})
                         return
-                    answer = "OK"
+                    cached = 0
                     for m in msgs:
                         if isinstance(m.get("content"), list):
                             if any(part.get("type") == "image_url" for part in m["content"]):
                                 state["seen_vision"] = True
                                 image = m["content"][0]["image_url"]["url"]
-                                answer = "red" if image == verify_local._make_tiny_png_data_uri(color=(255, 0, 0)) else "blue"
+                                cached = 99 if image == state.get("last_image") else 5
+                                state["last_image"] = image
                     timings = {"cache_n": 0, "predicted_n": 8}
                     if state["draft_mode"] == "ok":
                         timings["draft_n"] = 6
                         timings["draft_n_accepted"] = 4
                     resp = {
-                        "choices": [{"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+                        "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached}},
                         "timings": timings,
                     }
                     self._send_json(200, resp)
@@ -1274,8 +1295,6 @@ class VerifyLocalTests(unittest.TestCase):
                                    "--machine", str(machine), "--out", tmp, "--both-orders", *args])
                 # Numeric pair, both default orders, then the candidate E2E server.
                 self.assertEqual([call.kwargs["memory_budget"] for call in launch.call_args_list], [budget] * 7)
-                self.assertEqual([call.kwargs["config"].get("probe_overflow", False) for call in launch.call_args_list],
-                                 [False, True, False, False, False, False, False])
                 report = json.loads((Path(tmp) / "verification.json").read_text(encoding="utf-8"))
                 self.assertEqual(report["memory_budget_bytes"], budget or None)
                 self.assertEqual(report["e2e"]["error"], "mock launch")

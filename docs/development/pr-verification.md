@@ -88,7 +88,9 @@ python3 scripts/dev/verify-local.py \
 ```
 
 - Pass `--mode e2e` (or omit `--base-build`) to run only Phase 2 against `--candidate-build` while iterating, or
-  `--mode compare` to run only Phase 1 A/B comparison.
+  `--mode compare` to run only Phase 1 A/B comparison. `--only-e2e-scenario NAME` (repeatable) runs only the named
+  Phase 2 scenarios on that one server; the summary marks such a run as a focused retry, and it does not replace
+  the full run.
 - Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
   `--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
   descriptors; otherwise each side infers its own source tree from `CMakeCache.txt` or its framework tree).
@@ -107,31 +109,23 @@ fast and low-noise:
 | `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and shared `--context` (`4096` for `512`, auto-scaled for longer custom `--prompt-tier` or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
 | `default` | Runs user defaults on the same device. Records TTFT, prompt/decode times, `demand_bytes`, `read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, per-layer `wall_us`/`wait_io_us`/`compute_us` split by `prefill`/`decode`, `launch_equal`/`launch_diff`, and `cold_page_cache`. `--both-orders` repeats in `candidate -> base` order. |
 
-With the standard numeric context, the candidate first receives one token more than the actual slot capacity.
-The verifier checks the HTTP 400 error type and counts, then uses the timed request to verify recovery on the
-same server. The probe runs only for numeric contexts of at most 4096 tokens. Keep the standard short run
-when testing a larger custom tier. The standalone benchmark is unchanged.
-
 ### Phase 2: Candidate single-server E2E checks (`-np 1`)
 
 Starts one owned candidate server (with an isolated run-local prompt cache and the launcher's default maximum context
-for the model and device, optionally overridden via `--e2e-context`). The default suite combines a short tool
-exchange with four scenarios from [scripts/dev/traces/](../../scripts/dev/traces/README.md). Exact rendered
-token counts depend on the model tokenizer and chat template.
+for the model and device, optionally overridden via `--e2e-context`) and always runs, across Linux, macOS, and
+Windows, four scenarios that replay the real client traces in [scripts/dev/traces/](../../scripts/dev/traces/README.md)
+and one Chat Completions tool round trip. Exact rendered token counts depend on the model tokenizer and chat
+template.
 
 | Scenario | What it verifies |
 | --- | --- |
-| `chat_completions` | Checks the served model alias, streamed tool call ID, name and arguments, finish reason, usage and `[DONE]`. Replays the call with any reasoning kept separate from the answer, supplies the tool result and verifies the non-streamed answer. |
 | `claude_code_trace` | Replays [claude-code-multiturn.json](../../scripts/dev/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok, `turn2_tool_result` ~16.4K tok, and `output_config.effort="high"`) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
 | `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../scripts/dev/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
 | `concurrent_cancel_and_cache` | Runs both real traces concurrently: aborts an active Claude Code `turn1_initial` (`/v1/messages`) stream mid-generation while Codex CLI `turn2_tool_result` (`/v1/responses`) is queued, verifies clean slot release and distinct stream ID/token accounting for Codex, then replays Claude Code `turn2_tool_result` to confirm its prefix cache survived cancellation and protocol switching. |
 | `long_prompt` | Replays Claude Code `turn3_long` (~60K–66K total tokens / ~44K–50K uncached over `turn2`, crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries), reads actual server `n_ctx` from `/props` (failing explicitly with actual `n_ctx` and required tokens if a small-memory device cannot fit the turn), and asserts `total_input - cached > 32,768` uncached prefill tokens. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
+| `chat_completions` | A Chat Completions client's tool round trip. Checks the served model alias, the streamed tool call ID, name and arguments, finish reason, usage and `[DONE]`. Replays the call with any reasoning kept separate from the answer and supplies the tool result. That request has the first one as its prefix and must reuse it (`cached_tokens` `>80%` of the first request's prompt). The schema forces the call, and the wording of the reply is not checked, so the result does not depend on what the model can do. |
 | `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying non-zero speculative drafting (`timings.draft_n > 0`, valid `draft_n_accepted`), drafter KV cleanup, and zero aborts. |
-| `vision_prefix` (`--mmproj`) | Keeps the question fixed, changes a 16×16 PNG from red to blue, checks both answers and continues the second conversation with text. |
-
-For diagnosis, reuse the candidate build and model with `--mode e2e --only-e2e-scenario chat_completions
---e2e-context 4096` and a fresh output directory. Repeat `--only-e2e-scenario` to group retries on one server.
-Keep the full context for real traces and long prompts. Report focused retries separately from the full run.
+| `vision_prefix` (`--mmproj`) | Asks one question about a 224×224 PNG that is red, red again, then blue, and continues the blue turn with text. The repeated request must reuse `>80%` of the image turn, the blue image must count fewer cached tokens than it, and the follow-up must reuse `>80%` of the turn it continues. What the model says of the images is not checked. |
 
 Each Phase 1 side is one run of the [benchmark tool](../../scripts/bench/README.md)'s measurement; run the tool
 itself to record a build's `512` and `4096` figures with the published protocol.

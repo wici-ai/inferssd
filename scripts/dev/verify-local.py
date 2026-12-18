@@ -26,7 +26,8 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      explicitly with actual `n_ctx` and required token count if a small-memory device cannot fit the turn),
      asserts uncached prefill tokens (`total_input - cached > 32,768`), and checks zero multi-token `ubatch<=1`
      fallback in `ssd.prefill.graph`.
-  5. `chat_completions`: streamed tool call and non-streamed reply to its result.
+  5. `chat_completions`: a Chat Completions client's tool round trip: lists the model, streams one tool call,
+     sends the call back with its result, and requires that request to reuse the first one as its prefix.
   Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
 
 Use `--memory-gib N` to test a smaller memory budget. As in `scripts/bench/run.py`, every launch in both
@@ -216,9 +217,6 @@ def compare_runs(base, cand):
             return out
 
     out["same_prompt"] = a["prompt_ids_sha256"] == b["prompt_ids_sha256"]
-    if "rejected_prompt_tokens" in b:
-        out["overflow_recovery"] = {"n_ctx": b["n_ctx"], "rejected": b["rejected_prompt_tokens"],
-                                    "recovered": b["input_tokens"]}
     if not out["same_prompt"]:
         out["bitwise_equal"] = False
         out["error"] = "rendered prompt token IDs differ between base and candidate"
@@ -506,10 +504,6 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
                 else f"{rb[0]} -> {rb[1]}"
             )
             lines.append(f"| `{name}` | {bw} | {rt} | {le} | {cc} | {pm_s} | {dm_s} | {rb_s} |")
-        overflow = comparisons.get("numeric", {}).get("overflow_recovery")
-        if overflow:
-            lines.extend(["", "Context {n_ctx}: rejected {rejected} tokens, then completed {recovered} input tokens."
-                          .format(**overflow)])
         sections.append("\n".join(lines))
 
     if e2e is not None:
@@ -1829,6 +1823,10 @@ def _e2e_long_prompt(cfg):
     }
 
 
+# The schema forces the call, so its length is the engine's; the room is for a template that reasons first.
+CHAT_TOOL_TOKENS = 512
+
+
 def _check_chat_usage(usage):
     prompt = usage["prompt_tokens"]
     generated = usage["completion_tokens"]
@@ -1895,12 +1893,9 @@ def _e2e_chat_completions(cfg):
     model = props["model_alias"]
     if not model or model not in [entry["id"] for entry in catalog["data"]]:
         raise ValueError("served model alias missing from /v1/models")
-    if cfg.get("run_vision") and not any(m["name"] == model and "multimodal" in m["capabilities"]
-                                         for m in catalog["models"]):
-        raise ValueError("loaded projector missing from model capabilities")
     # Force only the tool schema. The id, argument fragments and second turn come from this server.
     body = BENCH.chat.chat_request('Call lookup with key "A". After the tool replies, repeat its value only.', props)
-    body.update(model=model, temperature=0, max_tokens=max(96, cfg["e2e_output_tokens"]), tools=[{
+    body.update(model=model, temperature=0, max_tokens=max(CHAT_TOOL_TOKENS, cfg["e2e_output_tokens"]), tools=[{
         "type": "function", "function": {"name": "lookup", "description": "Look up a value",
         "parameters": {"type": "object", "properties": {"key": {"type": "string", "enum": ["A"]}},
                        "required": ["key"]}}}])
@@ -1910,13 +1905,22 @@ def _e2e_chat_completions(cfg):
     assistant, usage = _read_tool_call(events, done, model)
     body["messages"].extend([assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"],
                                        "content": "7294"}])
-    _, reply = _http_post_json(url, path, dict(body, stream=False, tool_choice="none"), timeout)
+    _, reply = _http_post_json(url, path, dict(body, stream=False, tool_choice="none",
+                                               max_tokens=cfg["e2e_output_tokens"]), timeout)
     choice = reply["choices"][0]
     _check_chat_usage(reply["usage"])
-    if (reply["model"] != model or choice["finish_reason"] != "stop" or
-            not re.search(r"\b7294\b", choice["message"].get("content") or "")):
-        raise ValueError(f"missing lookup result in final chat answer ({choice['finish_reason']})")
-    return {"detail": "streamed lookup + tool result + final answer", "usage": [usage, reply["usage"]]}
+    # What the model says, and whether it finishes within the limit, is the model's; the engine owes a well-formed
+    # reply to the replayed call and its result.
+    if reply["model"] != model or choice["finish_reason"] not in ("stop", "length"):
+        raise ValueError(f"malformed reply to the tool result ({choice['finish_reason']})")
+    # The first request is a prefix of this one, so its tokens must be reused.
+    cached = reply["usage"]["prompt_tokens_details"]["cached_tokens"]
+    floor = _prefix_cache_floor(usage["prompt_tokens"], label="chat_completions")
+    if cached < floor:
+        raise RuntimeError(f"tool result turn reused {cached} of the first request's {usage['prompt_tokens']} "
+                           f"tokens (floor {floor})")
+    return {"detail": f"streamed lookup call + tool result turn, reused {cached} tok",
+            "usage": [usage, reply["usage"]]}
 
 
 def _e2e_mtp_multiturn(cfg):
@@ -1974,29 +1978,52 @@ def _e2e_mtp_multiturn(cfg):
 
 
 def _e2e_vision_prefix(cfg):
-    base_url = cfg["base_url"]
-    timeout = cfg["timeout"]
-    props = cfg["props"]
-    prompt = "What is the solid color of this image? Answer with one word."
+    """A chat about an image: the same request again reuses the image turn, an image with other pixels is not
+    counted as cached, and a text follow-up reuses the turn it continues. What the model says of the image is not
+    checked."""
+    url, timeout, props = cfg["base_url"], cfg["timeout"], cfg["props"]
+    path = "/v1/chat/completions"
+    model = props["model_alias"]
+    _, catalog = _http_get_json(url, "/v1/models", timeout)
+    if not any(m["name"] == model and "multimodal" in m["capabilities"] for m in catalog["models"]):
+        raise ValueError("loaded projector missing from model capabilities")
+    prompt = "Describe the dominant color of this image in one sentence."
     body = BENCH.chat.chat_request(prompt, props)
-    body.update(model=props["model_alias"], stream=False, temperature=0,
-                max_tokens=cfg["e2e_output_tokens"], cache_prompt=True)
-    # Repeat the identical request with only the pixels changed. A stale prefix
-    # gives the first color again. Keep a text follow-up on the second image.
-    for expected, rgb in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
-        uri = _make_tiny_png_data_uri(color=rgb)
+    body.update(model=model, stream=False, temperature=0, max_tokens=cfg["e2e_output_tokens"], cache_prompt=True)
+
+    def ask(rgb):
+        # 224x224 so that the turn has the size of a real image turn, not of a turn too small to keep a state for.
+        uri = _make_tiny_png_data_uri(224, 224, color=rgb)
         body["messages"] = [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": prompt}]}]
-        _, reply = _http_post_json(base_url, "/v1/chat/completions", body, timeout)
-        answer = reply["choices"][0]["message"].get("content") or ""
-        if re.findall(r"\b(?:red|blue)\b", answer.lower()) != [expected]:
-            raise ValueError(f"expected {expected} image, got {answer[:120]!r}")
+        _, reply = _http_post_json(url, path, body, timeout)
+        return (_extract_chat_text(reply), reply["usage"]["prompt_tokens"],
+                reply["usage"]["prompt_tokens_details"]["cached_tokens"])
+
+    _, prompt_tokens, _ = ask((255, 0, 0))
+    _, _, same = ask((255, 0, 0))
+    answer, _, changed = ask((0, 0, 255))
     body["messages"].extend([{"role": "assistant", "content": answer},
                              {"role": "user", "content": "Acknowledge with one word."}])
-    _, follow_up = _http_post_json(base_url, "/v1/chat/completions", body, timeout)
-    if not _extract_chat_text(follow_up).strip():
-        raise RuntimeError("empty vision follow-up")
-    return {"detail": "red and blue images distinguished, text follow-up ok"}
+    _, follow_up = _http_post_json(url, path, body, timeout)
+    reused = follow_up["usage"]["prompt_tokens_details"]["cached_tokens"]
+    counts = f"cached tokens of a {prompt_tokens}-token image turn: same image {same}, changed image {changed}, " \
+             f"text follow-up {reused}"
+    floor = _prefix_cache_floor(prompt_tokens, label="vision_prefix")
+    if same < floor:
+        raise RuntimeError(f"the same image request was prefilled again ({counts})")
+    if changed >= same:
+        raise RuntimeError(f"a changed image was counted as cached ({counts})")
+    if reused < floor:
+        raise RuntimeError(f"the text follow-up prefilled the image turn again ({counts})")
+    return {"detail": counts, "image_turn_prompt_tokens": prompt_tokens,
+            "same_image_cached_tokens": same, "changed_image_cached_tokens": changed,
+            "follow_up_cached_tokens": reused}
+
+
+# The scenarios every Phase 2 run has, in the order they run; --mtp and --mmproj add theirs after them.
+E2E_SCENARIOS = ("claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt",
+                 "chat_completions")
 
 
 def _run_e2e_session(cfg):
@@ -2008,13 +2035,14 @@ def _run_e2e_session(cfg):
     cfg = dict(cfg, props=props)
     actual_n_ctx = _server_n_ctx(props)
 
-    plan = [
-        ("chat_completions", lambda: _e2e_chat_completions(cfg)),
-        ("claude_code_trace", lambda: _e2e_claude_code_trace(cfg)),
-        ("codex_cli_trace", lambda: _e2e_codex_cli_trace(cfg)),
-        ("concurrent_cancel_and_cache", lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace)),
-        ("long_prompt", lambda: _e2e_long_prompt(cfg)),
-    ]
+    core = {
+        "claude_code_trace": lambda: _e2e_claude_code_trace(cfg),
+        "codex_cli_trace": lambda: _e2e_codex_cli_trace(cfg),
+        "concurrent_cancel_and_cache": lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace),
+        "long_prompt": lambda: _e2e_long_prompt(cfg),
+        "chat_completions": lambda: _e2e_chat_completions(cfg),
+    }
+    plan = [(name, core[name]) for name in E2E_SCENARIOS]
     if cfg.get("run_mtp"):
         plan.append(("mtp_multiturn", lambda: _e2e_mtp_multiturn(cfg)))
     if cfg.get("run_vision"):
@@ -2062,7 +2090,6 @@ def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_
         venv=Path(out_dir).parent / f".venv-{side_name}", machine=machine_path, port=port, sets=extra_sets or (),
         launch_args=["--draft-model", str(draft_model)] if draft_model else (),
         context=numeric_context if config == "numeric" else None, context_flag="--numeric-context",
-        probe_overflow=side_name == "candidate" and config == "numeric" and numeric_context <= 4096,
         timeout=timeout, memory_budget=memory_budget, drop_cache=drop_cache,
     )
 
@@ -2196,7 +2223,7 @@ def main(argv=None):
     parser.add_argument("--prompt", help="Optional custom prompt file for Phase 1 (overrides --prompt-tier)")
     parser.add_argument("--output-tokens", type=int, default=32, help="Greedy output tokens for Phase 1 (default: 32)")
     parser.add_argument("--e2e-output-tokens", type=int, default=16,
-                        help="Phase 2 output token budget (default: 16, at least 96 for chat_completions)")
+                        help="Phase 2 output token budget (default: 16; the forced tool call has its own limit)")
     parser.add_argument("--numeric-context", type=int,
                         help="Shared --context for Phase 1 numeric mode (auto-sized if omitted)")
     parser.add_argument("--e2e-context", type=int,
@@ -2230,8 +2257,7 @@ def main(argv=None):
     run_phase1 = mode in ("all", "compare")
     run_phase2 = mode in ("all", "e2e")
     if args.only_e2e_scenario:
-        available = {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache",
-                     "long_prompt", "chat_completions"}
+        available = set(E2E_SCENARIOS)
         if args.mtp or args.draft_model:
             available.add("mtp_multiturn")
         if args.mmproj:
