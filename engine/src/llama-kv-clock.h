@@ -49,8 +49,9 @@ public:
         }
     }
 
-    // The caller supplies valid cells in attention order. Negative source
-    // rows denote hits. For duplicates only the first copy loads host data.
+    // The caller supplies valid cells in attention order. Only the first
+    // occurrence of a cold row counts as a miss. Later occurrences get the
+    // same slot and a negative source, which the caller resolves before launch.
     size_t plan(const int32_t * rows, size_t count, int32_t * sources, int32_t * destinations) {
         GGML_ASSERT(count <= slots.size());
         for (size_t i = 0; i < count; ++i) {

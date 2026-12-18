@@ -70,8 +70,10 @@ compression. On a single sequence without MTP, CUDA can keep 4,096 selected rows
 spilled attention layer in a CLOCK cache during single-token decode. This requires
 pinned host KV, sparse index output, GPU FlashAttention and enough free KV budget
 for both the mirror and compact inputs. The CPU keeps every row. At release,
-`[ssd_kv_hot]` reports hits, misses and allocated device bytes. Prefill, CPU attention,
-quantized caches and SSD-backed layers use their existing paths.
+`[ssd_kv_hot]` reports CLOCK directory hits, misses and allocated device bytes.
+If a selection repeats a cold row, the directory counts one miss even though
+each occurrence reads host memory. Prefill, CPU attention, quantized caches and
+SSD-backed layers use their existing paths.
 
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
