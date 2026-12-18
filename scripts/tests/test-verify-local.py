@@ -22,7 +22,60 @@ verify_local = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify_local)
 
 
+def tool_chunks():
+    def chunk(delta, finish=None):
+        return {"id": "stream-1", "model": "local",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    return [chunk({"role": "assistant", "content": None}),
+            chunk({"reasoning_content": "plan"}),
+            chunk({"tool_calls": [{"id": "generated", "index": 0, "type": "function",
+                                   "function": {"name": "lookup", "arguments": '{"key":'}}]}),
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"A"}'}}]}),
+            chunk({}, "tool_calls"),
+            {"id": "stream-1", "model": "local", "choices": [],
+             "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14,
+                       "prompt_tokens_details": {"cached_tokens": 7}}}]
+
+
 class VerifyLocalTests(unittest.TestCase):
+    def test_focused_retry_requires_enabled_scenarios(self):
+        for extra in (["unknown"], ["vision_prefix"], ["mtp_multiturn"],
+                      ["chat_completions", "--mode", "compare"],
+                      ["long_prompt", "--skip-e2e-scenario", "long_prompt"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                verify_local.main(["--candidate-build", ".", "--model", "model", "--only-e2e-scenario", *extra])
+            self.assertIn("--only-e2e-scenario requires", err.getvalue())
+
+    def test_tool_stream_rejects_incomplete_mixed_and_miscounted_turns(self):
+        def read(chunks, done=True):
+            return verify_local._read_tool_call([("", c) for c in chunks], done, "local")
+
+        assistant, _ = read(tool_chunks())
+        self.assertEqual(assistant["reasoning_content"], "plan")
+        self.assertEqual(assistant["content"], "")
+        with self.assertRaises(ValueError):
+            read(tool_chunks(), False)
+        for change in (lambda c: c.pop(4), lambda c: c.pop(), lambda c: c.append(c[-1]),
+                       lambda c: c[2].update(id="other"), lambda c: c[3].update(model="other"),
+                       lambda c: c[4]["choices"][0].update(finish_reason="length"),
+                       lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0].update(index=1),
+                       lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0]["function"].update(arguments='"B"}'),
+                       lambda c: c[5]["usage"].update(total_tokens=21),
+                       lambda c: c[5]["usage"]["prompt_tokens_details"].update(cached_tokens=10)):
+            chunks = tool_chunks()
+            change(chunks)
+            with self.subTest(chunks=chunks), self.assertRaises(ValueError):
+                read(chunks)
+
+    def test_vision_rejects_reusing_the_first_answer_for_different_pixels(self):
+        stale = {"choices": [{"message": {"content": "red"}}]}
+        with unittest.mock.patch.object(verify_local, "_http_post_json", return_value=(200, stale)), \
+                self.assertRaisesRegex(ValueError, "expected blue"):
+            verify_local._e2e_vision_prefix(dict(base_url="unused", timeout=1, e2e_output_tokens=8,
+                                                props={"model_alias": "local"}))
+
     def test_traces_verify_sha256_and_e2e_context(self):
         self.assertEqual(set(verify_local.TRACES), {"claude_code", "codex_cli"})
         for key in ("claude_code", "codex_cli"):
@@ -395,7 +448,11 @@ class VerifyLocalTests(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/props":
-                    self._send_json(200, {"default_generation_settings": {"n_ctx": state["n_ctx"]}})
+                    self._send_json(200, {"model_alias": "local", "default_generation_settings": {"n_ctx": state["n_ctx"]}})
+                    return
+                if self.path == "/v1/models":
+                    self._send_json(200, {"data": [{"id": "local"}],
+                                          "models": [{"name": "local", "capabilities": ["multimodal"]}]})
                     return
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
@@ -660,16 +717,30 @@ class VerifyLocalTests(unittest.TestCase):
 
                 if self.path == "/v1/chat/completions":
                     msgs = req.get("messages") or []
+                    if req.get("tool_choice") == "required":
+                        self._send_sse_payload(b"".join(f"data: {json.dumps(c)}\n\n".encode()
+                                                       for c in tool_chunks()) + b"data: [DONE]\n\n")
+                        return
+                    if msgs[-1]["role"] == "tool":
+                        ok = (msgs[-1]["tool_call_id"] == "generated" and msgs[-2]["reasoning_content"] == "plan"
+                              and msgs[-2]["tool_calls"][0]["id"] == "generated" and not req["stream"])
+                        self._send_json(200, {"model": "local", "usage": tool_chunks()[-1]["usage"],
+                                              "choices": [{"message": {"content": msgs[-1]["content"] if ok else "bad"},
+                                                           "finish_reason": "stop"}]})
+                        return
+                    answer = "OK"
                     for m in msgs:
                         if isinstance(m.get("content"), list):
                             if any(part.get("type") == "image_url" for part in m["content"]):
                                 state["seen_vision"] = True
+                                image = m["content"][0]["image_url"]["url"]
+                                answer = "red" if image == verify_local._make_tiny_png_data_uri(color=(255, 0, 0)) else "blue"
                     timings = {"cache_n": 0, "predicted_n": 8}
                     if state["draft_mode"] == "ok":
                         timings["draft_n"] = 6
                         timings["draft_n_accepted"] = 4
                     resp = {
-                        "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                        "choices": [{"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
                         "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
                         "timings": timings,
                     }
@@ -705,7 +776,7 @@ class VerifyLocalTests(unittest.TestCase):
                 {
                     "claude_code_trace", "codex_cli_trace",
                     "concurrent_cancel_and_cache", "long_prompt",
-                    "mtp_multiturn", "vision_prefix",
+                    "mtp_multiturn", "vision_prefix", "chat_completions",
                 },
             )
             for name, info in scenarios.items():
@@ -728,14 +799,19 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
-            self.assertIn("Phase 2: Candidate E2E Real-Trace Checks", md)
+            self.assertIn("Phase 2: Candidate E2E Checks", md)
             self.assertNotIn("tier=", md)
             self.assertIn("`claude_code_trace` | PASS", md)
             self.assertIn("`codex_cli_trace` | PASS", md)
             self.assertIn("`concurrent_cancel_and_cache` | PASS", md)
             self.assertIn("`long_prompt` | PASS", md)
 
-            # Default E2E session (no optional flags) always runs all 4 core scenarios including long_prompt.
+            focused = verify_local._run_e2e_session(dict(cfg, only_scenarios=["chat_completions"]))
+            self.assertEqual(list(focused["scenarios"]), ["chat_completions"])
+            self.assertEqual(focused["scenarios"]["chat_completions"]["status"], "pass")
+            self.assertIn("focused retry", verify_local.format_markdown_summary(e2e=focused))
+
+            # Default E2E session (no optional flags) includes the long prompt.
             state["cc_turn2_calls"] = 0
             state["last_abort_id"] = None
             res_default = verify_local._run_e2e_session(
@@ -743,10 +819,14 @@ class VerifyLocalTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(res_default["scenarios"]),
-                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"},
+                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt", "chat_completions"},
             )
             for name, info in res_default["scenarios"].items():
                 self.assertEqual(info["status"], "pass", f"default {name} failed: {info}")
+
+            # Limit the protocol-specific failure cases below to their original traces and drafter.
+            cfg["only_scenarios"] = ["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache",
+                                     "long_prompt", "mtp_multiturn"]
 
             # F2 negatives (Anthropic /v1/messages): SSE error, premature EOF, and zero cache_read_input_tokens.
             for sm in ("sse_error", "eof"):
@@ -1175,6 +1255,8 @@ class VerifyLocalTests(unittest.TestCase):
                                    "--machine", str(machine), "--out", tmp, "--both-orders", *args])
                 # Numeric pair, both default orders, then the candidate E2E server.
                 self.assertEqual([call.kwargs["memory_budget"] for call in launch.call_args_list], [budget] * 7)
+                self.assertEqual([call.kwargs["config"].get("probe_overflow", False) for call in launch.call_args_list],
+                                 [False, True, False, False, False, False, False])
                 report = json.loads((Path(tmp) / "verification.json").read_text(encoding="utf-8"))
                 self.assertEqual(report["memory_budget_bytes"], budget or None)
                 self.assertEqual(report["e2e"]["error"], "mock launch")

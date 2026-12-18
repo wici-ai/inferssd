@@ -129,24 +129,24 @@ class _Connection(http.client.HTTPConnection):
         self.sock = _BoundedSocket(sock, self.budget)
 
 
-def _send(connection, method, endpoint, body):
+def _send(connection, method, endpoint, body, expected=200):
     if body is None:
         connection.request(method, endpoint)
     else:
         connection.request(method, endpoint, json.dumps(body).encode(), {"Content-Type": "application/json"})
     response = connection.getresponse()
-    if response.status != 200:
+    if response.status != expected:
         detail = response.read(500)
         response.close()
         raise ValueError(f"{endpoint} returned HTTP {response.status}: {detail!r}")
     return response
 
 
-def fetch(base_url, method, endpoint, body, budget):
+def fetch(base_url, method, endpoint, body, budget, *, expected=200):
     """One JSON call, connect to the last byte of the reply, within BUDGET."""
     connection = _Connection(base_url, budget)
     try:
-        response = _send(connection, method, endpoint, body)
+        response = _send(connection, method, endpoint, body, expected)
         try:
             return decode_json(response.read())
         finally:
@@ -303,8 +303,21 @@ def validate_context(prompt_ids, props, output_tokens, *, flag_hint="--context")
     return context
 
 
+def check_overflow(base_url, ids, n_ctx, budget):
+    """Probe the already bounded numeric slot. Only the subsequent measured request should prefill."""
+    if not 0 < n_ctx <= 4096:
+        raise ValueError(f"overflow probe requires a small numeric context, got {n_ctx}")
+    count = n_ctx + 1
+    body = {"prompt": (ids * (count // len(ids) + 1))[:count], "n_predict": 1, "cache_prompt": False}
+    error = fetch(base_url, "POST", "/completion", body, budget, expected=400).get("error", {})
+    if (error.get("type"), error.get("n_ctx"), error.get("n_prompt_tokens")) != (
+            "exceed_context_size_error", n_ctx, count):
+        raise ValueError(f"unexpected overflow response: {error}")
+    return count
+
+
 def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
-             *, min_input_tokens=None, context_flag_hint="--context"):
+             *, min_input_tokens=None, context_flag_hint="--context", probe_overflow=False):
     """One greedy completion of PROMPT_TEXT as a one-message chat: the server renders the chat and returns its
     authoritative token IDs, which are sent unchanged to /completion with EOS ignored and no prompt cache.
     FIELDS are added to the completion request. Every token's arrival is timed from the request's start, and
@@ -316,6 +329,7 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     n_ctx = validate_context(ids, props, output_tokens, flag_hint=context_flag_hint)
     if min_input_tokens is not None and len(ids) < min_input_tokens:
         raise ValueError(f"rendered prompt has only {len(ids)} tokens, below required floor {min_input_tokens}")
+    rejected = check_overflow(base_url, ids, n_ctx, budget) if probe_overflow else None
     body = {
         "prompt": ids, "n_predict": output_tokens, "stream": True,
         "temperature": 0, "top_k": 1, "samplers": ["top_k"], "seed": 0,
@@ -347,6 +361,7 @@ def complete(base_url, prompt_text, output_tokens, fields=None, timeout=600,
     timings = summary["timings"]
     return {
         "input_tokens": len(ids),
+        **({"rejected_prompt_tokens": rejected} if rejected is not None else {}),
         "n_ctx": n_ctx,
         "prompt_ids": ids,
         "prompt_ids_sha256": digest(json.dumps(ids).encode()),

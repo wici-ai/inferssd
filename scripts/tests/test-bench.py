@@ -247,9 +247,9 @@ class ChatTests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
-            def reply(self, value):
+            def reply(self, value, status=200):
                 body = json.dumps(value).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
@@ -261,9 +261,13 @@ class ChatTests(unittest.TestCase):
                 self.end_headers()
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path == "/apply-template":
                     return self.reply({"prompt": "rendered", "tokens": [10, 11, 12]})
+                if len(body["prompt"]) == 4097:
+                    mode["overflows"] = mode.get("overflows", 0) + 1
+                    return self.reply({"error": {"type": "exceed_context_size_error", "n_ctx": 4096,
+                                                 "n_prompt_tokens": 4097}}, mode.get("status", 400))
                 if self.path != "/completion":
                     self.send_response(404)
                     self.end_headers()
@@ -296,6 +300,16 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(res["prompt_ids"], [10, 11, 12])
             self.assertEqual(len(res["token_s"]), 2)
             self.assertLessEqual(res["token_s"][0], res["token_s"][1])
+            self.assertNotIn("overflows", mode)
+            recovered = chat.complete(url, "hello", 2, probe_overflow=True)
+            self.assertEqual((mode["overflows"], recovered["rejected_prompt_tokens"], recovered["tokens"]),
+                             (1, 4097, [42, 43]))
+            for status in (200, 500):
+                mode["status"] = status
+                with self.assertRaisesRegex(ValueError, f"HTTP {status}"):
+                    chat.complete(url, "hello", 2, probe_overflow=True)
+            with self.assertRaisesRegex(ValueError, "small numeric context"):
+                chat.check_overflow(url, [10], 1048576, chat.Budget(1))
             for bad in ("no_final", "truncated", "no_probs"):
                 with self.subTest(bad=bad):
                     mode["kind"] = bad

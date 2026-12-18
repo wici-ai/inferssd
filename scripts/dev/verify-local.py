@@ -9,7 +9,7 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
   `--both-orders`), `native-events.jsonl` counters, per-layer phase timing, and `strategy.json` decision diffs.
 - Phase 2 (`e2e`, single owned candidate server): exercises single-slot (`-np 1`) runtime paths using two
   versioned real client traces in `scripts/dev/traces/` (Claude Code `/v1/messages` and Codex CLI `/v1/responses`)
-  with zero hand-written default requests:
+  and a short live tool exchange:
   1. `claude_code_trace`: real Claude Code multi-turn `/v1/messages` SSE streaming, 12 tool schemas, `system` +
      `x-anthropic-billing-header`, multi-turn `tool_use`/`tool_result` prefix-cache reuse
      (`cache_read_input_tokens > 0`), and `output_config.effort` (`low` / `high`) switching.
@@ -26,7 +26,8 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
      explicitly with actual `n_ctx` and required token count if a small-memory device cannot fit the turn),
      asserts uncached prefill tokens (`total_input - cached > 32,768`), and checks zero multi-token `ubatch<=1`
      fallback in `ssd.prefill.graph`.
-  5. Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
+  5. `chat_completions`: streamed tool call and non-streamed reply to its result.
+  Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
 
 Use `--memory-gib N` to test a smaller memory budget. As in `scripts/bench/run.py`, every launch in both
 phases plans and runs within N GiB. The launcher rejects budgets above the machine's limit.
@@ -215,6 +216,9 @@ def compare_runs(base, cand):
             return out
 
     out["same_prompt"] = a["prompt_ids_sha256"] == b["prompt_ids_sha256"]
+    if "rejected_prompt_tokens" in b:
+        out["overflow_recovery"] = {"n_ctx": b["n_ctx"], "rejected": b["rejected_prompt_tokens"],
+                                    "recovered": b["input_tokens"]}
     if not out["same_prompt"]:
         out["bitwise_equal"] = False
         out["error"] = "rendered prompt token IDs differ between base and candidate"
@@ -502,10 +506,16 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
                 else f"{rb[0]} -> {rb[1]}"
             )
             lines.append(f"| `{name}` | {bw} | {rt} | {le} | {cc} | {pm_s} | {dm_s} | {rb_s} |")
+        overflow = comparisons.get("numeric", {}).get("overflow_recovery")
+        if overflow:
+            lines.extend(["", "Context {n_ctx}: rejected {rejected} tokens, then completed {recovered} input tokens."
+                          .format(**overflow)])
         sections.append("\n".join(lines))
 
     if e2e is not None:
         hdr_bits = []
+        if e2e.get("only_scenarios"):
+            hdr_bits.append("focused retry")
         shown_ctx = e2e.get("actual_n_ctx") if e2e.get("actual_n_ctx") is not None else e2e.get("e2e_context")
         if shown_ctx is not None:
             hdr_bits.append(f"n_ctx={shown_ctx}")
@@ -513,7 +523,7 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
             hdr_bits.append(f"wall={e2e['wall_s']}s")
         hdr_suffix = f" ({', '.join(hdr_bits)})" if hdr_bits else ""
         lines = [
-            f"#### Phase 2: Candidate E2E Real-Trace Checks{hdr_suffix}",
+            f"#### Phase 2: Candidate E2E Checks{hdr_suffix}",
             "",
             "| Scenario | Status | Time (s) | Details |",
             "| --- | --- | --- | --- |",
@@ -567,6 +577,10 @@ def _http_get_json(base_url, path, timeout):
 def _read_server_n_ctx(base_url, timeout):
     """Read the running server's actual n_ctx from /props."""
     _, props = _http_get_json(base_url, "/props", timeout)
+    return _server_n_ctx(props)
+
+
+def _server_n_ctx(props):
     if not isinstance(props, dict) or not isinstance(props.get("default_generation_settings"), dict):
         raise ValueError("server /props must return default_generation_settings object")
     context = props["default_generation_settings"].get("n_ctx")
@@ -673,7 +687,7 @@ def _http_post_sse_events(base_url, path, body, timeout, *, headers=None, on_req
             pass
 
 
-def _make_tiny_png_data_uri(width=16, height=16):
+def _make_tiny_png_data_uri(width=16, height=16, color=None):
     """Build a valid 16x16 RGB PNG data URI using Python stdlib only."""
     def chunk(tag, data):
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
@@ -683,7 +697,7 @@ def _make_tiny_png_data_uri(width=16, height=16):
     for y in range(height):
         raw_rows.append(0)  # filter type None
         for x in range(width):
-            raw_rows.extend(((x * 16) & 255, (y * 16) & 255, 128))
+            raw_rows.extend(color or ((x * 16) & 255, (y * 16) & 255, 128))
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     png = (
         b"\x89PNG\r\n\x1a\n"
@@ -1815,6 +1829,95 @@ def _e2e_long_prompt(cfg):
     }
 
 
+def _check_chat_usage(usage):
+    prompt = usage["prompt_tokens"]
+    generated = usage["completion_tokens"]
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    total = usage["total_tokens"]
+    if (any(type(n) is not int for n in (prompt, generated, cached, total)) or
+            not 0 <= cached <= prompt or min(prompt, generated) <= 0 or total != prompt + generated):
+        raise ValueError(f"inconsistent chat usage: {usage}")
+
+
+def _read_tool_call(events, done, model):
+    """Reconstruct the actual streamed assistant turn, including any separate reasoning."""
+    stream_id = call_id = name = finish = usage = None
+    arguments, reasoning, text = [], [], []
+    for _, chunk in events:
+        if not stream_id:
+            stream_id = chunk.get("id")
+        if not stream_id or chunk["id"] != stream_id or chunk["model"] != model:
+            raise ValueError("chat stream changed id or model")
+        choices = chunk["choices"]
+        if choices == [] and finish and usage is None:
+            usage = chunk["usage"]
+            _check_chat_usage(usage)
+            continue
+        if finish or len(choices) != 1 or choices[0]["index"] != 0 or chunk.get("usage") is not None:
+            raise ValueError("unexpected chat choice or usage order")
+        choice = choices[0]
+        delta = choice["delta"]
+        finish = choice["finish_reason"]
+        if finish is not None and finish != "tool_calls":
+            raise ValueError(f"tool call ended with {finish!r}")
+        reasoning.append(delta.get("reasoning_content") or "")
+        text.append(delta.get("content") or "")
+        for call in delta.get("tool_calls", []):
+            if call["index"] != 0 or call.get("type", "function") != "function":
+                raise ValueError("expected one function call")
+            if "id" in call:
+                if call_id and call_id != call["id"]:
+                    raise ValueError("tool call changed id")
+                call_id = call["id"]
+            fn = call.get("function", {})
+            if "name" in fn:
+                if name and name != fn["name"]:
+                    raise ValueError("tool call changed name")
+                name = fn["name"]
+            arguments.append(fn.get("arguments", ""))
+    if not (done and finish and usage and isinstance(call_id, str) and call_id and name == "lookup"):
+        raise ValueError(f"incomplete tool stream: name={name}, finish={finish}, usage={bool(usage)}, done={done}")
+    args = "".join(arguments)
+    if BENCH.chat.decode_json(args) != {"key": "A"}:
+        raise ValueError(f"unexpected lookup arguments: {args[:120]}")
+    assistant = {"role": "assistant", "content": "".join(text), "tool_calls": [
+        {"type": "function", "id": call_id, "function": {"name": name, "arguments": args}}]}
+    if any(reasoning):
+        assistant["reasoning_content"] = "".join(reasoning)
+    return assistant, usage
+
+
+def _e2e_chat_completions(cfg):
+    url, timeout = cfg["base_url"], cfg["timeout"]
+    path = "/v1/chat/completions"
+    props = cfg["props"]
+    _, catalog = _http_get_json(url, "/v1/models", timeout)
+    model = props["model_alias"]
+    if not model or model not in [entry["id"] for entry in catalog["data"]]:
+        raise ValueError("served model alias missing from /v1/models")
+    if cfg.get("run_vision") and not any(m["name"] == model and "multimodal" in m["capabilities"]
+                                         for m in catalog["models"]):
+        raise ValueError("loaded projector missing from model capabilities")
+    # Force only the tool schema. The id, argument fragments and second turn come from this server.
+    body = BENCH.chat.chat_request('Call lookup with key "A". After the tool replies, repeat its value only.', props)
+    body.update(model=model, temperature=0, max_tokens=max(96, cfg["e2e_output_tokens"]), tools=[{
+        "type": "function", "function": {"name": "lookup", "description": "Look up a value",
+        "parameters": {"type": "object", "properties": {"key": {"type": "string", "enum": ["A"]}},
+                       "required": ["key"]}}}])
+    events, done = _http_post_sse_events(url, path, dict(body, stream=True, tool_choice="required",
+                                                        stream_options={"include_usage": True}), timeout)
+    assistant, usage = _read_tool_call(events, done, model)
+    body["messages"].extend([assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"],
+                                       "content": "7294"}])
+    _, reply = _http_post_json(url, path, dict(body, stream=False, tool_choice="none"), timeout)
+    choice = reply["choices"][0]
+    _check_chat_usage(reply["usage"])
+    if (reply["model"] != model or choice["finish_reason"] != "stop" or
+            not re.search(r"\b7294\b", choice["message"].get("content") or "")):
+        raise ValueError(f"missing lookup result in final chat answer ({choice['finish_reason']})")
+    return {"detail": "streamed lookup + tool result + final answer", "usage": [usage, reply["usage"]]}
+
+
 def _e2e_mtp_multiturn(cfg):
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
@@ -1872,51 +1975,27 @@ def _e2e_mtp_multiturn(cfg):
 def _e2e_vision_prefix(cfg):
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
-    n_out = cfg["e2e_output_tokens"]
-    img_uri = _make_tiny_png_data_uri()
-    turn1 = {
-        "role": "user",
-        "content": [
-            {"type": "image_url", "image_url": {"url": img_uri}},
-            {"type": "text", "text": "Describe the dominant colors in this small test image in one sentence."},
-        ],
-    }
-    _, r1 = _http_post_json(
-        base_url,
-        "/v1/chat/completions",
-        {
-            "model": "inferssd-local",
-            "stream": False,
-            "temperature": 0,
-            "max_tokens": n_out,
-            "cache_prompt": True,
-            "messages": [turn1],
-        },
-        timeout,
-    )
-    a1 = _extract_chat_text(r1)
-    if not a1.strip():
-        raise RuntimeError("vision turn 1 returned empty response")
-    _, r2 = _http_post_json(
-        base_url,
-        "/v1/chat/completions",
-        {
-            "model": "inferssd-local",
-            "stream": False,
-            "temperature": 0,
-            "max_tokens": n_out,
-            "cache_prompt": True,
-            "messages": [
-                turn1,
-                {"role": "assistant", "content": a1},
-                {"role": "user", "content": "Acknowledge with one word."},
-            ],
-        },
-        timeout,
-    )
-    if not _extract_chat_text(r2).strip():
-        raise RuntimeError("vision follow-up turn 2 returned empty response")
-    return {"detail": "image turn + follow-up text turn ok"}
+    props = cfg["props"]
+    prompt = "What is the solid color of this image? Answer with one word."
+    body = BENCH.chat.chat_request(prompt, props)
+    body.update(model=props["model_alias"], stream=False, temperature=0,
+                max_tokens=cfg["e2e_output_tokens"], cache_prompt=True)
+    # Repeat the identical request with only the pixels changed. A stale prefix
+    # gives the first color again. Keep a text follow-up on the second image.
+    for expected, rgb in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
+        uri = _make_tiny_png_data_uri(color=rgb)
+        body["messages"] = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": prompt}]}]
+        _, reply = _http_post_json(base_url, "/v1/chat/completions", body, timeout)
+        answer = reply["choices"][0]["message"].get("content") or ""
+        if re.findall(r"\b(?:red|blue)\b", answer.lower()) != [expected]:
+            raise ValueError(f"expected {expected} image, got {answer[:120]!r}")
+    body["messages"].extend([{"role": "assistant", "content": answer},
+                             {"role": "user", "content": "Acknowledge with one word."}])
+    _, follow_up = _http_post_json(base_url, "/v1/chat/completions", body, timeout)
+    if not _extract_chat_text(follow_up).strip():
+        raise RuntimeError("empty vision follow-up")
+    return {"detail": "red and blue images distinguished, text follow-up ok"}
 
 
 def _run_e2e_session(cfg):
@@ -1924,13 +2003,12 @@ def _run_e2e_session(cfg):
     scenarios = {}
     cc_trace = None
     cx_trace = None
-    actual_n_ctx = None
-    try:
-        actual_n_ctx = _read_server_n_ctx(cfg["base_url"], min(cfg["timeout"], 60))
-    except Exception:
-        actual_n_ctx = None
+    _, props = _http_get_json(cfg["base_url"], "/props", min(cfg["timeout"], 60))
+    cfg = dict(cfg, props=props)
+    actual_n_ctx = _server_n_ctx(props)
 
     plan = [
+        ("chat_completions", lambda: _e2e_chat_completions(cfg)),
         ("claude_code_trace", lambda: _e2e_claude_code_trace(cfg)),
         ("codex_cli_trace", lambda: _e2e_codex_cli_trace(cfg)),
         ("concurrent_cancel_and_cache", lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace)),
@@ -1942,6 +2020,8 @@ def _run_e2e_session(cfg):
         plan.append(("vision_prefix", lambda: _e2e_vision_prefix(cfg)))
 
     for name, fn in plan:
+        if cfg.get("only_scenarios") and name not in cfg["only_scenarios"]:
+            continue
         if name in skip:
             scenarios[name] = {"status": "skipped", "elapsed_s": 0.0, "detail": "skipped via --skip-e2e-scenario"}
             continue
@@ -1965,6 +2045,7 @@ def _run_e2e_session(cfg):
             }
     return {
         "actual_n_ctx": actual_n_ctx,
+        "only_scenarios": cfg.get("only_scenarios") or [],
         "scenarios": scenarios,
     }
 
@@ -1980,13 +2061,14 @@ def run_one(side_name, config, *, build_dir, framework_src, model_path, machine_
         venv=Path(out_dir).parent / f".venv-{side_name}", machine=machine_path, port=port, sets=extra_sets or (),
         launch_args=["--draft-model", str(draft_model)] if draft_model else (),
         context=numeric_context if config == "numeric" else None, context_flag="--numeric-context",
+        probe_overflow=side_name == "candidate" and config == "numeric" and numeric_context <= 4096,
         timeout=timeout, memory_budget=memory_budget, drop_cache=drop_cache,
     )
 
 
 def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
             e2e_context, e2e_output_tokens, port, out_dir, extra_sets, timeout, drop_cache,
-            explicit_resources=None, explicit_engine=None, skip_scenarios=(),
+            explicit_resources=None, explicit_engine=None, skip_scenarios=(), only_scenarios=(),
             run_mtp=False, draft_model=None, mmproj=None, memory_budget=0):
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -2028,6 +2110,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
             "e2e_output_tokens": e2e_output_tokens,
             "timeout": timeout,
             "skip_scenarios": list(skip_scenarios or ()),
+            "only_scenarios": list(only_scenarios or ()),
             "run_mtp": bool(run_mtp or draft_model),
             "run_vision": bool(mmproj),
         },
@@ -2122,6 +2205,8 @@ def main(argv=None):
                         help="Run Phase 1 default config in both base->candidate and candidate->base orders")
     parser.add_argument("--skip-e2e-scenario", action="append", default=[],
                         help="Skip a named Phase 2 scenario (repeatable, for targeted re-runs)")
+    parser.add_argument("--only-e2e-scenario", action="append", default=[],
+                        help="Re-run only the named scenario(s) on one server (repeatable)")
     parser.add_argument("--mtp", action="store_true",
                         help="Enable Phase 2 multi-turn MTP/speculative decode scenario")
     parser.add_argument("--draft-model", help="Optional paired draft GGUF (also enables Phase 2 MTP scenario)")
@@ -2142,6 +2227,15 @@ def main(argv=None):
     mode = ("all" if args.base_build else "e2e") if args.mode == "auto" else args.mode
     run_phase1 = mode in ("all", "compare")
     run_phase2 = mode in ("all", "e2e")
+    if args.only_e2e_scenario:
+        available = {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache",
+                     "long_prompt", "chat_completions"}
+        if args.mtp or args.draft_model:
+            available.add("mtp_multiturn")
+        if args.mmproj:
+            available.add("vision_prefix")
+        if not run_phase2 or args.skip_e2e_scenario or set(args.only_e2e_scenario) - available:
+            parser.error("--only-e2e-scenario requires enabled E2E scenarios and no skips")
     if run_phase1 and not args.base_build:
         raise SystemExit(f"--base-build is required for --mode {mode}")
     memory_budget = 0  # Only an omitted option selects the machine's full budget.
@@ -2258,6 +2352,7 @@ def main(argv=None):
             explicit_resources=args.candidate_resources,
             explicit_engine=args.candidate_engine,
             skip_scenarios=args.skip_e2e_scenario,
+            only_scenarios=args.only_e2e_scenario,
             run_mtp=args.mtp,
             draft_model=args.draft_model,
             mmproj=args.mmproj,
