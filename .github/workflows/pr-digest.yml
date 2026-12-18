@@ -76,6 +76,10 @@ jobs:
             out/pr-digest/base.txt
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: github.event_name == 'schedule'
+        with:
+          python-version: '3.12'
       - name: Render the Friday poster
         if: github.event_name == 'schedule'
         run: |

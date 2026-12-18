@@ -12,6 +12,11 @@ eligible PR once, grouped by state, area and topic, newest first within each top
 | Friday at 09:30 UTC (17:30 Beijing) | Save `index.html` and `poster.png` in the `inferssd-weekly-poster` Actions artifact for 30 days. No branch update or external post. |
 | Manual developer sync | Preview the text with optional `days` and `copy` inputs. No branch update or poster. |
 
+The generator applies the repository's title and public content checks before writing a
+snapshot. If a title fails, the list retains the PR number and link with a neutral message.
+The rejected text stays out of the snapshot, poster and translation queue. A corrected
+title becomes eligible on the next sync. URLs and email addresses in titles render as text.
+
 The documents cover merges in the last seven Beijing calendar days including today, plus
 all open PRs and drafts regardless of age. The poster's merge window runs from the previous
 Friday cutoff inclusive to this cutoff exclusive. Open PRs and drafts reflect the live query.
@@ -77,6 +82,11 @@ the GitHub API read. A saved `pulls.json` replays offline. Use `--saved` with a 
 the previous `translations.json` to test retention. Rendering a PNG requires Playwright,
 Chromium and CJK fonts. The HTML works offline without them. Offline tests publish
 only to a temporary local Git repository.
+
+For changes to the digest, the read-only `digest-check` CI job replays a synthetic
+release on Ubuntu, transfers the document artifact, publishes to a local bare Git
+repository and renders a Friday fixture. It also runs the tests with `--gfm` and
+`cmarkgfm` to check rendered links. The fixture never reaches the public branch.
 
 The [editorial catalog](../../scripts/ci/pr-digest-copy.json) can supply initial
 bilingual copy and topic corrections. The groups are models and inference

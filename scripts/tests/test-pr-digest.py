@@ -4,6 +4,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -92,6 +93,53 @@ class DigestTests(unittest.TestCase):
             self.assertNotIn("<script>", md)
             self.assertNotIn("[x](url)", md)
             self.assertIn("Drafts", md)
+
+    def test_unpublishable_titles_never_enter_documents_artifacts_or_copy(self):
+        private = "/" + "home/" + "private-fixture" + "/file"
+        title = f"docs: mention {private}"
+        rejected = pull(17, title, draft=True, body="not part of a snapshot")
+        copy = {"17": {"title": title, "zh": "不应发布"}}
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            snap = data(rejected)
+            digest.render(snap, copy, path, saved=copy, updates=copy, poster=True)
+            for file in path.iterdir():
+                text = file.read_text(encoding="utf-8")
+                self.assertNotIn("private-fixture", text)
+                self.assertNotIn("不应发布", text)
+                self.assertNotIn("not part of a snapshot", text)
+            for edition in digest.EDITIONS.values():
+                text = (path / edition).read_text(encoding="utf-8")
+                self.assertIn("/pull/17)", text)
+                self.assertIn("标题暂不展示" if edition.endswith("zh-CN.md") else "Title withheld", text)
+            for filename in ("pending.json", "translations.json"):
+                self.assertEqual(json.loads((path / filename).read_text(encoding="utf-8")), {})
+            rejected["title"] = "docs: clarify the install path"
+            digest.render(snap, copy, path, poster=True)
+            self.assertIn(rejected["title"], (path / "pr-digest.md").read_text(encoding="utf-8"))
+            pending = json.loads((path / "pending.json").read_text(encoding="utf-8"))
+            self.assertEqual(pending["17"]["title"], rejected["title"])
+
+    def test_untrusted_autolinks_keep_their_visible_text(self):
+        for title in ("docs: see https://example.org/tutorial", "docs: see www.example.org",
+                      "docs: contact user@example.org"):
+            self.assertEqual(digest.public_title(title), title)
+            text = digest.md_text(title)
+            self.assertNotEqual(text, title)
+            self.assertEqual(text.replace("<span>", "").replace("</span>", ""), title)
+            self.assertNotRegex(text, r"https?://|www\.|user@")
+            if "--gfm" in sys.argv:
+                import cmarkgfm
+                from cmarkgfm.cmark import Options
+
+                rows, _ = digest.prepare(data(pull(23, title)), {})
+                for language in digest.EDITIONS:
+                    md = digest.markdown(rows, "https://github.com/example/repo", NOW, "", language)
+                    html = cmarkgfm.github_flavored_markdown_to_html(md, options=Options.CMARK_OPT_UNSAFE)
+                    item = re.search(r"<li>(.*?)</li>", html, re.S).group(1)
+                    self.assertEqual(item.count("<a "), 1)
+                    self.assertIn("/pull/23", item)
+                    self.assertIn(title, re.sub(r"<[^>]+>", "", item))
 
     def test_empty_report_and_duplicates(self):
         self.assertEqual(digest.prepare(data(), {}), ([], {}))
@@ -212,4 +260,4 @@ class DigestTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(argv=[arg for arg in sys.argv if arg != "--gfm"])

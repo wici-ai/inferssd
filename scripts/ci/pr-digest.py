@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the PR documents and optional weekly poster from GitHub or a saved snapshot."""
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -30,6 +31,39 @@ SECTIONS = {
     "open": ("新 Sprint 重点讨论", "Open for discussion"),
     "draft": ("草稿", "Drafts"),
 }
+
+
+def title_rules():
+    spec = importlib.util.spec_from_file_location("pr_title", HERE / "check-pr-title.py")
+    rules = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rules)
+    return rules
+
+
+RULES = title_rules()
+SCANNER = RULES.load_scanner()
+
+
+def public_title(title):
+    return title if title and not RULES.problems(title, SCANNER) else ""
+
+
+def public_translation(entry):
+    if not public_title(entry["title"]):
+        return False
+    # Summaries may contain Chinese. Still reject personal paths and other private data.
+    return all(not SCANNER.inspect(text, "digest copy") for text in entry.values())
+
+
+def public_snapshot(data):
+    # Restrict offline input as well as live PRs. Keep the link when a title cannot be published.
+    pulls = []
+    for pr in data["pulls"]:
+        item = {k: pr[k] for k in ("number", "state", "draft", "merged_at", "updated_at")}
+        item["title"] = public_title(pr["title"])
+        pulls.append(item)
+    return {**{k: data[k] for k in ("repository", "days", "as_of", "weekly") if k in data},
+            "pulls": pulls}
 
 
 def instant(value):
@@ -145,7 +179,12 @@ def prepare(data, copy):
             state = "draft" if pr["draft"] else "open"
         else:
             continue
-        title = pr["title"]
+        title = public_title(pr["title"])
+        if not title:
+            items[number] = dict(number=number, topic="project", state=state, zh="标题暂不展示",
+                                 en="Title withheld", pick=False, discussion=None, withheld=True,
+                                 when=pr.get("merged_at") or pr["updated_at"])
+            continue
         entry = copy.get(str(number), {})
         if entry.get("title") != title:
             entry = {}  # A retitled PR needs a fresh translation.
@@ -165,7 +204,7 @@ def prepare(data, copy):
     # Prefer bilingual entries for the public poster. Untranslated titles stay in all lists.
     # Keep the front page balanced as new PRs arrive and previously open PRs merge.
     for state in ("merged", "open"):
-        group = [p for p in rows if p["state"] == state]
+        group = [p for p in rows if p["state"] == state and not p.get("withheld")]
         group.sort(key=lambda p: not p["zh"])
         for col in columns():
             seen = {p["topic"] for p in group if p["pick"] and p["topic"] in col}
@@ -223,7 +262,10 @@ def panel(state, rows, base):
 
 def md_text(value):
     # Untrusted PR titles must not create links, HTML, table cells or headings.
-    return re.sub(r"([\\|\[\]*_\x60~!])", r"\\\1", escape(" ".join(value.split())))
+    text = re.sub(r"([\\|\[\]*_\x60~!])", r"\\\1", escape(" ".join(value.split())))
+    # GFM autolinks URLs and email even without Markdown link syntax. Separate the
+    # delimiter into its own inline node without changing the visible or copied text.
+    return re.sub(r"@|:(?=//)|(?i:(?<=www)\.)", r"<span>\g<0></span>", text)
 
 
 def markdown(rows, base, date, meeting, language="both"):
@@ -315,13 +357,14 @@ def load_translations(path):
 def render(data, copy, out, meeting="", *, poster=False, saved=None, updates=None):
     repo = repository_name(data["repository"])
     base = "https://github.com/" + repo
+    data = public_snapshot(data)
     titles = {str(p["number"]): p["title"] for p in data["pulls"]}
-    translated = dict(saved or {})
+    translated = {k: v for k, v in (saved or {}).items() if public_translation(v)}
     for key, item in (updates or {}).items():
-        if titles.get(key) == item["title"]:
+        if titles.get(key) == item["title"] and public_translation(item):
             translated[key] = item
         else:
-            print(f"Skipping absent or retitled PR #{key}")
+            print(f"Skipping unpublishable, absent or retitled PR #{key}")
     copy = copy.copy()
     for key, item in translated.items():
         if titles.get(key) == item["title"]:
