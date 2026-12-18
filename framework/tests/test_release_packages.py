@@ -269,6 +269,7 @@ def test_every_published_package_is_a_release_of_main():
     # forward compatible prefix-cache.json entries (skipping exclude_prefix_cache_models).
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert set(inputs) == {
+        "pr_translations",
         "github_release",
         "revision",
         "inherit_prefix_caches",
@@ -277,6 +278,9 @@ def test_every_published_package_is_a_release_of_main():
         "fast_check",
         "include_docker",
     }
+    assert inputs["pr_translations"]["type"] == "string"
+    assert inputs["pr_translations"]["default"] == "{}"
+    assert inputs["pr_translations"].get("required", "false") == "false"
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
     assert inputs["revision"]["type"] == "string"
@@ -292,6 +296,13 @@ def test_every_published_package_is_a_release_of_main():
     assert inputs["include_docker"]["type"] == "boolean"
     assert inputs["include_docker"]["default"] == "true"
     jobs = workflow["jobs"]
+    digest = jobs["pr-digest"]
+    assert digest["needs"] == "validate"
+    assert digest["uses"] == "./.github/workflows/pr-digest.yml"
+    assert digest["with"] == {
+        "release_sync": "true",
+        "copy": "${{ inputs.pr_translations }}",
+    }
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
         "release_tag": "${{ needs.validate.outputs.tag }}",
