@@ -1,0 +1,115 @@
+name: InferSSD developer sync
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+  workflow_call:
+    inputs:
+      release_sync:
+        type: boolean
+        required: true
+      copy:
+        type: string
+        default: '{}'
+  schedule:
+    # Friday 17:30 in Beijing.
+    - cron: '30 9 * * 5'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Preview only, calendar days ending today in UTC+8 (1 to 31)
+        type: number
+        default: 7
+      copy:
+        description: Optional preview of release translations as JSON keyed by PR number
+        type: string
+        default: '{}'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# Serialize reads and writes together so a merge cannot overwrite a concurrent release translation.
+concurrency:
+  group: pr-digest-${{ (github.event_name == 'pull_request_target' || inputs.release_sync) && 'publish' || github.run_id }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Only trusted code from main. PR metadata is data, never a script or checkout ref.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/main
+      - name: Read the last release translations
+        run: python3 scripts/ci/publish-pr-digest.py read out/pr-digest
+      - name: Generate the documents and the agent's pending list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days }}
+          COPY: ${{ inputs.copy }}
+          MERGED_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$COPY" ]; then COPY='{}'; fi
+          printf '%s' "$COPY" > "$RUNNER_TEMP/translations.json"
+          args=(--days="${DAYS:-7}" --saved out/pr-digest/translations.json --copy "$RUNNER_TEMP/translations.json")
+          if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then args+=(--expect-merged "$MERGED_NUMBER"); fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then args+=(--weekly --poster); fi
+          python3 scripts/ci/pr-digest.py "${args[@]}"
+          cat out/pr-digest/pr-digest.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Save all editions and the translation queue
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-digest-documents
+          path: |
+            out/pr-digest/*.md
+            out/pr-digest/*.json
+            out/pr-digest/base.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Render the Friday poster
+        if: github.event_name == 'schedule'
+        run: |
+          python3 -m pip install playwright==1.55.0
+          python3 -m playwright install --with-deps chromium --only-shell
+          sudo apt-get install -y fonts-noto-cjk
+          python3 scripts/ci/pr-poster.py out/pr-digest
+      - name: Save the weekly poster
+        if: github.event_name == 'schedule'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: inferssd-weekly-poster
+          path: |
+            out/pr-digest/index.html
+            out/pr-digest/poster.png
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_sync == true && github.ref == 'refs/heads/main')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/main
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pr-digest-documents
+          path: out/pr-digest
+      - name: Update the pr-digest branch
+        run: python3 scripts/ci/publish-pr-digest.py publish out/pr-digest

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN" data-view="$mode" data-language="both">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InferSSD · 开发者同步会 / Developer Sync</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#151833;--sub:#5d657d;--violet:#5641c4;--line:#e0e3ec;--green:#087968;
+font:15px/1.55 'Segoe UI','Microsoft YaHei',system-ui,sans-serif;color:var(--ink);background:#f6f7fb}
+body,h1,h2,h3,h4,ul,p{margin:0}
+body{padding:0 4vw 36px}
+main{max-width:1110px;margin:auto}
+nav,.controls,.seg,.tools,.brand,footer,.stats,h2,h3,h4{display:flex;align-items:center}
+nav,footer,.controls{justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{padding:24px 0}
+.brand{gap:10px;font:bold 24px/1.2 'Segoe UI',sans-serif;letter-spacing:-.8px;color:var(--ink)}
+.brand svg{width:35px}
+button,a{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;border-radius:7px;font-size:13px;color:var(--sub);font-weight:600;padding:7px 13px}
+a{text-decoration:none}
+a:hover{text-decoration:underline}
+button:focus-visible,a:focus-visible{outline:3px solid #9584fb;outline-offset:2px}
+button:hover{color:var(--violet);background:#ebe9fd}
+.tools{gap:12px}
+.seg{padding:3px;border-radius:10px;background:#e9ebf4}
+.seg [aria-pressed=true]{background:white;color:var(--violet);box-shadow:0 1px 4px #21204a18}
+.hero{isolation:isolate;position:relative;overflow:hidden;padding:34px 4%;border-radius:19px;background:linear-gradient(110deg,#1b1c48 0%,#302a72 58%,#5946bf 100%);color:#fff}
+.chip{position:absolute;right:0;top:0;height:100%;z-index:-1;width:43%}
+.date{color:#e1e1ff;font-size:14px;letter-spacing:1px;font-variant-numeric:tabular-nums}
+h1{font-size:clamp(32px,3.6vw,46px);line-height:1.35;margin:8px 0 22px;letter-spacing:-1px}
+h1 span+span{color:#c8c2ff;font-weight:400;font-size:.72em;letter-spacing:-.6px}
+.meeting:not(:empty){margin:-8px 0 20px;max-width:65%;overflow-wrap:anywhere}
+.stats{gap:24px;flex-wrap:wrap}
+.stats div{display:flex;align-items:baseline;gap:7px;color:#e0dffd;font-size:13px}
+.stats div+div{border-left:1px solid #aaa1ef70;padding-left:24px}
+.stats strong{font:600 23px/1.1 'Segoe UI',sans-serif;color:white}
+.controls{padding:20px 0 0}
+.controls button{display:flex;gap:6px;align-items:center}
+.controls b{font-size:12px;background:#e7e3ff;color:#5242a8;border-radius:10px;padding:0 7px}
+#print{display:flex;align-items:center;gap:7px;border:1px solid var(--line);background:white}
+h2{margin:29px 0 15px;gap:10px;font-size:24px;letter-spacing:-.4px;flex-wrap:wrap}
+h2:before{content:"";width:5px;height:23px;border-radius:4px;background:var(--violet)}
+#merged h2:before{background:var(--green)}
+#draft h2:before{background:var(--sub)}
+h2 span+span{font-size:18px;font-weight:500;color:var(--sub);letter-spacing:0}
+.note{color:var(--sub);font-size:14px;margin:-8px 0 15px}
+.columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
+article{background:white;border:1px solid var(--line);border-radius:15px;overflow:hidden}
+article:nth-child(2){border-color:#e1def5}
+h3{padding:15px 23px;color:#282d58;background:#edf0f9;gap:10px;font-size:18px;flex-wrap:wrap}
+article:nth-child(2) h3{background:#eeebff;color:#4d36ad}
+h3 span+span{font-size:15px;font-weight:500}
+article>div{margin:0 23px;padding:18px 0 19px;border-bottom:1px solid #e9ebf2}
+article>div:last-child,[data-view=picks] article>div:not(.more):not(:has(~div:not(.more))){border-bottom:none}
+[data-view=picks] article{align-self:stretch}
+[data-view=picks] article>div:not(.more){flex:1}
+[data-view=picks] article:not(.more){display:flex;flex-direction:column}
+h4{gap:8px;flex-wrap:wrap;font-size:15px;color:#202446;line-height:1.45}
+h4 span+span{font-size:13px;color:#656e85;font-weight:500}
+ul{padding:0;list-style:none}
+li{display:grid;grid-template-columns:18px 1fr auto;align-items:start;column-gap:9px;margin-top:9px;line-height:1.6;break-inside:avoid}
+li+li{margin-top:15px}
+li div{grid-row:1;grid-column:2;overflow-wrap:anywhere;min-width:0}
+li span{display:block}
+li span+span{margin-top:3px;color:var(--sub);font-size:14px;line-height:1.45}
+li:before{content:"✓";grid-row:1;grid-column:1;font:bold 13px/18px 'Segoe UI Symbol',sans-serif;text-align:center;margin-top:3px;color:#047866;background:#dcf7ed;border-radius:50%}
+#open li:before{content:"↗";background:#ede7ff;color:#5c3dce}
+#draft li:before{content:"…";background:#e9ecf5;color:#525d7b}
+li a{grid-column:3;grid-row:1;font-size:13px;color:var(--violet);font-weight:600;font-variant-numeric:tabular-nums;padding:2px 5px;background:#f3f1ff;border-radius:5px}
+footer{border-top:1px solid var(--line);margin-top:32px;padding:22px 0;color:var(--sub);font-size:14px}
+footer span{display:block}
+footer a{color:var(--violet);font-weight:600;margin-right:14px}
+[data-view=picks] .more,[data-language=en] span[lang=zh-CN],[data-language=zh] span[lang=en]:not(.original){display:none!important}
+[data-language=en] span[lang=en]{font:inherit;color:inherit;margin-top:0}
+[data-language=en] h1 span{font-weight:600}
+@media screen and (max-width:870px){
+ .chip{right:0;opacity:.65;width:39%}
+ .columns{gap:12px}
+ h4,h3{gap:2px 8px}
+ h4 span+span{width:100%}
+ article>div{margin:0 16px}
+ h3{padding:13px 16px}
+ .tools{gap:6px}
+ .stats{gap:13px}
+ .stats div+div{padding-left:13px}
+}
+@media screen and (max-width:720px){
+ .columns{grid-template-columns:1fr}
+ .chip{opacity:.25;width:55%;right:0}
+ nav{padding:14px 0}
+ .brand{font-size:20px;gap:6px}
+ .brand svg{width:27px}
+ .hero{padding:23px 18px}
+ .date{font-size:12px;letter-spacing:.3px}
+ h1{margin-top:12px}
+ h1 span{display:block}
+ .stats{gap:10px}
+ .stats div{display:block;font-size:11px}
+ .stats div+div{padding-left:10px}
+ .stats strong{display:block;margin-bottom:4px}
+ .stats span{display:block}
+ .meeting:not(:empty){max-width:100%}
+ button{padding:6px 9px;font-size:12px}
+ .controls{gap:8px;padding-top:14px}
+ h2{font-size:21px;margin:22px 0 12px;gap:7px}
+ h2 span+span{font-size:15px}
+ h4 span+span{width:auto}
+ li{font-size:14px;column-gap:7px}
+ li span+span{font-size:13px}
+ [data-language=both] #print span+span{display:none}
+}
+@media print{
+ @page{size:A4;margin:10mm}
+ :root,body{background:white;font-size:10pt}
+ body,main{padding:0;margin:0;max-width:none}
+ *{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ nav{padding:0 0 8px}
+ .tools,.controls{display:none}
+ .hero{padding:12px 20px}
+ .chip{right:0;width:32%}
+ h1 span,.stats span{display:inline}
+ .stats strong{display:inline;margin-bottom:0}
+ .stats div{display:flex}
+ .stats{gap:14px}
+ h1{font-size:25px;margin:3px 0 7px}
+ h2{font-size:17px;margin:12px 0 6px;break-after:avoid}
+ h2 span+span,h3{font-size:14px}
+ h3{padding:6px 10px}
+ h4{gap:3px 7px}
+ article{border-radius:9px}
+ .stats strong{font-size:18px}
+ h3 span+span,h4,li{font-size:11px}
+ h4 span+span,li span+span,.note,li a,footer,.date{font-size:10px}
+ .columns{grid-template-columns:1fr 1fr;gap:12px}
+ article{overflow:visible}
+ article>div{margin:0 9px;padding:7px 0}
+ li{margin-top:4px;line-height:1.4;grid-template-columns:14px 1fr auto;column-gap:4px}
+ li:before{font-size:10px;line-height:14px;margin:0}
+ .note{margin:0 0 6px}
+ footer{margin-top:12px;padding:8px 0}
+ [data-view=all] .columns{display:block}
+ [data-view=all] article{margin-bottom:12px}
+}
+</style>
+</head>
+<body>
+<main>
+<nav>
+  <a class="brand" href="$base" target="_blank" rel="noopener">
+    <svg viewBox="0 0 36 36" aria-hidden="true" fill="none" stroke="#6044d2" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round">
+      <path d="m3 10 15-7 15 7-15 7z" fill="#e0dcff"/><path d="m3 18 15 7 15-7M3 26l15 7 15-7"/>
+    </svg>InferSSD
+  </a>
+  <div class="tools"><div class="seg" id="languages" role="group" aria-label="语言 / Language">
+    <button data-value="both" aria-pressed="true">中 / EN</button>
+    <button data-value="zh" aria-pressed="false">中文</button>
+    <button data-value="en" aria-pressed="false">English</button>
+  </div></div>
+</nav>
+<header class="hero">
+  <svg class="chip" viewBox="0 0 440 220" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="face" x2="1" y2="1"><stop stop-color="#d8d7ff"/><stop offset=".57" stop-color="#a093ff"/><stop offset="1" stop-color="#7258e2"/></linearGradient>
+      <linearGradient id="edge"><stop stop-color="#5a45b3"/><stop offset=".5" stop-color="#a79af9"/><stop offset=".51" stop-color="#4735a0"/><stop offset="1" stop-color="#2b217d"/></linearGradient>
+      <pattern id="grid" width="54" height="28" patternUnits="userSpaceOnUse"><path d="m0 14 27-14 27 14-27 14Z" stroke="#cac6ff" opacity=".12"/></pattern>
+      <g id="plate" stroke="#e6e1ff" stroke-width="1.1" stroke-linejoin="round">
+        <path d="M105 81 225 23 345 81v12l-120 58-120-58Z" fill="url(#edge)"/>
+        <path d="m105 81 120-58 120 58-120 58Z" fill="url(#face)"/>
+        <path d="m118 91 19 9m5 2 6 3" stroke="#fff" stroke-width="2.4"/>
+        <path d="m287 115 45-22" stroke="#b9aeff" stroke-width="3" stroke-dasharray="2 4"/>
+      </g>
+    </defs>
+    <path fill="url(#grid)" d="M0 0h440v220H0z"/>
+    <g stroke="#aea2fc" stroke-width="1.3" opacity=".75">
+      <path d="m23 100 61-30 31 15 58-28M18 169l84-42 107 53-47 23H72l-39 20M311 98l115-56M300 144l63 31h38l49 24M173 44l-32-16H86L26-3M366 123l78-39"/>
+      <path d="m29 117 55-27 68 33M320 130l66 32h41l30 15M312 82l60-29V21l41-21"/>
+    </g>
+    <g fill="#cfcbff"><circle cx="23" cy="100" r="3"/><circle cx="72" cy="203" r="3"/><circle cx="426" cy="42" r="3"/><circle cx="386" cy="162" r="3"/><circle cx="141" cy="28" r="3"/><circle cx="366" cy="123" r="3"/></g>
+    <use href="#plate" y="50" opacity=".6"/><use href="#plate" y="25" opacity=".9"/><use href="#plate"/>
+    <g transform="matrix(.92 .45 -.92 .45 225 33)">
+      <rect x="10" y="10" width="86" height="86" rx="7" fill="#48349d" stroke="#dedbff" stroke-width="2"/>
+      <rect x="19" y="19" width="68" height="68" rx="4" stroke="#9583e8" stroke-width="1.5"/>
+      <path d="M18 3h70M18 103h70M3 18v70M103 18v70" stroke="#f9f7ff" stroke-width="6" stroke-dasharray="3 4"/>
+      <text x="53" y="60" fill="#fff" text-anchor="middle" font-family="Segoe UI,sans-serif" font-size="22" font-weight="700">SSD</text>
+    </g>
+  </svg>
+  <p class="date">$date</p>
+  <h1><span lang="zh-CN">开发者同步会</span> <span lang="en">Developer Sync</span></h1>
+  <p class="meeting">$meeting</p>
+  <div class="stats">
+    <div><strong>$merged</strong><span lang="zh-CN">已合并</span> <span lang="en">Merged</span></div>
+    <div><strong>$open</strong><span lang="zh-CN">开放中</span> <span lang="en">Open</span></div>
+    <div><strong>$draft</strong><span lang="zh-CN">草稿</span> <span lang="en">Drafts</span></div>
+  </div>
+</header>
+<div class="controls">
+  <div class="seg" id="views" role="group" aria-label="显示范围 / View">
+    <button data-value="picks"><span lang="zh-CN">精选</span> <span lang="en">Highlights</span> <b>$picks</b></button>
+    <button data-value="all"><span lang="zh-CN">全部</span> <span lang="en">All PRs</span> <b>$total</b></button>
+  </div>
+  <button id="print"><svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none" aria-hidden="true"><path d="M5 7V2h10v5M5 14H2V7h16v7h-3M5 11h10v7H5z"/></svg><span lang="zh-CN">打印</span> <span lang="en">Print</span></button>
+</div>
+$sections
+<footer><p><span lang="zh-CN">感谢每一位提交代码、复现问题、评审 PR 和完善文档的贡献者！</span>
+<span lang="en">Thank you for contributing code, reproducing bugs, reviewing PRs and improving the docs.</span></p>
+<div><a href="$base/pulls">GitHub ↗</a><a href="https://discord.gg/wici">Discord ↗</a></div></footer>
+</main>
+<script>
+const root = document.documentElement;
+function bind(group, key) {
+  const buttons = document.querySelectorAll('#' + group + ' button');
+  function select(value) {
+    root.dataset[key] = value;
+    if (key === 'language') root.lang = value === 'en' ? 'en' : 'zh-CN';
+    for (const button of buttons) {
+      button.setAttribute('aria-pressed', String(button.dataset.value === value));
+    }
+  }
+  for (const button of buttons) button.onclick = () => select(button.dataset.value);
+  select(root.dataset[key]);
+}
+bind('languages', 'language');
+bind('views', 'view');
+if (!$picks) document.querySelector('#views button').disabled = true;
+document.querySelector('#print').onclick = () => window.print();
+</script>
+</body>
+</html>

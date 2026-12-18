@@ -11,6 +11,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      pr_translations:
+        description: Optional PR digest translations from the release agent (JSON keyed by PR number)
+        type: string
+        default: '{}'
       github_release:
         description: >-
           Publish the GitHub release, which tags the commit. Off, the same signed packages reach
@@ -138,6 +142,17 @@ jobs:
         run: |
           python3 scripts/release/require-release-check.py --repository "$GITHUB_REPOSITORY" \
             --revision "$REVISION" --publisher-id "$RELEASE_CHECK_PUBLISHER_ID"
+
+  # Use the same live list as a merge. Packaging never waits for the documentation branch.
+  pr-digest:
+    needs: validate
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/pr-digest.yml
+    with:
+      release_sync: true
+      copy: ${{ inputs.pr_translations }}
 
   macos:
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
