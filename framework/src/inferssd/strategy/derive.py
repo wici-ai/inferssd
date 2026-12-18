@@ -164,7 +164,9 @@ def _unpinned(characteristics: Characteristics) -> list[ComputeRow]:
     return [row for row in characteristics["compute"]["cpu"] if not row.get("cpus")]
 
 
-def decode_threads(rows: Sequence[ComputeRow], name: str, most: int) -> Optional[tuple[int, str]]:
+def decode_threads(
+    rows: Sequence[ComputeRow], name: str, most: int, *, verify: bool = False
+) -> Optional[tuple[int, str]]:
     """The fewest threads, up to MOST, at the best one-token NAME rate of ROWS, and why.
 
     Decode streams its CPU experts' weights from memory, which saturates before
@@ -200,10 +202,25 @@ def decode_threads(rows: Sequence[ComputeRow], name: str, most: int) -> Optional
     # cliff (slightly higher median, collapsed q3) cannot drag selection down to a much slower low
     # thread count when a stable intermediate count clears a much higher slowest-quarter floor.
     ref = max(rates, key=lambda count: (rates[count][1], rates[count][0], -count))
-    count = min(
-        (c for c, (_, _, fast) in rates.items() if fast >= rates[ref][1]),
-        default=ref,
-    )
+    eligible = {c for c, (_, _, fast) in rates.items() if fast >= rates[ref][1]}
+    if verify and len(eligible) > 1:
+        # A one-token MTP proposal verifies two rows. Interpolate from the nearest
+        # measured batch when the profile has no two-row point.
+        costs: dict[int, float] = {}
+        for row in rows:
+            if row["format"].upper() != name or row["threads"] not in eligible:
+                continue
+            times = {p["tokens"]: p["us"] for p in row["points"] if p["us"] > 0}
+            many = min((n for n in times if n > 1), default=0)
+            if 1 in times and many:
+                costs[row["threads"]] = times[1] + (times[many] - times[1]) / (many - 1)
+        if costs.keys() == eligible:
+            count = min(costs, key=lambda c: (costs[c], c))
+            return count, (
+                f"{name} on the one-token plateau with the lowest estimated two-row MTP "
+                f"verification time ({costs[count]:.1f} us on {count} threads)"
+            )
+    count = min(eligible, default=ref)
     if count == best:
         rate = rates[best][0] / GB
         return count, f"{name} streams fastest at one token on {best} threads ({rate:.1f} GB/s)"
@@ -342,7 +359,20 @@ def placement(
         most,
         f"{spare} ({name} not measured at a prompt)",
     )
-    decode, decode_why = decode_threads(unpinned, name, min(MAX_THREADS, len(allowed))) or (
+    hard = characteristics["identity"]["hard"]
+    gpus = hard["gpus"]
+    verify = (
+        model.draft_layers > 0
+        and reads
+        and hard["platform"] == "windows"
+        and runtime.gpu_backends == ("Vulkan",)
+        and len(gpus) == 1
+        and gpus[0]["backend"] == "Vulkan"
+        and gpus[0]["vram_bytes"] == 0
+    )
+    decode, decode_why = decode_threads(
+        unpinned, name, min(MAX_THREADS, len(allowed)), verify=verify
+    ) or (
         most,
         f"{name} not measured at one token",
     )
