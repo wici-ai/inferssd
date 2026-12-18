@@ -50,7 +50,7 @@ class VerifyLocalTests(unittest.TestCase):
 
     def test_tool_stream_rejects_incomplete_mixed_and_miscounted_turns(self):
         def read(chunks, done=True):
-            return verify_local._read_tool_call([("", c) for c in chunks], done, "local")
+            return verify_local._read_tool_call([("", c) for c in chunks], done)
 
         assistant, _ = read(tool_chunks())
         self.assertEqual(assistant["reasoning_content"], "plan")
@@ -61,12 +61,10 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertEqual(read(chunks)[0], assistant)
         with self.assertRaises(ValueError):
             read(tool_chunks(), False)
-        for change in (lambda c: c.pop(4), lambda c: c.pop(), lambda c: c.append(c[-1]),
-                       lambda c: c[2].update(id="other"), lambda c: c[3].update(model="other"),
+        for change in (lambda c: c.pop(4), lambda c: c.pop(),
                        lambda c: c[4]["choices"][0].update(finish_reason="length"),
                        lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0].update(index=1),
                        lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0]["function"].update(arguments='"B"}'),
-                       lambda c: c[5]["usage"].update(total_tokens=21),
                        lambda c: c[5]["usage"]["prompt_tokens_details"].update(cached_tokens=10)):
             chunks = tool_chunks()
             change(chunks)
@@ -84,7 +82,36 @@ class VerifyLocalTests(unittest.TestCase):
             else:
                 second["function"]["name"] = "lookup"
             with self.subTest(defect=defect), self.assertRaises(ValueError):
-                verify_local._read_tool_call([("", c) for c in chunks], True, "local")
+                verify_local._read_tool_call([("", c) for c in chunks], True)
+
+    def test_tool_result_turn_must_reuse_more_than_the_floor(self):
+        catalog = {"data": [{"id": "local"}]}
+        cfg = dict(base_url="unused", timeout=1, e2e_output_tokens=8, props={"model_alias": "local"})
+
+        def run(cached, finish="length"):
+            reply = {"choices": [{"message": {"content": ""}, "finish_reason": finish}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 3,
+                               "prompt_tokens_details": {"cached_tokens": cached}}}
+            with unittest.mock.patch.object(verify_local, "_http_get_json", return_value=(200, catalog)), \
+                    unittest.mock.patch.object(verify_local, "_http_post_sse_events",
+                                               return_value=([("", c) for c in tool_chunks()], True)) as first, \
+                    unittest.mock.patch.object(verify_local, "_http_post_json", return_value=(200, reply)) as second:
+                result = verify_local._e2e_chat_completions(cfg)
+            sent, replay = first.call_args.args[2], second.call_args.args[2]
+            # Only the generated call and its result are added, so every template renders the same prefix.
+            self.assertEqual(replay["messages"][:1], sent["messages"][:1])
+            self.assertEqual([m["role"] for m in replay["messages"][1:]], ["assistant", "tool"])
+            for key in ("tools", "tool_choice", "parallel_tool_calls", "model", "temperature"):
+                self.assertEqual(replay[key], sent[key])
+            return result
+
+        # The first request has 9 prompt tokens: the floor is 7 and reuse must exceed it.
+        self.assertIn("reused 8 tok", run(8)["detail"])
+        self.assertIn("reused 8 tok", run(8, finish="tool_calls")["detail"])
+        with self.assertRaisesRegex(RuntimeError, "reused 7 of the first request's 9 tokens"):
+            run(7)
+        with self.assertRaisesRegex(ValueError, "malformed reply"):
+            run(8, finish=None)
 
     def test_vision_reads_reuse_from_the_cache_counters(self):
         catalog = {"models": [{"name": "local", "capabilities": ["multimodal"]}]}
@@ -102,8 +129,10 @@ class VerifyLocalTests(unittest.TestCase):
         # The first image, the same image again, a changed image, then the text follow-up.
         self.assertEqual(run([5, 99, 5, 99])["changed_image_cached_tokens"], 5)
         for cached, error in (([5, 0, 0, 0], "same image request was prefilled again"),
+                              ([5, 80, 5, 99], "same image request was prefilled again"),
                               ([5, 99, 99, 99], "changed image was counted as cached"),
-                              ([5, 99, 5, 0], "follow-up prefilled the image turn again")):
+                              ([5, 99, 5, 0], "follow-up prefilled the image turn again"),
+                              ([5, 99, 5, 80], "follow-up prefilled the image turn again")):
             with self.subTest(cached=cached), self.assertRaisesRegex(RuntimeError, error):
                 run(cached)
         catalog["models"][0]["capabilities"] = []
@@ -751,21 +780,23 @@ class VerifyLocalTests(unittest.TestCase):
 
                 if self.path == "/v1/chat/completions":
                     msgs = req.get("messages") or []
+                    if msgs[-1]["role"] == "tool":
+                        # The first request counts as reused only when its call came back as it was generated
+                        # and the request is otherwise the one that produced it.
+                        ok = (msgs[-1]["tool_call_id"] == "generated" and msgs[-2]["reasoning_content"] == "plan"
+                              and msgs[-2]["tool_calls"][0]["id"] == "generated" and not req["stream"]
+                              and req.get("tool_choice") == "required" and req.get("parallel_tool_calls") is False)
+                        usage = tool_chunks()[-1]["usage"]
+                        usage["prompt_tokens_details"]["cached_tokens"] = 8 if ok else 0
+                        self._send_json(200, {"model": "local", "usage": usage,
+                                              "choices": [{"message": {"content": "anything"},
+                                                           "finish_reason": "length"}]})
+                        return
                     if req.get("tool_choice") == "required":
                         if req.get("parallel_tool_calls") is not False:
                             return self._send_json(400, {"error": "expected a single tool call"})
                         self._send_sse_payload(b"".join(f"data: {json.dumps(c)}\n\n".encode()
                                                        for c in tool_chunks()) + b"data: [DONE]\n\n")
-                        return
-                    if msgs[-1]["role"] == "tool":
-                        ok = (msgs[-1]["tool_call_id"] == "generated" and msgs[-2]["reasoning_content"] == "plan"
-                              and msgs[-2]["tool_calls"][0]["id"] == "generated" and not req["stream"])
-                        # The first request counts as reused only when its call came back as it was generated.
-                        usage = tool_chunks()[-1]["usage"]
-                        usage["prompt_tokens_details"]["cached_tokens"] = 7 if ok else 0
-                        self._send_json(200, {"model": "local", "usage": usage,
-                                              "choices": [{"message": {"content": "anything"},
-                                                           "finish_reason": "length"}]})
                         return
                     cached = 0
                     for m in msgs:

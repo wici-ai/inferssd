@@ -682,7 +682,7 @@ def _http_post_sse_events(base_url, path, body, timeout, *, headers=None, on_req
 
 
 def _make_tiny_png_data_uri(width=16, height=16, color=None):
-    """Build a valid 16x16 RGB PNG data URI using Python stdlib only."""
+    """Build a valid RGB PNG data URI (16x16 unless sized, a gradient unless given one color), stdlib only."""
     def chunk(tag, data):
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
@@ -1831,50 +1831,46 @@ def _check_chat_usage(usage):
     prompt = usage["prompt_tokens"]
     generated = usage["completion_tokens"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]
-    total = usage["total_tokens"]
-    if (any(type(n) is not int for n in (prompt, generated, cached, total)) or
-            not 0 <= cached <= prompt or min(prompt, generated) <= 0 or total != prompt + generated):
+    if (any(type(n) is not int for n in (prompt, generated, cached)) or
+            not 0 <= cached <= prompt or min(prompt, generated) <= 0):
         raise ValueError(f"inconsistent chat usage: {usage}")
 
 
-def _read_tool_call(events, done, model):
-    """Reconstruct the actual streamed assistant turn, including any separate reasoning."""
-    stream_id = call_id = finish = usage = None
+def _read_tool_call(events, done):
+    """Reconstruct the streamed assistant turn as a client does, including any separate reasoning.
+
+    Checked here is what the parser makes of the model's own output: one call whose first fragment carries its
+    ID, type and name, later fragments that only extend it, and arguments that join into the forced object. What
+    the serializer does with any deltas (one stream ID, usage after the finish, the usage sum) is checked by the
+    native test and not again here."""
+    call_id = finish = usage = None
     name = ""
     arguments, reasoning, text = [], [], []
     for _, chunk in events:
-        if not stream_id:
-            stream_id = chunk.get("id")
-        if not isinstance(stream_id, str) or not stream_id or chunk["id"] != stream_id or chunk["model"] != model:
-            raise ValueError("chat stream changed id or model")
-        choices = chunk["choices"]
-        if choices == [] and finish and usage is None:
-            usage = chunk["usage"]
-            _check_chat_usage(usage)
-            continue
-        if finish or len(choices) != 1 or choices[0]["index"] != 0 or chunk.get("usage") is not None:
-            raise ValueError("unexpected chat choice or usage order")
-        choice = choices[0]
-        delta = choice["delta"]
-        finish = choice["finish_reason"]
-        if finish is not None and finish != "tool_calls":
-            raise ValueError(f"tool call ended with {finish!r}")
-        reasoning.append(delta.get("reasoning_content") or "")
-        text.append(delta.get("content") or "")
-        for call in delta.get("tool_calls", []):
-            if call["index"] != 0 or call.get("type", "function") != "function":
-                raise ValueError("expected one function call")
-            fn = call["function"]
-            if call_id is None:
-                call_id = call.get("id")
-                if not isinstance(call_id, str) or not call_id or call.get("type") != "function" or not fn.get("name"):
-                    raise ValueError("incomplete tool call header")
-            elif call.get("id", call_id) != call_id:
-                raise ValueError("tool call changed id")
-            name += fn.get("name", "")
-            arguments.append(fn.get("arguments", ""))
-    if not (done and finish and usage and call_id and name == "lookup"):
-        raise ValueError(f"incomplete tool stream: name={name}, finish={finish}, usage={bool(usage)}, done={done}")
+        usage = chunk.get("usage") or usage
+        for choice in chunk["choices"]:
+            delta = choice["delta"]
+            finish = choice["finish_reason"] or finish
+            reasoning.append(delta.get("reasoning_content") or "")
+            text.append(delta.get("content") or "")
+            for call in delta.get("tool_calls", []):
+                if call["index"] != 0 or call.get("type", "function") != "function":
+                    raise ValueError("expected one function call")
+                fn = call["function"]
+                if call_id is None:
+                    call_id = call.get("id")
+                    if (not isinstance(call_id, str) or not call_id or call.get("type") != "function" or
+                            not fn.get("name")):
+                        raise ValueError("incomplete tool call header")
+                elif call.get("id", call_id) != call_id:
+                    raise ValueError("tool call changed id")
+                name += fn.get("name", "")
+                arguments.append(fn.get("arguments", ""))
+    if finish != "tool_calls":
+        raise ValueError(f"tool call ended with {finish!r}")
+    if not (done and usage and call_id and name == "lookup"):
+        raise ValueError(f"incomplete tool stream: name={name}, usage={bool(usage)}, done={done}")
+    _check_chat_usage(usage)
     args = "".join(arguments)
     if BENCH.chat.decode_json(args) != {"key": "A"}:
         raise ValueError(f"unexpected lookup arguments: {args[:120]}")
@@ -1886,6 +1882,9 @@ def _read_tool_call(events, done, model):
 
 
 def _e2e_chat_completions(cfg):
+    """A Chat Completions client's tool round trip: list the model, stream one forced tool call, send the call
+    back with its result. The second request differs from the first only by those two messages, so the first is
+    its prefix under every chat template and must be reused."""
     url, timeout = cfg["base_url"], cfg["timeout"]
     path = "/v1/chat/completions"
     props = cfg["props"]
@@ -1893,32 +1892,29 @@ def _e2e_chat_completions(cfg):
     model = props["model_alias"]
     if not model or model not in [entry["id"] for entry in catalog["data"]]:
         raise ValueError("served model alias missing from /v1/models")
-    # Force only the tool schema. The id, argument fragments and second turn come from this server.
-    body = BENCH.chat.chat_request('Call lookup with key "A". After the tool replies, repeat its value only.', props)
-    body.update(model=model, temperature=0, max_tokens=max(CHAT_TOOL_TOKENS, cfg["e2e_output_tokens"]), tools=[{
+    # The schema leaves one valid call, so the model's ability decides nothing here.
+    body = BENCH.chat.chat_request('Call lookup with key "A".', props)
+    body.update(model=model, temperature=0, tool_choice="required", parallel_tool_calls=False, tools=[{
         "type": "function", "function": {"name": "lookup", "description": "Look up a value",
         "parameters": {"type": "object", "properties": {"key": {"type": "string", "enum": ["A"]}},
                        "required": ["key"]}}}])
-    request = dict(body, stream=True, tool_choice="required", parallel_tool_calls=False,
+    request = dict(body, stream=True, max_tokens=max(CHAT_TOOL_TOKENS, cfg["e2e_output_tokens"]),
                    stream_options={"include_usage": True})
     events, done = _http_post_sse_events(url, path, request, timeout)
-    assistant, usage = _read_tool_call(events, done, model)
+    assistant, usage = _read_tool_call(events, done)
     body["messages"].extend([assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"],
                                        "content": "7294"}])
-    _, reply = _http_post_json(url, path, dict(body, stream=False, tool_choice="none",
-                                               max_tokens=cfg["e2e_output_tokens"]), timeout)
-    choice = reply["choices"][0]
+    _, reply = _http_post_json(url, path, dict(body, stream=False, max_tokens=cfg["e2e_output_tokens"]), timeout)
+    # What the model does with the result, and whether it finishes within the limit, is the model's.
+    finish = reply["choices"][0]["finish_reason"]
+    if finish not in ("stop", "length", "tool_calls"):
+        raise ValueError(f"malformed reply to the tool result ({finish!r})")
     _check_chat_usage(reply["usage"])
-    # What the model says, and whether it finishes within the limit, is the model's; the engine owes a well-formed
-    # reply to the replayed call and its result.
-    if reply["model"] != model or choice["finish_reason"] not in ("stop", "length"):
-        raise ValueError(f"malformed reply to the tool result ({choice['finish_reason']})")
-    # The first request is a prefix of this one, so its tokens must be reused.
     cached = reply["usage"]["prompt_tokens_details"]["cached_tokens"]
     floor = _prefix_cache_floor(usage["prompt_tokens"], label="chat_completions")
-    if cached < floor:
+    if cached <= floor:
         raise RuntimeError(f"tool result turn reused {cached} of the first request's {usage['prompt_tokens']} "
-                           f"tokens (floor {floor})")
+                           f"tokens, not more than the floor {floor}")
     return {"detail": f"streamed lookup call + tool result turn, reused {cached} tok",
             "usage": [usage, reply["usage"]]}
 
@@ -2010,11 +2006,11 @@ def _e2e_vision_prefix(cfg):
     counts = f"cached tokens of a {prompt_tokens}-token image turn: same image {same}, changed image {changed}, " \
              f"text follow-up {reused}"
     floor = _prefix_cache_floor(prompt_tokens, label="vision_prefix")
-    if same < floor:
+    if same <= floor:
         raise RuntimeError(f"the same image request was prefilled again ({counts})")
     if changed >= same:
         raise RuntimeError(f"a changed image was counted as cached ({counts})")
-    if reused < floor:
+    if reused <= floor:
         raise RuntimeError(f"the text follow-up prefilled the image turn again ({counts})")
     return {"detail": counts, "image_turn_prompt_tokens": prompt_tokens,
             "same_image_cached_tokens": same, "changed_image_cached_tokens": changed,
