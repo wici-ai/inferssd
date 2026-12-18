@@ -14,7 +14,7 @@
 
 - [Supported models](models/compatibility.md): download catalog, SSD expert adapters, native GGUF families, and multimodal input.
 - [DeepSeek-V4.1 Engram](models/deepseek-v41-engram.md): Engram table layouts and standalone `--ple` tables.
-- [Amazon Ergo](models/ergo.md): Ergo GGUF conversion and validation.
+- [Amazon Ergo](models/ergo.md): Ergo support and where to get its GGUF.
 
 ## Runtime reference
 
