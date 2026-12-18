@@ -13,7 +13,7 @@ time, inspect `git diff origin/main...HEAD` (or `<base>...HEAD` for a stacked PR
 
 | Change | Evidence to collect before submission |
 | --- | --- |
-| Behavior fix | Run the original CLI or API reproducer on the baseline and candidate. Show the failure and corrected result. Add a regression test of the observable behavior, revert only the fix to verify the test fails for the original reason, and register eligible model-free native tests with `inferssd_ci_test`. |
+| Behavior fix | Run the original CLI or API reproducer on the baseline and candidate. Show the failure and corrected result. Add a regression test of the observable behavior, revert only the fix to verify the test fails for the original reason, and place the test as [Where a test goes](testing.md#where-a-test-goes) says. |
 | New model, backend, or multi-GPU capability | Exercise the new path with a focused fixture and on matching hardware where available. Complete a request with the target GGUF/quantization and use telemetry to verify the intended native path ran. Check an existing model, default config, and single-GPU path where affected. |
 | Performance, placement, or changed default launch | Measure baseline and candidate on each affected device class available. Show a gain on claimed paths and no regression on other affected paths. For framework changes, compare derived launches offline first using frozen [machine profiles](../reference/machine-profile.md); identical launches need no device run for launch derivation alone. |
 | Documentation, tests, or tooling | Check relative links, examples, and commands against the target revision. Run changed tests or scripts with representative inputs. Documentation-only changes need no device run. |

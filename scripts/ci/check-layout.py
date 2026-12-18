@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DIRECTORIES = {"engine", "framework", "tests", "scripts", "docs", ".github"}
+DIRECTORIES = {"engine", "framework", "scripts", "docs", ".github"}
 FILES = {
     ".clang-format", ".clang-tidy", ".dockerignore", ".editorconfig", ".gitattributes",
     ".gitignore", ".gitleaks.toml", ".gitleaksignore",
@@ -32,9 +32,6 @@ def check_paths(tracked):
         first = path.split("/", 1)[0]
         if ("/" in path and first not in DIRECTORIES) or ("/" not in path and path not in FILES):
             errors.append("unexpected root item: " + path)
-        # Native tests belong with their build; retained old commands are test fixtures only.
-        if path.startswith("tests/") and pathlib.Path(path).suffix in {".c", ".cpp", ".cu"}:
-            errors.append("native test outside engine/tests: " + path)
         if path.startswith(("framework/compat/", "engine/tools/adaptive/")):
             errors.append("unregistered legacy production adapter: " + path)
         # Only root AGENTS.md is allowed for contributor/agent instructions.

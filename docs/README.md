@@ -14,7 +14,7 @@
 
 - [Supported models](models/compatibility.md): download catalog, SSD expert adapters, native GGUF families, and multimodal input.
 - [DeepSeek-V4.1 Engram](models/deepseek-v41-engram.md): Engram table layouts and standalone `--ple` tables.
-- [Amazon Ergo](models/ergo.md): Ergo GGUF conversion and validation.
+- [Amazon Ergo](models/ergo.md): Ergo support and where to get its GGUF.
 
 ## Runtime reference
 
@@ -45,5 +45,5 @@
 
 - [Engineering and contribution guide](../AGENTS.md): engineering principles, merge bar, numerical/performance attribution, pre-PR scripts, titles, and licensing.
 - [Pre-PR verification guide](development/pr-verification.md): one-command preflight, native CI test runner, and same-device inference comparison.
-- [Test gates](development/testing.md): unit, CI, device, and platform test coverage.
+- [Test gates](development/testing.md): where each kind of test goes, and unit, CI, device, and platform test coverage.
 - [GPU prefill overhead](development/prefill-overhead.md): placement cost model for batched GPU work.

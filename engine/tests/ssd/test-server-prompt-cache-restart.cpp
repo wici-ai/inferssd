@@ -1502,6 +1502,173 @@ static void test_ssd_streamed_short_chats_persist_shared_prefix(const common_par
     test_checkpoint_prefill_admission(params, work / "ssd-checkpoint-admission-cache");
 }
 
+// A prompt's cached count after a completion of n_predict tokens, whose output stays in the slot's state.
+static int completion_cached(server_context & server, const llama_tokens & prompt, int n_predict, int n_shared) {
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.tokens = server_tokens(prompt, false);
+    task.points.n_shared = n_shared;
+    task.params.n_predict = n_predict;
+    task.params.stream = false;
+    task.params.sampling.temp = 0;
+    reader.post_task(std::move(task));
+    const auto result = receive(reader);
+    const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
+    require(done != nullptr, "the request did not complete");
+    return done->n_prompt_tokens_cache;
+}
+
+static llama_tokens tokens_of(std::initializer_list<std::pair<int, llama_token>> runs) {
+    llama_tokens tokens;
+    for (const auto & [count, token] : runs) {
+        tokens.insert(tokens.end(), count, token);
+    }
+    return tokens;
+}
+
+// A sliding-window model's state cannot be rolled back to an earlier position, as a hybrid model's cannot. A
+// conversation behind a shared system prompt and tools of n_shared tokens: a new conversation behind the same prefix
+// starts from it, and the next turn of a conversation, also after another conversation took the slot, starts from the
+// end of its last prompt or the checkpoint 4 tokens before it, though the reply the slot generated was sent back
+// differently.
+static void test_swa_conversation_states(const fs::path & work) {
+    const fs::path swa_model = work / "gemma2-swa-states.gguf";
+    write_model(swa_model, false, true);
+    common_params params;
+    params.model.path = swa_model.string();
+    params.n_ctx = 512;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_parallel = 1;
+    params.n_gpu_layers = 0;
+    params.devices = { nullptr };
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx_checkpoints = 4;
+    params.swa_full = false;
+    params.cache_ram_mib = 16;
+    params.warmup = false;
+    params.fit_params = false;
+
+    constexpr int n_shared = 200;
+    const auto conversation = [&](llama_token question, int n_question) {
+        return tokens_of({ { n_shared, base_token }, { n_question, question } });
+    };
+
+    // a new conversation behind the same prefix
+    {
+        server_run run(params);
+        const auto first = conversation(3 + 'x', 30);
+        require(completion_cached(run.server, first, 8, n_shared) == 0, "the first conversation starts cold");
+        const int cached = completion_cached(run.server, conversation(3 + 'z', 30), 8, n_shared);
+        require(cached == n_shared, ("a new conversation must start from the shared prefix, cached " +
+                std::to_string(cached)).c_str());
+    }
+
+    // the next turn of the same conversation, after the reply the slot generated was rendered differently
+    {
+        server_run run(params);
+        auto turn = conversation(3 + 'x', 30);
+        require(completion_cached(run.server, turn, 8, n_shared) == 0, "the first turn starts cold");
+        const int n_first = (int) turn.size();
+        turn.insert(turn.end(), 8, 3 + 'r');
+        turn.insert(turn.end(), 20, 3 + 'q');
+        const int cached = completion_cached(run.server, turn, 8, n_shared);
+        require(cached >= n_first - 4 && cached <= n_first,
+                ("the next turn must start from the end of the last prompt, cached " + std::to_string(cached) + " of " +
+                 std::to_string(n_first)).c_str());
+    }
+
+    // a conversation left for another behind the same prefix, which keeps more than half of the slot
+    {
+        server_run run(params);
+        auto first = conversation(3 + 'x', 120);
+        require(completion_cached(run.server, first, 8, n_shared) == 0, "the first conversation starts cold");
+        completion_cached(run.server, conversation(3 + 'z', 30), 8, n_shared);
+        const int n_first = (int) first.size();
+        first.insert(first.end(), 8, 3 + 'r');
+        first.insert(first.end(), 20, 3 + 'q');
+        const int cached = completion_cached(run.server, first, 8, n_shared);
+        require(cached >= n_first - 4 && cached <= n_first,
+                ("a conversation left for another must go on from its own state, cached " + std::to_string(cached) +
+                 " of " + std::to_string(n_first)).c_str());
+    }
+}
+
+// When the server stops it keeps the slots' states in the prompt cache on disk, but not the state of a background
+// request (one that must not evict others): a server started later finds the idle foreground slot's prompt and not the
+// prompt of the background request that was generating.
+static void test_shutdown_keeps_only_foreground_states(const fs::path & work) {
+    const fs::path cache = work / "shutdown-cache";
+    require(fs::create_directory(cache), "could not create the shutdown cache directory");
+    common_params params;
+    params.model.path = (work / "model.gguf").string();
+    // three slots of the model's 512 tokens in one cache: the slots never run out of shared space
+    params.n_ctx = 3 * 512;
+    params.ctx_shift = true;
+    params.n_batch = params.n_ubatch = 128;
+    params.n_parallel = 3;
+    params.kv_unified = true;
+    params.n_gpu_layers = 0;
+    params.devices = { nullptr };
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx_checkpoints = 0;
+    params.cache_disk = cache.string();
+    params.cache_disk_mib = 16;
+    params.cache_idle_slots = false;
+    params.warmup = false;
+    params.fit_params = false;
+
+    const llama_tokens warm(80, 3 + 'r');
+    const llama_tokens background(140, 3 + 'b');
+    const llama_tokens foreground(140, 3 + 'g');
+    {
+        server_run run(params);
+        // an idle foreground slot, and two slots generating, one of them for a background request; while the
+        // foreground request generates, the background slot holds its state outside the batches
+        first_token(run.server, warm, {}, /*id_slot=*/2, 0, 0);
+        const auto generate = [&](server_response_reader & reader, const llama_tokens & prompt, bool marked) {
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader.get_new_id();
+            task.tokens = server_tokens(prompt, false);
+            // Keep generating even if the reader is descheduled for a whole context.
+            task.params.n_predict = -1;
+            task.params.n_keep = (int) prompt.size();
+            task.params.stream = true;
+            task.params.sampling.temp = 0;
+            if (marked) {
+                task.id_slot = 1;
+                task.params.cache_prompt = false;
+                task.side_job_ready_ms = ggml_time_ms();
+            }
+            reader.post_task(std::move(task));
+            // the first output token: the slot is generating
+            while (true) {
+                const auto result = receive(reader);
+                const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(result.get());
+                require(partial != nullptr, "the generation ended before it was stopped");
+                if (partial->n_decoded > 0) {
+                    break;
+                }
+            }
+        };
+        auto background_reader = run.server.get_response_reader();
+        auto foreground_reader = run.server.get_response_reader();
+        generate(background_reader, background, true);
+        generate(foreground_reader, foreground, false);
+        run.stop();
+        // A completed background job clears its rows and would make the cold restart check pass trivially.
+        const auto mem = llama_get_memory(run.server.get_llama_context());
+        require(llama_memory_seq_pos_max(mem, 1) >= (llama_pos) background.size() - 1,
+                "the background slot must still hold its prompt when keep_states runs");
+        run.server.keep_states();
+    }
+    server_run restarted(params);
+    require(first_token(restarted.server, background, {}, -1, 0, 0).cached == 0,
+            "a background request's state must not be kept at shutdown");
+    require(first_token(restarted.server, warm, {}, -1, 0, 0).cached >= (int) warm.size() - 1,
+            "an idle foreground slot's state must be kept at shutdown");
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -1530,6 +1697,8 @@ static void test_restart(const fs::path & work) {
     test_non_causal_disables_cache(params, work);
     test_context_shift_and_cache_reuse_moved_rows(params, work);
     test_swa_full_restores_compact_swa_cache(work);
+    test_swa_conversation_states(work);
+    test_shutdown_keeps_only_foreground_states(work);
     test_settings_binding_and_writable_replacement(params, work);
     test_cross_build_writable_restart(params, work);
     test_ssd_streamed_short_chats_persist_shared_prefix(params, work);

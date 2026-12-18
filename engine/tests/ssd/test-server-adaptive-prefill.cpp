@@ -7,6 +7,7 @@
 #include "gguf.h"
 #include "llama-ssd.h"
 #include "mtmd.h"
+#include "mtmd-helper.h"
 #include "../src/llama-ext.h"
 
 #include <algorithm>
@@ -14,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1549,6 +1552,212 @@ int main(int argc, char ** argv) {
             const int cached2 = r2.at("usage").value("cache_read_input_tokens", 0);
             require(cached2 >= (int) expected_cached,
                     "second pure-text turn on vision slot must keep reusing cache (got " + std::to_string(cached2) + ")");
+        }
+
+        // 12. Background Messages (marked non-evicting by their request header) on two slots that share one KV cache.
+        //     A background request that finds no free KV space, in text or in an image batch, fails with HTTP 503
+        //     before its stream starts, and the foreground prompt stays reusable; background requests rotate
+        //     through the empty slots; a foreground image batch that finds the cache full frees the background
+        //     rows and retries only that batch.
+        {
+            common_params bp;
+            bp.model.path        = text_path.string();
+            bp.mmproj.path       = mmproj_path.string();
+            bp.mmproj_use_gpu    = false;
+            bp.n_gpu_layers      = 0;
+            bp.devices           = { nullptr };
+            bp.cpuparams.n_threads       = 1;
+            bp.cpuparams_batch.n_threads = 1;
+            bp.n_ctx             = 256;
+            bp.n_batch           = 16;
+            bp.n_ubatch          = 16;
+            bp.n_parallel        = 2;
+            bp.kv_unified        = true;
+            bp.warmup            = false;
+            bp.fit_params        = false;
+            bp.use_jinja         = true;
+            bp.chat_template     = "chatml";
+            bp.cache_ram_mib     = 0;
+
+            struct side_server {
+                common_params params;
+                server_context srv;
+                std::unique_ptr<server_routes> routes;
+                std::thread loop;
+                explicit side_server(const common_params & p) : params(p) {
+                    require(srv.load_model(params), "background test: load server");
+                    routes = std::make_unique<server_routes>(params, srv);
+                    routes->update_meta(srv);
+                    loop = std::thread([this] { srv.start_loop(); });
+                }
+                ~side_server() {
+                    srv.terminate();
+                    if (loop.joinable()) {
+                        loop.join();
+                    }
+                }
+                // the KV cells no slot holds; the server is idle
+                int free_cells() const {
+                    llama_context * ctx = srv.get_llama_context();
+                    llama_memory_t mem = llama_get_memory(ctx);
+                    int used = 0;
+                    for (llama_seq_id seq = 0; seq < 2; ++seq) {
+                        const llama_pos hi = llama_memory_seq_pos_max(mem, seq);
+                        if (hi >= 0) {
+                            used += hi - llama_memory_seq_pos_min(mem, seq) + 1;
+                        }
+                    }
+                    return (int) llama_n_ctx(ctx) - used;
+                }
+            };
+            const std::function<bool()> keep_going = [] { return false; };
+            // the status and the whole body (all chunks of a stream) of a /v1/messages request
+            const auto post = [&](side_server & s, const json & body, bool marked) {
+                std::map<std::string, std::string> headers;
+                if (marked) {
+                    headers["X-WiCi-Side-Job"] = "non-evicting";
+                }
+                server_http_req hreq{ {}, headers, "/v1/messages", "", body.dump(), {}, keep_going };
+                auto resp = s.routes->post_anthropic_messages(hreq);
+                require(resp != nullptr, "background test: no response");
+                std::string data = resp->is_stream() ? std::string() : resp->data;
+                for (bool more = resp->is_stream(); more;) {
+                    std::string chunk;
+                    more = resp->next(chunk);
+                    data += chunk;
+                }
+                return std::make_pair(resp->status, data);
+            };
+            const auto message = [](const json & content, bool stream, int max_tokens) {
+                return json{ { "model", "local" }, { "max_tokens", max_tokens }, { "stream", stream }, { "temperature", 0 },
+                             { "messages", json::array({ { { "role", "user" }, { "content", content } } }) } };
+            };
+            const std::string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jwZkAAAAASUVORK5CYII=";
+
+            // 12a. The background request runs out of KV space in its text, then in its image batch.
+            for (const bool image : { false, true }) {
+                side_server s(bp);
+                const std::string fg_text(180, 'r');
+                const json foreground = message(fg_text, false, 2);
+                require(post(s, foreground, false).first == 200, "background test: foreground failed");
+                json content = std::string(100, 'b');
+                if (image) {
+                    // text that fits in the free cells with up to 3 to spare, then a 4-token image that does not
+                    const int text_tokens = s.free_cells() - 6 - 3;
+                    require(text_tokens > 0, "background test: no room for the image prompt");
+                    content = json::array({
+                        { { "type", "text" }, { "text", std::string(text_tokens, 'c') } },
+                        { { "type", "image" },
+                          { "source", { { "type", "base64" }, { "media_type", "image/png" }, { "data", png } } } },
+                    });
+                }
+                for (const bool stream : { false, true }) {
+                    const auto refused = post(s, message(content, stream, 2), true);
+                    require(refused.first == 503 && refused.second.find("No free KV space") != std::string::npos,
+                            std::string("background test: ") + (image ? "image" : "text") + (stream ? " stream" : "") +
+                            " expected HTTP 503 for no free KV space, got " + std::to_string(refused.first) + ": " +
+                            refused.second.substr(0, 300));
+                }
+                const auto replay = post(s, foreground, false);
+                require(replay.first == 200, "background test: foreground replay failed");
+                const int cached = json::parse(replay.second).at("usage").value("cache_read_input_tokens", 0);
+                require(cached >= (int) fg_text.size(),
+                        "background test: the foreground prompt must stay reusable (cached " + std::to_string(cached) + ")");
+            }
+
+            // 12b. Each background request leaves its slot empty; the next one takes the other empty slot.
+            {
+                side_server s(bp);
+                for (int i = 0; i < 2; ++i) {
+                    require(post(s, message("Say hello", false, 2), true).first == 200, "background test: request failed");
+                }
+                server_http_req hreq{ {}, {}, "/slots", "", "", {}, keep_going };
+                const json slots = json::parse(s.routes->get_slots(hreq)->data);
+                require(slots.size() == 2 && std::all_of(slots.begin(), slots.end(),
+                                                         [](const json & slot) { return slot.contains("id_task"); }),
+                        "background test: two background requests must use both empty slots: " + slots.dump());
+            }
+
+            // 12c. A foreground image whose third batch finds the cache full frees space and retries that batch only.
+            {
+                llama_model_params mp = llama_model_default_params();
+                mp.n_gpu_layers = 0;
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> m(
+                    llama_model_load_from_file(text_path.string().c_str(), mp), llama_model_free);
+                require(m != nullptr, "image retry test: load model");
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 256;
+                cp.n_batch = cp.n_ubatch = 16;
+                cp.n_seq_max = 2;
+                cp.kv_unified = true;
+                cp.n_threads = cp.n_threads_batch = 1;
+                std::unique_ptr<llama_context, decltype(&llama_free)> lctx(llama_init_from_model(m.get(), cp), llama_free);
+                require(lctx != nullptr, "image retry test: create context");
+                mtmd_context_params mtp = mtmd_context_params_default();
+                mtp.use_gpu = false;
+                mtp.warmup = false;
+                std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mc(
+                    mtmd_init_from_file(mmproj_path.string().c_str(), m.get(), mtp), mtmd_free);
+                require(mc != nullptr, "image retry test: load mmproj");
+
+                // another sequence holds all but two cells
+                llama_memory_t mem = llama_get_memory(lctx.get());
+                const int n_fill = (int) llama_n_ctx(lctx.get()) - 2;
+                llama_batch fill = llama_batch_init(16, 0, 1);
+                for (int pos = 0; pos < n_fill;) {
+                    common_batch_clear(fill);
+                    for (int i = 0; i < 16 && pos < n_fill; ++i, ++pos) {
+                        common_batch_add(fill, 3 + 'f', pos, { 1 }, false);
+                    }
+                    require(llama_decode(lctx.get(), fill) == 0, "image retry test: fill the cache");
+                }
+                llama_batch_free(fill);
+
+                const unsigned char pixel[3] = { 255, 0, 0 };
+                std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bitmap(
+                    mtmd_bitmap_init(1, 1, pixel), mtmd_bitmap_free);
+                std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks(
+                    mtmd_input_chunks_init(), mtmd_input_chunks_free);
+                const mtmd_input_text text = { mtmd_default_marker(), false, true };
+                const mtmd_bitmap * bitmaps[] = { bitmap.get() };
+                require(mtmd_tokenize(mc.get(), chunks.get(), &text, bitmaps, 1) == 0, "image retry test: tokenize");
+                const mtmd_input_chunk * image_chunk = nullptr;
+                for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
+                    const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
+                    if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                        image_chunk = chunk;
+                    }
+                }
+                require(image_chunk && mtmd_input_chunk_get_n_tokens(image_chunk) == 4, "image retry test: one 4-token image");
+
+                struct retry_state {
+                    llama_memory_t mem;
+                    int reclaimed = 0;
+                    std::string log;
+                } state{ mem, 0, {} };
+                mtmd_helper_log_set([](ggml_log_level, const char * text, void * data) {
+                    static_cast<retry_state *>(data)->log += text;
+                }, &state);
+                llama_pos new_n_past = 0;
+                const int32_t ret = mtmd_helper_eval_chunk_single_with_reclaim(mc.get(), lctx.get(), image_chunk, 0, 0,
+                        /*n_batch=*/1, true, &new_n_past, [](void * data) {
+                            auto * st = static_cast<retry_state *>(data);
+                            ++st->reclaimed;
+                            return llama_memory_seq_rm(st->mem, 1, -1, -1);
+                        }, &state);
+                mtmd_helper_log_set(nullptr, nullptr);
+                require(ret == 0 && state.reclaimed == 1, "image retry test: one reclaim, then the image decodes");
+                require(state.log.find("retrying image batch 3/4 after reclaiming KV space") != std::string::npos,
+                        "image retry test: the third batch is retried: " + state.log);
+                for (int batch = 1; batch <= 4; ++batch) {
+                    const std::string decoded = "image decoded (batch " + std::to_string(batch) + "/4)";
+                    const auto at = state.log.find(decoded);
+                    require(at != std::string::npos && state.log.find(decoded, at + 1) == std::string::npos,
+                            "image retry test: each batch decodes once: " + state.log);
+                }
+                require(llama_memory_seq_pos_max(mem, 0) == 3 && llama_memory_seq_pos_max(mem, 1) == -1,
+                        "image retry test: the image holds 4 cells and the other sequence none");
+            }
         }
     }
 

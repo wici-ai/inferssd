@@ -1170,18 +1170,6 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
-    llama_build(ssd/test-server-tooluse-delivery.cpp)
-    target_include_directories(test-server-tooluse-delivery PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-tooluse-delivery PRIVATE server-context)
-    llama_build(ssd/test-server-output-parser-delivery.cpp)
-    target_include_directories(test-server-output-parser-delivery PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-output-parser-delivery PRIVATE server-context)
-    llama_build(ssd/test-server-chat-output-source.cpp)
-    target_include_directories(test-server-chat-output-source PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-chat-output-source PRIVATE server-context)
-    llama_build(ssd/test-server-chat-literal.cpp)
-    target_include_directories(test-server-chat-literal PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-chat-literal PRIVATE server-context)
     llama_build_and_test(ssd/test-server-control-token-delivery.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
     target_include_directories(test-server-control-token-delivery PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-control-token-delivery PRIVATE server-context)
@@ -1392,14 +1380,6 @@ inferssd_ci_test(test-chat-literal test-chat-literal)
 llama_build_and_test(ssd/test-chat-history-prefix.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 inferssd_ci_test(test-chat-history-prefix test-chat-history-prefix)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if (Python3_Interpreter_FOUND)
-    add_test(
-        NAME test-moe-copy-lru-sim
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/integration/test-moe-copy-lru-sim.py ${PROJECT_SOURCE_DIR}/..)
-    set_tests_properties(test-moe-copy-lru-sim PROPERTIES LABELS "python;ci")
-endif()
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
@@ -1602,7 +1582,7 @@ endif()
 # unit: model-free tests that require neither a GPU nor cgroup setup.
 # Keep this list explicit: other synthetic tests may still require Linux I/O facilities.
 foreach(unit_test ssd_prefill_cost test-reasoning-budget
-                  test-server-runtime-routing test-server-reasoning-effort test-server-usage-events
+                  test-server-runtime-routing test-server-reasoning-effort
                   test-dsv41-engram
                   kv_cache_iswa_state_at kv_cache_ple_image)
     if (TEST ${unit_test})

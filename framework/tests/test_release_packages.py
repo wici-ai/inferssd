@@ -526,10 +526,10 @@ def test_ci_changes_classifier_and_simulator_coverage():
         (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
-    # The MoE copy simulator integration test is pure Python and must run in the always-on
-    # python-check job so changes to the simulator or its test are never skipped by native gating.
-    py_runs = "\n".join(s.get("run", "") for s in ci["jobs"]["python-check"]["steps"])
-    assert "tests/integration/test-moe-copy-lru-sim.py" in py_runs
+    # The MoE copy simulator test is pure Python and must run in the always-on lint job
+    # so changes to the simulator or its test are never skipped by native gating.
+    lint_runs = "\n".join(s.get("run", "") for s in ci["jobs"]["lint"]["steps"])
+    assert "scripts/tests/test-moe-copy-lru-sim.py" in lint_runs
 
     # Extract and exercise the exact NATIVE_PATTERNS regexes from the changes job.
     detect_run = ci["jobs"]["changes"]["steps"][0]["run"]
@@ -540,11 +540,11 @@ def test_ci_changes_classifier_and_simulator_coverage():
     def is_native(path: str) -> bool:
         return any(p.search(path) for p in patterns)
 
-    # Docs-only and pure-Python simulator changes skip native builds (python-check covers them).
+    # Docs-only and pure-Python simulator changes skip native builds.
     assert not is_native("docs/README.md")
     assert not is_native("scripts/moe-copy-lru-sim.py")
     assert not is_native("scripts/dev/moe-copy-lru-sim.py")
-    assert not is_native("tests/integration/test-moe-copy-lru-sim.py")
+    assert not is_native("scripts/tests/test-moe-copy-lru-sim.py")
 
     # Native engine, CMake, and native CI script changes trigger native builds.
     for path in (
