@@ -104,6 +104,8 @@ class EngineResources:
     build: Optional[int] = None
     date: Optional[str] = None
     branch: Optional[str] = None
+    # Explicit deployment overrides, keyed by the resolved first model shard.
+    mtp_heads: tuple[tuple[str, str], ...] = ()
 
     def template(self, profile: str) -> str:
         try:
@@ -122,6 +124,7 @@ def read_resources(path: Path) -> EngineResources:
         "binary",
         "templates",
         "probes",
+        "mtp_heads",
         "capabilities",
         "revision",
         "version",
@@ -183,6 +186,9 @@ def read_resources(path: Path) -> EngineResources:
         build,
         data.get("date"),
         data.get("branch"),
+        tuple(
+            (os.path.normcase(filename(model)), head) for model, head in paths("mtp_heads", False)
+        ),
     )
 
 

@@ -835,9 +835,18 @@ def _resolve(
                 name = name[: -len(".gguf")]
             if spec.prompt_cache_mib is not None and spec.prompt_cache_mib < 1:
                 raise ValueError("--prompt-cache-mib must be positive")
+            cache = os_path.join(spec.prompt_cache, name)
+            if (
+                facts.embedded_draft_layers
+                and planned
+                and planned.draft_head
+                and planned.draft_is_expert_source
+            ):
+                # Switching back to the embedded head must not remove its writable checkpoints.
+                cache = os_path.join(cache, "mtp")
             command += [
                 "--cache-disk",
-                os_path.join(spec.prompt_cache, name),
+                cache,
                 "--cache-disk-mib",
                 str(spec.prompt_cache_mib or PROMPT_CACHE_MIB),
             ]
@@ -958,6 +967,10 @@ def _resolve(
             candidates: list[DraftCandidate] = []
             if facts.architecture in DRAFT_ARCHITECTURES:
                 mtp_head = "" if facts.embedded_draft_layers else draft_head(s, model, os_path)
+                if resources and facts.embedded_draft_layers:
+                    override = dict(resources.mtp_heads).get(os_path.normcase(model))
+                    if override:
+                        candidates.append(DraftCandidate(override, parallel=False))
                 if mtp_head is not None:
                     candidates.append(DraftCandidate(mtp_head, parallel=False))
             if facts.architecture in PAIRED_DRAFT_ARCHITECTURES:

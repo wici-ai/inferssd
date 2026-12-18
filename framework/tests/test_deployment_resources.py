@@ -1,6 +1,7 @@
 """Installed deployments resolve resources without a checkout or cwd discovery."""
 
 import json
+import os
 from dataclasses import replace
 
 import pytest
@@ -72,6 +73,20 @@ def test_incompatible_capabilities_refuse_before_preparation(tmp_path, capabilit
     with pytest.raises(ValueError):
         read_resources(path)
     assert not list(out.iterdir())
+
+
+def test_mtp_head_is_scoped_to_the_named_model(tmp_path):
+    _, spec, _, _, _ = setup(tmp_path)
+    path = descriptor(tmp_path, spec)
+    data = json.loads(path.read_text())
+    assert read_resources(path).mtp_heads == ()
+    data["mtp_heads"] = {"models/first.gguf": "draft/head.gguf"}
+    path.write_text(json.dumps(data))
+    assert dict(read_resources(path).mtp_heads) == {
+        os.path.normcase(str(tmp_path / "models" / "first.gguf")): str(
+            tmp_path / "draft" / "head.gguf"
+        )
+    }
 
 
 def test_descriptor_without_a_profile_template_launches_with_the_gguf_template(tmp_path):

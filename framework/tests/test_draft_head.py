@@ -22,6 +22,7 @@ from inferssd.app import catalog, hub
 from inferssd.engine import decode_steps
 from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.recorded import RecordedArtifacts
+from inferssd.launch.resources import EngineResources
 from inferssd.launch.typed import draft_head, head_model
 from inferssd.launch.types import Fact, LaunchInput
 from inferssd.machine.characteristics import dumps
@@ -557,6 +558,48 @@ def test_an_embedded_head_drafts_without_a_separate_head_file(tmp_path):
     (fact,) = asked(result, "decode_probe")
     request = decode_steps.Request.parse(fact.arguments)
     assert (request.model, request.head) == ((spec.model,), "")
+
+
+@pytest.mark.parametrize("case", ["admitted", "missing", "probe_rejected", "other_model"])
+def test_optional_mtp_override_keeps_the_embedded_fallback(tmp_path, case):
+    inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    host = adapter.host
+    host["model_facts"] = dict(host["model_facts"], embedded_draft_layers=1)
+    loaded = host["draft_model_facts"]
+    host["draft_model_facts"] = {"": loaded, head: "missing head" if case == "missing" else loaded}
+    host["decode_probe"] = {"": PAYS, head: NEVER if case == "probe_rejected" else PAYS}
+    model = spec.model + ".other" if case == "other_model" else spec.model
+    resources = EngineResources(spec.binary, (), mtp_heads=((model, head),))
+    spec = replace(spec, resources=resources, prompt_cache=str(tmp_path / "cache"))
+
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    override = case == "admitted"
+    assert ("--spec-draft-model" in argv) == override
+    assert (head in argv) == override
+    assert (Path(argv[argv.index("--cache-disk") + 1]).name == "mtp") == override
+    sources = (spec.model, head) if override else (spec.model,)
+    assert native(out, spec).at("expert.source").value == sources
+    assert len(asked(result, "decode_probe")) == (2 if case == "probe_rejected" else 1)
+    if case in ("probe_rejected", "missing"):
+        assert any(f"draft head: {head} left out" in note for note in line["strategy"]["notes"])
+
+
+def test_optional_mtp_override_respects_user_speculation(tmp_path):
+    inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    resources = EngineResources(spec.binary, (), mtp_heads=((spec.model, head),))
+    result, _, _ = resolved(
+        replace(inputs, extra=("--spec-type", "none")),
+        replace(spec, resources=resources),
+        adapter,
+        out,
+    )
+    assert result.code == 0 and head not in result.argv
+    assert not asked(result, "draft_model_facts") and not asked(result, "decode_probe")
+    assert native(out, spec).at("expert.source").value == (spec.model,)
 
 
 @linux_launch

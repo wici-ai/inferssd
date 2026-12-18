@@ -238,6 +238,9 @@ def plan(
 
     for candidate in candidates:
         head = candidate.head
+        # An embedded head is the fallback when the deployment's replacement was rejected.
+        if not head and any(item[4] for item in admitted):
+            continue
         label = head or "embedded"
         facts = draft_head.facts(candidate)
         if isinstance(facts, str):
