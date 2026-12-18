@@ -1,5 +1,34 @@
 # Test gates
 
+## Where a test goes
+
+A test goes where the behavior it checks can be reproduced, whatever the language of the code under test:
+
+| Reproducing the behavior needs | Write | It runs |
+| --- | --- | --- |
+| Engine code and what a hosted runner offers (CPU, files, a memory limit), with no downloaded model and no network | A native test in [engine/tests](../../engine/tests), registered with `inferssd_ci_test` | In Hosted CI on every pull request |
+| A GPU or other hardware a hosted runner lacks, with no downloaded model | A native test executable kept out of CTest, so that it never takes a shared GPU on its own, with a comment beside it in [engine/tests/CMakeLists.txt](../../engine/tests/CMakeLists.txt) saying so | On an owned GPU, run by the author, who names it in the PR description |
+| A real model on a real device | No new test: the evidence the [pre-PR self-check](../../AGENTS.md#pre-pr-self-check) asks for, from [verify-local.py](../../scripts/dev/verify-local.py) | Before the pull request |
+| Python code | A Python test beside its code: [framework/tests](../../framework/tests) for `framework/`, [scripts/tests](../../scripts/tests) for `scripts/` | In Hosted CI's Python and lint jobs |
+
+- A GGUF that the test writes itself, or a vocabulary bundled under [engine/models](../../engine/models), is not a
+  downloaded model. Server, slot and chat behavior built on one belongs in the first row: `test-server-anthropic-stream`
+  writes a one-layer model with a 128-token context to check that the slot serves a request after context-limit errors.
+- Test at the layer that owns the behavior. Build the state it acts on directly (a task result, a queue, a cache
+  entry) instead of reaching it through HTTP, a race between threads or a sleep, so the case gives the same result on
+  every run.
+- Add a case to the existing test executable of the code it covers. Start a new executable only for code that no test
+  covers yet: each one adds a build and a link on every hosted OS.
+- When a model or device run finds a defect, its regression test goes in the first row that reproduces it.
+  `verify-local.py` gains a scenario only for a real client workflow that no fixture reproduces, not a check for one
+  bug.
+- Every test executable is run by CTest or has a comment beside it in `engine/tests/CMakeLists.txt` that says how it
+  runs. One with neither is run by no one: register it or remove it.
+- The Python HTTP suite under `engine/tools/server/tests` comes with `llama.cpp` and downloads its models, so no gate
+  runs it. InferSSD server tests go in the first row.
+
+## Hosted CI
+
 Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it builds the target
 `inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
 tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
@@ -35,8 +64,8 @@ environments. A run from `main` publishes the images to GHCR and records their d
 `INFERSSD_VULKAN_CI_IMAGE` to those GHCR digest references to use preinstalled build dependencies; when unset,
 the jobs fall back to the pinned upstream images and install the same packages during CI.
 
-Left out of `ci`: tests that need a GPU, a model or the network; the store fixtures under
-`engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime; and the bundled llama.cpp tests
+Besides the tests that [need a GPU, a model or the network](#where-a-test-goes), `ci` leaves out the store fixtures
+under `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime, and the bundled llama.cpp tests
 other than `test-reasoning-budget` and the `test-kv-cache-grow-*` cases, which cover InferSSD changes. Where a hosted
 runner cannot run a test, CMake says so next to it: `graph_lane` counts only on macOS, the one runner with a
 GPU for the lane, and `test-kv-cache-grow-*`, `ssd_cpu_sink_cache_load` and `ssd_cpu_sink_work_reclaim` do not

@@ -45,5 +45,5 @@
 
 - [Engineering and contribution guide](../AGENTS.md): engineering principles, merge bar, numerical/performance attribution, pre-PR scripts, titles, and licensing.
 - [Pre-PR verification guide](development/pr-verification.md): one-command preflight, native CI test runner, and same-device inference comparison.
-- [Test gates](development/testing.md): unit, CI, device, and platform test coverage.
+- [Test gates](development/testing.md): where each kind of test goes, and unit, CI, device, and platform test coverage.
 - [GPU prefill overhead](development/prefill-overhead.md): placement cost model for batched GPU work.
