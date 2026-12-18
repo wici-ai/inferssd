@@ -246,9 +246,9 @@ jobs:
               write_out(True, f"API error ({exc}); fail-safe native=true")
               raise SystemExit(0)
 
-          digest = any(p.startswith(("scripts/ci/pr-digest", "scripts/ci/publish-pr-digest",
+          digest = any(p.startswith(("scripts/ci/pr-digest",
                                      "scripts/ci/pr-poster", "scripts/tests/test-pr-digest")) or
-                       p in (".github/workflows/pr-digest.yml", ".github/workflows/release.yml",
+                       p in (".github/workflows/release.yml", "scripts/release/prepare-release-assets.py",
                              "scripts/ci/check-pr-title.py", "scripts/ci/public-scan.py") for p in paths)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"digest={str(digest).lower()}\n")
@@ -273,57 +273,12 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - name: Replay the release input against a disposable Git remote
-        env:
-          COPY: '{"42":{"title":"docs: update the guide","zh":"更新指南"}}'
+      - name: Test the release formatter with synthetic data only
         run: |
-          set -euo pipefail
-          git init -q --bare "$RUNNER_TEMP/preview.git"
-          git init -q "$RUNNER_TEMP/writer"
-          git -C "$RUNNER_TEMP/writer" remote add origin "$RUNNER_TEMP/preview.git"
-          (cd "$RUNNER_TEMP/writer" && python3 "$GITHUB_WORKSPACE/scripts/ci/publish-pr-digest.py" read "$GITHUB_WORKSPACE/out/pr-digest")
-          printf '%s' "$COPY" > "$RUNNER_TEMP/translations.json"
-          cat > "$RUNNER_TEMP/pulls.json" <<'JSON'
-          {"repository":"example/repo","days":7,"weekly":true,"as_of":"2026-04-10T17:30:00+08:00","pulls":[
-            {"number":42,"title":"docs: update the guide","state":"closed","draft":false,
-             "merged_at":"2026-04-09T11:00:00Z","updated_at":"2026-04-09T11:00:00Z"}]}
-          JSON
-          python3 scripts/ci/pr-digest.py --input "$RUNNER_TEMP/pulls.json" \
-            --saved out/pr-digest/translations.json --copy "$RUNNER_TEMP/translations.json"
-          test ! -f out/pr-digest/index.html
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: digest-test-documents
-          path: |
-            out/pr-digest/*.md
-            out/pr-digest/*.json
-            out/pr-digest/base.txt
-          if-no-files-found: error
-          retention-days: 1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: digest-test-documents
-          path: out/received
-      - name: Verify the downloaded editions and publish to the local fixture
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/writer"
-          python3 "$GITHUB_WORKSPACE/scripts/ci/publish-pr-digest.py" publish "$GITHUB_WORKSPACE/out/received"
-          git fetch origin refs/heads/pr-digest
-          git show FETCH_HEAD:docs/pr-digest.zh-CN.md | grep -F '更新指南'
-          git show FETCH_HEAD:data/pending.json | jq -e 'length == 0'
-          git show FETCH_HEAD:data/translations.json | jq -e '.["42"].zh == "更新指南"'
-      - name: Render the Friday fixture and check GFM autolinks
-        run: |
-          python3 -m pip install playwright==1.55.0
+          python3 -m pip install cmarkgfm==2024.11.20 playwright==1.55.0
           python3 -m playwright install --with-deps chromium --only-shell
           sudo apt-get install -y fonts-noto-cjk
-          python3 scripts/ci/pr-digest.py --input "$RUNNER_TEMP/pulls.json" \
-            --saved out/received/translations.json --poster --out out/friday
-          python3 scripts/ci/pr-poster.py out/friday
-          test -s out/friday/poster.png
-          python3 -m pip install cmarkgfm==2024.11.20
-          python3 scripts/tests/test-pr-digest.py --gfm
+          python3 scripts/tests/test-pr-digest.py --gfm --browser
 
   linux-build:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'

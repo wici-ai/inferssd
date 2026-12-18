@@ -296,13 +296,8 @@ def test_every_published_package_is_a_release_of_main():
     assert inputs["include_docker"]["type"] == "boolean"
     assert inputs["include_docker"]["default"] == "true"
     jobs = workflow["jobs"]
-    digest = jobs["pr-digest"]
-    assert digest["needs"] == "validate"
-    assert digest["uses"] == "./.github/workflows/pr-digest.yml"
-    assert digest["with"] == {
-        "release_sync": "true",
-        "copy": "${{ inputs.pr_translations }}",
-    }
+    assert "pr-digest" not in jobs
+    assert not (ROOT / ".github/workflows/pr-digest.yml").exists()
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
         "release_tag": "${{ needs.validate.outputs.tag }}",
@@ -378,9 +373,21 @@ def test_every_published_package_is_a_release_of_main():
     assert set(release["needs"]) == {"validate", *(p for p, _, _ in published.values()), *published}
     preparation = next(s["run"] for s in release["steps"] if "Prepare both" in s.get("name", ""))
     assert "--signed-install-ps1 dist/install-windows/install.ps1" in preparation
+    notes = next(s["run"] for s in release["steps"] if s.get("name") == "Write the release notes")
+    assert 'target_commitish="$RELEASE_REVISION"' in notes
+    assert 'previous_tag_name="$PREVIOUS"' in notes
+    assert ".inputs.pr_translations" in notes
+    assert 'pr-digest.py --notes release-notes.md --tag "$TAG"' in notes
+    assert "git push" not in notes
+    check = next(s for s in jobs["validate"]["steps"] if "--check-copy" in s.get("run", ""))
+    assert check["if"] == "inputs.github_release"
+    assert jobs["poster"]["needs"] == "release"
+    assert jobs["poster"]["permissions"] == {"contents": "read"}
+    assert any("pr-poster.py" in s.get("run", "") for s in jobs["poster"]["steps"])
     publication = next(
         s["run"] for s in release["steps"] if "Publish the release" in s.get("name", "")
     )
+    assert "--notes-file release-notes.md" in publication
     assert "--draft --target" in publication and "--draft=false --latest" in publication
     assert "its release and assets will not be replaced" in publication
     assert "publish-package.py" not in yaml.dump(release)

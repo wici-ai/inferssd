@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_translations:
-        description: Optional PR digest translations from the release agent (JSON keyed by PR number)
+        description: Optional translations for this GitHub release only (JSON keyed by PR number)
         type: string
         default: '{}'
       github_release:
@@ -89,6 +89,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate the release translations before publishing any packages
+        if: inputs.github_release
+        run: |
+          jq -r '.inputs.pr_translations // "{}"' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/translations.json"
+          python3 scripts/ci/pr-digest.py --check-copy "$RUNNER_TEMP/translations.json"
       - name: Name the version
         id: version
         shell: bash
@@ -142,17 +147,6 @@ jobs:
         run: |
           python3 scripts/release/require-release-check.py --repository "$GITHUB_REPOSITORY" \
             --revision "$REVISION" --publisher-id "$RELEASE_CHECK_PUBLISHER_ID"
-
-  # Use the same live list as a merge. Packaging never waits for the documentation branch.
-  pr-digest:
-    needs: validate
-    permissions:
-      contents: write
-      pull-requests: read
-    uses: ./.github/workflows/pr-digest.yml
-    with:
-      release_sync: true
-      copy: ${{ inputs.pr_translations }}
 
   macos:
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
@@ -375,6 +369,14 @@ jobs:
             --output release-assets --tag "$TAG" --revision "$RELEASE_REVISION" \
             --repository "$GITHUB_REPOSITORY" --signed-install-ps1 dist/install-windows/install.ps1
           sh -n release-assets/install.sh
+      # The selected package revision can predate the digest. Use the dispatch commit's
+      # renderer with the selected revision's release notes, installers and CHANGELOG.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          path: digest-tools
+          persist-credentials: false
       - name: Write the release notes
         # The changes are the pull requests merged since the last release, by their titles. A
         # release with highlights of its own has a section in CHANGELOG.md, which comes first.
@@ -385,6 +387,10 @@ jobs:
           [ -f "$prep" ] || prep=scripts/prepare-release-assets.py
           python3 "$prep" --release-notes release-notes.md --changes changes.md \
             --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+          jq -r '.inputs.pr_translations // "{}"' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/translations.json"
+          python3 digest-tools/scripts/ci/pr-digest.py --notes release-notes.md --tag "$TAG" \
+            --repository "$GH_REPO" --copy "$RUNNER_TEMP/translations.json" --out out/release-digest
+          cp out/release-digest/pr-digest*.md release-assets/
       - name: Publish the release
         shell: bash
         run: |
@@ -408,3 +414,44 @@ jobs:
           created=no
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$RELEASE_REVISION"
           echo "Released $TAG ($RELEASE_REVISION)."
+      - name: Save the external poster source after publication
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-poster-html
+          path: out/release-digest/index.html
+          if-no-files-found: error
+          retention-days: 30
+
+  poster:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-poster-html
+          path: out/release-digest
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Render the published release poster
+        run: |
+          python3 -m pip install playwright==1.55.0
+          python3 -m playwright install --with-deps chromium --only-shell
+          sudo apt-get install -y fonts-noto-cjk
+          python3 scripts/ci/pr-poster.py out/release-digest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-poster
+          path: |
+            out/release-digest/index.html
+            out/release-digest/poster.png
+          if-no-files-found: error
+          retention-days: 30

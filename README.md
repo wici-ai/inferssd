@@ -10,7 +10,6 @@
   <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
   <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
   <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/wici-ai/inferssd/blob/pr-digest/docs/pr-digest.md"><b>PR Digest</b></a> &nbsp;·&nbsp;
   <a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
   <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
   <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;

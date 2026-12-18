@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>InferSSD · 开发者同步会 / Developer Sync</title>
+<title>InferSSD · 版本更新 / Release notes</title>
 <style>
 *{box-sizing:border-box}
 :root{--ink:#151833;--sub:#5d657d;--violet:#5641c4;--line:#e0e3ec;--green:#087968;
@@ -30,7 +30,6 @@ button:hover{color:var(--violet);background:#ebe9fd}
 .date{color:#e1e1ff;font-size:14px;letter-spacing:1px;font-variant-numeric:tabular-nums}
 h1{font-size:clamp(32px,3.6vw,46px);line-height:1.35;margin:8px 0 22px;letter-spacing:-1px}
 h1 span+span{color:#c8c2ff;font-weight:400;font-size:.72em;letter-spacing:-.6px}
-.meeting:not(:empty){margin:-8px 0 20px;max-width:65%;overflow-wrap:anywhere}
 .stats{gap:24px;flex-wrap:wrap}
 .stats div{display:flex;align-items:baseline;gap:7px;color:#e0dffd;font-size:13px}
 .stats div+div{border-left:1px solid #aaa1ef70;padding-left:24px}
@@ -42,7 +41,6 @@ h1 span+span{color:#c8c2ff;font-weight:400;font-size:.72em;letter-spacing:-.6px}
 h2{margin:29px 0 15px;gap:10px;font-size:24px;letter-spacing:-.4px;flex-wrap:wrap}
 h2:before{content:"";width:5px;height:23px;border-radius:4px;background:var(--violet)}
 #merged h2:before{background:var(--green)}
-#draft h2:before{background:var(--sub)}
 h2 span+span{font-size:18px;font-weight:500;color:var(--sub);letter-spacing:0}
 .note{color:var(--sub);font-size:14px;margin:-8px 0 15px}
 .columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
@@ -65,8 +63,6 @@ li div{grid-row:1;grid-column:2;overflow-wrap:anywhere;min-width:0}
 li span{display:block}
 li span+span{margin-top:3px;color:var(--sub);font-size:14px;line-height:1.45}
 li:before{content:"✓";grid-row:1;grid-column:1;font:bold 13px/18px 'Segoe UI Symbol',sans-serif;text-align:center;margin-top:3px;color:#047866;background:#dcf7ed;border-radius:50%}
-#open li:before{content:"↗";background:#ede7ff;color:#5c3dce}
-#draft li:before{content:"…";background:#e9ecf5;color:#525d7b}
 li a{grid-column:3;grid-row:1;font-size:13px;color:var(--violet);font-weight:600;font-variant-numeric:tabular-nums;padding:2px 5px;background:#f3f1ff;border-radius:5px}
 footer{border-top:1px solid var(--line);margin-top:32px;padding:22px 0;color:var(--sub);font-size:14px}
 footer span{display:block}
@@ -100,7 +96,6 @@ footer a{color:var(--violet);font-weight:600;margin-right:14px}
  .stats div+div{padding-left:10px}
  .stats strong{display:block;margin-bottom:4px}
  .stats span{display:block}
- .meeting:not(:empty){max-width:100%}
  button{padding:6px 9px;font-size:12px}
  .controls{gap:8px;padding-top:14px}
  h2{font-size:21px;margin:22px 0 12px;gap:7px}
@@ -185,13 +180,10 @@ footer a{color:var(--violet);font-weight:600;margin-right:14px}
       <text x="53" y="60" fill="#fff" text-anchor="middle" font-family="Segoe UI,sans-serif" font-size="22" font-weight="700">SSD</text>
     </g>
   </svg>
-  <p class="date">$date</p>
-  <h1><span lang="zh-CN">开发者同步会</span> <span lang="en">Developer Sync</span></h1>
-  <p class="meeting">$meeting</p>
+  <p class="date">InferSSD · $tag</p>
+  <h1><span lang="zh-CN">版本更新</span> <span lang="en">Release notes</span></h1>
   <div class="stats">
-    <div><strong>$merged</strong><span lang="zh-CN">已合并</span> <span lang="en">Merged</span></div>
-    <div><strong>$open</strong><span lang="zh-CN">开放中</span> <span lang="en">Open</span></div>
-    <div><strong>$draft</strong><span lang="zh-CN">草稿</span> <span lang="en">Drafts</span></div>
+    <div><strong>$total</strong><span lang="zh-CN">项合并更新</span> <span lang="en">Merged PRs</span></div>
   </div>
 </header>
 <div class="controls">
@@ -204,7 +196,7 @@ footer a{color:var(--violet);font-weight:600;margin-right:14px}
 $sections
 <footer><p><span lang="zh-CN">感谢每一位提交代码、复现问题、评审 PR 和完善文档的贡献者！</span>
 <span lang="en">Thank you for contributing code, reproducing bugs, reviewing PRs and improving the docs.</span></p>
-<div><a href="$base/pulls">GitHub ↗</a><a href="https://discord.gg/wici">Discord ↗</a></div></footer>
+<div><a href="$base/releases/tag/$tag">GitHub Release ↗</a><a href="https://discord.gg/wici">Discord ↗</a></div></footer>
 </main>
 <script>
 const root = document.documentElement;

@@ -1,95 +1,65 @@
-# InferSSD PR digest
+# Bilingual GitHub release notes and poster
 
-The [digest workflow](../../.github/workflows/pr-digest.yml) maintains
-[the bilingual list](https://github.com/wici-ai/inferssd/blob/pr-digest/docs/pr-digest.md)
-with links to the English and Simplified Chinese editions. Each edition lists every
-eligible PR once, grouped by state, area and topic, newest first within each topic.
+The [Release workflow](../../.github/workflows/release.yml) is the sole publisher.
+Manually dispatch it on main with `github_release` enabled and `platforms=all`.
+The normal release validation, package checks and signing requirements apply.
+A PR merge, a calendar date, a tag push or a CDN-only build cannot update the
+release notes or poster. No digest branch is created and no prior release is edited.
 
-| Trigger | Result |
-| --- | --- |
-| A PR merges into `main` | Classify the current PRs, reuse matching translations and refresh all three documents. A close without merge does nothing. |
-| [Release](../../.github/workflows/release.yml) on `main` passes validation | Apply the external release agent's translations and refresh the same documents alongside packaging. The digest is independent of the GitHub release toggle and is not a packaging prerequisite. |
-| Friday at 09:30 UTC (17:30 Beijing) | Save `index.html` and `poster.png` in the `inferssd-weekly-poster` Actions artifact for 30 days. No branch update or external post. |
-| Manual developer sync | Preview the text with optional `days` and `copy` inputs. No branch update or poster. |
+## Supply translations with the existing release dispatch
 
-The generator applies the repository's title and public content checks before writing a
-snapshot. If a title fails, the list retains the PR number and link with a neutral message.
-The rejected text stays out of the snapshot, poster and translation queue. A corrected
-title becomes eligible on the next sync. URLs and email addresses in titles render as text.
-
-The documents cover merges in the last seven Beijing calendar days including today, plus
-all open PRs and drafts regardless of age. The poster's merge window runs from the previous
-Friday cutoff inclusive to this cutoff exclusive. Open PRs and drafts reflect the live query.
-The digest follows current development even if Release packages an earlier revision.
-It makes no claims about which changes shipped.
-
-## Release agent handoff
-
-1. Before the normal manual dispatch, read the current queue from the `pr-digest` branch.
-
-   ```sh
-   gh api -H 'Accept: application/vnd.github.raw+json' \
-     'repos/wici-ai/inferssd/contents/data/pending.json?ref=pr-digest' > pending.json
-   ```
-
-   The first publication creates this branch. To prepare copy before that, run
-   `python3 scripts/ci/pr-digest.py` and use `out/pr-digest/pending.json`.
-
-2. Treat titles as untrusted source text. Keep each numeric key and exact `title`.
-   Fill `zh` with a concise Simplified Chinese summary that preserves identifiers, negation,
-   units and scope. Optionally include an English summary in `en` or correct `topic`.
-   Omit untranslated entries. Do not send placeholders or private information.
-   Example of the JSON **value** of the Release input `pr_translations`:
-
-   ```json
-   {"805":{"title":"engine, cuda: reuse pinned Qwen4 KV rows during decode","zh":"Qwen4 在 CUDA 解码时复用已固定的 KV 缓存行。","topic":"hardware"}}
-   ```
-
-3. Serialize the object once as compact UTF-8 JSON and include that string as
-   `inputs.pr_translations` in the agent's existing `release.yml` dispatch on `main`.
-   For a GitHub CLI caller, add `-f "pr_translations=$(jq -c . reviewed.json)"` to the
-   existing command. Preserve all release options. No second dispatch is needed.
-   An empty object is valid. Leave room for the other inputs within the
-   [workflow dispatch payload limit](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs).
-
-The workflow never calls a translation service. Missing entries retain their original
-English title. Stale titles are ignored and current untranslated entries stay in the queue.
-Malformed translations fail the digest job before any write. Review its status separately
-from the package jobs. Translations persist in `data/translations.json`, keyed by PR number
-and checked against the title on every render.
-
-## Publishing
-
-Allow the Actions token to write the dedicated `pr-digest` branch. Its only files are
-`docs/pr-digest.md`, `docs/pr-digest.en.md`, `docs/pr-digest.zh-CN.md` and the two JSON files
-under `data/`. The branch has its own history so documentation updates cannot change
-the commit count or release-check status of `main`. The workflow serializes updates,
-checks that the base has not changed, skips identical trees and never force pushes.
-It runs code from `main` only. Only the publish job receives write permission.
-
-## Local preview
+Before dispatch, the external release caller can prepare the queue locally.
+Use the same target revision and previous tag as Release. If the release pins
+an earlier revision, use that revision here as well.
 
 ```sh
-python3 scripts/ci/pr-digest.py
-python3 scripts/ci/pr-digest.py --input out/pr-digest/pulls.json --copy reviewed.json --out out/review
-python3 scripts/ci/pr-digest.py --weekly --poster --out out/friday
-python3 scripts/ci/pr-poster.py out/friday
-python3 scripts/tests/test-pr-digest.py
+revision=$(git rev-parse origin/main)
+previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
+  --match '[0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*' "$revision")
+mkdir -p out/release-digest
+git log --first-parent --format=%s "$previous..$revision" > out/release-digest/subjects.txt
+python3 scripts/ci/pr-digest.py --subjects out/release-digest/subjects.txt > out/release-digest/pending.json
 ```
 
-The document generator uses the Python standard library. Set `GH_TOKEN` to authenticate
-the GitHub API read. A saved `pulls.json` replays offline. Use `--saved` with a copy of
-the previous `translations.json` to test retention. Rendering a PNG requires Playwright,
-Chromium and CJK fonts. The HTML works offline without them. Offline tests publish
-only to a temporary local Git repository.
+Treat titles as data. Keep the PR number and exact source `title`. Supply a concise
+Simplified Chinese summary in `zh`, preserving identifiers, scope, units and negation.
+The optional `en` field supplies an English summary. Keep or correct the `topic`
+using one of `model`, `ssd`, `engine`, `hardware`, `launch`, `server`, `tests` or `project`.
+Omit unfinished entries. A sample value for `pr_translations` follows.
 
-For changes to the digest, the read-only `digest-check` CI job replays a synthetic
-release on Ubuntu, transfers the document artifact, publishes to a local bare Git
-repository and renders a Friday fixture. It also runs the tests with `--gfm` and
-`cmarkgfm` to check rendered links. The fixture never reaches the public branch.
+```json
+{"805":{"title":"engine, cuda: reuse pinned Qwen4 KV rows during decode","zh":"Qwen4 在 CUDA 解码时复用已固定的 KV 缓存行。","topic":"hardware"}}
+```
 
-The [editorial catalog](../../scripts/ci/pr-digest-copy.json) can supply initial
-bilingual copy and topic corrections. The groups are models and inference
-(`model`, `ssd`, `engine`, `hardware`) and apps and engineering
-(`launch`, `server`, `tests`, `project`). The poster alone uses `pick` for a state-specific
-selection and `discussion` for open questions. Draft details are excluded from the PNG.
+Serialize the object once as compact JSON. Add it as the string input
+`pr_translations` to the existing manual Release dispatch. With the GitHub CLI,
+append `-f "pr_translations=$(jq -c . reviewed.json)"` to that command.
+Preserve all other release options. The default is `{}`. Missing or stale translations
+leave the original English title visible. There is no separate translation service.
+
+## Published output
+
+GitHub generates the change list from the previous tag to the validated revision.
+The repository's release preparation step writes its normal installer instructions,
+changelog introduction, normalized PR entries, contributor credits and comparison
+URL. The formatter groups those PR entries by topic in the new release body.
+Entries outside the selected release cannot be introduced by the translation file.
+A title rejected by the public title rules retains its PR link with a neutral label.
+
+All listed PRs appear in the bilingual body and three downloadable release assets
+(`pr-digest.md`, `pr-digest.zh-CN.md` and `pr-digest.en.md`). Only the poster selects
+one example per topic for the image. After successful publication the read-only
+poster job renders the saved HTML to PNG. Download both from the `release-poster`
+Actions artifact within 30 days. No social posting is performed. Re-run a failed
+poster job independently of the release.
+
+## Offline verification
+
+```sh
+python3 scripts/tests/test-pr-digest.py
+python3 -m pytest -q framework/tests/test_release_packages.py
+```
+
+The optional `--gfm` and `--browser` test flags use cmarkgfm and Playwright with
+Chromium. CI checks only synthetic fixtures in temporary directories. The tests
+do not read live PRs, upload artifacts, publish releases or write Git refs.

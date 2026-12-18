@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture the bilingual highlights from a self-contained weekly poster."""
+"""Capture the bilingual highlights from a self-contained release poster."""
 import argparse
 from pathlib import Path
 
@@ -14,9 +14,7 @@ def capture(folder, executable):
                                     locale="zh-CN", offline=True)
             page.goto((folder / "index.html").resolve().as_uri())
             page.evaluate("document.fonts.ready")
-            page.add_style_tag(content="nav .tools, .controls, #draft {display:none} body{padding-bottom:0}")
-            if page.locator("#draft li:visible").count():
-                raise ValueError("Drafts must not appear on the poster")
+            page.add_style_tag(content="nav .tools, .controls {display:none} body{padding-bottom:0}")
             page.screenshot(path=str(folder / "poster.png"), full_page=True)
         finally:
             browser.close()
