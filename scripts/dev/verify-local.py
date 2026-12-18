@@ -1841,12 +1841,13 @@ def _check_chat_usage(usage):
 
 def _read_tool_call(events, done, model):
     """Reconstruct the actual streamed assistant turn, including any separate reasoning."""
-    stream_id = call_id = name = finish = usage = None
+    stream_id = call_id = finish = usage = None
+    name = ""
     arguments, reasoning, text = [], [], []
     for _, chunk in events:
         if not stream_id:
             stream_id = chunk.get("id")
-        if not stream_id or chunk["id"] != stream_id or chunk["model"] != model:
+        if not isinstance(stream_id, str) or not stream_id or chunk["id"] != stream_id or chunk["model"] != model:
             raise ValueError("chat stream changed id or model")
         choices = chunk["choices"]
         if choices == [] and finish and usage is None:
@@ -1865,17 +1866,16 @@ def _read_tool_call(events, done, model):
         for call in delta.get("tool_calls", []):
             if call["index"] != 0 or call.get("type", "function") != "function":
                 raise ValueError("expected one function call")
-            if "id" in call:
-                if call_id and call_id != call["id"]:
-                    raise ValueError("tool call changed id")
-                call_id = call["id"]
-            fn = call.get("function", {})
-            if "name" in fn:
-                if name and name != fn["name"]:
-                    raise ValueError("tool call changed name")
-                name = fn["name"]
+            fn = call["function"]
+            if call_id is None:
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id or call.get("type") != "function" or not fn.get("name"):
+                    raise ValueError("incomplete tool call header")
+            elif call.get("id", call_id) != call_id:
+                raise ValueError("tool call changed id")
+            name += fn.get("name", "")
             arguments.append(fn.get("arguments", ""))
-    if not (done and finish and usage and isinstance(call_id, str) and call_id and name == "lookup"):
+    if not (done and finish and usage and call_id and name == "lookup"):
         raise ValueError(f"incomplete tool stream: name={name}, finish={finish}, usage={bool(usage)}, done={done}")
     args = "".join(arguments)
     if BENCH.chat.decode_json(args) != {"key": "A"}:
@@ -1904,8 +1904,9 @@ def _e2e_chat_completions(cfg):
         "type": "function", "function": {"name": "lookup", "description": "Look up a value",
         "parameters": {"type": "object", "properties": {"key": {"type": "string", "enum": ["A"]}},
                        "required": ["key"]}}}])
-    events, done = _http_post_sse_events(url, path, dict(body, stream=True, tool_choice="required",
-                                                        stream_options={"include_usage": True}), timeout)
+    request = dict(body, stream=True, tool_choice="required", parallel_tool_calls=False,
+                   stream_options={"include_usage": True})
+    events, done = _http_post_sse_events(url, path, request, timeout)
     assistant, usage = _read_tool_call(events, done, model)
     body["messages"].extend([assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"],
                                        "content": "7294"}])
@@ -2194,7 +2195,8 @@ def main(argv=None):
                         help="Fixed prompt tier for Phase 1 A/B comparison (default: 512)")
     parser.add_argument("--prompt", help="Optional custom prompt file for Phase 1 (overrides --prompt-tier)")
     parser.add_argument("--output-tokens", type=int, default=32, help="Greedy output tokens for Phase 1 (default: 32)")
-    parser.add_argument("--e2e-output-tokens", type=int, default=16, help="Output tokens per Phase 2 E2E turn (default: 16)")
+    parser.add_argument("--e2e-output-tokens", type=int, default=16,
+                        help="Phase 2 output token budget (default: 16, at least 96 for chat_completions)")
     parser.add_argument("--numeric-context", type=int,
                         help="Shared --context for Phase 1 numeric mode (auto-sized if omitted)")
     parser.add_argument("--e2e-context", type=int,

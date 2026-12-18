@@ -55,6 +55,10 @@ class VerifyLocalTests(unittest.TestCase):
         assistant, _ = read(tool_chunks())
         self.assertEqual(assistant["reasoning_content"], "plan")
         self.assertEqual(assistant["content"], "")
+        chunks = tool_chunks()
+        chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "look"
+        chunks[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "up"
+        self.assertEqual(read(chunks)[0], assistant)
         with self.assertRaises(ValueError):
             read(tool_chunks(), False)
         for change in (lambda c: c.pop(4), lambda c: c.pop(), lambda c: c.append(c[-1]),
@@ -68,6 +72,19 @@ class VerifyLocalTests(unittest.TestCase):
             change(chunks)
             with self.subTest(chunks=chunks), self.assertRaises(ValueError):
                 read(chunks)
+
+    def test_tool_stream_does_not_repair_invalid_headers(self):
+        for defect in ("missing type", "late id", "repeated name"):
+            chunks = tool_chunks()
+            first, second = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks[2:4]]
+            if defect == "missing type":
+                first.pop("type")
+            elif defect == "late id":
+                second["id"] = first.pop("id")
+            else:
+                second["function"]["name"] = "lookup"
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                verify_local._read_tool_call([("", c) for c in chunks], True, "local")
 
     def test_vision_rejects_reusing_the_first_answer_for_different_pixels(self):
         stale = {"choices": [{"message": {"content": "red"}}]}
@@ -718,6 +735,8 @@ class VerifyLocalTests(unittest.TestCase):
                 if self.path == "/v1/chat/completions":
                     msgs = req.get("messages") or []
                     if req.get("tool_choice") == "required":
+                        if req.get("parallel_tool_calls") is not False:
+                            return self._send_json(400, {"error": "expected a single tool call"})
                         self._send_sse_payload(b"".join(f"data: {json.dumps(c)}\n\n".encode()
                                                        for c in tool_chunks()) + b"data: [DONE]\n\n")
                         return
