@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_translations:
-        description: Optional JSON with grouped English release summaries and Chinese poster translations
+        description: Optional JSON with grouped English release notes and bilingual poster entries
         type: string
         default: '{}'
       github_release:
@@ -413,11 +413,11 @@ jobs:
           created=no
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$RELEASE_REVISION"
           echo "Released $TAG ($RELEASE_REVISION)."
-      - name: Save both poster sources after publication
+      - name: Save the bilingual poster source after publication
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-poster-html
-          path: out/release-digest/poster.*.html
+          path: out/release-digest/index.html
           if-no-files-found: error
           retention-days: 30
 
@@ -440,7 +440,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - name: Render the English and Chinese release posters
+      - name: Render the bilingual poster and its single-language views
         run: |
           python3 -m pip install playwright==1.55.0
           python3 -m playwright install --with-deps chromium --only-shell
@@ -450,7 +450,8 @@ jobs:
         with:
           name: release-poster
           path: |
-            out/release-digest/poster.*.html
+            out/release-digest/index.html
+            out/release-digest/poster.png
             out/release-digest/poster.*.png
           if-no-files-found: error
           retention-days: 30

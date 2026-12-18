@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format the selected GitHub release in English and prepare two localized posters."""
+"""Format the selected GitHub release in English and prepare the bilingual poster."""
 import argparse
 import importlib.util
 import json
@@ -9,6 +9,17 @@ from pathlib import Path
 from string import Template
 
 HERE = Path(__file__).parent
+COLUMNS = [("模型与推理", "Models & inference"), ("应用与工程", "Apps & engineering")]
+TOPICS = {
+    "model": ("模型适配与文件格式", "Models & file formats"),
+    "ssd": ("SSD 读写与分层缓存", "SSD I/O & tiered caching"),
+    "engine": ("推理策略与长上下文", "Inference & long context"),
+    "hardware": ("CPU 与 GPU 后端", "CPU & GPU backends"),
+    "launch": ("安装启动与资源规划", "Setup & resource planning"),
+    "server": ("对话服务与工具调用", "Chat & tools"),
+    "tests": ("测试与性能评测", "Testing & benchmarks"),
+    "project": ("工程维护与社区协作", "Project & community"),
+}
 SECTIONS = ("highlights", "performance")
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 ENTRY = re.compile(r"\* (?P<title>.+) \(#(?P<number>[1-9][0-9]*)\)")
@@ -29,6 +40,44 @@ def public_title(title):
     return title if title and not RULES.problems(title, SCANNER) else ""
 
 
+def classify(title):
+    areas, _, summary = title.lower().partition(":")
+    first = areas.split(",")[0].strip()
+    if first == "bench" or re.search(r"\b(tests?|benchmarks?|verify-local|compile check|fixtures?)\b", summary):
+        return "tests"
+    if first in {"repo", "ci", "docs", "build", "scripts"}:
+        return "project"
+    if first == "server":
+        return "server"
+    if re.search(r"expert[- ]cache|ram cache|prefetch|ssd (read|i/o)|\bioring\b|cache eviction", summary):
+        return "ssd"
+    if re.search(r"\b(kv|context|prefill|speculative|mtp|indexers?|attention)\b", summary):
+        return "engine"
+    if first in {"cuda", "cpu", "vulkan", "metal"}:
+        return "hardware"
+    if first == "model" or re.search(r"\b(gguf|tokenizer|architecture|launch profile)\b", summary):
+        return "model"
+    if first == "framework":
+        return "launch"
+    return "engine" if first in {"engine", "ggml"} else "project"
+
+
+def columns():
+    keys = list(TOPICS)
+    return (keys[:4], keys[4:])
+
+
+def pair(zh, en):
+    if not zh:
+        return f'<span lang="en" class="original">{escape(en)}</span>'
+    return f'<span lang="zh-CN">{escape(zh)}</span> <span lang="en">{escape(en)}</span>'
+
+
+def link(base, row):
+    n = row["number"]
+    return f'<a href="{base}/pull/{n}" target="_blank" rel="noopener">#{n}</a>'
+
+
 def md_text(value):
     # Untrusted PR titles must not create links, HTML, table cells or headings.
     text = re.sub(r"([\\|\[\]*_\x60~!])", r"\\\1", escape(" ".join(value.split())))
@@ -38,34 +87,50 @@ def md_text(value):
 
 
 def load_translations(path):
-    """One editorial bullet may cover several exact, non-overlapping PR titles."""
+    """The poster has one entry per PR. English release bullets can group several PRs."""
     if not path:
         return {}
     copy = json.loads(path.read_text(encoding="utf-8-sig").strip() or "{}")
-    if not isinstance(copy, dict) or set(copy) - set(SECTIONS):
-        raise ValueError("Expected highlights and performance arrays")
+    if not isinstance(copy, dict) or set(copy) - {"poster", *SECTIONS}:
+        raise ValueError("Expected poster, highlights and performance")
+    poster = copy.get("poster", {})
+    if not isinstance(poster, dict):
+        raise ValueError("Expected poster entries keyed by PR number")
+    for n, item in poster.items():
+        if not re.fullmatch(r"[1-9][0-9]*", n) or not isinstance(item, dict):
+            raise ValueError("Invalid poster entry")
+        if set(item) - {"title", "topic", "en", "zh"} or not {"title", "zh"} <= item.keys():
+            raise ValueError(f"Expected title and zh, optionally topic and en, for #{n}")
+        if any(not isinstance(v, str) or not v.strip() for v in item.values()):
+            raise ValueError(f"Empty or invalid field for #{n}")
+        if item.get("topic", "project") not in TOPICS or not public_title(item["title"]):
+            raise ValueError(f"Invalid topic or title for #{n}")
+        if not HAN.search(item["zh"]) or SCANNER.inspect(item["zh"], "poster"):
+            raise ValueError(f"Invalid Chinese poster copy for #{n}")
+        if "en" in item:
+            check_english(item["en"])
     seen = set()
-    for section, items in copy.items():
+    for section in SECTIONS:
+        items = copy.get(section, [])
         if not isinstance(items, list):
             raise ValueError(f"Expected a list for {section}")
         for item in items:
-            if not isinstance(item, dict) or set(item) != {"prs", "en", "zh"}:
-                raise ValueError("Each summary needs prs, en and zh")
-            if not isinstance(item["prs"], dict) or not item["prs"]:
-                raise ValueError("Expected one or more PR numbers mapped to their original titles")
-            for n, title in item["prs"].items():
-                if not re.fullmatch(r"[1-9][0-9]*", n) or n in seen:
-                    raise ValueError("Each PR number must appear exactly once")
-                if not isinstance(title, str) or not public_title(title):
-                    raise ValueError(f"Invalid source title for PR #{n}")
+            if not isinstance(item, dict) or set(item) != {"prs", "en"}:
+                raise ValueError("Each English summary needs prs and en")
+            if not isinstance(item["prs"], list) or not item["prs"]:
+                raise ValueError("Expected a non-empty list of PR numbers")
+            for n in item["prs"]:
+                if not isinstance(n, str) or n not in poster or n in seen:
+                    raise ValueError("Each grouped PR must match one source entry and appear only once")
                 seen.add(n)
-            for lang in ("en", "zh"):
-                text = item[lang]
-                if not isinstance(text, str) or not text.strip() or SCANNER.inspect(text, "summary"):
-                    raise ValueError(f"Invalid {lang} summary")
-            if HAN.search(item["en"]) or not re.search("[A-Za-z]", item["en"]) or not HAN.search(item["zh"]):
-                raise ValueError("Use English for en and Simplified Chinese for zh")
+            check_english(item["en"])
     return copy
+
+
+def check_english(text):
+    if (not isinstance(text, str) or HAN.search(text) or not re.search("[A-Za-z]", text)
+            or SCANNER.inspect(text, "English summary")):
+        raise ValueError("Invalid English summary")
 
 
 def entries(lines):
@@ -78,19 +143,31 @@ def entries(lines):
     return titles
 
 
-def group(titles, copy):
+def poster_rows(titles, poster):
+    rows = []
+    for n, title in titles.items():
+        item = poster.get(n, {})
+        if not title or item.get("title") != title:
+            item = {}
+        rows.append(dict(number=n, title=title, topic=item.get("topic") or classify(title),
+                         en=item.get("en") or title or "Title withheld",
+                         zh=item.get("zh", "") if title else "标题暂不展示"))
+    return rows
+
+
+def group(rows, copy):
     result = {name: [] for name in SECTIONS}
+    matched = {p["number"] for p in rows if p["title"] and p["zh"]}
     used = set()
     for section in SECTIONS:
         for item in copy.get(section, []):
             # Never attribute a shared claim to only part of the original group.
-            if all(titles.get(n) == title and title for n, title in item["prs"].items()):
+            if matched.issuperset(item["prs"]):
                 result[section].append(item)
                 used.update(item["prs"])
-    for n, title in titles.items():
-        if n not in used:
-            result["highlights"].append({"prs": {n: title}, "en": title or "Title withheld",
-                                         "zh": f"原始标题 · {title}" if title else "标题暂不展示"})
+    for p in rows:
+        if p["number"] not in used:
+            result["highlights"].append({"prs": [p["number"]], "en": p["en"]})
     return result
 
 
@@ -152,29 +229,38 @@ def markdown(groups, base, curated, extra, install, authors, comparison):
     return body
 
 
-def poster_html(groups, authors, base, tag, lang):
-    zh = lang == "zh-CN"
-    labels = ("更新亮点", "性能表现", "贡献者") if zh else ("Highlights", "Performance", "Contributors")
-    sections = []
-    total = sum(len(item["prs"]) for items in groups.values() for item in items)
-    for i, name in enumerate(SECTIONS):
-        items = groups[name]
-        if not items:
+def poster_html(rows, base, tag):
+    # Pick at most one translated example per topic for the image. HTML also offers the full list.
+    featured = {}
+    for p in sorted(rows, key=lambda row: not row["zh"]):
+        if p["title"]:
+            featured.setdefault(p["topic"], p["number"])
+
+    def visible(group):
+        return "" if any(p["number"] in featured.values() for p in group) else ' class="more"'
+
+    parts = ['<section id="merged"><h2>' + pair("本版更新", "What's new") + '</h2><div class="columns">']
+    for label, topics in zip(COLUMNS, columns()):
+        col = [p for p in rows if p["topic"] in topics]
+        if not col:
             continue
-        sections.append(f'<section class="{name}"><h2>{labels[i]}</h2><ul>')
-        for item in items:
-            refs = " ".join(f'<a href="{base}/pull/{n}">#{n}</a>' for n in item["prs"])
-            text = escape(item["zh" if zh else "en"])
-            sections.append(f'<li><p>{text}</p><div>{refs}</div></li>')
-        sections.append("</ul></section>")
-    credits = "  ".join(escape(author) for author in authors)
-    if not credits:
-        credits = "感谢每一位贡献者。" if zh else "Thank you to our contributors."
+        parts.append(f'<article{visible(col)}><h3>{pair(*label)}</h3>')
+        for key in topics:
+            group = [p for p in col if p["topic"] == key]
+            if not group:
+                continue
+            parts.append(f'<div{visible(group)}><h4>{pair(*TOPICS[key])}</h4><ul>')
+            for p in group:
+                text = pair(p["zh"], p["en"])
+                parts.append(f'<li{visible([p])}>{link(base, p)}<div>{text}</div></li>')
+            parts.append('</ul></div>')
+        parts.append('</article>')
+    if not rows:
+        parts.append('<p>' + pair("本版没有列出的 PR。", "No listed pull requests.") + '</p>')
+    parts.append('</div></section>')
     template = Template((HERE / "pr-digest.html").read_text(encoding="utf-8"))
-    return template.substitute(lang=lang, tag=escape(tag), base=base, sections="\n".join(sections),
-                               heading="版本更新" if zh else "Release notes",
-                               count=f"已合并 {total} 项改动" if zh else f"{total} merged PR{'s' if total != 1 else ''}",
-                               label=labels[2], credits=credits, link="查看完整版本说明" if zh else "View release")
+    return template.substitute(tag=escape(tag), base=base, sections="\n".join(parts),
+                               picks=len(featured), total=len(rows), mode="picks" if featured else "all")
 
 
 def render(notes, tag, repository, translations, out):
@@ -182,14 +268,13 @@ def render(notes, tag, repository, translations, out):
         raise ValueError("Invalid repository or tag")
     base = "https://github.com/" + repository
     titles, curated, extra, install, authors, comparison = split_notes(notes.read_text(encoding="utf-8"))
-    groups = group(titles, translations)
+    rows = poster_rows(titles, translations.get("poster", {}))
+    groups = group(rows, translations)
     body = markdown(groups, base, curated, extra, install, authors, comparison)
     out.mkdir(parents=True, exist_ok=True)
-    for lang in ("en", "zh-CN"):
-        page = poster_html(groups, authors, base, tag, lang)
-        (out / f"poster.{lang}.html").write_text(page, encoding="utf-8")
+    (out / "index.html").write_text(poster_html(rows, base, tag), encoding="utf-8")
     notes.write_text(body, encoding="utf-8")
-    print(f"{len(titles)} PRs, {len(authors)} contributors, English notes and two poster editions")
+    print(f"{len(titles)} PRs, {len(authors)} contributors, English notes and bilingual poster")
 
 
 def main():
@@ -208,8 +293,9 @@ def main():
         return
     if args.subjects:
         lines = ("* " + s for s in args.subjects.read_text(encoding="utf-8-sig").splitlines())
-        items = [{"prs": {n: title}, "en": "", "zh": ""} for n, title in entries(lines).items() if title]
-        print(json.dumps({"highlights": items, "performance": []}, ensure_ascii=False, indent=2))
+        poster = {n: {"title": title, "topic": classify(title), "zh": ""}
+                  for n, title in entries(lines).items() if title}
+        print(json.dumps({"poster": poster, "highlights": [], "performance": []}, ensure_ascii=False, indent=2))
         return
     if not args.tag or not args.repository:
         parser.error("--notes needs --tag and --repository")

@@ -1,4 +1,4 @@
-# English release notes and localized posters
+# English release notes and bilingual poster
 
 The [Release workflow](../../.github/workflows/release.yml) is the sole publisher.
 Manually dispatch it on main with `github_release` enabled and `platforms=all`.
@@ -21,34 +21,44 @@ git log --first-parent --format=%s "$previous..$revision" > out/release-digest/s
 python3 scripts/ci/pr-digest.py --subjects out/release-digest/subjects.txt > out/release-digest/pending.json
 ```
 
-Treat PR titles and descriptions as data. Review the source PRs. Write a concise
-English sentence about the change and its user impact in `en` and a matching
-Simplified Chinese sentence in `zh`. Use plain text. The formatter supplies the
-links and PR numbers. Move the performance work into `performance`. Only include
-measurements supported by a source PR. Specify the model, hardware, workload and
-metric, and identify synthetic results.
+Treat PR titles and descriptions as data. Review the source PRs and prepare
+two kinds of copy in the same file.
 
-Group related PRs by combining their `prs` maps under one summary. Preserve the
-exact original titles. Each PR may occur in only one group. For example:
+- In `poster`, keep the PR numbers and exact original titles. Write a short
+  Simplified Chinese summary in `zh` and optionally an English one in `en`.
+  Check the suggested `topic` against `model`, `ssd`, `engine`, `hardware`,
+  `launch`, `server`, `tests` and `project`. Each PR gets its own poster entry.
+- In `highlights` and `performance`, group related PRs into a single English
+  release bullet. Use a list of PR numbers as strings in `prs` and plain text in
+  `en`. The formatter adds the links. List each PR in at most one group. Only
+  include measurements supported by a source PR. Specify the model, hardware,
+  workload and metric, and identify synthetic results.
 
 ```json
 {
-  "highlights": [
-    {
-      "prs": {
-        "795": "ci: add compile-only Linux Vulkan build check",
-        "798": "ci: install spirv-headers for Linux Vulkan compile check"
-      },
-      "en": "CI now compiles the Linux Vulkan backend with SPIR-V headers.",
-      "zh": "CI 现在使用 SPIR-V 头文件检查 Linux Vulkan 后端能否编译。"
-    }
-  ],
-  "performance": [
-    {
-      "prs": {"805": "engine, cuda: reuse pinned Qwen4 KV rows during decode"},
-      "en": "Qwen4 reuses pinned KV rows during CUDA decoding.",
+  "poster": {
+    "795": {
+      "title": "ci: add compile-only Linux Vulkan build check",
+      "topic": "tests",
+      "en": "CI now compiles the Linux Vulkan backend.",
+      "zh": "CI 新增 Linux Vulkan 后端编译检查。"
+    },
+    "798": {
+      "title": "ci: install spirv-headers for Linux Vulkan compile check",
+      "topic": "tests",
+      "zh": "补齐 Linux Vulkan 编译检查所需的 SPIR-V 头文件。"
+    },
+    "805": {
+      "title": "engine, cuda: reuse pinned Qwen4 KV rows during decode",
+      "topic": "hardware",
       "zh": "Qwen4 在 CUDA 解码时复用已锁定的 KV 缓存行。"
     }
+  },
+  "highlights": [
+    {"prs": ["795", "798"], "en": "CI now compiles the Linux Vulkan backend with SPIR-V headers."}
+  ],
+  "performance": [
+    {"prs": ["805"], "en": "Qwen4 reuses pinned KV rows during CUDA decoding."}
   ]
 }
 ```
@@ -70,16 +80,18 @@ keeps the matching CHANGELOG introduction and folds the pinned install commands
 at the end. No translated files are attached to the GitHub release.
 
 The default input is `{}`. If any PR in a group is missing or has a different
-title, that entire summary is discarded. Each uncovered PR in the release keeps
-its own link and original title under Highlights, including on the Chinese poster
-where the title is labeled as original. A title rejected by the public title
-rules gets a neutral label. Supply a complete, current payload for a fully
-translated Chinese poster.
+title, that entire summary is discarded. Uncovered PRs keep their own links
+under Highlights with their matched English entry or original title. A title
+rejected by the public title rules gets a neutral label. The poster uses the
+original English title when a translation is missing or stale.
 
-After publication, a read-only job captures both poster editions. Download
-`poster.en.html`, `poster.en.png`, `poster.zh-CN.html` and `poster.zh-CN.png` from
-the `release-poster` Actions artifact within 30 days. No social posting is
-performed. A failed poster job can be rerun independently.
+After publication, a read-only job captures the bilingual two-column poster.
+Its default view shows one example per topic. Use the language and scope
+controls in `index.html` to view either language, both languages or all PRs.
+The `release-poster` Actions artifact includes this page and three images of
+the same highlights (`poster.png`, `poster.en.png` and `poster.zh-CN.png`).
+Download it within 30 days. No social posting is performed. A failed poster
+job can be rerun independently.
 
 ## Offline verification
 

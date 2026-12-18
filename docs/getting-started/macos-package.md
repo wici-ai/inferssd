@@ -71,8 +71,8 @@ that is already a tag stops the run before anything is built. `APP_VERSIONING_TO
 
 The [English release notes](../development/pr-digest.md) group the merged pull requests under
 Highlights and Performance, followed by Contributors. They include the version's introduction
-from [CHANGELOG.md](../../CHANGELOG.md) when available. The release workflow also saves separate
-English and Simplified Chinese posters as an Actions artifact.
+from [CHANGELOG.md](../../CHANGELOG.md) when available. The release workflow saves a bilingual
+poster with English and Simplified Chinese views as an Actions artifact.
 
 With `github_release` off, a run builds, checks and signs the same packages and points the package
 lists at them, which the installers from `main` and the desktop app follow, but makes no GitHub
