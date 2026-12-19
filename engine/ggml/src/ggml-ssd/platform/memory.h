@@ -54,6 +54,8 @@ bool arena_no_hugepage(void * p, size_t bytes);
 // when the kernel populated it in one call (Linux MADV_POPULATE_WRITE), false
 // when it was touched page by page; either way the range is resident.
 bool arena_populate(void * begin, size_t bytes);
+// The most threads that populate an arena faster together than fewer do.
+int arena_populate_threads();
 // Aborts on failure: the arena handle would be corrupt.
 void arena_release(void * p, size_t bytes);
 
