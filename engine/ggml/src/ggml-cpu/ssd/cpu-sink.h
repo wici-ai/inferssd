@@ -240,6 +240,38 @@ GGML_BACKEND_API bool ssd_cpu_sink_run_rows(
         const struct ssd_cpu_sink_activation * activation, float * output,
         struct ssd_cpu_sink_stats * stats, char * error, size_t error_size);
 
+// ---- Decode on a device that reads host memory in place (a GPU on unified memory) ----
+// Such a device computes decode's routed experts itself, with GGML_OP_MUL_MAT_ID over the RAM cache's slots: the sink
+// only has each expert a token selects in a slot by then, read there if need be, and says which slot.
+//
+// ssd_cpu_sink_serve_slots: the sink will (before ssd_cpu_sink_cache_configure). Every slot of a layer then holds its
+// expert's matrices at the same places, whatever their offsets in the model's file. let_go(arg) has the device drop
+// every mapping of the slots: the sink calls it, on the thread of the call that needs their room (a prompt's workspace,
+// say) or ends the cache, while no graph of the device's uses them.
+GGML_BACKEND_API void ssd_cpu_sink_serve_slots(struct ssd_cpu_sink * sink, void (*let_go)(void *), void * arg);
+
+// A routed layer's slots, from its first: count of them, stride bytes apart, each with its up, gate and down matrices
+// role[0..2] bytes into it. count is 0 for a layer without any (the RAM cache is off or not mapped yet, or the GPU
+// holds the layer whole). A mapping of these slots stays good until generation, base or count change.
+struct ssd_cpu_sink_slots {
+    char * base;
+    uint64_t stride;
+    uint64_t role[3];
+    int32_t count;
+    uint64_t generation;
+};
+// Before a decode graph is built, after its ssd_cpu_sink_cache_begin and with the device idle: each routed layer's slots
+// for the device to map, in the layout's order, into out (at least the layout's layers); the number of them. While the
+// device maps the cache, the cache takes slots here alone, and while it maps any, more of them only where `grow`. The
+// device then drops the mappings whose slots changed and maps those slots again; the others stay, across prompts too,
+// until let_go. Without out: the device is to let go of them all, with no graph of them in flight (its memory is needed).
+GGML_BACKEND_API int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu_sink_slots * out, int n, bool grow);
+// The experts a decode ubatch selects of routed layer `layer` (ids as ssd_cpu_sink_run_rows takes them), each in one of
+// the layer's mapped slots when this returns and until the layer's next run: slots[i] is ids[i]'s slot, some slot of the
+// run's for a dropped route (ids[i] < 0), whose weight is zero. The layer needs a mapped slot for each expert selected.
+GGML_BACKEND_API bool ssd_cpu_sink_resolve_rows(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids,
+        int nslots, int ntokens, int32_t * slots, struct ssd_cpu_sink_stats * stats, char * error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

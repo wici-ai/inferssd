@@ -3,6 +3,7 @@
 #include "ggml-cpu/ssd/cpu-sink.h"
 #include "cpu-prefill.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -10,6 +11,8 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 
@@ -57,6 +62,30 @@ struct llama_ssd_prefill_pass {
     int slots = 0;
     bool swiglu = false;
     bool post_exp_norm = false;
+};
+
+// A routed layer's RAM cache slots as its GPU maps them (ssd_cpu_sink_map_slots): decode's graph computes the layer's
+// experts in them with GGML_OP_MUL_MAT_ID, the slot an expert is in standing for the expert.
+struct llama_ssd_slot_map {
+    ssd_cpu_sink_slots slots = {};
+    ggml_backend_buffer_t buffer = nullptr; // null: the layer's experts stay on the CPU path
+    const ssd_expert_format * format = nullptr;
+
+    bool holds(const ssd_cpu_sink_slots & now) const {
+        return slots.base == now.base && slots.count == now.count && slots.generation == now.generation;
+    }
+    // Whether a ubatch of `routes` routes to the layer's `experts` finds a slot for each it can select.
+    bool takes(int64_t routes, int64_t experts) const { return buffer && std::min(routes, experts) <= slots.count; }
+    // One role's matrices, a slot each.
+    ggml_tensor * tensor(ggml_context * ctx, int role) const {
+        const ssd_expert_role & f = format->role[role];
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, ggml_type(f.type), f.columns, f.rows, slots.count);
+        t->nb[2] = slots.stride;
+        t->nb[3] = slots.stride * uint64_t(slots.count);
+        char * base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
+        GGML_ASSERT(ggml_backend_tensor_alloc(buffer, t, base + slots.role[role]) == GGML_STATUS_SUCCESS);
+        return t;
+    }
 };
 
 struct llama_ssd_cpu_sink_runtime {
@@ -111,6 +140,24 @@ struct llama_ssd_cpu_sink_runtime {
     uint64_t prefill_pages = 0;
     // The CPU workspace the last prompt graph reserved (reserve_workspace).
     uint64_t prefill_workspace = 0;
+    // The layers' GPU when it computes decode's experts in the RAM cache, and what it maps of it, in the layout's order.
+    // slot_generation counts the mappings made and dropped, as a graph built before holds tensors in them; slots_used:
+    // the graph of this step is of them (map_slots, until leave_slots). When that step began (ggml_time_us, 0 after
+    // another graph), how long the last mapping took and how long decode has run since.
+    ggml_backend_dev_t slot_device = nullptr;
+    std::vector<llama_ssd_slot_map> slot_maps;
+    uint64_t slot_generation = 0;
+    bool slots_used = false;
+    int64_t slots_at = 0, slots_map_us = 0, slots_decode_us = 0;
+    // The mappings being made (map_slots, until finish_mapping).
+    struct {
+        struct fresh { size_t layer, bytes; ggml_backend_buffer_t buffer; };
+        std::vector<fresh> slots;
+        std::array<std::thread, 2> threads;
+        std::atomic<size_t> next{0};
+        int64_t start = 0;
+        std::atomic<int64_t> end{0};
+    } mapping;
 
     // routed: the model's routed layers in model order, each with its up, gate and down expert tensors.
     llama_ssd_cpu_sink_runtime(uint64_t context_epoch,
@@ -129,10 +176,22 @@ struct llama_ssd_cpu_sink_runtime {
         const ssd_expert_layout & experts = *layout.abi();
         cache_max_per_layer = int(std::min<int64_t>(experts.experts, 896));
         for (int i = 0; i < experts.n_layers; ++i) { layer_priority.push_back(experts.layers[i].id); }
+        // A GPU that keeps experts in no tier of its own (vram.budget 0 leaves them to the CPU) but maps host memory
+        // computes decode's in the RAM cache.
+        if (device && vram_budget && services.gpu && !services.gpu->residency && ssd::gpu::shares_host_memory(device)) {
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(device, &props);
+            if (props.caps.buffer_from_host_ptr) { slot_device = device; }
+        }
+        if (slot_device) {
+            slot_maps.resize(size_t(experts.n_layers));
+            for (int i = 0; i < experts.n_layers; ++i) { slot_maps[size_t(i)].format = &experts.formats[experts.layers[i].format]; }
+        }
     }
 
     ~llama_ssd_cpu_sink_runtime() {
         prefill.reset();
+        drop_maps();
         if (sink) {
             GGML_LOG_INFO(
                 "[ssd_cpu_sink_total] calls=%" PRIu64 " read_requests=%" PRIu64
@@ -195,6 +254,9 @@ struct llama_ssd_cpu_sink_runtime {
         if (!sink) {
             throw std::runtime_error(std::string("CPU sink initialization failed: ") + error + "; no fallback");
         }
+        if (slot_device) {
+            cpu_api->serve_slots(sink, [](void * self) { static_cast<llama_ssd_cpu_sink_runtime *>(self)->drop_maps(); }, this);
+        }
         if (!cache_configure(sink, cache_budget, layer_priority.data(),
                 static_cast<int>(layer_priority.size()), cache_max_per_layer, error, sizeof(error))) {
             throw std::runtime_error(std::string("CPU sink cache configuration failed: ") + error + "; no fallback");
@@ -210,6 +272,91 @@ struct llama_ssd_cpu_sink_runtime {
             " cache_budget=%" PRIu64 " cache_max_experts_per_layer=%d epoch=%" PRIu64
             " cache_admission=direct_read fixed_scope=ring_only\n",
             ring_experts, cache_budget, cache_max_per_layer, epoch);
+    }
+
+    // Drops every mapping whose slots are not now[i] any more (null: every one).
+    void drop_maps(const ssd_cpu_sink_slots * now = nullptr) {
+        finish_mapping();
+        for (size_t i = 0; i < slot_maps.size(); ++i) {
+            auto & map = slot_maps[i];
+            if (now && map.holds(now[i])) { continue; }
+            if (map.buffer) { ggml_backend_buffer_free(map.buffer); ++slot_generation; }
+            map.buffer = nullptr;
+            map.slots = {};
+        }
+    }
+    // For the decode graph about to be built (its token begun in the RAM cache, the GPU idle): the GPU maps each layer's
+    // slots, where they changed since the last one. A layer the GPU has no room to map stays on the CPU path until it has.
+    // Whether a mapping changed.
+    bool map_slots() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!slot_device || !sink) { return false; }
+        slots_used = true;
+        const uint64_t before = slot_generation;
+        finish_mapping();
+        const int64_t start = ggml_time_us();
+        // A cache that takes more slots has most layers mapped again: it does once decode has run ten times as long as the
+        // last mapping took, and not before a reply's first token.
+        if (slots_at) { slots_decode_us += start - slots_at; }
+        const bool first = !slots_at, grow = !first && slots_decode_us >= 10 * slots_map_us;
+        std::vector<ssd_cpu_sink_slots> now(slot_maps.size());
+        cpu_api->map_slots(sink, now.data(), int(now.size()), grow);
+        drop_maps(now.data());
+        // The GPU keeps its working set resident beside the other processes' (Metal's recommendedMaxWorkingSetSize is for
+        // all of them), and past it every command buffer waits for pages: on a Mac with a limit of 78 GiB decode ran at
+        // full speed with 2.5 GiB of it free and at a third with 0.6. So a sixteenth stays free.
+        const size_t most = ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(slot_device));
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(slot_device, &free, &total);
+        const size_t keep = total / 16 + size_t(services.gpu_reserve_bytes);
+        mapping.slots.clear();
+        for (size_t i = 0; i < slot_maps.size(); ++i) {
+            auto & map = slot_maps[i];
+            if (map.holds(now[i]) && (map.buffer || !now[i].count)) { continue; }
+            map.slots = now[i];
+            const size_t bytes = size_t(now[i].stride) * size_t(now[i].count);
+            if (bytes == 0 || bytes > most || (total && bytes + keep > free)) { continue; }
+            free -= total ? bytes : 0;
+            mapping.slots.push_back({ i, bytes, nullptr });
+        }
+        if (!mapping.slots.empty()) {
+            // The kernel wires a mapping's pages one after the other on the thread that asks: two threads halve that, and
+            // more don't (40 GB on an M3 Ultra: 0.33 s, 0.16 s with two to eight). A reply's first token does not wait for
+            // them: its graph computes these layers on the CPU path, and the next one finds them mapped.
+            mapping.next = 0; mapping.start = start; mapping.end = 0;
+            const auto run = [this] {
+                for (size_t i; (i = mapping.next++) < mapping.slots.size();) {
+                    auto & m = mapping.slots[i];
+                    m.buffer = ggml_backend_dev_buffer_from_host_ptr(slot_device, slot_maps[m.layer].slots.base, m.bytes, m.bytes);
+                }
+                mapping.end = ggml_time_us();
+            };
+            try { for (auto & thread : mapping.threads) { thread = std::thread(run); } } catch (const std::system_error &) { run(); }
+            if (!first) { finish_mapping(); }
+        }
+        slots_at = ggml_time_us();
+        return slot_generation != before;
+    }
+    // Waits for the mappings under way: the layers' from here on.
+    void finish_mapping() {
+        for (auto & thread : mapping.threads) { if (thread.joinable()) { thread.join(); } }
+        if (mapping.slots.empty()) { return; }
+        for (auto & m : mapping.slots) {
+            if (!m.buffer) { continue; }
+            ggml_backend_buffer_set_usage(m.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            slot_maps[m.layer].buffer = m.buffer;
+            ++slot_generation;
+        }
+        slots_map_us = mapping.end - mapping.start;
+        slots_decode_us = 0;
+        mapping.slots.clear();
+    }
+    // Before any other graph, which computes nothing in the slots. The mappings stay for the next that does, as long as
+    // nothing needs their room.
+    void leave_slots() { slots_used = false; slots_at = 0; }
+    const llama_ssd_slot_map * slots_of(int layer) const {
+        const int index = slots_used ? ssd::store::expert_layer_index(*layout.abi(), layer) : -1;
+        return index < 0 ? nullptr : &slot_maps[size_t(index)];
     }
 
     // Before a graph with sink nodes runs: its CPU threads join this executor's calls
@@ -316,6 +463,7 @@ struct llama_ssd_cpu_sink_runtime {
     // refusal, reclaiming GPU working-set footprint without evicting RAM cache slots.
     void release_host_imports() {
         std::lock_guard<std::mutex> lock(mutex);
+        if (sink && slot_device) { cpu_api->map_slots(sink, nullptr, 0, false); }
         if (!sink || !cpu_api || !cpu_api->vram_reserve_pass) { return; }
         char error[512] = {};
         (void) cpu_api->vram_reserve_pass(sink, 0, error, sizeof(error));
@@ -763,6 +911,29 @@ struct llama_ssd_executor_group {
     void prepare_graph(ggml_backend_reg_t registry) {
         for (auto & executor : executors) { executor->prepare_graph(registry); }
     }
+
+    // Whether a GPU computes decode's experts in the RAM cache's slots (llama_ssd_slot_map).
+    bool maps_slots() const {
+        return std::any_of(executors.begin(), executors.end(), [](const auto & e) { return e->slot_device != nullptr; });
+    }
+    bool map_slots() {
+        bool changed = false;
+        for (auto & executor : executors) { changed = executor->map_slots() || changed; }
+        return changed;
+    }
+    void leave_slots() { for (auto & executor : executors) { executor->leave_slots(); } }
+    // Of the mappings this step's graph is of: 0 for none.
+    uint64_t slot_generation() const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) { total += executor->slots_used ? executor->slot_generation : 0; }
+        return total;
+    }
+    // The slots of physical layer `layer` the GPU maps, when it computes a ubatch of `routes` routes there; else null.
+    const llama_ssd_slot_map * slots_for(int layer, int64_t routes) const {
+        const auto * runtime = layer >= 0 && size_t(layer) < by_layer.size() ? by_layer[size_t(layer)] : nullptr;
+        const auto * map = runtime ? runtime->slots_of(layer) : nullptr;
+        return map && map->takes(routes, runtime->layout.abi()->experts) ? map : nullptr;
+    }
 };
 
 // One call of the executor per node: the CPU backend's ggml threads are its
@@ -821,6 +992,53 @@ inline void llama_ssd_add_row_stats(ssd_cpu_sink_stats & sum, const ssd_cpu_sink
     sum.ready_scratch_bytes = std::max(sum.ready_scratch_bytes, row.ready_scratch_bytes);
     sum.ready_out_of_order_experts += row.ready_out_of_order_experts;
     sum.ordered_reduce_us += row.ordered_reduce_us;
+}
+
+// The next layer's predicted experts (hint: each row's, likeliest first) to the sink's prefetch: every row's likeliest,
+// then every row's next, without repeats.
+inline void llama_ssd_hand_hint(llama_ssd_cpu_sink_runtime & runtime, int layer, const ggml_tensor * hint, int ntokens) {
+    const auto * predicted = static_cast<const int32_t *>(hint->data);
+    const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
+    int32_t merged[64];
+    int n = 0;
+    for (int rank = 0; rank < per_row && n < 64; ++rank) {
+        for (int r = 0; r < ntokens && n < 64; ++r) {
+            const int32_t expert = predicted[size_t(r) * per_row + rank];
+            if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
+        }
+    }
+    runtime.prefetch_hint(runtime.sink, layer + 1, merged, n);
+}
+
+// The node of a decode layer whose experts the GPU computes in the RAM cache's slots: the experts its tokens select in
+// (src 0, and the prefetch hint in src 1), and the slot each is in out, once every one of them is there.
+inline void llama_ssd_cpu_sink_resolve(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) { return; }
+    auto & node = *static_cast<llama_ssd_cpu_sink_node *>(userdata);
+    GGML_ASSERT(node.runtime && node.runtime->sink && node.runtime->cpu_api);
+    auto & runtime = *node.runtime;
+    const ggml_tensor * ids = dst->src[0];
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) == ggml_nelements(dst));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
+    const int nslots = static_cast<int>(dst->ne[0]), ntokens = static_cast<int>(dst->ne[1]);
+    std::lock_guard<std::mutex> lock(runtime.mutex);
+    if (const ggml_tensor * hint = dst->src[1]; hint && runtime.prefetch_hint) {
+        GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && ggml_nelements(hint) % ntokens == 0);
+        llama_ssd_hand_hint(runtime, node.layer, hint, ntokens);
+    }
+    ssd_cpu_sink_stats stats = {};
+    char error[512] = {};
+    if (!runtime.cpu_api->resolve_rows(runtime.sink, node.layer, static_cast<const int32_t *>(ids->data), nslots, ntokens,
+            static_cast<int32_t *>(dst->data), &stats, error, sizeof(error))) {
+        GGML_ABORT("CPU sink layer=%d cannot bring its experts into the RAM cache: %s read_errors=%" PRIu64, node.layer, error,
+            stats.read_errors);
+    }
+    runtime.calls++;
+    runtime.read_requests += stats.read_requests;
+    runtime.read_bytes += stats.read_bytes;
+    runtime.read_errors += stats.read_errors;
+    runtime.total_us += stats.total_us;
 }
 
 inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
@@ -935,17 +1153,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             // The next layer's predicted experts, for the sink's prefetch, before the last run only: a run drops the
             // prefetches of layers other than its own. Every row's, likeliest first in each row, without repeats.
             if (hint && runtime.prefetch_hint && row + rows == ntokens) {
-                const auto * predicted = static_cast<const int32_t *>(hint->data);
-                const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
-                int32_t merged[64];
-                int n = 0;
-                for (int rank = 0; rank < per_row && n < 64; ++rank) {
-                    for (int r = 0; r < ntokens && n < 64; ++r) {
-                        const int32_t expert = predicted[size_t(r) * per_row + rank];
-                        if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
-                    }
-                }
-                runtime.prefetch_hint(runtime.sink, node.layer + 1, merged, n);
+                llama_ssd_hand_hint(runtime, node.layer, hint, ntokens);
             }
             ssd_cpu_sink_stats row_stats = {};
             const size_t in_offset = size_t(row) * size_t(latent);

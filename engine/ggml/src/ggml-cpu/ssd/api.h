@@ -10,7 +10,7 @@
 // borrow it only while that backend stays loaded, just as for its other procs.
 namespace ssd { namespace cpu {
 struct api_v2 {
-    uint32_t version;   // 16: structured pass/workspace reservation failure cause and full deficit
+    uint32_t version;   // 17: decode on a device that maps the RAM cache's slots (serve_slots, map_slots, resolve_rows)
     size_t size;
     decltype(&create_configured) create;
     decltype(&ssd_cpu_sink_run) run;
@@ -49,12 +49,15 @@ struct api_v2 {
     decltype(&ssd_cpu_sink_vram_release_pass) vram_release_pass;
     decltype(&ssd_cpu_prefill_last_reserve_failure) prefill_last_reserve_failure;
     decltype(&ssd_cpu_sink_vram_last_pass_failure) vram_last_pass_failure;
+    decltype(&ssd_cpu_sink_serve_slots) serve_slots;
+    decltype(&ssd_cpu_sink_map_slots) map_slots;
+    decltype(&ssd_cpu_sink_resolve_rows) resolve_rows;
 };
 using get_api_v2 = const api_v2 * (*)();
 
 // Check the prefix before accessing members from a possibly different build.
 inline bool valid(const api_v2 * api) noexcept {
-    return api && api->version == 16 && api->size == sizeof(api_v2) &&
+    return api && api->version == 17 && api->size == sizeof(api_v2) &&
         api->runtime_services_size == sizeof(runtime_services) &&
         api->create &&
         api->run &&
@@ -78,6 +81,7 @@ inline bool valid(const api_v2 * api) noexcept {
         api->take_room && api->attach_services && api->vram_reserve_pass && api->run_rows &&
         api->prefill_reserve && api->prefill_release &&
         api->vram_device_bytes && api->vram_release && api->vram_release_pass &&
-        api->prefill_last_reserve_failure && api->vram_last_pass_failure;
+        api->prefill_last_reserve_failure && api->vram_last_pass_failure &&
+        api->serve_slots && api->map_slots && api->resolve_rows;
 }
 } } // namespace ssd::cpu

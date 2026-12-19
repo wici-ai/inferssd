@@ -45,9 +45,10 @@ which are all the RAM cache keeps beside a tier there (with `vram.budget = 0`
 the RAM cache takes the envelope). Auto enables no resident VRAM tier where no
 CUDA, ROCm, or discrete Vulkan backend runs. On unified-memory Vulkan and Metal GPUs,
 the [GPU lane](../architecture/overview.md#the-gpu-lane) can run heavy prompt experts
-and supported decode batches from host memory. The lane holds no resident expert
-cache across layers. A nonzero budget or `auto` enables it, and `vram.budget = 0`
-keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
+and supported decode batches from host memory, and Metal computes decode's experts
+[in the RAM cache](../architecture/overview.md#decode-in-the-ram-cache). Neither holds a
+resident expert cache across layers. A nonzero budget or `auto` enables them, and
+`vram.budget = 0` keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
 every routed expert and an explicit nonzero budget is an error.
 
 A byte value for `vram.budget` is the size the tier starts at, not a limit. The

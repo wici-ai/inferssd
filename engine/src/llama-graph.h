@@ -926,6 +926,7 @@ struct llm_graph_params {
     llama_ssd_executor_group * cpu_sink_runtime = nullptr;
     const llama_expert_homes * expert_homes = nullptr;
     uint64_t expert_homes_gen = 0;
+    uint64_t slot_generation = 0; // the RAM cache's slots the GPU maps (llama_ssd_executor_group::slot_generation)
 
     llm_graph_cb cb;
 
@@ -1013,6 +1014,7 @@ struct llm_graph_params {
             cpu_sink_runtime == other.cpu_sink_runtime &&
             expert_homes == other.expert_homes &&
             expert_homes_gen == other.expert_homes_gen &&
+            slot_generation == other.slot_generation &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -1086,6 +1088,8 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
 
     std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> cpu_sink_nodes;
+    // whether one of them computes experts on the CPU; the others bring a layer's into the RAM cache for the GPU
+    bool cpu_sink_computes = false;
 
     ggml_context_ptr ctx_compute;
 
