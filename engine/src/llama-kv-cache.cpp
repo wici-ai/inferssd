@@ -7351,7 +7351,8 @@ void llama_kv_cache::state_admit(const llama_state_rows & rows, llama_seq_id des
 }
 
 bool llama_kv_cache::can_skip_mtp_layer() const {
-    return model.arch == LLM_ARCH_QWEN4EXP && hparams.n_mtp == 0 && !layers.empty() && layers.back().v != nullptr;
+    return (model.arch == LLM_ARCH_QWEN4EXP && hparams.n_mtp == 0 && !layers.empty() && layers.back().v != nullptr) ||
+           (model.arch == LLM_ARCH_NEMOCHONK && hparams.n_mtp == 0 && !layers.empty());
 }
 
 void llama_kv_cache::state_check_data(llama_state_format_reader & io, uint32_t strm, uint32_t cell_count) const {
@@ -8087,7 +8088,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 write_rows_converted(v, src, saved_type, n_embd_v_gqa, nrot_v);
             }
         }
-        if (skip_mtp) {
+        if (skip_mtp && layers.back().v_stream[strm] != nullptr) {
             const auto & ref = layers.back();
             const auto * v = ref.v_stream[strm];
             int32_t v_type_i_ref;
@@ -8176,7 +8177,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         }
-        if (skip_mtp) {
+        if (skip_mtp && layers.back().v_stream[strm] != nullptr) {
             const auto & ref = layers.back();
             const auto * v = ref.v_stream[strm];
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(ref.il);

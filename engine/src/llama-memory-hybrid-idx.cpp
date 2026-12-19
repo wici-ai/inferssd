@@ -72,6 +72,114 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             get_mem_attn()->get_can_grow() ? llama_kv_cache::n_grow_default : 0);
     }()) {
     GGML_ASSERT(!mem_idx || mem_idx->get_size() >= get_mem_attn()->get_size());
+
+    if (mem_idx && model.hparams.n_mtp > 0 && filter_idx && filter_idx(model.hparams.n_layer)) {
+        class mtp_idx_memory : public llama_memory_i {
+        public:
+            mtp_idx_memory(llama_kv_cache * attn, llama_kv_cache * idx) : attn(attn), idx(idx) {}
+
+            llama_memory_context_ptr init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) override {
+                GGML_UNUSED(embd_all);
+                do {
+                    balloc.split_reset();
+                    std::vector<llama_ubatch> ubatches;
+                    const bool unified = attn->get_n_stream() == 1;
+                    while (true) {
+                        auto ubatch = unified ? balloc.split_simple(n_ubatch) : balloc.split_equal(n_ubatch, true);
+                        if (ubatch.n_tokens == 0) {
+                            break;
+                        }
+                        ubatches.push_back(std::move(ubatch)); // NOLINT
+                    }
+                    if (balloc.get_n_used() < balloc.get_n_tokens()) {
+                        break;
+                    }
+                    auto sinfos_attn = attn->prepare(ubatches);
+                    if (sinfos_attn.empty()) {
+                        break;
+                    }
+                    auto sinfos_idx = sinfos_attn;
+                    return std::make_unique<llama_memory_hybrid_idx_mtp_context>(
+                            attn, idx, std::move(sinfos_attn), std::move(sinfos_idx), std::move(ubatches));
+                } while (false);
+
+                return std::make_unique<llama_memory_hybrid_idx_mtp_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+            }
+
+            llama_memory_context_ptr init_full() override {
+                return std::make_unique<llama_memory_hybrid_idx_mtp_context>(attn, idx);
+            }
+
+            llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override {
+                return std::make_unique<llama_memory_hybrid_idx_mtp_context>(attn, idx, lctx, optimize);
+            }
+
+            bool get_can_shift() const override { return attn->get_can_shift() && idx->get_can_shift(); }
+
+            void clear(bool data) override {
+                attn->clear(data);
+                idx->clear(data);
+            }
+
+            bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
+                idx->seq_rm(seq_id, p0, p1);
+                return attn->seq_rm(seq_id, p0, p1);
+            }
+
+            void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override {
+                attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+                idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+            }
+
+            void seq_keep(llama_seq_id seq_id) override {
+                attn->seq_keep(seq_id);
+                idx->seq_keep(seq_id);
+            }
+
+            void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) override {
+                attn->seq_add(seq_id, p0, p1, shift);
+                idx->seq_add(seq_id, p0, p1, shift);
+            }
+
+            void seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) override {
+                attn->seq_div(seq_id, p0, p1, d);
+                idx->seq_div(seq_id, p0, p1, d);
+            }
+
+            llama_pos seq_pos_min(llama_seq_id seq_id) const override { return attn->seq_pos_min(seq_id); }
+            llama_pos seq_pos_max(llama_seq_id seq_id) const override { return attn->seq_pos_max(seq_id); }
+
+            void state_check(llama_state_format_reader &, llama_state_seq_flags) const override {
+                GGML_ABORT("mtp_idx_memory does not support state serialization");
+            }
+
+            void state_admit(const llama_state_rows &, llama_seq_id) override {
+                GGML_ABORT("mtp_idx_memory does not support state serialization");
+            }
+
+            void state_write(llama_io_write_i &, llama_seq_id, llama_state_seq_flags) const override {
+                GGML_ABORT("mtp_idx_memory does not support state serialization");
+            }
+
+            void state_read(llama_io_read_i &, llama_seq_id, llama_state_seq_flags) override {
+                GGML_ABORT("mtp_idx_memory does not support state serialization");
+            }
+
+            std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override {
+                auto res = attn->memory_breakdown();
+                for (const auto & [buft, bytes] : idx->memory_breakdown()) {
+                    res[buft] += bytes;
+                }
+                return res;
+            }
+
+        private:
+            llama_kv_cache * attn;
+            llama_kv_cache * idx;
+        };
+
+        mem_mtp_idx = std::make_unique<mtp_idx_memory>(get_mem_attn(), mem_idx.get());
+    }
 }
 
 void llama_memory_hybrid_idx::set_commit(const commit_cb & commit) {
@@ -233,7 +341,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 }
 
 llama_memory_i * llama_memory_hybrid_idx::get_mem_mtp() {
-    return get_mem_attn();
+    return mem_mtp_idx ? mem_mtp_idx.get() : get_mem_attn();
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
@@ -1231,4 +1339,89 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     }
+}
+
+llama_memory_hybrid_idx_mtp_context::llama_memory_hybrid_idx_mtp_context(llama_memory_status status) :
+    status(status) {}
+
+llama_memory_hybrid_idx_mtp_context::llama_memory_hybrid_idx_mtp_context(
+        llama_kv_cache * mem_attn,
+        llama_kv_cache * mem_idx) :
+    status(LLAMA_MEMORY_STATUS_SUCCESS),
+    ctx_attn(mem_attn->init_full()),
+    ctx_idx(mem_idx->init_full()) {}
+
+llama_memory_hybrid_idx_mtp_context::llama_memory_hybrid_idx_mtp_context(
+        llama_kv_cache * mem_attn,
+        llama_kv_cache * mem_idx,
+        llama_context  * lctx,
+        bool             optimize) :
+    status(LLAMA_MEMORY_STATUS_SUCCESS),
+    ctx_attn(mem_attn->init_update(lctx, optimize)),
+    ctx_idx(mem_idx->init_update(lctx, optimize)) {}
+
+llama_memory_hybrid_idx_mtp_context::llama_memory_hybrid_idx_mtp_context(
+        llama_kv_cache *          mem_attn,
+        llama_kv_cache *          mem_idx,
+        slot_info_vec_t           sinfos_attn,
+        slot_info_vec_t           sinfos_idx,
+        std::vector<llama_ubatch> ubatches) :
+    status(LLAMA_MEMORY_STATUS_SUCCESS),
+    ctx_attn(new llama_kv_cache_context(mem_attn, std::move(sinfos_attn), ubatches)),
+    ctx_idx(new llama_kv_cache_context(mem_idx, std::move(sinfos_idx), std::move(ubatches))) {}
+
+bool llama_memory_hybrid_idx_mtp_context::next() {
+    const bool a = ctx_attn->next();
+    const bool i = ctx_idx->next();
+    GGML_ASSERT(a == i);
+    return a;
+}
+
+bool llama_memory_hybrid_idx_mtp_context::apply() {
+    if (!ctx_attn->apply()) {
+        return false;
+    }
+    return ctx_idx->apply();
+}
+
+const llama_ubatch & llama_memory_hybrid_idx_mtp_context::get_ubatch() const {
+    return ctx_attn->get_ubatch();
+}
+
+llama_memory_status llama_memory_hybrid_idx_mtp_context::get_status() const {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return status;
+    }
+    const auto sa = ctx_attn->get_status();
+    if (sa != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return sa;
+    }
+    return ctx_idx->get_status();
+}
+
+bool llama_memory_hybrid_idx_mtp_context::save_precompute() {
+    return ctx_attn->save_precompute() && ctx_idx->save_precompute();
+}
+
+bool llama_memory_hybrid_idx_mtp_context::restore_precompute() noexcept {
+    const bool i = ctx_idx->restore_precompute();
+    const bool a = ctx_attn->restore_precompute();
+    return a && i;
+}
+
+void llama_memory_hybrid_idx_mtp_context::discard_precompute() noexcept {
+    ctx_attn->discard_precompute();
+    ctx_idx->discard_precompute();
+}
+
+bool llama_memory_hybrid_idx_mtp_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return ctx_attn->is_kv_tensor_host_pinned(t) || ctx_idx->is_kv_tensor_host_pinned(t);
+}
+
+const llama_kv_cache_context * llama_memory_hybrid_idx_mtp_context::get_attn() const {
+    return static_cast<const llama_kv_cache_context *>(ctx_attn.get());
+}
+
+const llama_kv_cache_context * llama_memory_hybrid_idx_mtp_context::get_idx() const {
+    return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
 }

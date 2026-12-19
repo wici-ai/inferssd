@@ -74,7 +74,8 @@ llama_context::llama_context(
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     // the rollback planes of the recurrent state exist where the model's graph writes them
     cparams.n_rs_seq = params.n_rs_seq;
-    if (cparams.n_rs_seq > 0 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
+    if (cparams.n_rs_seq > 0 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP &&
+            model.arch != LLM_ARCH_NEMOCHONK) {
         LLAMA_LOG_INFO("%s: the recurrent state of %s does not roll back; n_rs_seq %u -> 0\n", __func__,
             llm_arch_name(model.arch), cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
@@ -2553,6 +2554,10 @@ void llama_context::sched_reserve() {
         if (model.arch == LLM_ARCH_DEEPSEEK41) {
             cparams.fused_gdn_ar = false;
             cparams.fused_gdn_ch = false;
+        }
+        if (model.hparams.ssm_householder_count > 1) {
+            // Each token emits r > 1 Householder updates, so build_delta_net always takes the multi-step (CH) path.
+            cparams.fused_gdn_ar = false;
         }
 
         if (cparams.fused_gdn_ar) {
@@ -6267,7 +6272,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_KIMI_K3 ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
         model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_CLOVER_MOE ||
-        model.arch == LLM_ARCH_QWEN4EXP) {
+        model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) {
         // Fused chunked Gated Delta Net builds O(1) graph nodes per layer regardless of n_tokens; only the
         // unfused chunk loop scales linearly with n_tokens.
         const uint64_t min_nodes = std::max<uint64_t>(1024u, 32ull * model.n_tensors());

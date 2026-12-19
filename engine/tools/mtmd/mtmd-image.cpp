@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 //
@@ -881,22 +882,232 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 // mtmd_image_preprocessor_longest_edge
 //
 
-bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+// cv2.INTER_CUBIC on float32 pixels, without antialiasing or clipping, followed by mean/std normalization
+static void resize_bicubic_opencv_f32(
+        const clip_image_u8 & img,
+        clip_image_f32 & dst,
+        const clip_image_size & size,
+        const float mean[3],
+        const float std[3]) {
+    dst.nx = size.width;
+    dst.ny = size.height;
+    dst.buf.resize(3 * size_t(size.width) * size_t(size.height));
+
+    if (img.nx == size.width && img.ny == size.height) {
+        for (size_t i = 0; i < img.buf.size(); ++i) {
+            const int c = int(i % 3);
+            dst.buf[i] = (static_cast<float>(img.buf[i]) / 255.0f - mean[c]) / std[c];
+        }
+        return;
+    }
+
+    struct filter {
+        int   idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos  = float((i + 0.5) * scale - 0.5);
+            const int   base = int(std::floor(pos));
+            const float x    = pos - base;
+            const float y    = 1.0f - x;
+            auto & f = result[i];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            }
+            f.w[0] = a * x * y * y;
+            f.w[1] = ((a + 2.0f) * x - (a + 3.0f)) * x * x + 1.0f;
+            f.w[2] = ((a + 2.0f) * y - (a + 3.0f)) * y * y + 1.0f;
+            f.w[3] = 1.0f - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const auto cols = filters(img.nx, size.width);
+    const auto rows = filters(img.ny, size.height);
+    size_t offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j) {
+                const size_t row_off = size_t(row.idx[j]) * size_t(img.nx);
+                for (int i = 0; i < 4; ++i) {
+                    const size_t pix_off = 3 * (row_off + size_t(col.idx[i]));
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] += float(img.buf[pix_off + c]) * w;
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                dst.buf[offset++] = (rgb[c] / 255.0f - mean[c]) / std[c];
+            }
+        }
+    }
+}
+
+clip_image_size mtmd_image_preprocessor_longest_edge::get_target_size(
+        const clip_hparams & hparams,
+        const clip_image_size & original_size) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
-    clip_image_u8 resized_image;
-    const clip_image_size original_size{img.nx, img.ny};
+    if (original_size.width <= 0 || original_size.height <= 0) {
+        return {0, 0};
+    }
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
-    const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
-        original_size,
-        hparams.patch_size * cur_merge,
-        hparams.image_longest_edge);
-    img_tool::resize(img, resized_image, target_size,
-                        hparams.image_resize_algo,
-                        hparams.image_resize_pad,
-                        hparams.image_pad_color);
+    const int align_size = hparams.patch_size * cur_merge;
+    GGML_ASSERT(align_size > 0);
+
+    clip_image_size target;
+    if (hparams.image_floor_before_align || hparams.image_round_half_even) {
+        clip_image_size size = original_size;
+        const double ratio = double(std::max(size.width, size.height)) / hparams.image_longest_edge;
+        if (ratio > 1.0) {
+            auto resize_edge = [&](int edge) {
+                if (hparams.image_round_half_even) {
+                    return std::max(1, static_cast<int>(std::nearbyint(edge / ratio)));
+                }
+                return static_cast<int>(std::floor(edge / ratio));
+            };
+            size.width  = resize_edge(size.width);
+            size.height = resize_edge(size.height);
+            if (size.width <= 0 || size.height <= 0) {
+                throw std::runtime_error("image dimensions must be positive after resizing");
+            }
+        }
+        target = img_tool::calc_size_preserved_ratio(
+                size,
+                align_size,
+                std::min(hparams.image_longest_edge, std::max(size.width, size.height)));
+    } else {
+        target = img_tool::calc_size_preserved_ratio(
+                original_size,
+                align_size,
+                hparams.image_longest_edge);
+    }
+
+    const int64_t patch_area = int64_t(align_size) * align_size;
+    const int64_t min_pixels = hparams.image_min_pixels > 0
+        ? int64_t(hparams.image_min_pixels)
+        : (hparams.custom_image_min_tokens > 0 ? int64_t(hparams.custom_image_min_tokens) * patch_area : 0);
+    const int64_t max_pixels = hparams.image_max_pixels > 0
+        ? int64_t(hparams.image_max_pixels)
+        : (hparams.custom_image_max_tokens > 0 ? int64_t(hparams.custom_image_max_tokens) * patch_area : 0);
+
+    const int64_t target_pixels = int64_t(target.width) * target.height;
+    const bool exceeds_max = max_pixels > 0 && target_pixels > max_pixels;
+    const bool below_min   = min_pixels > 0 && target_pixels < min_pixels;
+    if (exceeds_max || below_min) {
+        const int64_t min_tok = min_pixels > 0 ? std::max<int64_t>(1, (min_pixels + patch_area - 1) / patch_area) : 1;
+        const int64_t max_tok = max_pixels > 0 ? std::max<int64_t>(1, max_pixels / patch_area) : 0;
+
+        auto fits_bounds = [min_tok, max_tok](int64_t gx, int64_t gy) {
+            const int64_t area = gx * gy;
+            return area >= min_tok && (max_tok == 0 || area <= max_tok);
+        };
+
+        auto round_grid = [align_size](double x) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::round(x / align_size)));
+        };
+        auto floor_grid = [align_size](double x, double eps) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::floor(x / align_size + eps)));
+        };
+        auto ceil_grid = [align_size](double x, double eps) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::ceil(x / align_size - eps)));
+        };
+
+        // Start from original aspect ratio (matching calc_size_preserved_ratio / smart_resize).
+        const double orig_w = double(original_size.width);
+        const double orig_h = double(original_size.height);
+        const double orig_pixels = orig_w * orig_h;
+        int64_t gx = round_grid(orig_w);
+        int64_t gy = round_grid(orig_h);
+
+        if (max_tok > 0 && gx * gy > max_tok) {
+            const double beta = std::sqrt(orig_pixels / double(max_tok * patch_area));
+            gx = floor_grid(orig_w / beta, 1e-9);
+            gy = floor_grid(orig_h / beta, 1e-9);
+            if (gx * gy > max_tok) {
+                gx = floor_grid(orig_w / beta, 0.0);
+                gy = floor_grid(orig_h / beta, 0.0);
+            }
+            if (gx * gy > max_tok) {
+                if (gy == 1) {
+                    gx = std::max<int64_t>(1, max_tok);
+                } else if (gx == 1) {
+                    gy = std::max<int64_t>(1, max_tok);
+                }
+            }
+        } else if (gx * gy < min_tok) {
+            const double beta = std::sqrt(double(min_tok * patch_area) / orig_pixels);
+            gx = ceil_grid(orig_w * beta, 1e-9);
+            gy = ceil_grid(orig_h * beta, 1e-9);
+            if (gx * gy < min_tok) {
+                gx = ceil_grid(orig_w * beta, 0.0);
+                gy = ceil_grid(orig_h * beta, 0.0);
+            }
+        }
+
+        // When both min and max bounds are active and single-sided rounding crosses the opposite bound,
+        // select the feasible aligned grid in [min_tok, max_tok] that best preserves the input aspect ratio.
+        if (max_tok > 0 && min_tok <= max_tok && !fits_bounds(gx, gy)) {
+            const bool wide = original_size.width >= original_size.height;
+            const double long_short_ratio = wide ? (orig_w / orig_h) : (orig_h / orig_w);
+            const double log_target_ratio = std::log(long_short_ratio);
+            const int64_t max_short = static_cast<int64_t>(std::sqrt(double(max_tok)));
+            double best_err = std::numeric_limits<double>::infinity();
+            int64_t best_area = -1;
+            int64_t best_a = 1;
+            int64_t best_b = max_tok;
+            for (int64_t a = 1; a <= max_short; ++a) {
+                const int64_t b_lo = std::max<int64_t>(a, (min_tok + a - 1) / a);
+                const int64_t b_hi = max_tok / a;
+                if (b_lo > b_hi) {
+                    continue;
+                }
+                const double ideal_b = double(a) * long_short_ratio;
+                const int64_t cand_b[2] = {
+                    std::clamp<int64_t>(static_cast<int64_t>(std::floor(ideal_b)), b_lo, b_hi),
+                    std::clamp<int64_t>(static_cast<int64_t>(std::ceil(ideal_b)),  b_lo, b_hi),
+                };
+                for (int64_t b : cand_b) {
+                    const double err = std::fabs(std::log(double(b) / double(a)) - log_target_ratio);
+                    const int64_t area = a * b;
+                    if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && area > best_area)) {
+                        best_err = err;
+                        best_area = area;
+                        best_a = a;
+                        best_b = b;
+                    }
+                }
+            }
+            gx = wide ? best_b : best_a;
+            gy = wide ? best_a : best_b;
+        }
+
+        target = { static_cast<int>(gx * align_size), static_cast<int>(gy * align_size) };
+    }
+
+    return target;
+}
+
+bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const clip_image_size original_size{img.nx, img.ny};
+    const clip_image_size target_size = get_target_size(hparams, original_size);
     clip_image_f32_ptr img_f32(clip_image_f32_init());
-    img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    if (hparams.image_resize_algo == RESIZE_ALGO_BICUBIC_OPENCV) {
+        resize_bicubic_opencv_f32(img, *img_f32, target_size, hparams.image_mean, hparams.image_std);
+    } else {
+        clip_image_u8 resized_image;
+        img_tool::resize(img, resized_image, target_size,
+                            hparams.image_resize_algo,
+                            hparams.image_resize_pad,
+                            hparams.image_pad_color);
+        img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    }
     output.entries.push_back(std::move(img_f32));
     return true;
 }

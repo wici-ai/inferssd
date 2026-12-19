@@ -156,6 +156,9 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
+    // when the MTP block also carries an indexer layer (e.g. NemoChonk), steps mem_attn and mem_idx in lockstep
+    std::unique_ptr<llama_memory_i> mem_mtp_idx;
+
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
@@ -289,4 +292,44 @@ private:
 
     // positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+};
+
+// Memory context for an MTP draft step when the MTP block also uses the indexer KV cache:
+// advances the attention cache and indexer cache in lockstep without touching the recurrent cache.
+class llama_memory_hybrid_idx_mtp_context : public llama_memory_context_i {
+public:
+    using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
+
+    explicit llama_memory_hybrid_idx_mtp_context(llama_memory_status status);
+    llama_memory_hybrid_idx_mtp_context(llama_kv_cache * mem_attn, llama_kv_cache * mem_idx);
+    llama_memory_hybrid_idx_mtp_context(
+            llama_kv_cache * mem_attn,
+            llama_kv_cache * mem_idx,
+            llama_context  * lctx,
+            bool             optimize);
+    llama_memory_hybrid_idx_mtp_context(
+            llama_kv_cache *          mem_attn,
+            llama_kv_cache *          mem_idx,
+            slot_info_vec_t           sinfos_attn,
+            slot_info_vec_t           sinfos_idx,
+            std::vector<llama_ubatch> ubatches);
+
+    bool next()  override;
+    bool apply() override;
+
+    const llama_ubatch & get_ubatch() const override;
+    llama_memory_status  get_status() const override;
+
+    bool save_precompute() override;
+    bool restore_precompute() noexcept override;
+    void discard_precompute() noexcept override;
+    bool is_kv_tensor_host_pinned(const ggml_tensor * t) const override;
+
+    const llama_kv_cache_context * get_attn() const;
+    const llama_kv_cache_context * get_idx()  const;
+
+private:
+    const llama_memory_status status;
+    const llama_memory_context_ptr ctx_attn;
+    const llama_memory_context_ptr ctx_idx;
 };

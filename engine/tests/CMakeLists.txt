@@ -132,6 +132,13 @@ add_test(NAME qwen4_tokenizer COMMAND test-qwen4-tokenizer)
 set_property(TEST qwen4_tokenizer PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-tokenizer qwen4_tokenizer)
 
+add_executable(test-nemochonk-support test-nemochonk-support.cpp test-nemochonk-support-vision.cpp ../tools/mtmd/mtmd-image.cpp)
+target_include_directories(test-nemochonk-support PRIVATE ../tools/mtmd)
+target_link_libraries(test-nemochonk-support PRIVATE llama llama-common ggml-base)
+add_test(NAME nemochonk_support COMMAND test-nemochonk-support)
+set_property(TEST nemochonk_support PROPERTY LABELS unit)
+inferssd_ci_test(test-nemochonk-support nemochonk_support)
+
 add_executable(test-qwen4-dspark test-qwen4-dspark.cpp)
 target_include_directories(test-qwen4-dspark PRIVATE ../src)
 target_link_libraries(test-qwen4-dspark PRIVATE llama llama-common ggml-base)
@@ -1535,6 +1542,10 @@ llama_build_and_test(ssd/test-mmproj-elastic-headroom.cpp)
 target_include_directories(test-mmproj-elastic-headroom PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 target_link_libraries(test-mmproj-elastic-headroom PRIVATE mtmd)
 inferssd_ci_test(test-mmproj-elastic-headroom test-mmproj-elastic-headroom)
+
+llama_build_and_test(test-nemochonk-pixtral-loader.cpp)
+target_link_libraries(test-nemochonk-pixtral-loader PRIVATE mtmd)
+inferssd_ci_test(test-nemochonk-pixtral-loader test-nemochonk-pixtral-loader)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

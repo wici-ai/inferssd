@@ -1275,7 +1275,46 @@ struct clip_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.set_limit_image_tokens(8, 1024);
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
+                        if (hparams.patch_size <= 0) {
+                            throw std::runtime_error(string_format("%s: patch_size (%d) must be greater than 0\n", __func__, hparams.patch_size));
+                        }
+                        if (hparams.n_merge < 0) {
+                            throw std::runtime_error(string_format("%s: n_merge (%d) cannot be negative\n", __func__, hparams.n_merge));
+                        }
+                        if (hparams.image_longest_edge < 0) {
+                            throw std::runtime_error(string_format("%s: image_longest_edge (%d) cannot be negative\n", __func__, hparams.image_longest_edge));
+                        }
+                        if (hparams.image_longest_edge > 0) {
+                            const uint64_t cur_merge = hparams.n_merge == 0 ? 1u : static_cast<uint64_t>(hparams.n_merge);
+                            const uint64_t patch_step = static_cast<uint64_t>(hparams.patch_size) * cur_merge;
+                            const uint64_t longest_edge = static_cast<uint64_t>(hparams.image_longest_edge);
+                            const uint64_t max_int = static_cast<uint64_t>(std::numeric_limits<int>::max());
+                            if (patch_step == 0 || patch_step > max_int) {
+                                throw std::runtime_error("Pixtral preprocessing image size is too large");
+                            }
+                            const uint64_t n_tokens_per_side = (longest_edge + patch_step - 1u) / patch_step;
+                            if (n_tokens_per_side > max_int / patch_step) {
+                                throw std::runtime_error("Pixtral preprocessing image size is too large");
+                            }
+                            const uint64_t max_side = n_tokens_per_side * patch_step;
+                            if (max_side > max_int / max_side) {
+                                throw std::runtime_error("Pixtral preprocessing image size is too large");
+                            }
+                            const int n_tokens_max = static_cast<int>(n_tokens_per_side * n_tokens_per_side);
+                            hparams.image_resize_pad = false;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_OPENCV;
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
+                            hparams.set_limit_image_tokens(0, n_tokens_max);
+                        } else {
+                            hparams.set_limit_image_tokens(8, 1024);
+                        }
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_LIGHTONOCR:

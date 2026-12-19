@@ -137,14 +137,15 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_METIS16 ||
             arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_MINIMAX_01 ||
             arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0 ||
-            arch == LLM_ARCH_GROVEMOE) &&
+            arch == LLM_ARCH_GROVEMOE || arch == LLM_ARCH_NEMOCHONK) &&
             arch_req.activation == llama_ssd::expert_activation::unsupported) {
         out += "null";
         return;
     }
     if ((arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_K2_HORIZON ||
             arch == LLM_ARCH_METIS16 || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_MINIMAX_01 ||
-            arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0 || arch == LLM_ARCH_GROVEMOE) &&
+            arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_XING4_0 || arch == LLM_ARCH_GROVEMOE ||
+            arch == LLM_ARCH_NEMOCHONK) &&
             hparams.n_expert == 0) {
         out += "null";
         return;
@@ -255,6 +256,18 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         } else if (arch == LLM_ARCH_CLOVER_MOE && is_routed) {
             const int64_t expected_ff = hparams.n_ff_exp_arr[il] ? hparams.n_ff_exp_arr[il] : hparams.n_ff_exp;
             if (expected_ff > 0 && layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff) {
+                out += "null";
+                return;
+            }
+        } else if (arch == LLM_ARCH_NEMOCHONK) {
+            const int64_t expected_ff = hparams.n_ff_exp_arr[il];
+            if (is_routed != (expected_ff > 0)) {
+                out += "null";
+                return;
+            }
+            if (is_routed && (hparams.moe_latent_size == 0 ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[1] != int64_t(hparams.moe_latent_size) ||
+                    layer.role[SSD_EXPERT_DOWN]->ne[0] != expected_ff)) {
                 out += "null";
                 return;
             }

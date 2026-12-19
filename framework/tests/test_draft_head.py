@@ -1019,3 +1019,23 @@ def test_discrete_gpu_homing_loss_fallback_strict_straddle(tmp_path):
     )
     result, _, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and head in result.argv
+
+
+def test_nemochonk_mtp_sidecar_head_name_matching(tmp_path):
+    """Verify NemoChonk Flash & Nano MTP sidecar GGUF filenames auto-match target models."""
+    flash_main = touch(
+        tmp_path / "flash" / "MXFP4" / "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf"
+    )
+    flash_mtp = touch(tmp_path / "flash" / "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf")
+    assert head_model(os.path.basename(flash_mtp)) == "nemochonk-flash-422b-a24b-preview"
+    assert draft_head(Files(), flash_main, os.path) == flash_mtp
+
+    nano_main = touch(tmp_path / "nano" / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
+    nano_mtp = touch(tmp_path / "nano" / "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
+    assert head_model(os.path.basename(nano_mtp)) == "nemochonk-nano-95b-a7b-preview"
+    assert draft_head(Files(), nano_main, os.path) == nano_mtp
+
+    # Cross-model MTP files do not match.
+    wrong = touch(tmp_path / "cross" / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
+    touch(tmp_path / "cross" / "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf")
+    assert draft_head(Files(), wrong, os.path) is None

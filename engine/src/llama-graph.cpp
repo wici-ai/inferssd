@@ -19,6 +19,7 @@
 #include "llama-mmap.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -91,9 +92,9 @@ static bool want_range_kq_mask(
         return false;
     }
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
-    // Kimi-K3.1 still needs a dense attention mask for its indexer fallback.
+    // Kimi-K3.1 and NemoChonk still need a dense attention mask for their indexer fallback.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
-        arch == LLM_ARCH_MINIMAX_M3 ||
+        arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_MINIMAX_M3 ||
         arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
@@ -587,6 +588,10 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
 
+    if (self_kq_visible && self_kq_visible->buffer) {
+        mctx->set_input_kq_visible(self_kq_visible, ubatch, cparams.causal_attn);
+    }
+
     if (self_k_rot && self_k_rot->buffer) {
         mctx->set_input_k_rot(self_k_rot);
     }
@@ -597,17 +602,35 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    const auto * mctx_kv  = dynamic_cast<const llama_kv_cache_context *>(params.mctx);
+    const auto * mctx_mtp = mctx_kv ? nullptr : dynamic_cast<const llama_memory_hybrid_idx_mtp_context *>(params.mctx);
+    if (mctx_mtp) {
+        mctx_kv = mctx_mtp->get_attn();
+    }
+    if (!mctx_kv) {
+        return false;
+    }
 
-    this->mctx = mctx;
+    this->mctx = mctx_kv;
 
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
-    res &= self_generation == mctx->get_generation();
+    res &= self_generation == mctx_kv->get_generation();
+    if (mctx_mtp) {
+        const auto * idx = mctx_mtp->get_idx();
+        res &= self_generation_idx == (idx ? idx->get_generation() : 0u);
+    }
 
-    res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
+    res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx_kv, params.ubatch, params.cparams, params.arch, params.sched);
+    if (params.arch == LLM_ARCH_NEMOCHONK) {
+        const bool want_vis = mctx_kv->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+        res &= (want_vis == (self_kq_visible != nullptr));
+        if (self_kq_visible != nullptr) {
+            res &= self_kq_visible->ne[0] == params.ubatch.n_tokens;
+        }
+    }
 
     return res;
 }
@@ -1127,6 +1150,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     if (inp_attn->self_kq_mask->buffer) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
+    if (inp_attn->self_kq_visible && inp_attn->self_kq_visible->buffer) {
+        mctx->get_attn()->set_input_kq_visible(inp_attn->self_kq_visible, ubatch, cparams.causal_attn);
+    }
 
     if (inp_attn->self_k_rot) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
@@ -1161,6 +1187,13 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
+    if (params.arch == LLM_ARCH_NEMOCHONK) {
+        const bool want_vis = mctx->get_attn()->can_use_prefix_visible_kq_mask(params.ubatch, params.cparams);
+        res &= (want_vis == (inp_attn->self_kq_visible != nullptr));
+        if (inp_attn->self_kq_visible != nullptr) {
+            res &= inp_attn->self_kq_visible->ne[0] == params.ubatch.n_tokens;
+        }
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -2040,6 +2073,9 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
+                if (hparams.relu_clamp > 0.0f) {
+                    cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);
+                }
                 cur = ggml_relu(ctx0, cur);
                 cb(cur, "ffn_relu", il);
 
@@ -2122,7 +2158,7 @@ llama_expert_gating_func_type gating_op,
         default: return nullptr; // the selection does not follow the logits alone
     }
     if (next_exp_probs_b) {
-        probs = ggml_add(ctx0, probs, next_exp_probs_b);
+        probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, next_exp_probs_b);
     }
     // every rank the next router selects: the sink reads the first prefetch.depth of them and keeps
     // statistics of all (a full sort, so the first k are the same at any width)
@@ -2266,7 +2302,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -2889,6 +2925,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // TODO: add support for gated squared relu
                 GGML_ABORT("fatal error: gated squared relu not implemented");
             } else {
+                if (hparams.relu_clamp > 0.0f) {
+                    cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);
+                }
                 cur = ggml_relu(ctx0, cur);
                 cur = ggml_sqr(ctx0, cur);
                 cb(cur, "ffn_moe_relu_sqr", il);
@@ -3703,6 +3742,11 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_n_kv();
         inp->self_generation = mctx_cur->get_generation();
+        if (arch == LLM_ARCH_NEMOCHONK && mctx_cur->can_use_prefix_visible_kq_mask(ubatch, cparams)) {
+            inp->self_kq_visible = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_name(inp->self_kq_visible, "attn_inp_kq_visible");
+            ggml_set_input(inp->self_kq_visible);
+        }
     }
 
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
@@ -3714,7 +3758,14 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
+    return build_attn_inp_kv_from(mctx_cur);
+}
+
+llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv_from(
+        const llama_kv_cache_context * mctx_cur,
+        uint32_t                       idx_generation) const {
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, arch, sched, mctx_cur);
+    inp->self_generation_idx = idx_generation;
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -3761,7 +3812,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * mask_override,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     const auto * mctx_cur = inp->mctx;
@@ -3794,13 +3847,15 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    const auto & kq_mask = inp->get_kq_mask();
+    ggml_tensor * kq_mask = mask_override ? mask_override : inp->get_kq_mask();
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    ggml_tensor * cur = n_kv_max > 0
+            ? build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, n_kv_max, kq_scale, il)
+            : build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {

@@ -105,6 +105,7 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
 // similar to mtmd_image_preprocessor_dyn_size, but resize the image to have longest edge equal to hparams.image_longest_edge, while preserving aspect ratio
 struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
     mtmd_image_preprocessor_longest_edge(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size);
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 

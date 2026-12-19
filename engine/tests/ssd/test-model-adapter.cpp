@@ -1375,6 +1375,56 @@ void round9_grovemoe_and_batch8_admission() {
         CHECK(llama_ssd::describe_experts(LLM_ARCH_GROVEMOE, fallback, -1).activation == act::unsupported);
         comparisons += 8;
     }
+
+    // nemochonk: ungated tanh-clamped ReLU^2 latent MoE with dense/pure-mixer layers skipped and optional MTP block.
+    {
+        llama_hparams nemo{};
+        nemo.n_layer = 3;
+        nemo.n_mtp = 1;
+        nemo.moe_latent_size = 256;
+        nemo.relu_clamp = 16.0f;
+        nemo.n_ff_exp_arr[0] = 0;   // dense FFN layer
+        nemo.n_ff_exp_arr[1] = 512; // routed MoE layer
+        nemo.n_ff_exp_arr[2] = 0;   // pure-mixer layer
+        nemo.n_ff_exp_arr[3] = 512; // MTP routed MoE layer
+
+        const auto arch_req = llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, -1);
+        CHECK(arch_req.activation == act::relu_sqr_clamp && arch_req.clamp == 16.0f &&
+              arch_req.finite_clamp && !arch_req.require_post_norm &&
+              !arch_req.allow_merged_gate_up && !arch_req.allow_weight_before_ffn);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, 0).activation == act::unsupported);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, 1).activation == act::relu_sqr_clamp);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, 2).activation == act::unsupported);
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, 3).activation == act::relu_sqr_clamp);
+
+        auto ungated = base;
+        ungated.gate = nullptr;
+        const auto ok = llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nemo, 1), ungated);
+        CHECK(ok.accepted() && ok.execution.activation == act::relu_sqr_clamp && ok.execution.clamp == 16.0f);
+
+        auto merged = base;
+        merged.up = nullptr;
+        merged.gate = nullptr;
+        merged.gate_up = &gate_up;
+        CHECK(llama_ssd::validate_experts(arch_req, merged).refusal == refusal::layout);
+
+        llama_hparams bad_latent = nemo;
+        bad_latent.moe_latent_size = 0;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, bad_latent, -1).activation == act::unsupported);
+
+        llama_hparams bad_clamp = nemo;
+        bad_clamp.relu_clamp = 0.0f;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, bad_clamp, -1).activation == act::unsupported);
+
+        llama_hparams nonuniform = nemo;
+        nonuniform.n_ff_exp_arr[3] = 1024;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, nonuniform, -1).activation == act::unsupported);
+
+        llama_hparams empty{};
+        const auto empty_req = llama_ssd::describe_experts(LLM_ARCH_NEMOCHONK, empty, -1);
+        CHECK(empty_req.activation == act::relu_sqr_clamp && empty_req.clamp == 16.0f);
+        comparisons += 11;
+    }
 }
 } // namespace
 

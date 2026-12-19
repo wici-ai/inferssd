@@ -9,6 +9,8 @@
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 enum ffn_op_type {
     FFN_GELU,
@@ -32,6 +34,7 @@ enum resize_algo {
     RESIZE_ALGO_BILINEAR, // stretch to target resolution
     RESIZE_ALGO_BICUBIC, // center-crop when aspect ratio doesn't match
     RESIZE_ALGO_BICUBIC_PILLOW,
+    RESIZE_ALGO_BICUBIC_OPENCV,
     // RESIZE_ALGO_LANCZOS, // TODO
 };
 
@@ -52,6 +55,8 @@ struct clip_hparams {
     int32_t image_max_pixels = -1;
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     bool image_resize_pad = true; // if false, center-crop will be applied when resizing
+    bool image_floor_before_align = false;
+    bool image_round_half_even = false;
     std::array<uint8_t, 3> image_pad_color = {0, 0, 0};
 
     // (preprocessor) for llava-uhd style models
@@ -110,11 +115,23 @@ struct clip_hparams {
     int32_t custom_image_max_tokens = -1;
 
     void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
-        const int cur_merge = n_merge == 0 ? 1 : n_merge;
-        const int patch_area = patch_size * patch_size * cur_merge * cur_merge;
-        image_min_pixels = (custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min) * patch_area;
-        image_max_pixels = (custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max) * patch_area;
-        warmup_image_size = static_cast<int>(std::sqrt(image_max_pixels));
+        const uint64_t cur_merge = n_merge <= 0 ? 1u : static_cast<uint64_t>(n_merge);
+        const uint64_t patch_step = patch_size > 0 ? static_cast<uint64_t>(patch_size) * cur_merge : 0u;
+        const uint64_t max_int = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        if (patch_step == 0 || patch_step > max_int / patch_step) {
+            throw std::runtime_error("vision patch area overflows int32");
+        }
+        const uint64_t patch_area = patch_step * patch_step;
+        const int64_t min_tok = custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min;
+        const int64_t max_tok = custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max;
+        if (min_tok < 0 || max_tok < 0 ||
+                static_cast<uint64_t>(min_tok) > max_int / patch_area ||
+                static_cast<uint64_t>(max_tok) > max_int / patch_area) {
+            throw std::runtime_error("vision image pixel limit overflows int32");
+        }
+        image_min_pixels = static_cast<int32_t>(static_cast<uint64_t>(min_tok) * patch_area);
+        image_max_pixels = static_cast<int32_t>(static_cast<uint64_t>(max_tok) * patch_area);
+        warmup_image_size = static_cast<int32_t>(std::sqrt(image_max_pixels));
     }
 
     void set_warmup_n_tokens(int n_tokens) {

@@ -188,6 +188,11 @@ uint32_t llama_hparams::n_embd_r() const {
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
     }
 
+    if (ssm_householder_count) {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
+    }
+
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
@@ -216,6 +221,10 @@ uint32_t llama_hparams::n_embd_s() const {
         // for MiniMax-Text-01 linear attention layers
         // Full recurrent state: head_dim * head_dim * n_head
         return n_embd_head_la * n_embd_head_la * n_head();
+    }
+
+    if (ssm_householder_count) {
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size
@@ -250,11 +259,11 @@ bool llama_hparams::is_mla() const {
 }
 
 bool llama_hparams::is_indexer_full(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return is_indexer_full_impl[il];
     }
 
-    GGML_ABORT("%s: il (%u) out of bounds (n_layer: %u)\n", __func__, il, n_layer);
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all());
 }
 
 uint32_t llama_hparams::n_embd_head_k_mla() const {

@@ -68,7 +68,13 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
 static void set_tensor_data_named(struct ggml_tensor * tensor, const std::string & name, size_t seed) {
     std::hash<std::string> hasher;
     std::mt19937 gen(hasher(name) + seed);
-    std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+    // Wide-residual mixing/projection weights (NemoChonk hc_*_{mix,read,write}) replace the identity skip connection;
+    // scaling them to 1e-2 decays the residual stream by 1e-8 in two layers and underflows FP16 mul_mat inputs.
+    const bool wide_residual = name.find("hc_") != std::string::npos &&
+        (name.find("_mix") != std::string::npos || name.find("_read") != std::string::npos ||
+         name.find("_write") != std::string::npos);
+    const float stddev = wide_residual ? 1.0f : 1.0e-2f;
+    std::normal_distribution<float> dis(0.0f, stddev);
 
     const int64_t ne = ggml_nelements(tensor);
     if (tensor->type == GGML_TYPE_F32) {
@@ -659,6 +665,28 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        std::vector<uint32_t> kv(n_block, 0), ff(n_block, 0), ff_exp(n_block, 0);
+        kv[1] = 1;
+        ff[0] = n_ff;
+        ff_exp[1] = n_ff;
+        for (uint32_t il = n_layer; il < n_block; ++il) {
+            kv[il] = 1;
+            ff_exp[il] = n_ff;
+        }
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,    kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,        ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,            uint32_t(2));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,         uint32_t(2));
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,             uint32_t(128));
+        ms.add_kv(LLM_KV_SSM_DECAY_MIN,              -20.0f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,          "logit");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,            n_embd / 2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,       3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,        true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -873,6 +901,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
@@ -1419,7 +1448,7 @@ static bool test_head_facts(const size_t seed) {
         try {
             facts({ path_model, path_head }, true, path_head);
         } catch (const std::runtime_error & e) {
-            return std::strstr(e.what(), "Qwen4 MTP") != nullptr;
+            return std::strstr(e.what(), "MTP") != nullptr;
         }
         return false;
     };
@@ -1766,7 +1795,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     int failures = 0;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP, LLM_ARCH_LLAMA }) {
+    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP, LLM_ARCH_NEMOCHONK, LLM_ARCH_LLAMA }) {
         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
         llama_model_params model_params = llama_model_default_params();
         model_params.progress_callback = silent_model_load_progress;
@@ -1872,7 +1901,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                     name.c_str(), exact, unavailable);
             ok = ok && exact && trimmed && unavailable;
         }
-        if (arch == LLM_ARCH_QWEN4EXP) {
+        if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) {
             // Exercise hybrid-idx format validation and admission on both full and partial states.
             llama_context_ptr src = make_ctx(512);
             llama_context_ptr dst = make_ctx(512);
@@ -1891,10 +1920,10 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                 ok = ok && admitted && wrong_flags && trunc_invalid;
             }
 
-            // Verify that a qwen4exp state saved with MTP restores identically into a non-MTP context
+            // Verify that a state saved with MTP restores identically into a non-MTP context
             // (both full state and PARTIAL_ONLY checkpoint, and both flash-attn on/off), while a
             // non-MTP state is rejected by an MTP context.
-            gguf_context_ptr gguf_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+            gguf_context_ptr gguf_mtp = get_gguf_ctx(arch, true, n_ctx, 1);
             auto fill_by_name = [](struct ggml_tensor * t, void * ud) {
                 uint64_t h = 1469598103934665603ULL ^ *(const size_t *) ud;
                 for (const char * p = t->name; *p; ++p) {
@@ -1987,15 +2016,82 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                 const bool fa_ok = admit_full && set_full && full_exact && full_logits_ok &&
                                    admit_cp && set_cp && cp_exact && trimmed32 && cp_logits_ok &&
                                    reject_base_full && reject_base_cp;
-                printf("qwen4exp MTP->base (fa=%d): full=%d/%d full_exact=%d full_max_diff=%.3e cp=%d/%d cp_exact=%d trim=%d max_diff=%.3e reject_base=%d/%d\n",
-                       (int) fa, admit_full, set_full, full_exact, full_max_diff,
+                printf("%s MTP->base (fa=%d): full=%d/%d full_exact=%d full_max_diff=%.3e cp=%d/%d cp_exact=%d trim=%d max_diff=%.3e reject_base=%d/%d\n",
+                       name.c_str(), (int) fa, admit_full, set_full, full_exact, full_max_diff,
                        admit_cp, set_cp, cp_exact, trimmed32, max_diff, reject_base_full, reject_base_cp);
                 ok = ok && fa_ok;
             }
 
+            if (arch == LLM_ARCH_NEMOCHONK) {
+                // Verify NemoChonk MTP speculative drafting (with its own DSA indexer layer) plus GDP r=3 rollback planes.
+                auto make_mtp_ctx = [&](uint32_t n_rs_seq) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = 512;
+                    cp.n_seq_max       = 1;
+                    cp.n_rs_seq        = n_rs_seq;
+                    cp.offload_kqv     = false;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m_mtp.get(), cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create nemochonk MTP context");
+                    }
+                    return c;
+                };
+                auto c_draft = make_mtp_ctx(4);
+                auto c_ref   = make_mtp_ctx(0);
+
+                common_params_speculative sparams;
+                sparams.type        = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                sparams.draft.n_max = 3;
+                sparams.draft.n_min = 0;
+                sparams.draft.p_min = 0.0f;
+                const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec(
+                        common_speculative_init(sparams, c_draft.get()), common_speculative_free);
+
+                {
+                    llama_batch batch = llama_batch_init(20, 0, 1);
+                    for (size_t i = 0; i < 20; ++i) {
+                        common_batch_add(batch, tokens[i], pos_index[i], { 0 }, i == 19);
+                    }
+                    if (llama_decode(c_draft.get(), batch) != 0) {
+                        llama_batch_free(batch);
+                        throw std::runtime_error("failed to decode nemochonk MTP prompt");
+                    }
+                    if (spec && !common_speculative_process(spec.get(), batch, 0)) {
+                        llama_batch_free(batch);
+                        throw std::runtime_error("failed to process nemochonk MTP hidden state");
+                    }
+                    llama_batch_free(batch);
+                }
+                const auto before_draft = seq_state(c_draft.get());
+
+                const std::vector<llama_token> prompt_prefix(tokens.begin(), tokens.begin() + 20);
+                const auto drafted = spec ? common_speculative_draft(spec.get(), sparams, prompt_prefix, tokens[20]) : std::vector<llama_token>{};
+                const bool draft_ok = spec && drafted.size() == 3 && seq_state(c_draft.get()) == before_draft;
+
+                // Decode 4 verification tokens (populates r=3 GDP + h_l rollback planes), roll back 2, then continue.
+                decode_at(c_draft.get(), tokens, pos_index, 20, 24);
+                const bool rolled_back = llama_memory_seq_rm(llama_get_memory(c_draft.get()), 0, 22, -1);
+                const auto got_after_rb = decode_at(c_draft.get(), tokens, pos_index, 22, 23);
+
+                decode_at(c_ref.get(), tokens, pos_index, 0, 22);
+                const auto ref_after_rb = decode_at(c_ref.get(), tokens, pos_index, 22, 23);
+                float rb_max_diff = 0.0f;
+                for (size_t i = 0; i < ref_after_rb.size(); ++i) {
+                    rb_max_diff = std::max(rb_max_diff, std::fabs(got_after_rb[i] - ref_after_rb[i]));
+                }
+                const bool rb_ok = rolled_back && rb_max_diff < 1e-4f;
+                printf("nemochonk MTP draft + GDP rollback: draft_n=%zu state_preserved=%d rb=%d max_diff=%.3e\n",
+                       drafted.size(), draft_ok, rolled_back, rb_max_diff);
+                ok = ok && draft_ok && rb_ok;
+            }
+
             // Verify byte-exact in-batch keep_at for qwen4exp with BOTH PLE and MTP enabled, plus short-ubatch
             // keeps_planes() collision safety (n_rs_seq = 4) and full-clear zeroing of r_keep/p_keep/h_keep/s_keep.
-            {
+            if (arch == LLM_ARCH_QWEN4EXP) {
                 gguf_context_ptr gguf_ple_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
                 {
                     const LLM_KV kv(LLM_ARCH_QWEN4EXP);
@@ -2501,8 +2597,8 @@ static int test_keep_random(const ggml_log_level log_level) {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     int failures = 0;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN4EXP }) {
-        const bool mrope = arch != LLM_ARCH_QWEN3NEXT;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN4EXP, LLM_ARCH_NEMOCHONK }) {
+        const bool mrope = arch != LLM_ARCH_QWEN3NEXT && arch != LLM_ARCH_NEMOCHONK;
         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
         llama_model_params model_params = llama_model_default_params();
         model_params.progress_callback = silent_model_load_progress;
@@ -5169,6 +5265,7 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
         { LLM_ARCH_MISTRAL_LARGE4, false, nullptr },
         { LLM_ARCH_DOTS3NOTE,      false, nullptr },
         { LLM_ARCH_KIMI_K31,       false, nullptr },
+        { LLM_ARCH_NEMOCHONK,      false, nullptr },
         { LLM_ARCH_DEEPSEEK4,      false, nullptr },
         // Temporary exemptions for sparse-indexer architectures not yet unified onto GGML_OP_LIGHTNING_INDEXER_SELECT.
         // Each exemption is checked for non-staleness: once migrated, flip to false in the same PR.
@@ -5802,6 +5899,7 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
         LLM_ARCH_MISTRAL_LARGE4,
         LLM_ARCH_DOTS3NOTE,
         LLM_ARCH_KIMI_K31,
+        LLM_ARCH_NEMOCHONK,
     };
 
     int failures = 0;

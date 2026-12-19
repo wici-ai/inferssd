@@ -4607,6 +4607,99 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,              hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,               hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,               hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK,           hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,              hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_DECAY_MIN,                hparams.ssm_decay_min, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,       hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE,              hparams.moe_latent_size);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,          hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,         hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,          hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,           hparams.expert_gating_func);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_block());
+
+                hparams.ssm_householder_count = 3;
+                hparams.relu_clamp            = 16.0f;
+                // NemoChonk's MTP block reads the single collapsed hidden state (post hc_head_read + output_norm),
+                // not the 3-stream hyper-connection residual.
+                hparams.n_embd_inp_impl       = hparams.n_embd;
+
+                std::string bias;
+                ml.get_key(LLM_KV_ROUTER_BIAS_SPACE, bias);
+                if (bias != "score" && bias != "logit") {
+                    throw std::runtime_error("unsupported NemoChonk router bias space");
+                }
+                hparams.router_bias_on_logits = bias == "logit";
+
+                if (hparams.ssm_d_state != 128 || hparams.ssm_dt_rank != hparams.ssm_n_group ||
+                        hparams.ssm_n_group == 0 || hparams.ssm_n_group > 256 ||
+                        hparams.ssm_d_inner != 64 * hparams.ssm_n_group ||
+                        hparams.ssm_d_conv != 4 || hparams.dsv4_hc_mult != 3 ||
+                        hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ||
+                        hparams.n_expert_shared != 1 || hparams.indexer_top_k == 0) {
+                    throw std::runtime_error("unsupported NemoChonk configuration");
+                }
+                if (hparams.n_embd == 0 || hparams.n_embd > INT32_MAX) {
+                    throw std::runtime_error("invalid NemoChonk embedding length");
+                }
+                const uint64_t max_elements = INT64_MAX / sizeof(float);
+                const uint64_t max_width    = std::min<uint64_t>(INT32_MAX, max_elements / hparams.n_embd);
+                if (hparams.indexer_head_size == 0 || hparams.indexer_n_head == 0 ||
+                        hparams.indexer_n_head > max_width / hparams.indexer_head_size) {
+                    throw std::runtime_error("invalid NemoChonk indexer dimensions");
+                }
+                if (hparams.n_head() == 0 || hparams.n_embd_head_k() == 0 ||
+                        hparams.n_embd_head_k() != hparams.n_embd_head_v() ||
+                        hparams.n_head() > max_width / hparams.n_embd_head_k()) {
+                    throw std::runtime_error("invalid NemoChonk attention dimensions");
+                }
+                if (hparams.nextn_predict_layers > 1 || hparams.n_layer == 0) {
+                    throw std::runtime_error("invalid NemoChonk layer count");
+                }
+                for (uint32_t i = 0; i < hparams.n_block(); ++i) {
+                    const uint32_t nh    = hparams.n_head_arr[i];
+                    const uint32_t nh_kv = hparams.n_head_kv_arr[i];
+                    const uint32_t nff   = hparams.n_ff_arr[i];
+                    const uint32_t nffe  = hparams.n_ff_exp_arr[i];
+
+                    hparams.recurrent_layer_arr[i]  = (nh_kv == 0);
+                    hparams.is_indexer_full_impl[i] = (nh_kv != 0) ? 1u : 0u;
+                    if (i >= hparams.n_layer && (hparams.recurrent_layer_arr[i] || nffe == 0 || nff != 0)) {
+                        throw std::runtime_error("expected a NemoChonk MTP attention and MoE layer");
+                    }
+                    if (!hparams.recurrent_layer_arr[i] && (nh_kv != 1 || nh != hparams.n_head())) {
+                        throw std::runtime_error(format("invalid NemoChonk attention head counts in layer %u", i));
+                    }
+                    if (nff > max_width) {
+                        throw std::runtime_error(format("invalid NemoChonk FFN size in layer %u", i));
+                    }
+                    if (nffe == 0) {
+                        continue;
+                    }
+                    if (hparams.n_expert_used == 0 || hparams.n_expert_used > hparams.n_expert) {
+                        throw std::runtime_error(format("invalid NemoChonk active expert count in layer %u", i));
+                    }
+                    if (hparams.moe_latent_size == 0 || hparams.moe_latent_size > max_width ||
+                            nffe > max_width ||
+                            nffe > max_elements / hparams.moe_latent_size / hparams.n_expert) {
+                        throw std::runtime_error(format("invalid NemoChonk expert dimensions in layer %u", i));
+                    }
+                    if (hparams.n_ff_exp == 0) {
+                        hparams.n_ff_exp = nffe;
+                    }
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_BAILINGMOE3:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -5179,7 +5272,7 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
     if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         return;
     }
-    if (arch != LLM_ARCH_QWEN4EXP) {
+    if (arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
         LLAMA_LOG_WARN("%s: %s does not draft with its NextN blocks\n", __func__, llm_arch_name(arch));
         drop_nextn_blocks(ml);
         return;
@@ -5202,16 +5295,34 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
         }
         hparams.n_head_arr[il]           = hparams.n_head_arr[ref];
         hparams.n_head_kv_arr[il]        = hparams.n_head_kv_arr[ref];
-        hparams.n_ff_arr[il]             = hparams.n_ff_arr[ref];
         hparams.swa_layers[il]           = hparams.swa_layers[ref];
         hparams.recurrent_layer_arr[il]  = false;
-        // the head's metadata gives its block no compress ratio: its attention is dense
-        hparams.dsv4_compress_ratios[il] = 0;
-        hparams.is_ple_impl.reset(il);
+        if (arch == LLM_ARCH_NEMOCHONK) {
+            int32_t ref_exp = -1;
+            for (int32_t i = int32_t(il) - 1; i >= 0; --i) {
+                if (hparams.n_ff_exp_arr[i] > 0) {
+                    ref_exp = i;
+                    break;
+                }
+            }
+            if (ref_exp < 0) {
+                throw std::runtime_error("the NemoChonk model has no MoE layer for its NextN block to follow");
+            }
+            hparams.n_ff_arr[il]             = 0;
+            hparams.n_ff_exp_arr[il]         = hparams.n_ff_exp_arr[ref_exp];
+            hparams.is_indexer_full_impl[il] = 1;
+        } else {
+            hparams.n_ff_arr[il]             = hparams.n_ff_arr[ref];
+            // the head's metadata gives its block no compress ratio: its attention is dense
+            hparams.dsv4_compress_ratios[il] = 0;
+            hparams.is_ple_impl.reset(il);
+        }
         hparams.nextn_predict_layers = 1;
     }
     // the block's per-layer metadata, read directly: the accessors cover it once n_mtp is set
-    if (hparams.nextn_predict_layers != 1 || hparams.recurrent_layer_arr[hparams.n_layer] || hparams.is_ple_impl[hparams.n_layer]) {
+    if (hparams.nextn_predict_layers != 1 || hparams.recurrent_layer_arr[hparams.n_layer] ||
+            (arch == LLM_ARCH_QWEN4EXP && hparams.is_ple_impl[hparams.n_layer]) ||
+            (arch == LLM_ARCH_NEMOCHONK && (hparams.n_ff_exp_arr[hparams.n_layer] == 0 || hparams.n_ff_arr[hparams.n_layer] != 0))) {
         throw std::runtime_error(format("%s drafts with one NextN attention block, the file has %u",
             llm_arch_name(arch), hparams.nextn_predict_layers));
     }
@@ -12348,6 +12459,103 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, 0);
                 }
             } break;
+            case LLM_ARCH_NEMOCHONK:
+                {
+                    const int64_t n_stream = hparams.dsv4_hc_mult;
+
+                    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), { n_embd, n_vocab }, 0);
+                    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), { n_embd, n_vocab }, 0);
+                    output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), { n_embd }, 0);
+                    hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), { n_stream }, 0);
+
+                    for (int i = 0; i < (int) hparams.n_layer_all(); ++i) {
+                        auto & l = layers[i];
+                        const bool draft = i >= n_layer;
+
+                        l.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+                        if (draft) {
+                            l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), { 2 * n_embd, n_embd }, 0);
+                            l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), { n_embd }, 0);
+                            l.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), { n_embd }, 0);
+                            l.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd }, 0);
+                        } else {
+                            l.hc_attn_read  = create_tensor(tn(LLM_TENSOR_HC_ATTN_READ,  "weight", i), { n_stream }, 0);
+                            l.hc_attn_write = create_tensor(tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), { n_stream }, 0);
+                            l.hc_attn_mix   = create_tensor(tn(LLM_TENSOR_HC_ATTN_MIX,   "weight", i), { n_stream, n_stream }, 0);
+                        }
+
+                        if (hparams.is_recurrent(i)) {
+                            const int64_t h = hparams.ssm_n_group;
+                            const int64_t d = hparams.ssm_d_state * h;
+                            const int64_t v = hparams.ssm_d_inner;
+                            const int64_t r = hparams.ssm_householder_count;
+                            const int64_t k = hparams.ssm_d_conv;
+
+                            l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", i), { n_embd, d }, 0);
+                            l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", i), { n_embd, d * r }, 0);
+                            l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", i), { n_embd, v * r }, 0);
+                            l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), { v, n_embd }, 0);
+                            l.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), { n_embd, v }, 0);
+                            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), { k, d + r * (d + v) }, 0);
+                            l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), { n_embd, h }, 0);
+                            l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), { n_embd, h * r }, 0);
+                            l.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, "weight", i), { h }, 0);
+                            l.ssm_dt_b   = create_tensor(tn(LLM_TENSOR_SSM_DT,       "bias",   i), { h }, 0);
+                            l.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,     "weight", i), { v }, 0);
+                        } else {
+                            const int64_t h = hparams.indexer_n_head;
+                            const int64_t d = hparams.indexer_head_size;
+
+                            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head }, 0);
+                            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, hparams.n_embd_k_gqa(i) }, 0);
+                            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, hparams.n_embd_v_gqa(i) }, 0);
+                            l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_v * n_head, n_embd }, 0);
+
+                            l.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), { n_embd }, 0);
+                            l.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias",   i), { n_embd }, 0);
+                            l.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), { d }, 0);
+                            l.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), { d }, 0);
+                            l.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), { n_embd, d * h }, 0);
+                            l.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), { n_embd, d }, 0);
+                            l.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), { n_embd, h }, 0);
+                        }
+
+                        const uint32_t n_ff_i     = hparams.n_ff(i);
+                        const uint32_t n_ff_exp_i = hparams.n_ff_exp_arr[i];
+                        if (n_ff_i == 0 && n_ff_exp_i == 0) {
+                            continue;
+                        }
+
+                        l.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+                        if (!draft) {
+                            l.hc_ffn_read  = create_tensor(tn(LLM_TENSOR_HC_FFN_READ,  "weight", i), { n_stream }, 0);
+                            l.hc_ffn_write = create_tensor(tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), { n_stream }, 0);
+                            l.hc_ffn_mix   = create_tensor(tn(LLM_TENSOR_HC_FFN_MIX,   "weight", i), { n_stream, n_stream }, 0);
+                        }
+
+                        if (n_ff_exp_i == 0) {
+                            l.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff_i }, 0);
+                            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff_i, n_embd }, 0);
+                        } else {
+                            const int64_t d = hparams.moe_latent_size;
+                            const int64_t f = n_ff_exp_i;
+
+                            if (!draft) {
+                                l.hc_moe_read = create_tensor(tn(LLM_TENSOR_HC_MOE_READ, "weight", i), { n_stream }, 0);
+                            }
+                            l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), { n_embd }, draft ? TENSOR_NOT_REQUIRED : 0);
+                            l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), { n_embd, n_expert }, 0);
+                            l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), { n_expert }, 0);
+                            l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), { n_embd, d }, 0);
+                            l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), { d, n_embd }, 0);
+                            l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), { d }, 0);
+                            l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), { d, f, n_expert }, 0);
+                            l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), { f, d, n_expert }, 0);
+                            l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), { n_embd, f }, 0);
+                            l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), { f, n_embd }, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_EAGLE3:
                 {
                     const int64_t n_embd_inp        = hparams.n_embd_inp_enc();
@@ -14100,7 +14308,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     }
 
-                    if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_GLM5_NEXT) {
+                    if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_NEMOCHONK) {
                         if (arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_GLM5_NEXT) {
                             filter_attn = [&](int32_t il) {
                                 return il >= 0 && (uint32_t) il < hparams.n_layer && !hparams.is_recurrent(il);
@@ -14111,7 +14319,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                         llama_memory_i::layer_filter_cb idx = hparams.indexer_n_head > 0
                             ? llama_memory_i::layer_filter_cb([&](int32_t il) {
-                                return il >= 0 && (uint32_t) il < hparams.n_layer && !hparams.is_recurrent(il) &&
+                                const uint32_t max_il = (arch == LLM_ARCH_NEMOCHONK) ? hparams.n_layer_all() : hparams.n_layer;
+                                return il >= 0 && (uint32_t) il < max_il && !hparams.is_recurrent(il) &&
                                     (arch != LLM_ARCH_KIMI_K31 || (hparams.indexer_top_k > 0 && hparams.is_indexer_full(il))) &&
                                     (arch != LLM_ARCH_GLM5_NEXT || hparams.is_indexer_full(il));
                             })
@@ -14722,6 +14931,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_QWEN4EXP:
             llm = std::make_unique<llm_build_qwen4exp>(*this, params);
             break;
+        case LLM_ARCH_NEMOCHONK:
+            llm = std::make_unique<llm_build_nemochonk>(*this, params);
+            break;
         case LLM_ARCH_DFLASH:
             llm = std::make_unique<llm_build_dflash>(*this, params);
             break;
@@ -15069,6 +15281,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_INKLING2:

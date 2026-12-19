@@ -102,7 +102,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
                ggml_tensor * g,
                ggml_tensor * b,
                ggml_tensor * s,
-                       int   il);
+                       int   il,
+                   int64_t   n_upd = 1);
 
     // For a ubatch that keeps a requested state (llm_graph_input_rs::keep, the number k of its tokens before the
     // requested place, see llama_state_seq_keep_at): the delta net on tokens [0, k) from the state the ubatch starts
@@ -117,7 +118,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
                ggml_tensor * g,
                ggml_tensor * b,
                ggml_tensor * s,
-                       int   il);
+                       int   il,
+                   int64_t   n_upd = 1);
 
     // For such a ubatch, the conv history after its first k tokens, the last state_cols inputs before token k (columns
     // k .. k + state_cols - 1 of conv_input), copied into dst_keep (or the memory's kept r_keep row).
@@ -1678,4 +1680,20 @@ struct llm_build_eagle3 : public llm_graph_context {
 
 struct llm_build_gemma4_assistant : public llm_graph_context {
     llm_build_gemma4_assistant(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_nemochonk : public llm_build_delta_net_base {
+    const llama_model & model;
+
+    llm_build_nemochonk(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+    void          build_mtp_draft();
+    void          build_mtp_cache(llm_graph_input_mem_hybrid * inp, ggml_tensor * embd, ggml_tensor * h_all);
+    ggml_tensor * build_mtp_h_prev(llm_graph_input_rs * inp, ggml_tensor * h_all, int il);
+    ggml_tensor * build_mqa(llm_graph_input_attn_kv * inp_attn, const llama_kv_cache_context * mctx_idx, ggml_tensor * x, int il);
+    ggml_tensor * build_indexer_mask(llm_graph_input_attn_kv * inp_attn, const llama_kv_cache_context * mctx_idx, ggml_tensor * x, int il);
+    ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+    ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
 };

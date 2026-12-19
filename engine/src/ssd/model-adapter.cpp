@@ -68,6 +68,26 @@ expert_requirements describe_experts(
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
         case LLM_ARCH_NEMOTRON_H_MOE:
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, false};
+        case LLM_ARCH_NEMOCHONK:
+            if (hparams.n_layer_all() > 0 || layer >= 0) {
+                if (hparams.n_layer_all() > 0 && hparams.moe_latent_size == 0) {
+                    return {};
+                }
+                if (has_nonuniform_ff_exp(hparams, 0)) {
+                    return {};
+                }
+                if (layer >= 0 && (uint32_t(layer) >= hparams.n_layer_all() ||
+                        hparams.n_ff_exp_arr[layer] == 0)) {
+                    return {};
+                }
+            }
+            if (!std::isfinite(hparams.relu_clamp) || hparams.relu_clamp <= 0.0f) {
+                if (hparams.n_layer_all() > 0 || layer >= 0) {
+                    return {};
+                }
+                return {expert_quantization::executor_checked, expert_activation::relu_sqr_clamp, 16.0f, true, false, false, false, false};
+            }
+            return {expert_quantization::executor_checked, expert_activation::relu_sqr_clamp, hparams.relu_clamp, true, false, false, false, false};
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
             if (has_nonuniform_ff_exp(hparams, 0)) {

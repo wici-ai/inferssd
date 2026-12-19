@@ -486,8 +486,10 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
                ggml_tensor * g,
                ggml_tensor * b,
                ggml_tensor * s,
-                       int   il) {
-    const int64_t n      = q->ne[2];
+                       int   il,
+                   int64_t   n_upd) {
+    GGML_ASSERT(n_upd > 0 && q->ne[2] % n_upd == 0);
+    const int64_t n_tok  = q->ne[2] / n_upd;
     const int64_t n_seqs = q->ne[3];
     const size_t  row_size = states_all->nb[1];
     const auto    head     = inp->mctx->get_head();
@@ -496,38 +498,38 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     // One op writes the state after each token straight into its plane, the final state into plane 0. It writes the
     // planes in place, so it must run where they are: with the cache on the layer's device (offload_kqv), which must
     // implement it, or the scheduler would run it elsewhere on a copy of the planes.
-    if (cparams.fused_gdn_ch && cparams.offload_kqv && states_all->type == GGML_TYPE_F32) {
+    if (n_upd == 1 && cparams.fused_gdn_ch && cparams.offload_kqv && states_all->type == GGML_TYPE_F32) {
         const int64_t S_v = v->ne[0];
         const int64_t H_v = v->ne[1];
         GGML_ASSERT(states_all->ne[0] == S_v * S_v * H_v);
-        // planes 0 .. n - 1 of the ubatch's cells: a plane steps size rows, a cell one row
-        ggml_tensor * planes = ggml_view_3d(ctx0, states_all, states_all->ne[0], n, n_seqs,
+        // planes 0 .. n_tok - 1 of the ubatch's cells: a plane steps size rows, a cell one row
+        ggml_tensor * planes = ggml_view_3d(ctx0, states_all, states_all->ne[0], n_tok, n_seqs,
                 size * row_size, row_size, head * row_size);
         ggml_tensor * output = ggml_gated_delta_net_planes(ctx0, q, k, v, g, b, s, planes);
         ggml_backend_buffer_t buf = states_all->buffer;
         ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
         if (dev && ggml_backend_dev_supports_op(dev, output)) {
             cb(output, LLAMA_TENSOR_NAME_FGDN_CH, il);
-            return { ggml_reshape_4d(ctx0, output, S_v, H_v, n, n_seqs), nullptr };
+            return { ggml_reshape_4d(ctx0, output, S_v, H_v, n_tok, n_seqs), nullptr };
         }
     }
 
-    // otherwise the one-token delta net a token, its states copied into the planes
-    // token t of a [*, *, n_tokens, n_seqs] tensor
+    // otherwise one token (n_upd updates) at a time, its states copied into the planes
+    // token t of a [*, *, n_tok*n_upd, n_seqs] tensor
     const auto token = [&](ggml_tensor * x, int64_t t) {
-        return ggml_cont(ctx0, ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], 1, x->ne[3], x->nb[1], x->nb[2], x->nb[3],
-                t * x->nb[2]));
+        return ggml_cont(ctx0, ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_upd, x->ne[3], x->nb[1], x->nb[2], x->nb[3],
+                t * n_upd * x->nb[2]));
     };
     ggml_tensor * output = nullptr;
     ggml_tensor * state  = s;
-    for (int64_t t = 0; t < n; ++t) {
+    for (int64_t t = 0; t < n_tok; ++t) {
         const auto step = build_delta_net(token(q, t), token(k, t), token(v, t), token(g, t), token(b, t), state, il);
         output = output ? ggml_concat(ctx0, output, step.first, 2) : step.first;
         state  = step.second;
-        if (t + 1 < n) {
-            // the state n - 1 - t tokens before the ubatch's end
+        if (t + 1 < n_tok) {
+            // the state n_tok - 1 - t tokens before the ubatch's end
             ggml_tensor * dst = ggml_view_2d(ctx0, states_all, states_all->ne[0], n_seqs, row_size,
-                    (size_t(n - 1 - t) * size + head) * row_size);
+                    (size_t(n_tok - 1 - t) * size + head) * row_size);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
         }
     }
@@ -542,21 +544,24 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
                ggml_tensor * g,
                ggml_tensor * b,
                ggml_tensor * s,
-                       int   il) {
-    const int64_t n_keep   = inp->keep;
-    const int64_t n_tokens = q->ne[2];
-    if (n_keep < 0) {
+                       int   il,
+                   int64_t   n_upd) {
+    GGML_ASSERT(n_upd > 0 && q->ne[2] % n_upd == 0);
+    const int64_t n_keep_tok = inp->keep;
+    const int64_t n_steps    = q->ne[2];
+    if (n_keep_tok < 0) {
         return build_delta_net(q, k, v, g, b, s, il);
     }
-    GGML_ASSERT(q->ne[3] == 1 && n_keep > 0 && n_keep <= n_tokens);
+    const int64_t n_keep = n_keep_tok * n_upd;
+    GGML_ASSERT(q->ne[3] == 1 && n_keep > 0 && n_keep <= n_steps);
     ggml_tensor * kept = inp->mctx->get_s_keep(il);
     GGML_ASSERT(kept != nullptr);
-    if (n_keep == n_tokens) {
+    if (n_keep == n_steps) {
         const auto res = build_delta_net(q, k, v, g, b, s, il);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, res.second, kept));
         return res;
     }
-    // tokens [t0, t0 + nt) of a [*, *, n_tokens, 1] tensor
+    // steps [t0, t0 + nt) of a [*, *, n_steps, 1] tensor
     const auto part = [&](ggml_tensor * x, int64_t t0, int64_t nt) {
         return ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], nt, x->ne[3], x->nb[1], x->nb[2], x->nb[3], t0 * x->nb[2]);
     };
@@ -565,7 +570,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     ggml_tensor * state = ggml_is_contiguous(first.second) ? first.second : ggml_cont(ctx0, first.second);
     cb(state, "kept_state", il);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, kept));
-    const int64_t n_rest = n_tokens - n_keep;
+    const int64_t n_rest = n_steps - n_keep;
     const auto second = build_delta_net(part(q, n_keep, n_rest), part(k, n_keep, n_rest), part(v, n_keep, n_rest),
                                         part(g, n_keep, n_rest), part(b, n_keep, n_rest), state, il);
     ggml_tensor * output = ggml_concat(ctx0, first.first, second.first, 2);

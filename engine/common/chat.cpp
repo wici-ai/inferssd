@@ -969,6 +969,8 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = true;
 
+    const bool has_model_settings = tmpl.source().find("[MODEL_SETTINGS]") != std::string::npos;
+
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tag   = "[/THINK]";
@@ -980,6 +982,10 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
         "[TOOL_CALLS]",
         "[ARGS]",
     };
+    if (has_model_settings) {
+        data.preserved_tokens.push_back("[MODEL_SETTINGS]");
+        data.preserved_tokens.push_back("[/MODEL_SETTINGS]");
+    }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.prefix(inputs.generation_prompt, "[THINK]");
@@ -988,6 +994,11 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
 
         // Response format parser
         if (has_response_format) {
+            if (has_model_settings) {
+                // NemoChonk ([MODEL_SETTINGS]) emits raw JSON (or fenced ```json) after optional [THINK]...[/THINK]
+                auto schema = p.rule("response-format-content", p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
+                return generation_prompt + (reasoning << (schema | ("```json" << schema << "```")));
+            }
             // Ministral wants to emit json surrounded by code fences
             return generation_prompt + (reasoning << "```json" << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << "```");
         }
@@ -1020,14 +1031,16 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
     data.parser = parser.save();
 
     if (include_grammar) {
-        data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar_lazy = !has_response_format && has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
+            if (!has_response_format) {
+                foreach_function(inputs.tools, [&](const json & tool) {
+                    const auto & function = tool.at("function");
+                    auto         schema   = function.at("parameters");
+                    builder.resolve_refs(schema);
+                });
+            }
             if (has_response_format) {
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
@@ -1035,9 +1048,11 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
-        data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "[TOOL_CALLS]" }
-        };
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "[TOOL_CALLS]" }
+            };
+        }
     }
 
     return data;

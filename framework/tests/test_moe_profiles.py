@@ -12,7 +12,7 @@ from test_strategy_inputs import Q8_0, dense, engine_facts, moe
 from test_typed_launch import model_file, qwen_like, resolve, setup
 
 from inferssd.contracts import ContractError
-from inferssd.engine.model import validate
+from inferssd.engine.model import UNGATED_ARCHITECTURES, validate
 from inferssd.launch.typed import PROFILES, SSD_ARCHITECTURES
 from inferssd.machine.command import launch_refusal
 from inferssd.strategy.derive import drive_rate
@@ -90,7 +90,7 @@ def test_ungated_drive_measurements_use_two_reads_per_expert():
 def test_routed_decoder_uses_gguf_defaults(tmp_path, arch):
     inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
     # Exercise the launcher after the engine has admitted the layout, not native loading.
-    ungated = arch in ("ergo", "nemotron_h_moe")
+    ungated = arch in UNGATED_ARCHITECTURES
     raw = (
         validate(ungated_facts(arch, spec.model))
         if ungated

@@ -86,7 +86,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     s_keep.assign(n_layer, nullptr);
     h_keep.assign(hparams.n_layer_all(), nullptr);
     keep_supported = model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_QWEN35 ||
-                     model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+                     model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+                     model.arch == LLM_ARCH_NEMOCHONK;
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -870,7 +871,8 @@ uint32_t llama_memory_recurrent::n_mtp_states() const {
 }
 
 bool llama_memory_recurrent::can_skip_mtp_state(uint32_t saved_n_mtp) const {
-    return arch == LLM_ARCH_QWEN4EXP && n_mtp_states() == 0 && saved_n_mtp == 1 && hparams.n_embd_h() > 0;
+    return (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) &&
+           n_mtp_states() == 0 && saved_n_mtp == 1 && hparams.n_embd_h() > 0;
 }
 
 void llama_memory_recurrent::state_check_data(llama_state_format_reader & io, uint32_t cell_count) const {

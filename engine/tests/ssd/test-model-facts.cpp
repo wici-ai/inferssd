@@ -1138,6 +1138,62 @@ static void round8_llama4_and_batch7_facts(const std::filesystem::path & directo
         { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 128, 4 } },
         { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
     }))["experts"].is_null(), "grovemoe merged gate_up must report null experts");
+
+    // nemochonk: ungated MXFP4/Q8_0 latent MoE with dense/pure-mixer layers skipped and uniform expert width.
+    auto nemo_cfg = [](const char * bias_space, uint32_t ff_exp1, uint32_t ff_exp2, uint32_t latent = 32) {
+        return [bias_space, ff_exp1, ff_exp2, latent](gguf_context * g) {
+            const uint32_t kv[3]     = { 0, 1, 1 };
+            const uint32_t ff[3]     = { 64, 0, 0 };
+            const uint32_t ff_exp[3] = { 0, ff_exp1, ff_exp2 };
+            gguf_set_arr_data(g, "nemochonk.attention.head_count_kv", GGUF_TYPE_UINT32, kv, 3);
+            gguf_set_arr_data(g, "nemochonk.feed_forward_length", GGUF_TYPE_UINT32, ff, 3);
+            gguf_set_arr_data(g, "nemochonk.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_exp, 3);
+            gguf_set_val_f32(g, "nemochonk.attention.layer_norm_epsilon", 1e-6f);
+            gguf_set_val_u32(g, "nemochonk.attention.indexer.head_count", 2);
+            gguf_set_val_u32(g, "nemochonk.attention.indexer.key_length", 64);
+            gguf_set_val_u32(g, "nemochonk.attention.indexer.top_k", 8);
+            gguf_set_val_u32(g, "nemochonk.ssm.conv_kernel", 4);
+            gguf_set_val_u32(g, "nemochonk.ssm.inner_size", 128);
+            gguf_set_val_u32(g, "nemochonk.ssm.state_size", 128);
+            gguf_set_val_u32(g, "nemochonk.ssm.time_step_rank", 2);
+            gguf_set_val_u32(g, "nemochonk.ssm.group_count", 2);
+            gguf_set_val_u32(g, "nemochonk.hyper_connection.count", 3);
+            gguf_set_val_u32(g, "nemochonk.moe_latent_size", latent);
+            gguf_set_val_u32(g, "nemochonk.expert_count", 8);
+            gguf_set_val_u32(g, "nemochonk.expert_used_count", 2);
+            gguf_set_val_u32(g, "nemochonk.expert_shared_count", 1);
+            gguf_set_val_f32(g, "nemochonk.expert_weights_scale", 3.16f);
+            gguf_set_val_bool(g, "nemochonk.expert_weights_norm", true);
+            gguf_set_val_u32(g, "nemochonk.expert_gating_func", 2);
+            gguf_set_val_str(g, "nemochonk.router_bias_space", bias_space);
+        };
+    };
+    const json nemo_ok = facts(write_arch("nemochonk-ok.gguf", "nemochonk", 3, nemo_cfg("logit", 64, 64), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 8 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 8 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 8 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 8 } },
+    }))["experts"];
+    require(nemo_ok.is_object() && nemo_ok["count"] == 8 && nemo_ok["used"] == 2 &&
+        nemo_ok["latent"] == 32 && nemo_ok["hidden"] == 64 &&
+        nemo_ok["read_bytes"]["gate"] == 0 &&
+        nemo_ok["layers"] == json::parse("[[1, 0], [2, 0]]"),
+        "nemochonk ungated routed layout mismatch: " + nemo_ok.dump());
+    require(facts(write_arch("nemochonk-nonuniform.gguf", "nemochonk", 3, nemo_cfg("score", 64, 96), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 8 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 8 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 96, 8 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 96, 32, 8 } },
+    }))["experts"].is_null(), "non-uniform nemochonk must report null experts");
+    require(facts(write_arch("nemochonk-bad-latent.gguf", "nemochonk", 3, nemo_cfg("logit", 64, 64), {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 8 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 8 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 8 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 8 } },
+    }))["experts"].is_null(), "nemochonk with mismatched latent width must report null experts");
 }
 
 int main(int argc, char ** argv) {

@@ -4513,12 +4513,15 @@ private:
                     // A disk cache for memory that can only save its current state stops at the base-model shared
                     // prefix. Save it as soon as that batch decodes, before the next batch or a cancellation.
                     // On SSD-streamed expert models, each split batch streams all routed layers a second time, so
-                    // skip optional between-batch splits (such as n_end = n_prompt - 4) when the uncached prefill
-                    // on this slot is short (< 1024 tokens), while preserving persist_at shared-prefix capture,
-                    // long prefills (>= 1024 uncached), explicit branch points, and natural batch boundaries.
+                    // for text-only prompts skip optional between-batch splits (such as n_end = n_prompt - 4) when
+                    // the uncached prefill on this slot is short (< 1024 tokens), while preserving media-boundary
+                    // prefix caching, persist_at shared-prefix capture, long prefills (>= 1024 uncached), explicit
+                    // branch points, and natural batch boundaries.
                     const bool    ssd_streamed        = llama_ssd_options_has_experts(params_base.ssd_options.get());
                     const int64_t n_uncached          = slot.task->n_tokens() - slot.n_prompt_tokens_cache;
-                    const bool    skip_optional_split = ssd_streamed && n_uncached < 1024;
+                    const bool    has_media           = input_tokens.get_tokens_if_text_only() == nullptr ||
+                                                        slot.prompt.tokens.get_tokens_if_text_only() == nullptr;
+                    const bool    skip_optional_split = ssd_streamed && n_uncached < 1024 && !has_media;
                     const int64_t n_shared            = slot.task->points.n_shared;
                     const int64_t persist_at = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
