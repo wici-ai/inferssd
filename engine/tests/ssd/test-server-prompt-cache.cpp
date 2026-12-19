@@ -3,6 +3,10 @@
 
 #include "gguf.h"
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -785,6 +789,31 @@ static void test_state_bytes_reuse_freed_blocks() {
     small.shrink_to_fit();
     require(server_state_bytes_release() == 0, "a small state is not kept");
 }
+
+#if defined(__APPLE__)
+// The host ledger measures the room by the process's footprint: the states a release frees leave it, whatever their sizes
+// (malloc keeps freed blocks this large, where a longer chat's next state cannot use them).
+static void test_state_bytes_release_leaves_the_footprint() {
+    const auto footprint = [] {
+        task_vm_info_data_t info = {};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        require(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS,
+            "the process's footprint can be read");
+        return uint64_t(info.phys_footprint);
+    };
+    const uint64_t mib = uint64_t(1) << 20;
+    server_state_bytes_release();
+    const uint64_t before = footprint();
+    for (uint64_t size : { 64*mib, 72*mib, 80*mib }) {
+        server_state_bytes state(size);
+        require(footprint() >= before + size, "a state's pages are in the footprint while it is held");
+        state.clear();
+        state.shrink_to_fit();
+        server_state_bytes_release();
+        require(footprint() < before + 16*mib, "a released state leaves the footprint");
+    }
+}
+#endif
 
 // The kept checkpoint goes into a file the cache saved, as a checkpoint more in its place, the rest as it was; a
 // file that changed since its save stays as it is.
@@ -1650,6 +1679,9 @@ int main() {
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
     test_state_bytes_reuse_freed_blocks();
+#if defined(__APPLE__)
+    test_state_bytes_release_leaves_the_footprint();
+#endif
     test_kept_checkpoint_added_to_a_saved_file();
     test_kept_checkpoint_counts_against_the_limit();
     test_kept_checkpoint_skips_a_replaced_file();
