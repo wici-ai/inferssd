@@ -6514,7 +6514,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         const char * first = nullptr;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             ggml_tensor * node = ggml_graph_node(graph, i);
-            if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
+            if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) && llama_node_computes(node) &&
                     llama_sched_runs_on_host(sched.get(), node) && !llama_is_spilled_kv_gather(node)) {
                 first = first ? first : node->name;
                 ++moved;

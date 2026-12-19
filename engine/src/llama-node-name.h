@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml.h"
+
 #include <cctype>
 #include <cstring>
 #include <initializer_list>
@@ -30,4 +32,16 @@ inline bool llama_node_name_is_given(const char * name) {
         }
     }
     return true;
+}
+
+// Whether a node is work of its graph: an op, or a view of one. A view of a graph input or of a weight computes nothing
+// and is placed where that tensor lives. An image's cells come as embeddings from the host, so in their graph
+// `model.input_embed (reshaped)` is a view of a host tensor, where the decode graph computes `model.input_embed` from
+// token ids. A view of an op the graph computes counts: it may have the only name the model gave that op.
+inline bool llama_node_computes(const ggml_tensor * node) {
+    while (node && (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE ||
+            node->op == GGML_OP_TRANSPOSE)) {
+        node = node->src[0];
+    }
+    return node && node->op != GGML_OP_NONE;
 }
