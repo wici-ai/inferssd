@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -174,6 +175,16 @@ bool arena_populate(void * begin, size_t bytes) {
     const size_t page = page_size();
     for (size_t at = 0; at < bytes; at += page) { data[at] = 0; }
     return false;
+}
+
+int arena_populate_threads() {
+#if defined(__APPLE__)
+    // The kernel hands out fresh pages one thread at a time: the first touch of 44 GB on an M3 Ultra ran at 24 GB/s from
+    // one thread, 58 from 4, 46 from 8, 17 from 16 and 12 from 24.
+    return 4;
+#else
+    return std::numeric_limits<int>::max();
+#endif
 }
 
 void arena_release(void * p, size_t bytes) {
