@@ -44,7 +44,7 @@ struct client_state {
     uint64_t id = 0;
     bool configured = false, closing = false, closed = false;
     client_config config;
-    uint64_t prefill_pages = 0, committed_grants = 0, pending = 0, external_pending = 0;
+    uint64_t prefill_pages = 0, returning = 0, committed_grants = 0, pending = 0, external_pending = 0;
     uint64_t device_held = 0, homes_device_held = 0, page_cache_held = 0;
     gpu_set gpus; // use_gpu
     size_t operations = 0, tickets = 0;
@@ -116,6 +116,11 @@ struct process_arbiter::impl {
         }
         return total;
     }
+    uint64_t returning() const noexcept {
+        uint64_t total = 0;
+        for (const auto & pair : clients) { total = add(total, pair.second->returning); }
+        return total;
+    }
     // What the cgroup does not charge: the caches' and homed layers' device memory, on unified memory only.
     uint64_t held_device() const noexcept {
         uint64_t total = 0;
@@ -157,6 +162,7 @@ struct process_arbiter::impl {
         // mutates published holds or the owner's learning state.
         auto view = budget;
         view.prefill_pages = pages(excluding);
+        view.returning = returning();
 #if defined(__linux__)
         view.device_held = held_device(); // the native ledgers' envelopes charge device memory to the process
 #endif
@@ -357,6 +363,7 @@ result<snapshot> context_client::state() const noexcept {
         out.reserve = owner.budget.reserve; out.margin = owner.budget.margin;
         out.explicit_reserve = owner.budget.explicit_reserve; out.floor = owner.budget.floor();
         out.prefill_pages = state_->prefill_pages; out.all_prefill_pages = owner.pages(); out.pending_bytes = owner.pending;
+        out.returning = state_->returning;
         out.device_held = add(state_->device_held, state_->homes_device_held); out.all_device_held = owner.held_device();
         out.page_cache_held = state_->page_cache_held;
         out.file_reserve = owner.budget.file_reserve; out.refaults = owner.budget.refaults;
@@ -364,6 +371,15 @@ result<snapshot> context_client::state() const noexcept {
         out.margin_updates = owner.margin_updates; out.overlap_skips = state_->overlap_skips; out.cgroup = owner.budget.cgroup;
         out.gpus = owner.budget.gpus;
         return passed(std::move(out));
+    });
+}
+result<void> context_client::set_returning(uint64_t bytes) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
+        if (operation.error) { return {status::invalid, operation.error}; }
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        if (state_->returning != bytes) { state_->returning = bytes; owner.invalidate_peers(state_->id); }
+        return {};
     });
 }
 result<void> context_client::set_prefill_pages(uint64_t pages) noexcept {
@@ -684,7 +700,7 @@ void context_client::close() noexcept {
         return !state_->operations && !state_->tickets && !state_->reclaims &&
             !state_->homes_reclaims && !state_->page_cache_reclaims;
     });
-    state_->interval_open = false; state_->prefill_pages = 0; state_->device_held = 0;
+    state_->interval_open = false; state_->prefill_pages = 0; state_->returning = 0; state_->device_held = 0;
     state_->homes_device_held = 0; state_->page_cache_held = 0;
     state_->reclaimer.reset(); state_->homes_reclaimer.reset(); state_->page_cache_reclaimer.reset();
     state_->closed = true;

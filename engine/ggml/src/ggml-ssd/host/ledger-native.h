@@ -140,8 +140,9 @@ struct native_ledger : ledger_terms {
         uint64_t missing = 0, spare = UINT64_MAX, lacking = 0;
         for (size_t i = 0; i < found.count; ++i) {
             const envelope & e = found.item[i];
-            bound(e.limit, e.used, add(reserve, extra), missing, spare);
-            lacking = std::max(lacking, lack(e.limit, e.used, extra));
+            const uint64_t used = e.used > returning ? e.used - returning : 0;
+            bound(e.limit, used, add(reserve, extra), missing, spare);
+            lacking = std::max(lacking, lack(e.limit, used, extra));
         }
         set_envelope(missing, spare, r);
         set_limits(lacking, r);

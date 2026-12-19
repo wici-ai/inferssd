@@ -1565,6 +1565,7 @@ void llm_graph_result::reset() {
     n_pinned_cpu_fa = 0;
     pinned_fa_bytes = 0;
     cpu_sink_nodes.clear();
+    cpu_sink_computes = false;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -2587,7 +2588,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         physical_layer >= 0 && size_t(physical_layer) < cpu_sink_runtime->by_layer_primary.size() &&
         cpu_sink_runtime->by_layer_primary[size_t(physical_layer)] != nullptr &&
         !cpu_sink_runtime->matches_layer_tensor(physical_layer, physical_exps);
-    if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu && !grovemoe_secondary_chexps) {
+    // The GPU computes a decode layer's experts in the RAM cache's slots it maps, below, as it computes those of a layer it
+    // holds: the CPU has each one selected in a slot first, read there if need be, and the slot then stands for the
+    // expert in the matrices' ids (exps_ids).
+    ggml_tensor * exps_ids = selected_experts;
+    const llama_ssd_slot_map * slots = cpu_sink_decode && !layer_held_on_gpu && !grovemoe_secondary_chexps &&
+        (!loras || loras->empty()) && !gate_up_exps_b ?
+        cpu_sink_runtime->slots_for(physical_layer, ggml_nelements(selected_experts)) : nullptr;
+    if (slots) {
+        auto node = std::make_unique<llama_ssd_cpu_sink_node>();
+        node->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
+        node->layer = physical_layer;
+        node->slots = int(selected_experts->ne[0]);
+        ggml_tensor * args[] = {
+            ggml_cont(ctx0, selected_experts), cpu_sink_prefetch_hint ? ggml_cont(ctx0, cpu_sink_prefetch_hint) : nullptr,
+        };
+        cb(args[0], "ffn_moe_cpu_sink_ids", il);
+        exps_ids = ggml_custom_4d(ctx0, GGML_TYPE_I32, selected_experts->ne[0], n_tokens, 1, 1, args, args[1] ? 2 : 1,
+            llama_ssd_cpu_sink_resolve, 1, node.get());
+        cb(exps_ids, "ffn_moe_slots", il);
+        ggml_backend_sched_set_tensor_backend(sched, exps_ids, backend_cpu);
+        res->cpu_sink_nodes.emplace_back(std::move(node));
+        // a slot keeps a merged gate and up apart, which share a scale
+        const bool gated = gate_exps || gate_up_exps;
+        if (gate_up_exps) { gate_exps_s = up_exps_s; }
+        gate_up_exps = nullptr;
+        up_exps = slots->tensor(ctx0, SSD_EXPERT_UP);
+        gate_exps = gated ? slots->tensor(ctx0, SSD_EXPERT_GATE) : nullptr;
+        down_exps = slots->tensor(ctx0, SSD_EXPERT_DOWN);
+    } else if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu && !grovemoe_secondary_chexps) {
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, physical_layer);
@@ -2733,6 +2762,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             args, n_args, llama_ssd_cpu_sink_compute,
             GGML_N_TASKS_MAX, descriptor.get());
         res->cpu_sink_nodes.emplace_back(std::move(descriptor));
+        res->cpu_sink_computes = true;
         cb(result, "ffn_moe_cpu_sink", il);
         ggml_backend_sched_set_tensor_backend(sched, result, backend_cpu);
         ggml_build_forward_expand(gf, result);
@@ -2763,7 +2793,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts); // [n_ff*2, n_expert_used, n_tokens]
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, exps_ids); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (gate_up_exps_b) {
@@ -2787,14 +2817,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
         cb(up, "ffn_moe_up", il);
     } else if (build_gate_first_for_cuda_fusion) {
-        cur = build_lora_mm_id(gate_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+        cur = build_lora_mm_id(gate_exps, cur, exps_ids); // [n_ff, n_expert_used, n_tokens]
         cb(cur, "ffn_moe_gate", il);
 
-        up = build_lora_mm_id(up_exps, ffn_inp, selected_experts); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, ffn_inp, exps_ids); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, exps_ids); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_b) {
@@ -2813,7 +2843,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, exps_ids); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2936,7 +2966,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts); // [n_embd, n_expert_used, n_tokens]
+    experts = build_lora_mm_id(down_exps, cur, exps_ids); // [n_embd, n_expert_used, n_tokens]
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_b) {
