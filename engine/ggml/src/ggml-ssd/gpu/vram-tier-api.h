@@ -81,7 +81,11 @@ enum ssd_vram_activation_kind {
     SSD_VRAM_ACTIVATION_REGLU             = 5,
     SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP = 6,
     SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE    = 7,
+    SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP    = 8,
 };
+static inline int ssd_vram_activation_is_ungated(int32_t kind) {
+    return kind == SSD_VRAM_ACTIVATION_RELU_SQR || kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP;
+}
 struct ssd_vram_activation {
     int32_t kind;
     float situ_beta, situ_linear_beta, swiglu_limit;

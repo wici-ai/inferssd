@@ -13,7 +13,22 @@ namespace llama_ssd {
 // executor_checked: the model adds no type rule; the selected executor checks the types of up, gate and down
 // (which may all differ) against its own vec-dot and quantization traits when it initializes.
 enum class expert_quantization { unsupported, executor_checked };
-enum class expert_activation { unsupported, swiglu_clamp, swiglu_post_clamp, swiglu_oai_moe, swiglu, geglu, reglu, situ, relu_sqr };
+enum class expert_activation {
+    unsupported,
+    swiglu_clamp,
+    swiglu_post_clamp,
+    swiglu_oai_moe,
+    swiglu,
+    geglu,
+    reglu,
+    situ,
+    relu_sqr,
+    relu_sqr_clamp,
+};
+
+[[nodiscard]] inline bool is_ungated_activation(expert_activation activation) noexcept {
+    return activation == expert_activation::relu_sqr || activation == expert_activation::relu_sqr_clamp;
+}
 
 struct expert_requirements {
     expert_quantization quantization = expert_quantization::unsupported;

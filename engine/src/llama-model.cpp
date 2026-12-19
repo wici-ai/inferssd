@@ -5336,7 +5336,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // Dense checkpoints sharing an admitted architecture (n_expert == 0) and files with unsupported merged gate/up
     // shapes (ungated architectures, mixed separate+merged layers, or odd merged row count) stay on standard placement.
     const auto expert_act = llama_ssd::describe_experts(arch, hparams, -1).activation;
-    const bool arch_ungated = expert_act == llama_ssd::expert_activation::relu_sqr;
+    const bool arch_ungated = llama_ssd::is_ungated_activation(expert_act);
     bool has_unsupported_merged_gate_up = false;
     if (hparams.n_expert > 0) {
         for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {

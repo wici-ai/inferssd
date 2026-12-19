@@ -64,7 +64,10 @@ __global__ void group_activate(const float * up, const float * gate, const float
     const float scale = route_weights ? route_weights[i / hidden_dim] : 1.0f;
     float u = route_weights ? up[i] * scale : (up[i] + (up_bias ? up_bias[row] : 0.f));
     if (has_up_scale) { u *= up_scale; }
-    if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
+    if (kind == SSD_VRAM_ACTIVATION_RELU_SQR || kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
+        if (kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
+            u = swiglu_limit * tanhf(u * (1.0f / swiglu_limit));
+        }
         const float positive = u > 0.f ? u : 0.f;
         hidden[i] = positive * positive;
     } else {
@@ -417,7 +420,7 @@ struct group_engine {
         }
         const auto & a = activation_->base;
         const bool ungated = formats[size_t(format)].gate == GGML_TYPE_COUNT;
-        if (ungated != (a.kind == SSD_VRAM_ACTIVATION_RELU_SQR) || (ungated && groups_ > norm_rows)) {
+        if (ungated != (ssd_vram_activation_is_ungated(a.kind) != 0) || (ungated && groups_ > norm_rows)) {
             throw std::runtime_error("grouped VRAM activation does not match the expert format");
         }
         if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
@@ -425,9 +428,10 @@ struct group_engine {
             if (std::isnan(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("grouped VRAM engine invalid SwiGLU clamp");
             }
-        } else if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+        } else if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE ||
+                a.kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
             if (!std::isfinite(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
-                throw std::runtime_error("grouped VRAM engine invalid SwiGLU-OAI clamp");
+                throw std::runtime_error("grouped VRAM engine invalid activation clamp");
             }
         } else if (a.kind == SSD_VRAM_ACTIVATION_SITU) {
             if (!std::isfinite(a.situ_beta) || a.situ_beta <= 0.0f || !std::isfinite(a.situ_linear_beta)) {

@@ -34,7 +34,7 @@ static void prefill_error(char * dst, size_t size, const char * message) {
 static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation) {
     if (!activation || (activation->post_exp_norm &&
             (!std::isfinite(activation->post_exp_norm_eps) || activation->post_exp_norm_eps <= 0.0f))) { return false; }
-    if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR &&
+    if (ssd_cpu_sink_is_ungated(activation->kind) &&
             (activation->gate_bias != nullptr || activation->gate_scale != nullptr)) { return false; }
     if (activation->weight_before_ffn && (activation->post_exp_norm != nullptr ||
             activation->up_bias != nullptr || activation->gate_bias != nullptr ||
@@ -47,6 +47,7 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE:
+        case SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP:
             return std::isfinite(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
         case SSD_CPU_SINK_ACTIVATION_GEGLU:
@@ -344,7 +345,7 @@ struct ssd_cpu_prefill {
         const ssd_cpu_expert_kernels * k = ssd_cpu_sink_kernels(sink, layer);
         if (!k) { throw std::runtime_error("CPU prefill of a layer that is not a routed layer"); }
         const bool ungated = k->dot[SSD_EXPERT_GATE] == nullptr;
-        if (ungated != (activation_config.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR)) {
+        if (ungated != ssd_cpu_sink_is_ungated(activation_config.kind)) {
             throw std::runtime_error("CPU prefill activation does not match the expert gate layout");
         }
         const ssd_expert_layout & layout = ssd_cpu_sink_layout(sink);
@@ -430,7 +431,7 @@ struct ssd_cpu_prefill {
         const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : bf16_phase ? 4 : 1;
         const bool use_column_block = (self.active_mxfp4_gemm == 2 || bf16_phase) && self.column_block > 0;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
-            if (!self.down_phase && self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
+            if (!self.down_phase && ssd_cpu_sink_is_ungated(self.activation_config.kind)) {
                 const void * up = self.up_data + row * self.row_bytes_up;
                 for (size_t column = first; column < last; ++column) {
                     const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
@@ -439,7 +440,8 @@ struct ssd_cpu_prefill {
                     if (self.activation_config.weight_before_ffn) { value *= self.weights[columns[column].slots.front()]; }
                     else if (self.up_bias_row) { value += self.up_bias_row[row]; }
                     if (self.has_up_scale) { value *= self.up_scale_val; }
-                    self.activation[column * self.hidden + row] = ssd_cpu_sink_relu_sqr(value);
+                    self.activation[column * self.hidden + row] = ssd_cpu_sink_ungated_activate(
+                        value, self.activation_config.kind, self.activation_config.swiglu_limit);
                 }
                 return;
             }

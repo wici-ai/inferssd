@@ -273,7 +273,24 @@ void ungated_relu_sqr_admission() {
     const auto validated_ergo = llama_ssd::validate_experts(ergo_req, ergo_ok);
     CHECK(validated_ergo.accepted() && validated_ergo.execution.activation == llama_ssd::expert_activation::relu_sqr &&
         validated_ergo.execution.post_norm);
-    comparisons += 6;
+
+    const llama_ssd::expert_requirements clamped_req = {
+        llama_ssd::expert_quantization::executor_checked,
+        llama_ssd::expert_activation::relu_sqr_clamp,
+        16.0f, true, false, false, false, false,
+    };
+    const auto clamped_ok = llama_ssd::validate_experts(clamped_req, in);
+    CHECK(clamped_ok.accepted() &&
+        clamped_ok.execution.activation == llama_ssd::expert_activation::relu_sqr_clamp &&
+        clamped_ok.execution.clamp == 16.0f && !clamped_ok.execution.post_norm);
+    CHECK(llama_ssd::validate_experts(clamped_req, with_gate).refusal == refusal::layout);
+    CHECK(llama_ssd::validate_experts(clamped_req, with_gate_up).refusal == refusal::layout);
+    for (float bad : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        auto bad_clamped = clamped_req;
+        bad_clamped.clamp = bad;
+        CHECK(llama_ssd::validate_experts(bad_clamped, in).refusal == refusal::invalid_clamp);
+    }
+    comparisons += 10;
 }
 
 void layout_refusals() {

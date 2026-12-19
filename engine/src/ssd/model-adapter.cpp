@@ -322,7 +322,7 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
         return expert_refusal::unsupported_model;
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
-    if (!contiguous_experts(in, requirements.activation == expert_activation::relu_sqr,
+    if (!contiguous_experts(in, is_ungated_activation(requirements.activation),
             requirements.require_post_norm, requirements.allow_merged_gate_up,
             requirements.require_expert_bias)) { return expert_refusal::layout; }
     if (has_extra_parameters(in, requirements.require_expert_bias, requirements.allow_weight_before_ffn)) {

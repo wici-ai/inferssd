@@ -149,7 +149,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         out += "null";
         return;
     }
-    const bool arch_ungated = arch_req.activation == llama_ssd::expert_activation::relu_sqr;
+    const bool arch_ungated = llama_ssd::is_ungated_activation(arch_req.activation);
     const bool arch_require_bias = arch_req.require_expert_bias;
     // Reject merged gate_up when the architecture only accepts separate projections (or interleaved rows as in gpt-oss).
     const bool arch_disallow_merged_gate_up = !arch_req.allow_merged_gate_up;

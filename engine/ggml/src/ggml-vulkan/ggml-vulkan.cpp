@@ -20189,6 +20189,14 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_ssd_dev_weight_alignment") == 0) {
         return (void *) ggml_backend_vk_ssd_dev_weight_alignment;
     }
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr") == 0 ||
+            strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill") == 0 ||
+            strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_decode") == 0) {
+        static const auto supports_ungated = [](ggml_backend_dev_t dev) -> bool {
+            return dev != nullptr;
+        };
+        return (void *) (+supports_ungated);
+    }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *) ggml_backend_vk_device_buffer_type_growable;
     }

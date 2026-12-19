@@ -136,6 +136,7 @@ struct vk_tier {
         size_t role_bytes[3]  = {};
         size_t role_offset[3] = {};
         size_t bytes          = 0;
+        bool   ungated        = false;
         bool   usable         = false;
         std::set<std::pair<int, size_t>> warmed;
     };
@@ -281,6 +282,7 @@ struct vk_tier {
     std::vector<ssd_vram_prefill_transient> prefill_transient;
     ssd_vram_activation  prefill_activation = {};
     std::vector<float>   prefill_post_norm;
+    bool                 prefill_post_norm_per_expert = false;
     std::vector<float>   prefill_up_bias;
     std::vector<float>   prefill_gate_bias;
     std::vector<float>   prefill_down_bias;
@@ -520,7 +522,14 @@ struct vk_tier {
 
     static void upload_roles(const slot_location & loc, const expert_format & fmt, const void * const data[3]) {
         for (int r = 0; r < 3; ++r) {
+            if (fmt.payload[r] == 0) { continue; }
             write_buffer(loc.buffer, loc.offset + fmt.role_offset[r], data[r], fmt.payload[r]);
+        }
+    }
+
+    static void check_payload(const void * const * data, const expert_format & fmt, const char * refused) {
+        for (int r = 0; r < 3; ++r) {
+            if ((fmt.payload[r] > 0) != (data[r] != nullptr)) { throw std::runtime_error(refused); }
         }
     }
 
@@ -654,10 +663,10 @@ struct vk_tier {
             return t >= 0 && t < int(GGML_TYPE_COUNT) &&
                    ggml_blck_size(ggml_type(t)) > 0 && cols % ggml_blck_size(ggml_type(t)) == 0;
         };
-        if (!whole(fmt.type[0], latent) || !whole(fmt.type[1], latent) || !whole(fmt.type[2], hidden)) {
+        if (!whole(fmt.type[0], latent) || (!fmt.ungated && !whole(fmt.type[1], latent)) || !whole(fmt.type[2], hidden)) {
             return false;
         }
-        ggml_init_params params{ ggml_tensor_overhead() * 32, nullptr, true };
+        ggml_init_params params{ ggml_tensor_overhead() * 40, nullptr, true };
         ggml_context * ctx = ggml_init(params);
         if (!ctx) { return false; }
         struct guard { ggml_context * c; ~guard() { ggml_free(c); } } owner{ ctx };
@@ -665,18 +674,22 @@ struct vk_tier {
         for (int64_t nrows : { int64_t(1), int64_t(2) }) {
             ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, nrows);
             ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
             ggml_tensor * down = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[2]), hidden, latent);
             ggml_tensor * u    = ggml_mul_mat(ctx, up, x);
-            ggml_tensor * g    = ggml_mul_mat(ctx, gate, x);
             ggml_tensor * d    = ggml_mul_mat(ctx, down, u);
             ggml_tensor * ops[] = {
-                u, g, d,
+                u, d,
                 ggml_mul(ctx, u, u), ggml_silu(ctx, u), ggml_clamp(ctx, u, -1.0f, 1.0f),
-                ggml_scale(ctx, u, 2.0f), ggml_tanh(ctx, u), ggml_sigmoid(ctx, u)
+                ggml_scale(ctx, u, 2.0f), ggml_tanh(ctx, u), ggml_sigmoid(ctx, u),
+                ggml_relu(ctx, u), ggml_sqr(ctx, u)
             };
             for (ggml_tensor * op : ops) {
                 ok = ok && ggml_backend_dev_supports_op(dev, op);
+            }
+            if (!fmt.ungated) {
+                ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+                ggml_tensor * g    = ggml_mul_mat(ctx, gate, x);
+                ok = ok && ggml_backend_dev_supports_op(dev, g);
             }
         }
         return ok;
@@ -724,6 +737,13 @@ struct vk_tier {
             expert_format x;
             for (int r = 0; r < 3; ++r) {
                 const ssd_expert_role & role = L.formats[k].role[r];
+                if (r == SSD_EXPERT_GATE && role.bytes == 0) {
+                    x.type[r] = -1;
+                    x.payload[r] = 0;
+                    x.role_bytes[r] = 0;
+                    x.ungated = true;
+                    continue;
+                }
                 if (role.type < 0 || role.type >= int(GGML_TYPE_COUNT) || !role.bytes) {
                     throw std::runtime_error("invalid Vulkan VRAM expert format");
                 }
@@ -742,6 +762,10 @@ struct vk_tier {
                     ssd::store::format_name(L.formats[k]).c_str());
             }
             found.push_back(std::move(x));
+        }
+        const bool layout_ungated = !found.empty() && found.front().ungated;
+        if (std::any_of(found.begin(), found.end(), [&](const expert_format & f) { return f.ungated != layout_ungated; })) {
+            throw std::runtime_error("cannot mix gated and ungated Vulkan expert formats");
         }
 
         std::vector<int> map(SSD_VRAM_MAX_LAYERS, -1), order;
@@ -1681,9 +1705,38 @@ struct vk_tier {
 
     // ---- Activation & Graph Construction ----
 
+    static bool supports_activation(const ssd_vram_activation & a, bool ungated) {
+        if (a.weight_before_ffn && (a.up_bias || a.gate_bias || a.down_bias)) {
+            return false;
+        }
+        if (ungated) {
+            return !a.gate_bias && !a.gate_scale &&
+                (a.kind == SSD_VRAM_ACTIVATION_RELU_SQR ||
+                 (a.kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP &&
+                  std::isfinite(a.swiglu_limit) && a.swiglu_limit > 1e-6f));
+        }
+        return a.kind == SSD_VRAM_ACTIVATION_SITU || a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
+               a.kind == SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ||
+               (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a.swiglu_limit) && a.swiglu_limit > 1e-6f) ||
+               a.kind == SSD_VRAM_ACTIVATION_SWIGLU || a.kind == SSD_VRAM_ACTIVATION_GEGLU ||
+               a.kind == SSD_VRAM_ACTIVATION_REGLU;
+    }
+
     ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up,
                            const ssd_vram_activation & act) const {
         switch (act.kind) {
+            case SSD_VRAM_ACTIVATION_RELU_SQR:
+                return ggml_sqr_inplace(ctx, ggml_relu_inplace(ctx, up));
+            case SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP: {
+                const float limit = act.swiglu_limit;
+                if (!std::isfinite(limit) || limit <= 1e-6f) {
+                    throw std::runtime_error("Vulkan VRAM tier: invalid ReLU^2 clamp");
+                }
+                ggml_tensor * bounded = ggml_scale_inplace(ctx, up, 1.0f / limit);
+                bounded = ggml_tanh_inplace(ctx, bounded);
+                bounded = ggml_scale_inplace(ctx, bounded, limit);
+                return ggml_sqr_inplace(ctx, ggml_relu_inplace(ctx, bounded));
+            }
             case SSD_VRAM_ACTIVATION_SWIGLU: {
                 ggml_tensor * fused = ggml_swiglu_split(ctx, gate, up);
                 return ggml_backend_dev_supports_op(dev, fused)
@@ -1751,11 +1804,19 @@ struct vk_tier {
         char * base = static_cast<char *>(ggml_backend_buffer_get_base(loc.buffer));
         ggml_tensor * role_t[3] = { up, gate, down };
         for (int r = 0; r < 3; ++r) {
+            if (!role_t[r]) { continue; }
             if (ggml_backend_tensor_alloc(loc.buffer, role_t[r],
                     base + loc.offset + fmt.role_offset[r]) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier cannot bind resident expert weight tensor");
             }
         }
+    }
+
+    static void apply_per_expert_post_norm(float * row, int latent_dim, const float * w, float eps) {
+        double sum = 0.0;
+        for (int c = 0; c < latent_dim; ++c) { sum += double(row[c]) * double(row[c]); }
+        const float scale = 1.0f / std::sqrt(float(sum / latent_dim) + eps);
+        for (int c = 0; c < latent_dim; ++c) { row[c] = (row[c] * scale) * w[c]; }
     }
 
     static void apply_post_norm(float * row, int latent_dim, const std::vector<float> & w, float eps) {
@@ -1946,8 +2007,9 @@ struct vk_tier {
             ? static_cast<char *>(ggml_backend_buffer_get_base(decode_bias_buf))
             : nullptr;
 
+        const bool ungated = fmt.ungated;
         const bool can_fuse_up_gate =
-            !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
+            !ungated && !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -1963,7 +2025,7 @@ struct vk_tier {
             ug_nodes.resize(n_groups);
         } else {
             up_nodes.resize(n_groups);
-            gate_nodes.resize(n_groups);
+            if (!ungated) { gate_nodes.resize(n_groups); }
         }
 
         for (size_t i = 0; i < n_groups; ++i) {
@@ -2012,29 +2074,29 @@ struct vk_tier {
                 act_nodes[i] = act;
             } else {
                 ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
-                ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+                ggml_tensor * gate = ungated ? nullptr : ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
                 bind_expert_weights(loc, fmt, up, gate, down);
 
                 ggml_tensor * u  = ggml_mul_mat(ctx, up, x);
-                ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
-                up_nodes[i]   = u;
-                gate_nodes[i] = gt;
+                ggml_tensor * gt = ungated ? nullptr : ggml_mul_mat(ctx, gate, x);
+                up_nodes[i] = u;
+                if (!ungated) { gate_nodes[i] = gt; }
                 if (weight_before) {
                     ggml_tensor * pw = bind_pre_weight_tensor(ctx, decode_bias_buf, bias_base, pre_w_offsets[i], nr);
                     u = ggml_mul_inplace(ctx, u, pw);
-                    gt = ggml_mul_inplace(ctx, gt, pw);
+                    if (!ungated) { gt = ggml_mul_inplace(ctx, gt, pw); }
                 } else {
                     if (has_up_bias) {
                         u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, decode_bias_buf, bias_base, up_b_offsets[i], hidden));
                     }
-                    if (has_gate_bias) {
+                    if (!ungated && has_gate_bias) {
                         gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, decode_bias_buf, bias_base, gate_b_offsets[i], hidden));
                     }
                 }
                 if (has_up_scale) {
                     u = ggml_scale_inplace(ctx, u, decode_up_scale[i]);
                 }
-                if (has_gate_scale) {
+                if (!ungated && has_gate_scale) {
                     gt = ggml_scale_inplace(ctx, gt, decode_gate_scale[i]);
                 }
                 act_nodes[i]  = activate(ctx, gt, u, decode_activation);
@@ -2057,7 +2119,7 @@ struct vk_tier {
         } else {
             for (size_t i = 0; i < n_groups; ++i) {
                 ggml_build_forward_expand(graph, up_nodes[i]);
-                ggml_build_forward_expand(graph, gate_nodes[i]);
+                if (!ungated) { ggml_build_forward_expand(graph, gate_nodes[i]); }
             }
         }
         for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
@@ -2276,8 +2338,9 @@ struct vk_tier {
             ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_bias_buf))
             : nullptr;
 
+        const bool ungated = fmt.ungated;
         const bool can_fuse_up_gate =
-            !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
+            !ungated && !weight_before && !has_up_bias && !has_gate_bias && !has_up_scale && !has_gate_scale &&
             fmt.type[0] == fmt.type[1] &&
             fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
             fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
@@ -2295,7 +2358,7 @@ struct vk_tier {
             ug_nodes.resize(count, nullptr);
         } else {
             up_nodes.resize(count, nullptr);
-            gate_nodes.resize(count, nullptr);
+            if (!ungated) { gate_nodes.resize(count, nullptr); }
         }
         if (apply_gpu_post) {
             post_outputs.resize(count, nullptr);
@@ -2379,21 +2442,21 @@ struct vk_tier {
                 act_nodes[i] = act;
             } else {
                 ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
-                ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+                ggml_tensor * gate = ungated ? nullptr : ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
                 bind_expert_weights(job.loc, fmt, up, gate, down);
                 ggml_tensor * u  = ggml_mul_mat(ctx, up, x);
-                ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
-                up_nodes[i]   = u;
-                gate_nodes[i] = gt;
+                ggml_tensor * gt = ungated ? nullptr : ggml_mul_mat(ctx, gate, x);
+                up_nodes[i] = u;
+                if (!ungated) { gate_nodes[i] = gt; }
                 if (weight_before) {
                     ggml_tensor * pw = bind_pre_weight_tensor(ctx, prefill_bias_buf, bias_base, pre_w_offsets[i], int64_t(nr));
                     u = ggml_mul_inplace(ctx, u, pw);
-                    gt = ggml_mul_inplace(ctx, gt, pw);
+                    if (!ungated) { gt = ggml_mul_inplace(ctx, gt, pw); }
                 } else {
                     if (has_up_bias) {
                         u = ggml_add_inplace(ctx, u, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, up_b_offsets[i], hidden));
                     }
-                    if (has_gate_bias) {
+                    if (!ungated && has_gate_bias) {
                         gt = ggml_add_inplace(ctx, gt, bind_bias_tensor(ctx, prefill_bias_buf, bias_base, gate_b_offsets[i], hidden));
                     }
                 }
@@ -2401,7 +2464,7 @@ struct vk_tier {
                 if (has_up_scale) {
                     u = ggml_scale_inplace(ctx, u, prefill_up_scale[req]);
                 }
-                if (has_gate_scale) {
+                if (!ungated && has_gate_scale) {
                     gt = ggml_scale_inplace(ctx, gt, prefill_gate_scale[req]);
                 }
                 act_nodes[i]  = activate(ctx, gt, u, prefill_activation);
@@ -2443,7 +2506,7 @@ struct vk_tier {
         } else {
             for (size_t i = 0; i < count; ++i) {
                 ggml_build_forward_expand(graph, up_nodes[i]);
-                ggml_build_forward_expand(graph, gate_nodes[i]);
+                if (!ungated) { ggml_build_forward_expand(graph, gate_nodes[i]); }
             }
         }
         for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
@@ -2548,7 +2611,13 @@ struct vk_tier {
                         for (int c = 0; c < latent; ++c) { to[c] += from[c]; }
                     } else {
                         if (!prefill_post_norm.empty()) {
-                            apply_post_norm(from, latent, prefill_post_norm, prefill_post_norm_eps);
+                            if (prefill_post_norm_per_expert) {
+                                apply_per_expert_post_norm(from, latent,
+                                    prefill_post_norm.data() + size_t(job.request) * size_t(latent),
+                                    prefill_post_norm_eps);
+                            } else {
+                                apply_post_norm(from, latent, prefill_post_norm, prefill_post_norm_eps);
+                            }
                         }
                         const float w = job.weights[first_row + r];
                         for (int c = 0; c < latent; ++c) { to[c] += from[c] * w; }
@@ -2690,7 +2759,7 @@ struct vk_tier {
                     if (seed) {
                         std::lock_guard<std::mutex> lock(mutex);
                         seed->roles = 7;
-                        seed_copies += 3;
+                        seed_copies += uint64_t((fmt.payload[0] != 0) + (fmt.payload[1] != 0) + (fmt.payload[2] != 0));
                         seed_bytes += expert_moved;
                     }
                     up_bytes_out += expert_moved;
@@ -2797,7 +2866,8 @@ struct vk_tier {
 
         // Compact active GPU tokens when the layer is sparse (<75% active) or when full ntokens
         // exceeds the device accumulator capacity while active tokens still fit.
-        const bool acc_buffers_ok = !has_dup_routes && prefill_acc_buf != nullptr && prefill_idx_buf != nullptr &&
+        const bool acc_buffers_ok = !has_dup_routes && !prefill_post_norm_per_expert &&
+                                    prefill_acc_buf != nullptr && prefill_idx_buf != nullptr &&
                                     prefill_w_buf != nullptr && (prefill_post_norm.empty() || prefill_norm_buf != nullptr);
         const bool can_acc_full = acc_buffers_ok && prefill_ntokens <= prefill_acc_rows;
         const bool can_acc_compact = acc_buffers_ok && int(n_active) <= prefill_acc_rows;
@@ -2842,8 +2912,8 @@ struct vk_tier {
         const bool gpu_acc_ready = n_active > 0 && acc_buffers_ok && acc_rows <= prefill_acc_rows;
         const bool gpu_gather_ready = n_active > 0 && gpu_prefill_gather_ok && prefill_x_buf &&
                                       prefill_idx_buf && acc_rows <= prefill_x_rows;
-        const bool gpu_post_ready = gpu_prefill_post_ok && prefill_w_buf &&
-                                    (prefill_post_norm.empty() || prefill_norm_buf);
+        const bool gpu_post_ready = gpu_prefill_post_ok && !prefill_post_norm_per_expert &&
+                                    prefill_w_buf && (prefill_post_norm.empty() || prefill_norm_buf);
 
         if (!gpu_acc_ready && n_active > 0) {
             prefill_accumulator.assign(size_t(prefill_ntokens) * size_t(latent), 0.0f);
@@ -3225,13 +3295,14 @@ struct vk_tier {
         } ctx{ this, size_t(slot), vf };
         auto copy_d2h = [](void * arg, void * up, void * gate, void * down) -> int {
             auto * c = static_cast<copy_ctx *>(arg);
-            if (!up || !gate || !down) { return 0; }
+            if (!up || (!c->fmt->ungated && !gate) || !down) { return 0; }
             void * dst[3] = { up, gate, down };
             try {
                 if (c->slot >= c->self->slot_locations.size()) { return 0; }
                 const slot_location & loc = c->self->slot_locations[c->slot];
                 if (!loc.buffer) { return 0; }
                 for (int r = 0; r < 3; ++r) {
+                    if (c->fmt->payload[r] == 0) { continue; }
                     read_buffer(loc.buffer, loc.offset + c->fmt->role_offset[r], dst[r], c->fmt->payload[r]);
                 }
                 return 1;
@@ -3295,10 +3366,8 @@ struct vk_tier {
     }
 
     void seed_from_host(int32_t request, const void * const * data) {
-        for (int r = 0; r < 3; ++r) {
-            if (!data[r]) { throw std::runtime_error("null Vulkan VRAM seed payload"); }
-        }
         const expert_format & fmt = now();
+        check_payload(data, fmt, "invalid Vulkan VRAM seed payload");
         {
             std::lock_guard<std::mutex> lock(mutex);
             pending_seed * s = sink_seed(request);
@@ -3307,7 +3376,7 @@ struct vk_tier {
             sink_seed_pending[size_t(request)] = 1;
             seed_jobs.push_back({ request, slot_locations.at(size_t(s->slot)), { data[0], data[1], data[2] }, &fmt });
             s->roles = 7;
-            seed_copies += 3;
+            seed_copies += uint64_t((fmt.payload[0] != 0) + (fmt.payload[1] != 0) + (fmt.payload[2] != 0));
             seed_bytes += moved_bytes(fmt);
         }
         seed_cv.notify_one();
@@ -3348,9 +3417,7 @@ struct vk_tier {
         const expert_format * x = format_of(r.layer);
         if (!x || !x->usable) { return false; }
         static const char * const refused = "preloaded expert has another layout than its layer's format";
-        for (int role = 0; role < 3; ++role) {
-            if (!data[role]) { throw std::runtime_error(refused); }
-        }
+        check_payload(data, *x, refused);
         check_roles(size_t(x - formats.data()), r.role, refused);
         const int slot = table->reserve_preload(r);
         if (slot < 0) { return false; }
@@ -3587,11 +3654,7 @@ struct vk_tier {
         if (a->weight_before_ffn && (a->up_bias || a->gate_bias || a->down_bias)) {
             throw std::runtime_error("Vulkan VRAM cannot combine weight_before_ffn with expert bias");
         }
-        if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
-                !(a->kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit > 1e-6f) &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
-                a->kind != SSD_VRAM_ACTIVATION_REGLU) {
+        if (!supports_activation(*a, now().ungated)) {
             throw std::runtime_error("Vulkan VRAM activation kind");
         }
         {
@@ -3633,11 +3696,7 @@ struct vk_tier {
         if (a->weight_before_ffn && (a->up_bias || a->gate_bias || a->down_bias)) {
             throw std::runtime_error("Vulkan VRAM cannot combine weight_before_ffn with expert bias");
         }
-        if (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
-                !(a->kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit > 1e-6f) &&
-                a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
-                a->kind != SSD_VRAM_ACTIVATION_REGLU) {
+        if (!supports_activation(*a, now().ungated)) {
             throw std::runtime_error("Vulkan VRAM activation kind");
         }
         {
@@ -3704,9 +3763,7 @@ struct vk_tier {
                     !vram_slot_table::same(r, table->requests[j])) {
                 continue;
             }
-            for (int i = 0; i < 3; ++i) {
-                if (!data[i]) { throw std::runtime_error("null Vulkan VRAM admission source"); }
-            }
+            check_payload(data, now(), "invalid Vulkan VRAM admission source");
             upload_job job{ j, slot, slot_locations.at(size_t(slot)), { data[0], data[1], data[2] }, borrow, &now() };
             if (async_upload) {
                 {
@@ -3871,18 +3928,14 @@ struct vk_tier {
             throw std::runtime_error("invalid Vulkan grouped-prefill launch");
         }
         const ssd_vram_activation * a = &options->activation;
+        const bool ungated = now().ungated;
         if (a->weight_before_ffn && (options->post_norm || a->up_bias || a->gate_bias || a->down_bias)) {
             throw std::runtime_error("Vulkan grouped-prefill cannot combine weight_before_ffn with bias or post-norm");
         }
         if (options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps <= 0.0f)) {
             throw std::runtime_error("invalid Vulkan grouped-prefill post norm");
         }
-        if (input_stride != size_t(latent) * sizeof(float) ||
-                (a->kind != SSD_VRAM_ACTIVATION_SITU && a->kind != SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
-                 !(a->kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit > 1e-6f) &&
-                 a->kind != SSD_VRAM_ACTIVATION_SWIGLU && a->kind != SSD_VRAM_ACTIVATION_GEGLU &&
-                 a->kind != SSD_VRAM_ACTIVATION_REGLU)) {
+        if (input_stride != size_t(latent) * sizeof(float) || !supports_activation(*a, ungated)) {
             throw std::runtime_error("invalid Vulkan grouped-prefill input or activation format");
         }
         const size_t route_count = size_t(nslots) * size_t(ntokens);
@@ -3905,9 +3958,7 @@ struct vk_tier {
                         transient[i].source != SSD_VRAM_PREFILL_TRANSIENT_SSD) {
                     throw std::runtime_error("invalid Vulkan grouped-prefill transient source");
                 }
-                for (int r = 0; r < 3; ++r) {
-                    if (!transient[i].role[r]) { throw std::runtime_error("null Vulkan transient payload"); }
-                }
+                check_payload(transient[i].role, now(), "invalid Vulkan transient payload");
                 for (int j = 0; j < i; ++j) {
                     if (transient[j].request_index == req) {
                         throw std::runtime_error("duplicate Vulkan grouped-prefill transient request");
@@ -3966,10 +4017,20 @@ struct vk_tier {
             prefill_down_scale.clear();
         }
         if (options->post_norm) {
-            prefill_post_norm.assign(options->post_norm, options->post_norm + latent);
             prefill_post_norm_eps = options->post_norm_eps;
+            if (ungated) {
+                if (prefill_expert_ids.size() != prefill_slots.size()) {
+                    throw std::runtime_error("Vulkan grouped-prefill missing expert IDs for per-expert post_norm");
+                }
+                pack_expert_biases(options->post_norm, latent, prefill_expert_ids.data(), prefill_expert_ids.size(), prefill_post_norm);
+                prefill_post_norm_per_expert = true;
+            } else {
+                prefill_post_norm.assign(options->post_norm, options->post_norm + latent);
+                prefill_post_norm_per_expert = false;
+            }
         } else {
             prefill_post_norm.clear();
+            prefill_post_norm_per_expert = false;
         }
         prefill_used_gpu_acc = false;
         prefill_acc_compact = false;
@@ -4136,9 +4197,7 @@ struct vk_tier {
                     !vram_slot_table::same(r, table->requests[j])) {
                 continue;
             }
-            for (int i = 0; i < 3; ++i) {
-                if (!data[i]) { throw std::runtime_error("null deferred Vulkan VRAM admission source"); }
-            }
+            check_payload(data, now(), "invalid deferred Vulkan VRAM admission source");
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!failure.empty()) { throw std::runtime_error(failure); }

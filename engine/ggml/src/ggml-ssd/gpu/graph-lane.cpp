@@ -1231,6 +1231,16 @@ struct lane {
         switch (act.kind) {
             case SSD_VRAM_ACTIVATION_RELU_SQR:
                 return ggml_sqr_inplace(ctx, ggml_relu_inplace(ctx, up));
+            case SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP: {
+                const float limit = act.swiglu_limit;
+                if (!std::isfinite(limit) || limit <= 1e-6f) {
+                    throw std::runtime_error("the GPU lane received an invalid ReLU^2 clamp");
+                }
+                ggml_tensor * bounded = ggml_scale_inplace(ctx, up, 1.0f / limit);
+                bounded = ggml_tanh_inplace(ctx, bounded);
+                bounded = ggml_scale_inplace(ctx, bounded, limit);
+                return ggml_sqr_inplace(ctx, ggml_relu_inplace(ctx, bounded));
+            }
             case SSD_VRAM_ACTIVATION_SWIGLU: {
                 ggml_tensor * fused = ggml_swiglu_split(ctx, gate, up);
                 return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_silu(ctx, gate), up);
@@ -1370,6 +1380,7 @@ struct lane {
         const ggml_type role_types[3] = { up_type, gate_type, down_type };
         size_t copy = 0;
         for (int role = 0; role < 3; ++role) {
+            if (role_nbytes[role] == 0) { continue; }
             imported_range tmp = {};
             if (!readable(expert.role[role], role_nbytes[role], role_types[role], tmp)) { copy += role_nbytes[role]; }
         }
@@ -1413,7 +1424,7 @@ struct lane {
             return b;
         };
         uint64_t rows = 0;
-        const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
+        const bool ungated = ssd_vram_activation_is_ungated(activation.kind) != 0;
         const bool weight_before = activation.weight_before_ffn != 0;
         bool has_down_post = false;
         for (size_t i = 0; i < count; ++i) {
@@ -1607,7 +1618,7 @@ struct lane {
         const size_t count = b.indices.size();
         if (count == 0) { return; }
         const bool weight_before = activation.weight_before_ffn != 0;
-        if (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
+        if (ssd_vram_activation_is_ungated(activation.kind)) {
             for (size_t i = 0; i < count; ++i) {
                 const lane_expert & expert = experts[b.indices[i]];
                 float * from = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
@@ -1814,7 +1825,7 @@ struct lane {
     std::vector<prepared_decode_job> prepare_decode_items(const ssd_vram_host_job * jobs, size_t count) {
         const size_t role_nbytes[3] = {
             ggml_row_size(up_type, latent) * size_t(hidden),
-            ggml_row_size(gate_type, latent) * size_t(hidden),
+            gate_type == GGML_TYPE_COUNT ? 0 : ggml_row_size(gate_type, latent) * size_t(hidden),
             ggml_row_size(down_type, hidden) * size_t(latent),
         };
         const size_t role_align[3] = {
@@ -2104,7 +2115,7 @@ struct lane {
         const auto start = now_us();
         const size_t role_nbytes[3] = {
             ggml_row_size(up_type, latent) * size_t(hidden),
-            ggml_row_size(gate_type, latent) * size_t(hidden),
+            gate_type == GGML_TYPE_COUNT ? 0 : ggml_row_size(gate_type, latent) * size_t(hidden),
             ggml_row_size(down_type, hidden) * size_t(latent),
         };
         const size_t pad = std::max<size_t>(tensor_alignment, 64);
@@ -2415,9 +2426,13 @@ struct lane {
             const float * opt_down_scale = options->activation.down_scale;
             activation.up_bias = activation.gate_bias = activation.down_bias = nullptr;
             activation.up_scale = activation.gate_scale = activation.down_scale = nullptr;
-            const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
+            const bool ungated = ssd_vram_activation_is_ungated(activation.kind) != 0;
             if (ungated != (gate_type == GGML_TYPE_COUNT)) {
                 throw std::runtime_error("the GPU lane activation does not match its gated expert layout");
+            }
+            if (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP &&
+                    (!std::isfinite(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f)) {
+                throw std::runtime_error("the GPU lane received an invalid ReLU^2 clamp");
             }
             if (ungated && (opt_gate_bias || opt_gate_scale)) {
                 throw std::runtime_error("the GPU lane cannot apply a gate bias or scale to ungated experts");

@@ -173,6 +173,7 @@ GGML_BACKEND_API bool ssd_cpu_sink_run(
 // ggml_vec_silu_f32 to match the unfused graph op bit-for-bit; L must be > 1e-6.
 // SWIGLU_OAI_MOE (MiniMax-M3): x = min(g, L), y = clamp(u, -L, L),
 // (x / (1 + exp(alpha * (-x)))) * (y + 1) with alpha = 1.702; L must be finite and > 1e-6.
+// RELU_SQR_CLAMP (NemoChonk): ungated relu(L * tanh(u / L))^2; L = swiglu_limit must be finite and > 1e-6.
 enum ssd_cpu_sink_activation_kind {
     SSD_CPU_SINK_ACTIVATION_SITU              = 0,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP      = 1,
@@ -182,13 +183,14 @@ enum ssd_cpu_sink_activation_kind {
     SSD_CPU_SINK_ACTIVATION_REGLU             = 5,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP = 6,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE    = 7,
+    SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP    = 8,
 };
 
 struct ssd_cpu_sink_activation {
     int32_t kind; // enum ssd_cpu_sink_activation_kind
     float   situ_beta;
     float   situ_linear_beta;
-    float   swiglu_limit; // SWIGLU_CLAMP only
+    float   swiglu_limit; // clamp limit for SWIGLU_CLAMP, SWIGLU_POST_CLAMP, SWIGLU_OAI_MOE, RELU_SQR_CLAMP
     // Optional borrowed normalization weights. RELU_SQR selects the expert's latent-length row
     // after RMS normalization, while gated activations multiply one shared row before RMS.
     const float * post_exp_norm;

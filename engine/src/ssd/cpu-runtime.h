@@ -809,7 +809,9 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     if (node.post_exp_norm) {
         const ggml_tensor * norm = dst->src[3];
         GGML_ASSERT(norm && norm->type == GGML_TYPE_F32 && ggml_is_contiguous(norm));
-        const int rows = activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR ? runtime.layout.abi()->experts : 1;
+        const bool ungated_act = activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR ||
+            activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP;
+        const int rows = ungated_act ? runtime.layout.abi()->experts : 1;
         GGML_ASSERT(ggml_nelements(norm) == latent * rows);
         activation.post_exp_norm = static_cast<const float *>(norm->data);
         activation.post_exp_norm_eps = node.post_exp_norm_eps;

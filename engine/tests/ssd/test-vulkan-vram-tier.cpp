@@ -83,7 +83,14 @@ void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, 
         return 0.5f * v * (1.0f + std::tanh(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
     };
     for (int i = 0; i < hidden; ++i) {
-        if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU) {
+        if (act_kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
+            const float p = u[i] > 0.0f ? u[i] : 0.0f;
+            h[i] = p * p;
+        } else if (act_kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
+            const float c = limit * std::tanh(u[i] * (1.0f / limit));
+            const float p = c > 0.0f ? c : 0.0f;
+            h[i] = p * p;
+        } else if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU) {
             h[i] = silu(g[i]) * u[i];
         } else if (act_kind == SSD_VRAM_ACTIVATION_GEGLU) {
             h[i] = gelu(g[i]) * u[i];
@@ -1549,6 +1556,195 @@ int main() {
         if (unsup_slot != -1) { fail("expected unsupported format decode to fall back (slot=-1)"); }
         std::printf("  PASS iq1_s_q2_0_and_fallback (decode_rel_l2=%.6f)\n", q_dec_err);
         provider->api->destroy(qtier);
+    }
+
+    // ---- Test 13: Ungated MXFP4 ReLU² & Tanh-Clamped ReLU² (decode, multi-row, prefill + per-expert post_norm) ----
+    {
+        using supports_ungated_fn = bool (*)(ggml_backend_dev_t);
+        ggml_backend_reg_t dev_reg = ggml_backend_dev_backend_reg(device);
+        for (const char * proc : {
+                "ggml_backend_ssd_dev_ungated_relu_sqr",
+                "ggml_backend_ssd_dev_ungated_relu_sqr_prefill",
+                "ggml_backend_ssd_dev_ungated_relu_sqr_decode" }) {
+            auto fn = reinterpret_cast<supports_ungated_fn>(ggml_backend_reg_get_proc_address(dev_reg, proc));
+            if (!fn || !fn(device)) { fail(proc); }
+        }
+
+        const size_t mx_up_bytes = ggml_row_size(GGML_TYPE_MXFP4, latent) * hidden;
+        const size_t mx_down_bytes = ggml_row_size(GGML_TYPE_MXFP4, hidden) * latent;
+        std::vector<uint8_t> mx_up(mx_up_bytes), mx_down(mx_down_bytes);
+        std::vector<float> f_up = make_normal(size_t(hidden) * latent, 801);
+        std::vector<float> f_down = make_normal(size_t(latent) * hidden, 802);
+        ggml_quantize_chunk(GGML_TYPE_MXFP4, f_up.data(), mx_up.data(), 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXFP4, f_down.data(), mx_down.data(), 0, latent, hidden, nullptr);
+
+        std::vector<float> ref_up(size_t(hidden) * latent), ref_down(size_t(latent) * hidden);
+        const auto * mx_traits = ggml_get_type_traits(GGML_TYPE_MXFP4);
+        for (int r = 0; r < hidden; ++r) {
+            mx_traits->to_float(mx_up.data() + size_t(r) * ggml_row_size(GGML_TYPE_MXFP4, latent),
+                ref_up.data() + size_t(r) * latent, latent);
+        }
+        for (int r = 0; r < latent; ++r) {
+            mx_traits->to_float(mx_down.data() + size_t(r) * ggml_row_size(GGML_TYPE_MXFP4, hidden),
+                ref_down.data() + size_t(r) * hidden, hidden);
+        }
+        const std::vector<float> empty_gate(size_t(hidden) * latent, 0.0f);
+
+        declared_layout ungated_layout(latent, hidden, 4, {
+            { GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4 },
+        });
+        // Match expert-layout.h: absent gate is zero-initialized (type = 0, bytes = 0).
+        ungated_layout.formats[0].role[SSD_EXPERT_GATE] = {};
+
+        void * utier = provider->testing->create(64ull << 20, &opts, err, sizeof(err));
+        if (!utier) { fail(err); }
+        if (provider->api->declare(utier, &ungated_layout.c, err, sizeof(err))) { fail(err); }
+
+        ssd_vram_request u_req = make_request(0, 1, 0.8f, mx_up_bytes, 0, mx_down_bytes);
+        ssd_vram_activation act_relu = {};
+        act_relu.kind = SSD_VRAM_ACTIVATION_RELU_SQR;
+        ssd_vram_activation act_clamp = {};
+        act_clamp.kind = SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP;
+        act_clamp.swiglu_limit = 0.5f;
+
+        // 13a: Admit ungated MXFP4 expert with null gate pointer, then decode hit on RELU_SQR and RELU_SQR_CLAMP.
+        if (provider->api->begin(utier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        int u_slot = -1;
+        if (provider->format->prepare(utier, &u_req, 1, &u_slot, err, sizeof(err))) { fail(err); }
+        if (provider->format->launch(utier, x_input.data(), size_t(latent) * sizeof(float), &act_clamp, err, sizeof(err))) { fail(err); }
+        if (provider->api->admit(utier, &u_req, mx_up.data(), nullptr, mx_down.data(), 0, err, sizeof(err))) { fail(err); }
+        std::vector<float> u_out(size_t(latent), 0.0f);
+        if (provider->api->finish(utier, u_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+        for (const ssd_vram_activation & u_act : { act_relu, act_clamp }) {
+            if (provider->api->begin(utier, 1, u_act.kind == SSD_VRAM_ACTIVATION_RELU_SQR ? 2 : 3, 1, err, sizeof(err))) { fail(err); }
+            u_slot = -1;
+            if (provider->format->prepare(utier, &u_req, 1, &u_slot, err, sizeof(err))) { fail(err); }
+            if (u_slot < 0) { fail("expected ungated MXFP4 expert to hit on Vulkan VRAM tier"); }
+            if (provider->format->launch(utier, x_input.data(), size_t(latent) * sizeof(float), &u_act, err, sizeof(err))) { fail(err); }
+            u_out.assign(size_t(latent), 0.0f);
+            if (provider->api->finish(utier, u_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+            std::vector<float> ref_f32, ref_q8;
+            expert_ref(ref_up, empty_gate, ref_down, x_input.data(), u_act.kind, u_act.swiglu_limit, 0, 0, nullptr, 0, ref_f32, false);
+            expert_ref(ref_up, empty_gate, ref_down, x_input.data(), u_act.kind, u_act.swiglu_limit, 0, 0, nullptr, 0, ref_q8, true);
+            for (auto & v : ref_f32) { v *= u_req.weight; }
+            for (auto & v : ref_q8) { v *= u_req.weight; }
+            const double d_err = std::min(
+                rel_l2(u_out.data(), ref_f32.data(), size_t(latent)),
+                rel_l2(u_out.data(), ref_q8.data(), size_t(latent)));
+            if (!std::isfinite(d_err) || d_err > 2e-2) {
+                std::fprintf(stderr, "ungated MXFP4 decode kind=%d rel_l2=%g\n", u_act.kind, d_err);
+                fail("ungated MXFP4 Vulkan decode numerical mismatch");
+            }
+
+            // Two-row multi-row decode hit (launch_rows) with distinct input rows and weights.
+            if (provider->api->begin(utier, 1, u_act.kind == SSD_VRAM_ACTIVATION_RELU_SQR ? 4 : 5, 1, err, sizeof(err))) { fail(err); }
+            int ur_slot = -1;
+            if (provider->format->prepare_rows(utier, &u_req, 1, 1, &ur_slot, err, sizeof(err))) { fail(err); }
+            if (ur_slot < 0) { fail("expected ungated MXFP4 multi-row expert to hit on Vulkan VRAM tier"); }
+            const int32_t ur_req[2] = { 0, 0 };
+            const int32_t ur_row[2] = { 0, 1 };
+            const float   ur_w[2]   = { 0.8f, 0.35f };
+            if (provider->format->launch_rows(utier, x_input.data(), size_t(latent) * sizeof(float),
+                    ur_req, ur_row, ur_w, 2, &u_act, err, sizeof(err))) { fail(err); }
+            std::vector<float> ur_out(2 * size_t(latent), 0.0f);
+            if (provider->api->finish(utier, ur_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+            for (int k = 0; k < 2; ++k) {
+                std::vector<float> r_f32, r_q8;
+                expert_ref(ref_up, empty_gate, ref_down, x_input.data() + size_t(ur_row[k]) * latent,
+                    u_act.kind, u_act.swiglu_limit, 0, 0, nullptr, 0, r_f32, false);
+                expert_ref(ref_up, empty_gate, ref_down, x_input.data() + size_t(ur_row[k]) * latent,
+                    u_act.kind, u_act.swiglu_limit, 0, 0, nullptr, 0, r_q8, true);
+                for (auto & v : r_f32) { v *= ur_w[k]; }
+                for (auto & v : r_q8) { v *= ur_w[k]; }
+                const double mr_err = std::min(
+                    rel_l2(ur_out.data() + size_t(k) * latent, r_f32.data(), size_t(latent)),
+                    rel_l2(ur_out.data() + size_t(k) * latent, r_q8.data(), size_t(latent)));
+                if (!std::isfinite(mr_err) || mr_err > 2e-2) {
+                    std::fprintf(stderr, "ungated MXFP4 multi-row decode kind=%d row=%d rel_l2=%g\n", u_act.kind, k, mr_err);
+                    fail("ungated MXFP4 Vulkan multi-row decode numerical mismatch");
+                }
+            }
+        }
+
+        // 13b: Grouped prefill on ungated MXFP4 (clamped without post_norm, plus unclamped with per-expert post_norm).
+        if (provider->api->begin(utier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(utier, 8, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(utier, 8, err, sizeof(err))) { fail(err); }
+        int up_slot = -1;
+        if (provider->prefill->prepare(utier, &u_req, 1, &up_slot, err, sizeof(err))) { fail(err); }
+        if (up_slot < 0) { fail("expected ungated MXFP4 prefill hit on Vulkan VRAM tier"); }
+        std::vector<int32_t> up_routes(8, 0);
+        std::vector<float> up_weights(8, 0.6f);
+        ssd_vram_prefill_launch up_opts = {};
+        up_opts.activation = act_clamp;
+        if (provider->prefill->launch(utier, x_input.data(), size_t(latent) * sizeof(float),
+                up_routes.data(), up_weights.data(), 1, 8, nullptr, 0, &up_opts, err, sizeof(err))) { fail(err); }
+        std::vector<float> up_out(8 * size_t(latent), 0.0f);
+        if (provider->prefill->finish(utier, up_out.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+        for (int t = 0; t < 8; ++t) {
+            std::vector<float> tref;
+            expert_ref(ref_up, empty_gate, ref_down, x_input.data() + size_t(t) * latent,
+                act_clamp.kind, act_clamp.swiglu_limit, 0, 0, nullptr, 0, tref, false);
+            for (auto & v : tref) { v *= 0.6f; }
+            const double e = rel_l2(up_out.data() + size_t(t) * latent, tref.data(), size_t(latent));
+            if (!std::isfinite(e) || e > 2e-2) {
+                std::fprintf(stderr, "ungated MXFP4 clamped prefill tok=%d rel_l2=%g\n", t, e);
+                fail("ungated MXFP4 clamped Vulkan prefill mismatch");
+            }
+        }
+
+        // Per-expert post_norm path (RMS then multiply expert's norm row).
+        std::vector<float> per_exp_norms = make_normal(size_t(4) * latent, 809);
+        up_slot = -1;
+        if (provider->prefill->prepare(utier, &u_req, 1, &up_slot, err, sizeof(err))) { fail(err); }
+        ssd_vram_prefill_launch norm_opts = {};
+        norm_opts.activation = act_relu;
+        norm_opts.post_norm = per_exp_norms.data();
+        norm_opts.post_norm_eps = 1e-5f;
+        if (provider->prefill->launch(utier, x_input.data(), size_t(latent) * sizeof(float),
+                up_routes.data(), up_weights.data(), 1, 8, nullptr, 0, &norm_opts, err, sizeof(err))) { fail(err); }
+        up_out.assign(8 * size_t(latent), 0.0f);
+        if (provider->prefill->finish(utier, up_out.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+        for (int t = 0; t < 8; ++t) {
+            std::vector<float> tref;
+            expert_ref(ref_up, empty_gate, ref_down, x_input.data() + size_t(t) * latent,
+                act_relu.kind, 0.0f, 0, 0, nullptr, 0, tref, false);
+            double sq = 0.0;
+            for (float v : tref) { sq += double(v) * v; }
+            const float inv_rms = 1.0f / std::sqrt(float(sq / latent) + 1e-5f);
+            for (int c = 0; c < latent; ++c) {
+                tref[size_t(c)] = (tref[size_t(c)] * inv_rms) * per_exp_norms[size_t(u_req.expert) * latent + c] * 0.6f;
+            }
+            const double e = rel_l2(up_out.data() + size_t(t) * latent, tref.data(), size_t(latent));
+            if (!std::isfinite(e) || e > 2e-2) {
+                std::fprintf(stderr, "ungated MXFP4 post_norm prefill tok=%d rel_l2=%g\n", t, e);
+                fail("ungated MXFP4 per-expert post_norm Vulkan prefill mismatch");
+            }
+        }
+        provider->api->destroy(utier);
+
+        // 13c: Reject gated activation and invalid clamp on ungated layouts (each failure releases its tier).
+        ssd_vram_activation bad_clamp = {};
+        bad_clamp.kind = SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP;
+        bad_clamp.swiglu_limit = 0.0f;
+        for (const ssd_vram_activation & bad_act : { act_swiglu, bad_clamp }) {
+            void * bad_tier = provider->testing->create(64ull << 20, &opts, err, sizeof(err));
+            if (!bad_tier) { fail(err); }
+            if (provider->api->declare(bad_tier, &ungated_layout.c, err, sizeof(err))) { fail(err); }
+            if (provider->api->begin(bad_tier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+            int b_slot = -1;
+            if (provider->format->prepare(bad_tier, &u_req, 1, &b_slot, err, sizeof(err))) { fail(err); }
+            const int rc = provider->format->launch(bad_tier, x_input.data(), size_t(latent) * sizeof(float), &bad_act, err, sizeof(err));
+            provider->api->destroy(bad_tier);
+            if (rc == 0) {
+                fail(bad_act.kind == SSD_VRAM_ACTIVATION_SWIGLU
+                    ? "ungated Vulkan tier accepted gated SWIGLU activation"
+                    : "ungated Vulkan tier accepted zero ReLU² clamp");
+            }
+        }
+        std::printf("  PASS ungated_mxfp4_relu_sqr_and_clamp\n");
     }
 
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",

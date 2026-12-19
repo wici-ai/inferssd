@@ -46,9 +46,12 @@ __global__ void generic_activate(const float * up_gate, const float * up_bias, c
     }
     const int hit = index / rows;
     const float scale = pre_weights ? pre_weights[hit] : 1.0f;
-    if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
+    if (kind == SSD_VRAM_ACTIVATION_RELU_SQR || kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
         float u = pre_weights ? up_gate[index] * scale : (up_gate[index] + (up_bias ? up_bias[index] : 0.f));
         if (up_scales) { u *= up_scales[hit]; }
+        if (kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
+            u = swiglu_limit * tanhf(u * (1.0f / swiglu_limit));
+        }
         const float positive = u > 0.f ? u : 0.f;
         hidden[index] = positive * positive;
         return;
@@ -251,7 +254,7 @@ struct generic_engine {
             throw std::runtime_error("generic VRAM engine input shape");
         }
         const bool gated = gate_type != GGML_TYPE_COUNT;
-        if (gated == (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR)) {
+        if (gated == (ssd_vram_activation_is_ungated(activation.kind) != 0)) {
             throw std::runtime_error("generic VRAM activation does not match the expert format");
         }
         if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
@@ -259,9 +262,10 @@ struct generic_engine {
             if (std::isnan(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("generic VRAM engine invalid SwiGLU clamp");
             }
-        } else if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE) {
+        } else if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE ||
+                activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP) {
             if (!std::isfinite(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
-                throw std::runtime_error("generic VRAM engine invalid SwiGLU-OAI clamp");
+                throw std::runtime_error("generic VRAM engine invalid activation clamp");
             }
         } else if (activation.kind == SSD_VRAM_ACTIVATION_SITU) {
             if (!std::isfinite(activation.situ_beta) || activation.situ_beta <= 0.0f ||

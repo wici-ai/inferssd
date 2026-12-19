@@ -1889,7 +1889,7 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
 }
 
 void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
-        bool with_post_norm, const char * label) {
+        bool with_post_norm, const char * label, float relu_clamp = 0.0f) {
     constexpr int width = 64, expanded = 96, all_experts = 5, rows = 4, slots = 3;
     constexpr size_t elements = size_t(width) * expanded;
     constexpr float eps = 1e-5f;
@@ -1928,7 +1928,7 @@ void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime
     if (provider.api->declare(lane, &layout.c, error, sizeof(error)) ||
             provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error))) { fail(error); }
     const ssd_vram_prefill_launch options = {
-        {SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0},
+        {relu_clamp > 0.0f ? SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP : SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, relu_clamp},
         with_post_norm ? norm.data() : nullptr,
         with_post_norm ? eps : 0.0f,
         0,
@@ -1956,7 +1956,9 @@ void ungated_relu_sqr(const ssd::gpu::provider_v1 & provider, const ssd::runtime
                 if (e < 0) { continue; }
                 multiply(GGML_TYPE_F32, up[e].data(), expanded, width, inputs[pass].data() + row * width, u);
                 for (float & value : u) {
-                    const float positive = std::max(0.0f, value);
+                    float v = value;
+                    if (relu_clamp > 0.0f) { v = relu_clamp * std::tanh(v * (1.0f / relu_clamp)); }
+                    const float positive = std::max(0.0f, v);
                     value = positive * positive;
                 }
                 multiply(GGML_TYPE_F32, down[e].data(), width, expanded, u.data(), d);
@@ -2002,6 +2004,8 @@ void ungated_relu_sqr_suite(const ssd::gpu::provider_v1 & provider, const ssd::r
         const char * label) {
     ungated_relu_sqr(provider, services, true, label);
     ungated_relu_sqr(provider, services, false, label);
+    ungated_relu_sqr(provider, services, false, label, 0.5f);
+    ungated_relu_sqr(provider, services, false, label, 16.0f);
 }
 
 void biased_swiglu_oai_suite(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,

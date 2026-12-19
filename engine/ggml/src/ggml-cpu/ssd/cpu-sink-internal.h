@@ -8,9 +8,26 @@
 #include <functional>
 #include "ggml-ssd/telemetry/telemetry.h"
 
+inline bool ssd_cpu_sink_is_ungated(int kind) noexcept {
+    return kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR ||
+        kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP;
+}
+
 inline float ssd_cpu_sink_relu_sqr(float value) {
     const float positive = value > 0.0f ? value : 0.0f;
     return positive * positive;
+}
+
+inline float ssd_cpu_sink_relu_sqr_clamp(float value, float limit) {
+    const float clamped = limit * std::tanh(value * (1.0f / limit));
+    const float positive = clamped > 0.0f ? clamped : 0.0f;
+    return positive * positive;
+}
+
+inline float ssd_cpu_sink_ungated_activate(float value, int kind, float limit) {
+    return kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP
+        ? ssd_cpu_sink_relu_sqr_clamp(value, limit)
+        : ssd_cpu_sink_relu_sqr(value);
 }
 
 inline bool ssd_cpu_sink_is_vec_glu(int kind) noexcept {
@@ -24,7 +41,7 @@ inline bool ssd_cpu_sink_is_vec_glu(int kind) noexcept {
 // The shared latent scale precedes RMS. Ergo applies its routed expert's scale after RMS.
 inline void ssd_cpu_sink_normalize_expert(float * values, int rows,
         const ssd_cpu_sink_activation & activation, int32_t expert) {
-    const bool per_expert = activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+    const bool per_expert = ssd_cpu_sink_is_ungated(activation.kind);
     const float * norm = activation.post_exp_norm + (per_expert ? size_t(expert) * size_t(rows) : 0);
     double sum = 0.0;
     for (int row = 0; row < rows; ++row) {

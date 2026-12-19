@@ -467,7 +467,7 @@ llama_context::llama_context(
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
                 const bool arch_ungated =
-                    llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
+                    llama_ssd::is_ungated_activation(llama_ssd::describe_experts(model.arch, model.hparams, -1).activation);
                 const auto model_routed_n_phys = [](const llama_model & m) noexcept -> uint32_t {
                     if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
                         return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());
@@ -1652,7 +1652,7 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     size_t routed_total_bytes = 0;
     if (cpu_sink_enabled && cpu_sink_runtime) {
         const bool arch_ungated =
-            llama_ssd::describe_experts(model.arch, model.hparams, -1).activation == llama_ssd::expert_activation::relu_sqr;
+            llama_ssd::is_ungated_activation(llama_ssd::describe_experts(model.arch, model.hparams, -1).activation);
         const auto model_routed_n_phys = [](const llama_model & m) noexcept -> uint32_t {
             if (m.arch == LLM_ARCH_INKLING2_LOOP && m.inkling2_n_phys > 0) {
                 return std::min(uint32_t(m.inkling2_n_phys), m.hparams.n_layer_all());

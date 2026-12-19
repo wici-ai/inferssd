@@ -1843,14 +1843,14 @@ struct ssd_cpu_sink {
                 const bool has_gs = w.has_gate_scale;
                 const float us = w.up_scale;
                 const float gs = w.gate_scale;
-                if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
+                if (!is_down && ssd_cpu_sink_is_ungated(activation_kind)) {
                     for (int row = begin; row < end; ++row) {
                         float value;
                         dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
                         if (pre_weight) { value *= pw; }
                         else if (ub) { value += ub[row]; }
                         if (has_us) { value *= us; }
-                        w.hidden[row] = ssd_cpu_sink_relu_sqr(value);
+                        w.hidden[row] = ssd_cpu_sink_ungated_activate(value, activation_kind, swiglu_limit);
                     }
                 } else if (!is_down && bf16_up_gate) {
                     const int act_kind = activation_kind;
@@ -5966,7 +5966,7 @@ extern "C" bool ssd_cpu_sink_cache_prefill_room(struct ssd_cpu_sink * sink, uint
 
 static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
     if (!activation) { return false; }
-    if (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR &&
+    if (ssd_cpu_sink_is_ungated(activation->kind) &&
             (activation->gate_bias != nullptr || activation->gate_scale != nullptr)) { return false; }
     if (activation->weight_before_ffn && (activation->post_exp_norm != nullptr ||
             activation->up_bias != nullptr || activation->gate_bias != nullptr ||
@@ -5979,6 +5979,7 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_POST_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE:
+        case SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP:
             return std::isfinite(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
         case SSD_CPU_SINK_ACTIVATION_GEGLU:
@@ -6070,7 +6071,7 @@ static bool sink_run_decode(
                 "invalid CPU sink input or SiTU parameters" : "invalid CPU sink input or activation parameters");
         }
         const bool ungated = sink->kernels_of(index).dot[SSD_EXPERT_GATE] == nullptr;
-        if (ungated != (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR)) {
+        if (ungated != ssd_cpu_sink_is_ungated(activation->kind)) {
             throw std::runtime_error("CPU decode activation does not match the expert gate layout");
         }
         // the rows' routes meet in the ordered reduction of each row, which the nonblocking scheduler computes

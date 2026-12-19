@@ -134,7 +134,66 @@ void ungated_decode(fixture_inputs & inputs) {
     const double pinned_nmse = ergo_output_nmse(output.data() + width, expected.data() + width);
     // The CUDA lane quantizes both activations to Q8; the reference uses dequantized weights and FP32 operands.
     require(resident_nmse < 0.001 && pinned_nmse < 0.001, "incorrect unweighted two-role IQ2_S expert contribution");
-    std::printf("REAL_CUDA_ERGO_UNGATED_DECODE_PASS resident=1 host=1 type=iq2_s nmse=%.9g/%.9g\n", resident_nmse, pinned_nmse);
+
+    // Tanh-clamped ungated ReLU² on CUDA decode (resident + host) and grouped prefill.
+    constexpr float clamp_limit = 0.5f;
+    std::vector<float> clamped_expected(count * width, 0.0f);
+    for (int e = 0; e < count; ++e) {
+        const float * up = reference.data() + 2 * e * elements;
+        const float * down = up + elements;
+        std::array<float, width> hidden_act = {};
+        for (int r = 0; r < width; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < width; ++c) { s += double(up[size_t(r) * width + c]) * input[c]; }
+            const float u = clamp_limit * std::tanh(float(s) * (1.0f / clamp_limit));
+            const float p = u > 0.0f ? u : 0.0f;
+            hidden_act[r] = p * p;
+        }
+        for (int r = 0; r < width; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < width; ++c) { s += double(down[size_t(r) * width + c]) * hidden_act[c]; }
+            clamped_expected[size_t(e) * width + r] = float(s);
+        }
+    }
+    ssd_vram_activation clamped_act = {};
+    clamped_act.kind = SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP;
+    clamped_act.swiglu_limit = clamp_limit;
+    t.begin(37, 3, true);
+    t.prepare_format(requests.data(), count, slots);
+    require(slots[0] >= 0, "ungated clamped decode did not reuse resident slot");
+    t.launch_activation(input.data(), stride, &clamped_act);
+    if (slots[1] < 0) {
+        int clamped_accepted = 0;
+        t.launch_host(&job, 1, &clamped_accepted);
+        require(clamped_accepted == 1, "ungated clamped host expert was not accepted");
+    }
+    std::fill(output.begin(), output.end(), 0.0f);
+    t.finish(output.data(), width);
+    const double clamped_res_nmse = ergo_output_nmse(output.data(), clamped_expected.data());
+    const double clamped_host_nmse = ergo_output_nmse(output.data() + width, clamped_expected.data() + width);
+    require(clamped_res_nmse < 0.002 && clamped_host_nmse < 0.002, "ungated clamped CUDA decode mismatch");
+
+    // Verify clamped grouped prefill without post_norm (as NemoChonk runs) and invalid clamp refusal.
+    t.begin(38, 0, false);
+    t.reserve_prefill_pass(5);
+    t.prepare_prefill(requests.data(), count, slots);
+    prefill_ring_receipt clamped_ring;
+    const ssd_vram_prefill_transient clamped_trans[count] = {
+        {1, SSD_VRAM_PREFILL_TRANSIENT_SSD, {source + 2 * width, nullptr, source + 3 * width}, clamped_ring.stage, &clamped_ring},
+        {0, SSD_VRAM_PREFILL_TRANSIENT_SSD, {source, nullptr, source + width}, clamped_ring.stage, &clamped_ring},
+    };
+    const ssd_vram_prefill_launch clamped_prefill = {clamped_act, nullptr, 0.0f, 0};
+    std::array<float, width> clamped_grouped = {}, clamped_grouped_ref = {};
+    t.launch_prefill(input.data(), stride, route, weights, count, 1, clamped_trans, count, &clamped_prefill);
+    t.finish_prefill(clamped_grouped.data(), width, &prefill_stats);
+    for (int i = 0; i < count; ++i) {
+        const float * raw = clamped_expected.data() + size_t(route[i]) * width;
+        for (int j = 0; j < width; ++j) { clamped_grouped_ref[j] += raw[j] * weights[i]; }
+    }
+    const double clamped_pre_nmse = ergo_output_nmse(clamped_grouped.data(), clamped_grouped_ref.data());
+    require(clamped_pre_nmse < 0.002, "ungated clamped CUDA prefill mismatch");
+    std::printf("REAL_CUDA_ERGO_UNGATED_DECODE_PASS resident=1 host=1 type=iq2_s nmse=%.9g/%.9g clamped=%.9g/%.9g/%.9g\n",
+        resident_nmse, pinned_nmse, clamped_res_nmse, clamped_host_nmse, clamped_pre_nmse);
 }
 }
 int main(int argc,char ** argv){

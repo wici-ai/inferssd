@@ -168,7 +168,7 @@ struct tensors {
 // conversion, dot dispatch, SiTU implementation, I/O, or reduction functions.
 static std::vector<float> reference(const fixture & f, int layer, const std::vector<float> & input,
         const std::vector<int32_t> & ids, const std::vector<float> & weights, float beta, float linear_beta,
-        const float * expert_norm = nullptr) {
+        const float * expert_norm = nullptr, float relu_clamp = 0.0f) {
     std::vector<float> output(f.latent, 0);
     if (std::none_of(ids.begin(), ids.end(), [](int32_t id) { return id >= 0; })) { return output; }
     const size_t max_nodes = 2048;
@@ -191,6 +191,9 @@ static std::vector<float> reference(const fixture & f, int layer, const std::vec
         ggml_tensor * u = ggml_mul_mat(ctx, matrices[0], x);
         ggml_tensor * z;
         if (f.ungated) {
+            if (relu_clamp > 0.0f) {
+                u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f / relu_clamp)), relu_clamp);
+            }
             z = ggml_sqr(ctx, ggml_relu(ctx, u));
         } else {
             ggml_tensor * g = ggml_mul_mat(ctx, matrices[1], x);
@@ -367,6 +370,57 @@ static void ungated_expert_test(int threads, int ring) {
             std::string("ungated unnorm ordered decode: ") + error);
     }
     compare();
+
+    // Tanh-clamped ungated ReLU² (limit = 0.1 saturates positive up-activations across STL RNGs; 16.0 matches NemoChonk).
+    const auto unclamped_ref = expected;
+    float max_unclamped = 0.0f;
+    for (float v : unclamped_ref) {
+        max_unclamped = std::max(max_unclamped, std::abs(v));
+    }
+    for (float clamp_limit : { 0.1f, 16.0f }) {
+        expected.clear();
+        for (int t = 0; t < ntokens; ++t) {
+            const auto x = b.x.begin() + size_t(t) * f.latent;
+            const auto ids = b.ids.begin() + size_t(t) * nslots;
+            const auto weights = b.weights.begin() + size_t(t) * nslots;
+            const auto row = reference(f, 1, {x, x + f.latent}, {ids, ids + nslots}, {weights, weights + nslots},
+                0.0f, 0.0f, nullptr, clamp_limit);
+            expected.insert(expected.end(), row.begin(), row.end());
+        }
+        if (clamp_limit == 0.1f) {
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < expected.size(); ++i) {
+                max_diff = std::max(max_diff, std::abs(expected[i] - unclamped_ref[i]));
+            }
+            require(max_unclamped > 1e-3f && max_diff > 0.25f * max_unclamped,
+                "clamped ReLU² fixture must visibly differ from unclamped ReLU²");
+        }
+        const ssd_cpu_sink_activation clamped{ SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP, 0, 0, clamp_limit, nullptr, 0.0f };
+        require(ssd_cpu_prefill_run_activation(exec.prefill.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+            ntokens, &clamped, actual.data(), &prefill, error, sizeof(error)),
+            std::string("ungated clamped prefill: ") + error);
+        compare();
+        require(ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+            ntokens, &clamped, actual.data(), &decode, error, sizeof(error)),
+            std::string("ungated clamped decode: ") + error);
+        compare();
+        for (int t = 0; t < ntokens; ++t) {
+            require(ssd_cpu_sink_run_rows(ordered_exec.sink.get(), 1, b.x.data() + size_t(t) * f.latent,
+                b.ids.data() + size_t(t) * nslots, b.weights.data() + size_t(t) * nslots, nslots,
+                1, &clamped, actual.data() + size_t(t) * f.latent, &decode, error, sizeof(error)),
+                std::string("ungated clamped ordered decode: ") + error);
+        }
+        compare();
+    }
+    for (float bad : { 0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() }) {
+        const ssd_cpu_sink_activation bad_act{ SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP, 0, 0, bad, nullptr, 0.0f };
+        require(!ssd_cpu_prefill_run_activation(exec.prefill.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+            ntokens, &bad_act, actual.data(), &prefill, error, sizeof(error)),
+            "CPU prefill must reject invalid ReLU² clamp");
+        require(!ssd_cpu_sink_run_rows(exec.sink.get(), 1, b.x.data(), b.ids.data(), b.weights.data(), nslots,
+            ntokens, &bad_act, actual.data(), &decode, error, sizeof(error)),
+            "CPU decode must reject invalid ReLU² clamp");
+    }
 }
 
 static std::vector<float> reference_batch(fixture & f, int layer, const batch & b, float linear_beta = 25) {

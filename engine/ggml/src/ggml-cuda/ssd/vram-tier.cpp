@@ -2366,7 +2366,9 @@ struct tier {
     }
     bool supports_decode_activation(const ssd_vram_activation & a) const{
         if(a.weight_before_ffn && (a.up_bias || a.gate_bias || a.down_bias))return false;
-        if(ungated_prefill)return a.kind==SSD_VRAM_ACTIVATION_RELU_SQR && !a.gate_bias && !a.gate_scale;
+        if(ungated_prefill)return (a.kind==SSD_VRAM_ACTIVATION_RELU_SQR ||
+            (a.kind==SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP && std::isfinite(a.swiglu_limit) && a.swiglu_limit>1e-6f)) &&
+            !a.gate_bias && !a.gate_scale;
         return a.kind==SSD_VRAM_ACTIVATION_SITU || a.kind==SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
             a.kind==SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP ||
             (a.kind==SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a.swiglu_limit) && a.swiglu_limit>1e-6f) ||
@@ -2865,7 +2867,7 @@ struct tier {
         const ssd_vram_activation * a=&options->activation;
         // a pass of more than vector_tokens tokens runs the batched engine; the post norm: the batched engine applies
         // it, and so does the vector path of a one-token pass (as decode's CPU does to the tier's unweighted rows)
-        const bool ungated=a->kind==SSD_VRAM_ACTIVATION_RELU_SQR;
+        const bool ungated=ssd_vram_activation_is_ungated(a->kind)!=0;
         if(!group)throw std::runtime_error("grouped prefill without the batched engine");
         if(a->weight_before_ffn && (options->post_norm || a->up_bias || a->gate_bias || a->down_bias))
             throw std::runtime_error("grouped-prefill cannot combine weight_before_ffn with bias or post-norm");
@@ -2873,6 +2875,7 @@ struct tier {
             throw std::runtime_error("invalid grouped-prefill post norm");
         if(input_stride!=size_t(latent)*sizeof(float) || ungated!=ungated_prefill ||
                 (ungated && (a->gate_bias || a->gate_scale)) ||
+                (a->kind==SSD_VRAM_ACTIVATION_RELU_SQR_CLAMP && (!std::isfinite(a->swiglu_limit) || a->swiglu_limit<=1e-6f)) ||
                 (a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
                  a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP &&
                  !(a->kind==SSD_VRAM_ACTIVATION_SWIGLU_OAI_MOE && std::isfinite(a->swiglu_limit) && a->swiglu_limit>1e-6f) &&
