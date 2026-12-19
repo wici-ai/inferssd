@@ -1972,6 +1972,55 @@ json oaicompat_chat_params_parse(
             return common;
         };
 
+        // For templates that render the leading system messages only with a user message after them (Qwen3.5 to
+        // Qwen3.8 raise "No user query found" otherwise): where the first user message's text (message n) starts.
+        // The messages up to it are rendered with one other character for its text, and the length they share with
+        // the prompt, up to the start of the line it ends in, is the answer if all of the last system message's text
+        // lies inside it; 0 otherwise. Every conversation of the same setup starts with that much, so it stands for
+        // the system messages and the tools rendered on their own. A line start is where tokenizers start a token.
+        const auto user_text_start_chars = [&](size_t n) -> size_t {
+            const auto text_of = [](const common_chat_msg & msg, bool media_too) {
+                std::string text = msg.content;
+                for (const auto & part : msg.content_parts) {
+                    if (part.type == "text") {
+                        text += part.text;
+                    } else if (media_too) {
+                        text += '<';
+                    }
+                }
+                return text;
+            };
+            common_chat_templates_inputs probe_inputs = inputs;
+            probe_inputs.messages.resize(n + 1);
+            probe_inputs.add_generation_prompt = false;
+            common_chat_msg & first = probe_inputs.messages.back();
+            const std::string words = text_of(first, true);
+            const size_t at_words = words.find_first_not_of(" \t\r\n");
+            first.content = at_words != std::string::npos && words[at_words] == '-' ? "+" : "-";
+            first.content_parts.clear();
+            std::string probe;
+            try {
+                probe = common_chat_templates_apply(opt.tmpls.get(), probe_inputs).prompt;
+            } catch (const std::exception &) {
+                return 0;
+            }
+            const std::string & prompt = chat_params.prompt;
+            size_t common = 0;
+            while (common < probe.size() && common < prompt.size() && probe[common] == prompt[common]) {
+                ++common;
+            }
+            // templates may trim a message's text, so its end is looked for without trailing white space
+            std::string system = text_of(inputs.messages[n - 1], false);
+            system = system.substr(0, system.find_last_not_of(" \t\r\n") + 1);
+            const std::string tail = system.substr(system.size() - std::min<size_t>(system.size(), 64));
+            const size_t at = tail.empty() ? std::string::npos : probe.rfind(tail);
+            if (common == 0 || at == std::string::npos || at + tail.size() > common) {
+                return 0;
+            }
+            const size_t line = prompt.rfind('\n', common - 1);
+            return line == std::string::npos ? 0 : line + 1;
+        };
+
         size_t n_system = 0;
         while (n_system < inputs.messages.size() &&
                 (inputs.messages[n_system].role == "system" || inputs.messages[n_system].role == "developer")) {
@@ -1995,6 +2044,9 @@ json oaicompat_chat_params_parse(
             } else {
                 n_chars = prefix_chars(n_system);
                 n_system_end = n_chars;
+                if (n_chars == 0 && inputs.messages[n_system].role == "user") {
+                    n_chars = user_text_start_chars(n_system);
+                }
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
                     n_context_chars = words_start_chars(n_system, first_user_context_chars);
                 }
