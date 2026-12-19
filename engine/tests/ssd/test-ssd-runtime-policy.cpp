@@ -252,6 +252,34 @@ static void lane_window_contract() {
         "first wide pass replaces cold-start narrow samples immediately");
 }
 
+// A long prompt's layers price the GPU work of the short prompts after it. An M3 Ultra's lane, which reads the experts where
+// the RAM cache holds them, has 14 ms of overhead a layer at 4,333 rows and 0.6 ms at 88: rows of one count do not tell the
+// part that is fixed, and the 14 ms taken as fixed kept the lane from every short prompt that followed.
+static void overhead_rows_contract() {
+    const lane_geometry in_place = {0, 0, true, true}, linked = {4096, 2048, true, false};
+    const lane_measurement measured = {2, 3, 4, 5, 1, 0, 0, 0, true, true};
+    prefill_learning s; s.window = 4; cost_lines prior, cost;
+    const auto layer = [&](int rows, double overhead_us) {
+        prefill_feedback f = {}; f.ntokens = rows; f.host.add(100, 1000); f.engine_overhead_us = overhead_us;
+        const auto fit = observe_prefill_lines(s, cost, prior, f);
+        observe_prefill_overhead(s, cost, fit.overhead, overhead_row_share(prior, in_place, 0));
+    };
+    const auto priced = [&](int rows) {
+        const auto t = make_table(cost, prior, decode_learning(), s, measured, in_place, rows, 0);
+        return t.overhead_fixed_us + rows * t.token_us;
+    };
+    check(priced(88) == 0, "no overhead is known before a layer measured it");
+    for (int i = 0; i < 2; ++i) { layer(4333, 14000); }
+    check(std::fabs(priced(4333) - 14000) < 1 && priced(88) < 600, "one long prompt's overhead goes by the row");
+    for (int i = 0; i < 2; ++i) { layer(88, 600); }
+    check(std::fabs(priced(4333) - 14000) < 1 && std::fabs(priced(88) - 600) < 1 && cost.gpu_overhead_fixed_us > 300,
+        "a second row count tells the fixed part");
+    check(overhead_row_share(prior, linked, 100) == overhead_row_prior(prior, linked, 100) &&
+        near(overhead_row_prior(prior, linked, 100), 0.6144), "behind a link a row's transfer is its prior");
+    prior.gpu_token_us = 2;
+    check(overhead_row_share(prior, in_place, 0) == 2, "a configured price is kept");
+}
+
 static void homing_margin_contract() {
     constexpr uint64_t MiB = 1ULL << 20;
     constexpr uint64_t GiB = 1ULL << 30;
@@ -476,6 +504,6 @@ static void cost_filter_contract() {
 
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();
-    homing_margin_contract(); cost_filter_contract();
+    overhead_rows_contract(); homing_margin_contract(); cost_filter_contract();
     std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin cost_filter");
 }

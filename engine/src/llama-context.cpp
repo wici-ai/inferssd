@@ -466,6 +466,7 @@ llama_context::llama_context(
                 // the routed layers (up, gate and down experts each) and their expert layout, described once here
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
+                std::vector<ggml_backend_dev_t> group_devices;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
                 const bool arch_ungated =
                     llama_ssd::is_ungated_activation(llama_ssd::describe_experts(model.arch, model.hparams, -1).activation);
@@ -505,6 +506,7 @@ llama_context::llama_context(
                         if (group == groups.end()) {
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
+                            group_devices.push_back(model.dev_layer(il));
                         }
                         if (merged_gate_up) {
                             group->second.push_back({ int32_t(il), { nullptr, nullptr, layer.ffn_down_exps }, false, layer.ffn_gate_up_exps });
@@ -522,9 +524,9 @@ llama_context::llama_context(
                         cpu_sink_runtime->layer_map[il] = model_routed_layer_phys(model, int(il));
                     }
                 }
-                for (const auto & group : groups) {
-                    cpu_sink_runtime->add(epoch, group.second, ssd_runtime->settings, *group.first, ssd_runtime->sources,
-                        ssd_runtime->probe_mode);
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    cpu_sink_runtime->add(epoch, groups[i].second, ssd_runtime->settings, *groups[i].first, ssd_runtime->sources,
+                        ssd_runtime->probe_mode, group_devices[i]);
                 }
             }
             auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
@@ -3454,13 +3456,18 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             }
             if (prefill_memo.valid && !cpu_prefill_compute_retained && cparams.causal_attn &&
                     target > 1 && prefill_memo.dev != nullptr && prefill_memo.bytes_per_tok > 0.0) {
+                const double needed_d = prefill_memo.bytes_per_tok * double(target);
+                const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
+                if (total > 0 && cpu_sink_runtime && cpu_sink_runtime->maps_slots() &&
+                        free < needed + prefill_memo.keep_bytes) {
+                    cpu_sink_runtime->release_host_imports(); // the RAM cache's slots the GPU maps for decode
+                    ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
+                }
                 if (total > 0) {
                     if (free > total) { free = 0; }
                     const uint64_t avail = free > prefill_memo.keep_bytes ? free - prefill_memo.keep_bytes : 0;
-                    const double needed_d = prefill_memo.bytes_per_tok * double(target);
-                    const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
                     if (needed > avail) {
                         const uint32_t req = prefill_tokens ? prefill_tokens : target;
                         const uint32_t memo_u = llama_prefill_estimate_ubatch(
@@ -4559,6 +4566,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set, n_seqs, so the distinct sequences decide)
     const bool prompt_pass = ubatch.n_tokens > ubatch.n_seqs_unq && !cpu_sink_decode_active;
 
+    // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to one
+    // sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
+    const bool cache_sequence = cpu_sink_cache_batch_decode &&
+        (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
+        ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 && ubatch.pos[0] >= 0;
+    const auto begin_decode = [&](bool cache_decode) {
+        ggml_backend_sched_synchronize(sched.get());
+        auto * registry = backend_cpu ? ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)) : nullptr;
+        sync_cpu_sink_layer_priority();
+        cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
+            cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
+    };
+    // Where a GPU computes decode's experts in the RAM cache's slots, the graph is of the slots it maps: the token begins
+    // in the cache, and the GPU maps its slots, first.
+    const bool map_slots = cache_sequence && cpu_sink_runtime && cpu_sink_runtime->maps_slots();
+    if (map_slots) {
+        begin_decode(true);
+        if (cpu_sink_runtime->map_slots()) { clear_gf_cache(); } // graphs of mappings now gone
+    } else if (cpu_sink_runtime) {
+        cpu_sink_runtime->leave_slots();
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams_check = graph_params(res, ubatch, mctx, gtype);
@@ -4764,18 +4793,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Phase/token tracking is also required by a VRAM-only tier and by
     // zero-cache profiling. Skip when the graph has no CPU-sink nodes and no sink is active.
-    if (cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+    if (!map_slots && cpu_sink_cache_batch_decode && cpu_sink_runtime &&
             (!res->cpu_sink_nodes.empty() || cpu_sink_runtime->has_active_sink())) {
-        // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to
-        // one sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
-        ggml_backend_sched_synchronize(sched.get());
-        const bool cache_decode = cpu_sink_cache_batch_decode &&
-            (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) && !res->cpu_sink_nodes.empty() &&
-            ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 && ubatch.pos[0] >= 0;
-        auto * registry = backend_cpu ? ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)) : nullptr;
-        sync_cpu_sink_layer_priority();
-        cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
-            cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
+        begin_decode(cache_sequence && !res->cpu_sink_nodes.empty());
     }
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
@@ -6514,7 +6534,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         const char * first = nullptr;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             ggml_tensor * node = ggml_graph_node(graph, i);
-            if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
+            // a custom op (the CPU sink's experts) runs on the host by design, where decode may compute them on the GPU
+            if (node->op != GGML_OP_CUSTOM && llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
                     llama_sched_runs_on_host(sched.get(), node) && !llama_is_spilled_kv_gather(node)) {
                 first = first ? first : node->name;
                 ++moved;
@@ -7262,6 +7283,7 @@ llm_graph_params llama_context::graph_params(
         /*.cpu_sink_runtime =*/ cpu_sink_runtime.get(),
         /*.expert_homes =*/ cpu_sink_enabled ? model.expert_homes() : nullptr,
         /*.expert_homes_gen =*/ cpu_sink_enabled ? expert_homes_generation() : 0,
+        /*.slot_generation =*/ cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
@@ -7506,8 +7528,9 @@ ggml_status llama_context::graph_compute(
             LLAMA_LOG_ERROR("%s: %s; no fallback\n", __func__, e.what());
             return GGML_STATUS_FAILED;
         }
-        // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait.
-        if (!batched) { n_threads = cpu_sink_runtime->primary().decode_threads(n_threads); }
+        // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait. Where the
+        // GPU computes every layer's experts, the CPU's part of the graph is bookkeeping: one thread, none woken.
+        if (!batched) { n_threads = gf_res_prev->cpu_sink_computes ? cpu_sink_runtime->primary().decode_threads(n_threads) : 1; }
     }
 
     // set the number of threads for all the backends

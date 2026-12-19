@@ -938,7 +938,7 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
 
 static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
     static const ssd::cpu::api_v2 api = {
-        15, sizeof(ssd::cpu::api_v2),
+        16, sizeof(ssd::cpu::api_v2),
         &ssd::cpu::create_configured,
         &ssd_cpu_sink_run,
         &ssd_cpu_sink_run_activation,
@@ -972,6 +972,9 @@ static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
         &ssd_cpu_sink_vram_device_bytes,
         &ssd_cpu_sink_vram_release,
         &ssd_cpu_sink_vram_release_pass,
+        &ssd_cpu_sink_serve_slots,
+        &ssd_cpu_sink_map_slots,
+        &ssd_cpu_sink_resolve_rows,
     };
     return &api;
 }

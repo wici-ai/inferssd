@@ -151,7 +151,7 @@ python3 scripts/dev/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
 
-A launch applies static typed settings across Linux, macOS, and Windows. On Apple Silicon, Metal runs dense layers and can accelerate heavy prompt experts and selected decode batches via the [GPU lane](../architecture/overview.md#the-gpu-lane). The CPU sink streams routed experts from SSD so unified memory need not hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
+A launch applies static typed settings across Linux, macOS, and Windows. On Apple Silicon, Metal runs the dense layers and decode's routed experts, and can accelerate a prompt's heavy experts via the [GPU lane](../architecture/overview.md#the-gpu-lane). The CPU sink streams routed experts from SSD so unified memory need not hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
 
 ## Muse on Mac
 

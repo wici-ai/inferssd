@@ -1,6 +1,6 @@
 // Every read ring this OS builds, against one fixture: many concurrent reads
-// checked byte for byte, the end of file, a bad descriptor, drain, the
-// counters, and fixed buffers. Windows runs both of its backends.
+// checked byte for byte, bytes to skip, the end of file, a bad descriptor,
+// drain, the counters, and fixed buffers. Windows runs both of its backends.
 #include "io/pool-ring.h"
 #include "platform/file.h"
 #if defined(__linux__)
@@ -21,6 +21,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -57,7 +58,7 @@ constexpr size_t block = 4096;
 constexpr size_t slot_bytes = 64 * 1024;
 
 // One expected read per tag, so any completion can be checked.
-struct expectation { uint64_t offset = 0; size_t nbytes = 0; unsigned char * target = nullptr; bool busy = false; };
+struct expectation { uint64_t offset = 0; size_t nbytes = 0; unsigned char * target = nullptr; bool busy = false; size_t skip = 0; };
 
 static int32_t expected_result(const fixture & f, const expectation & e) {
     return e.offset >= f.size ? 0 : int32_t(std::min<uint64_t>(e.nbytes, f.size - e.offset));
@@ -68,7 +69,10 @@ template<class Ring> bool check_completion(const fixture & f, std::vector<expect
     expectation & e = expected[c.user_data];
     e.busy = false;
     const int32_t want = expected_result(f, e);
-    return c.res == want && matches(e.target, size_t(want), e.offset);
+    // the worker pool's readers move what follows the skipped bytes to the target's start; another ring leaves it
+    const bool shifted = std::is_same<Ring, ssd::io::pool_ring>::value && e.skip && want > int32_t(e.skip);
+    const size_t skip = shifted ? e.skip : 0;
+    return c.res == want && c.shifted == shifted && matches(e.target, size_t(want) - skip, e.offset + skip);
 }
 
 // Pops until count completions arrived, waiting when none is ready.
@@ -125,8 +129,9 @@ template<class Ring> void exercise(const char * label, const fixture & f, bool p
                 if (expected[i].busy) { continue; }
                 const uint64_t offset = (rng() % blocks) * block;
                 const size_t nbytes = size_t(rng() % (slot_bytes / block) + 1) * block;
-                expected[i] = {offset, nbytes, slot(i), true};
-                good &= bool(ring.queue({f.fd, offset, nbytes}, slot(i), i, false));
+                const size_t skip = rng() % 2 ? size_t(rng() % block) : 0;
+                expected[i] = {offset, nbytes, slot(i), true, skip};
+                good &= bool(ring.queue({f.fd, offset, nbytes, skip}, slot(i), i, false));
                 ++queued;
                 ++issued;
             }

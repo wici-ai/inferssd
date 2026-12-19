@@ -9,6 +9,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -230,6 +231,17 @@ inline double overhead_row_prior(const cost_lines & prior, const lane_geometry &
     if (prior.gpu_token_us >= 0.0) { return prior.gpu_token_us; }
     const double us_per_mb = locked_us_per_mb > 0.0 ? locked_us_per_mb : 1e3 / prior.link_gbps;
     return (double(lane.token_bytes) + double(lane.output_bytes)) / 1e6 * us_per_mb;
+}
+// What a row adds to the GPU work's overhead as far as layers of one row count can tell (ssd_prefill_overhead_fit): its
+// transfer on a lane behind a link. A lane that reads in place moves none, and its overhead is the rows' own work, their
+// gathering and their outputs' addition: all of it goes by the row until a second count tells the fixed part. Taken as
+// fixed, the 14 ms of a 4,333-token prompt's layers priced an M3 Ultra's lane, 0.6 ms for 88 tokens, out of every short
+// prompt after it.
+inline double overhead_row_share(const cost_lines & prior, const lane_geometry & lane, double locked_us_per_mb) {
+    if (prior.gpu_token_us < 0.0 && lane.in_place && !lane.token_bytes && !lane.output_bytes) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return overhead_row_prior(prior, lane, locked_us_per_mb);
 }
 // The drive's prefill sample: the newest layer with reads. A layer reads hundreds of experts, which fix the drive's
 // rate to about 2%, and a drive changes speed at once (a throttled volume, a hot drive), so an older layer can only

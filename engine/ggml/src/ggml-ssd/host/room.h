@@ -107,6 +107,10 @@ struct ledger_terms {
     uint64_t prefill_pages = 0;
     // Unified memory on Linux (ledger.h): the server's file pages the floor keeps, grown by refaults.
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
+    // Unified memory: what the RAM caches gave back that a GPU still maps, whose pages go before its next graph. Both
+    // terms count it as given back already: else every admission until then would find the same shortage, and have the
+    // caches give the same room again.
+    uint64_t returning = 0;
     // The GPUs the process's contexts allocate on (context_client::use_gpu); only the Windows ledger reads it.
     gpu_set gpus;
     // A fixture's stand-in for the rest of the machine (0: none); only the macOS and Windows ledger reads it. The
@@ -144,9 +148,9 @@ struct ledger_terms {
         r.available = available;
         r.boost_headroom = headroom;
         r.floor = floor();
-        const uint64_t need = add(add(r.floor, prefill_pages), extra);
-        r.system_shortage = need > available ? need - available : 0;
-        r.system_surplus = available > need ? available - need : 0;
+        const uint64_t need = add(add(r.floor, prefill_pages), extra), seen = add(available, returning);
+        r.system_shortage = need > seen ? need - seen : 0;
+        r.system_surplus = seen > need ? seen - need : 0;
     }
 };
 

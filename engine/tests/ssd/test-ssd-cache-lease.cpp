@@ -785,6 +785,139 @@ int main() {
         c.release();
     }
     {
+        // Slots a device maps for decode (one_range): two layers of six, every slot filled with its expert's number.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 12));
+        const auto holds = [&](size_t slot, int32_t id) { // the expert, wherever it was moved from
+            const auto * bytes = reinterpret_cast<const int32_t *>(c.arena + c.offsets[slot]);
+            return c.entries[slot].valid && c.entries[slot].id == id && bytes[0] == id && bytes[c.stride / 4 - 1] == id;
+        };
+        for (size_t i = 0; i < 12; ++i) {
+            auto & x = c.entries[i];
+            x.layer_index = i / 6; x.id = int32_t(40 + i); x.enabled = x.resident = x.valid = true;
+            x.last_touch = i % 6 == 1 || i % 6 == 3 ? i + 1 : 100 + i; // the coldest lie in the layer's midst
+            std::fill_n(reinterpret_cast<int32_t *>(c.arena + c.offsets[i]), c.stride / 4, x.id);
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
+        int let_go = 0;
+        c.one_range = true;
+        c.let_go_arg = &let_go;
+        c.let_go = [](void * n) { ++*static_cast<int *>(n); };
+        c.begin(1, 1, true);
+        require(!c.layers[0].device_slots); // none until the device is to map them
+        c.settle(true);
+        require(c.layers[0].device_slots == 6 && c.layers[1].device_slots == 6);
+
+        // Given back while a graph of the device's may use the mapping: out of use at once, the pages with the device
+        // still, the ledger counting them as gone.
+        require(c.shrink_to(8, true, "test_device", false) == 8);
+        for (size_t i : { 1, 3, 7, 9 }) {
+            require(!c.entries[i].enabled && !c.entries[i].valid && c.entries[i].returning && c.entries[i].resident);
+        }
+        require(!let_go && c.ledger.state().returning == 4 * c.stride && c.stats.committed_bytes == 12 * c.stride);
+        // ... where an in_place run that finds no other slot takes one again.
+        require(c.take_back(c.layers[1]) == 7 && c.entries[7].enabled && !c.entries[7].returning &&
+                c.ledger.state().returning == 3 * c.stride);
+        require(c.shrink_to(8, true, "test_device", false) == 8 && c.entries[7].returning);
+
+        // The next token: each layer's slots one range again, the last ones' experts moved into the holes.
+        c.begin(1, 2, true);
+        c.settle(true);
+        require(c.layers[0].device_slots == 4 && c.layers[1].device_slots == 4);
+        for (size_t i : { 0, 2, 6, 8 }) { require(holds(i, int32_t(40 + i))); }
+        for (size_t layer : { 0, 6 }) {
+            std::vector<int32_t> moved = { c.entries[layer + 1].id, c.entries[layer + 3].id };
+            std::sort(moved.begin(), moved.end());
+            require(moved == std::vector<int32_t>({ int32_t(44 + layer), int32_t(45 + layer) }));
+            for (size_t i : { 1, 3 }) { require(holds(layer + i, c.entries[layer + i].id) && c.entries[layer + i].enabled); }
+            require(!c.entries[layer + 4].enabled && !c.entries[layer + 5].enabled);
+        }
+        require(c.stats.valid_bytes == 8 * c.stride && c.stats.evictions == 4 && c.stats.enabled_bytes == 8 * c.stride);
+        // The mapping before this one held the last slots' pages: they go at the token after, the device's to keep no more.
+        require(c.entries[4].resident && c.entries[5].resident && c.ledger.state().returning == 4 * c.stride);
+        c.begin(1, 3, true);
+        c.settle(true);
+        require(!c.entries[4].resident && !c.entries[5].resident && !c.ledger.state().returning &&
+                c.stats.committed_bytes == 8 * c.stride && c.layers[0].device_slots == 4 && !let_go);
+
+        // A prompt leaves the mapping alone, and so does the token after it while the cache is not to grow. A later token
+        // takes the budget's slots back.
+        c.begin(0, 0, false);
+        c.begin(1, 4, true);
+        c.settle(false);
+        require(c.layers[0].device_slots == 4 && c.enabled_slots() == 8);
+        c.begin(1, 5, true);
+        c.settle(true);
+        require(!let_go && c.layers[0].device_slots == 6 && c.enabled_slots() == 12);
+
+        // A prompt that needs the room has the device let go, and the pages go at once.
+        c.begin(0, 0, false);
+        require(!let_go && c.layers[0].device_slots == 6);
+        require(c.shrink_to(6, true, "test_device", false) == 6);
+        require(let_go == 1 && !c.layers[0].device_slots && !c.layers[1].device_slots && !c.ledger.state().returning &&
+                c.stats.committed_bytes == 6 * c.stride && c.stats.enabled_bytes == 6 * c.stride);
+        // What a token gave back and no later one settled goes as the next prompt begins.
+        c.begin(1, 6, true);
+        c.settle(false); // with nothing mapped that would stay, the budget's slots come back at once
+        require(c.layers[0].device_slots == 6);
+        require(c.shrink_to(10, true, "test_device", false) == 10 && c.ledger.state().returning > 0 && let_go == 1);
+        c.begin(0, 0, false);
+        require(let_go == 2 && !c.layers[0].device_slots && !c.ledger.state().returning);
+        // The arena never goes from under a mapping.
+        c.begin(1, 7, true);
+        c.settle(true);
+        require(c.layers[0].device_slots == 6);
+        c.release();
+        require(let_go == 3 && !c.layers[0].device_slots && !c.ledger.state().returning);
+        c.let_go = nullptr;
+    }
+    {
+        // A layer the GPU gives back (homed -> !homed) takes its share of the slots at once, while the device maps the
+        // others': a layer with fewer than its share takes none past its mapping, which the device would not see, until
+        // the next token maps it again.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 3; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 4); l.count = 4;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = sink_cache::auto_budget;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        const int32_t homed[] = { 0 };
+        c.set_homed_layers(homed, 1);
+        for (size_t i = 4; i < 12; ++i) { c.entries[i].layer_index = i / 4; if (!c.entries[i].enabled) { c.enable_slot(i); } }
+        c.begin(1, 1, true);
+        c.regrow_due = nullptr; // the sizes are this test's, not the machine's
+        for (size_t i : { 5, 6, 7 }) { c.give_back_slot(i, "test"); }
+        c.settle(true);
+        require(!c.layers[0].device_slots && c.layers[1].device_slots == 1 && c.layers[2].device_slots == 4);
+        c.set_homed_layers(nullptr, 0); // five slots for three layers: two, two and one
+        size_t of[3] = {};
+        for (size_t i = 0; i < 12; ++i) { of[i / 4] += c.entries[i].enabled; }
+        require(of[0] >= 1 && of[1] == 1 && !c.entries[5].enabled && of[2] < 4);
+        c.release();
+    }
+    {
         // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
         // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
         const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();

@@ -661,6 +661,14 @@ struct ssd_cpu_sink {
             std::memmove(target, static_cast<const char *>(target) + s.data_offset, s.payload_nbytes);
         }
     }
+    // A role's read on the ring, whose threads shift the role as they read it where the ring has its own; after another
+    // ring's read it is left to align_completed_role (to_align).
+    ssd::io::read_range ring_range(const ssd_cpu_sink_source & s) const {
+        return { s.fd_direct, s.offset, s.nbytes, payload_align_zero ? s.data_offset : size_t(0) };
+    }
+    bool to_align(const sink_completion & read, const ssd_cpu_sink_source & s) const {
+        return payload_align_zero && !read.shifted && s.data_offset > 0 && s.payload_nbytes > 0;
+    }
 
     // A role's read (`role` of expert `expert` of the layout's layer `index`): the layout's extent, read by the one
     // rule (ssd_expert_read_of), with its file's identity. One layer reads dozens of roles and reading the identity
@@ -2398,7 +2406,7 @@ struct ssd_cpu_sink {
                     ++done;
                     continue;
                 }
-                sink_io_value(ring_.queue({ source.fd_direct, source.offset, source.nbytes }, r.target[role], next, false));
+                sink_io_value(ring_.queue(ring_range(source), r.target[role], next, false));
                 ++queued;
             }
             if (queued) { sink_io_value(ring_.submit(queued)); inflight += queued; }
@@ -2415,7 +2423,7 @@ struct ssd_cpu_sink {
                 const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
                 if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
                 else {
-                    align_completed_role(r.target[role], range);
+                    if (to_align(cqe, range)) { align_completed_role(r.target[role], range); }
                     r.ready |= 1u << role;
                     bytes += uint64_t(cqe.res);
                 }
@@ -3817,8 +3825,7 @@ struct ssd_cpu_sink {
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
-                sink_io_value(ring.queue({request.role[role].fd_direct, request.role[role].offset, request.role[role].nbytes},
-                    request.read_target[role], 3 * index + role, fixed));
+                sink_io_value(ring.queue(ring_range(request.role[role]), request.read_target[role], 3 * index + role, fixed));
                 ++queued;
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
@@ -3896,7 +3903,7 @@ struct ssd_cpu_sink {
                                " expected=" + std::to_string(expected);
                 }
             } else {
-                if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
+                if (to_align(cqe, range)) {
                     void * target = requests[slot.request].read_target[role];
                     const ssd_cpu_sink_source copy = range;
                     lock.unlock();
@@ -4031,7 +4038,7 @@ struct ssd_cpu_sink {
         for (const auto & item : batch) {
             const auto & read = lookahead.plan[item.first];
             const auto & source = read.role[item.second];
-            sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
+            sink_io_value(ring.queue(ring_range(source), read.target[item.second],
                 sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
         }
         if (!batch.empty()) {
@@ -4081,7 +4088,7 @@ struct ssd_cpu_sink {
             }
             read.failed = true;
         } else {
-            if (payload_align_zero && range.data_offset > 0 && range.payload_nbytes > 0) {
+            if (to_align(cqe, range)) {
                 void * target = read.target[role];
                 const ssd_cpu_sink_source copy = range;
                 lock.unlock();
@@ -4748,7 +4755,7 @@ struct ssd_cpu_sink {
     // hit or admission. Unlike the rows' own runs, an earlier row's experts stay protected through the later rows'
     // admissions, as the run computes them after all of its lookups. A row the cache refuses (it pauses, or rejects an
     // admission) leaves the earlier rows' hits unprotected or their slots gone: the run then takes nothing from it.
-    void prepare_rows_cache(int32_t layer, int ntokens) {
+    void prepare_rows_cache(int32_t layer, int ntokens, bool in_place = false) {
         const uint64_t stops = cache.stats.pressure_stops;
         size_t route = 0;
         for (int row = 0; row < ntokens && cache.stats.pressure_stops == stops; ++row) {
@@ -4761,7 +4768,7 @@ struct ssd_cpu_sink {
                 row_requests.back().cache_hit = row_requests.back().cache_admit = -1;
                 row_union.push_back(i);
             }
-            cache.prepare(row_requests, layer, current, row > 0, row == 0 && ntokens > 1 ? &requests : nullptr);
+            cache.prepare(row_requests, layer, current, row > 0, row == 0 && ntokens > 1 ? &requests : nullptr, in_place);
             for (size_t j = 0; j < row_requests.size(); ++j) {
                 auto & r = requests[row_union[j]];
                 if (r.cache_hit < 0 && r.cache_admit < 0) {
@@ -5027,6 +5034,111 @@ struct ssd_cpu_sink {
                 ++down_ordinal;
                 ++finished;
             }
+        }
+    }
+
+    // A decode run whose experts a device computes in the RAM cache's slots (ssd_cpu_sink_resolve_rows): each expert the
+    // rows select is found in a slot or read into one, where it stays until the layer's next run; `out` gets the slots.
+    void resolve(int index, const int32_t * ids, int nslots, int ntokens, int32_t * out) {
+        const int32_t layer = layout.layers[index].id;
+        const size_t n = size_t(nslots) * size_t(ntokens);
+        prefetch_drain(layer, ids, int(n));
+        for (int row = 0; row < ntokens; ++row) { mrc.observe(layer, ids + size_t(row) * size_t(nslots), nslots); }
+        // a request an expert, the first row's first, as prepare makes a run of several rows'
+        requests.clear();
+        routes.clear();
+        std::vector<int32_t> request_of(n, -1);
+        if (expert_request.size() != size_t(layout.experts)) { expert_request.assign(size_t(layout.experts), -1); }
+        struct unindex {
+            std::vector<int32_t> & index; const std::vector<sink_request> & requests;
+            ~unindex() { for (const auto & r : requests) { index[size_t(r.id)] = -1; } }
+        };
+        {
+            const unindex reset{ expert_request, requests };
+            for (size_t at = 0; at < n; ++at) {
+                const int32_t id = ids[at];
+                if (id < 0) { continue; }
+                if (id >= layout.experts) { throw std::runtime_error("invalid CPU sink expert id"); }
+                int32_t & request = expert_request[size_t(id)];
+                if (request < 0) {
+                    sink_request r = {};
+                    r.id = id;
+                    for (int role = 0; role < 3; ++role) {
+                        if (!source_of(index, id, role, &r.role[role])) {
+                            throw std::runtime_error("CPU sink cannot identify an expert file of routed layer " + std::to_string(layer));
+                        }
+                        current.demand_bytes += r.role[role].nbytes;
+                    }
+                    request = int32_t(requests.size());
+                    requests.push_back(r);
+                }
+                request_of[at] = request;
+                routes.push_back({ size_t(request), int(at / size_t(nslots)), 0.0f });
+            }
+        }
+        if (requests.empty()) { throw std::runtime_error("CPU sink run without a routed expert"); }
+        resize_scratch(expert_computed, requests.size());
+        prepare_rows_cache(layer, ntokens, true);
+        const auto without = [&] {
+            return std::any_of(requests.begin(), requests.end(), [](const sink_request & r) { return r.cache_hit < 0 && r.cache_admit < 0; });
+        };
+        if (without()) {
+            // a small cache, the rest of its slots taken by reads ahead: once those have landed, the slots are this run's
+            prefetch_drain();
+            for (auto & r : requests) { r.cache_hit = r.cache_admit = -1; }
+            current.cache_hits = current.cache_hit_bytes = current.cache_new_slot_bytes = 0;
+            prepare_rows_cache(layer, ntokens, true);
+            if (without()) { throw std::runtime_error("no RAM cache slot is free for an expert of routed layer " + std::to_string(layer)); }
+        }
+        io_requests.clear();
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto & r = requests[i];
+            if (r.cache_hit >= 0) { continue; }
+            r.io_slot = io_requests.size() % slots.size();
+            for (int role = 0; role < 3; ++role) { if (r.role[role].nbytes) { r.read_target[role] = cache.data(r.cache_admit, role); } }
+            io_requests.push_back(i);
+        }
+        current.cache_misses = io_requests.size();
+        cache.stats.hits += current.cache_hits;
+        cache.stats.misses += current.cache_misses;
+        current.experts = requests.size();
+        for (auto & slot : slots) { slot.state = sink_slot::empty; slot.ready_roles = 0; }
+        prefetch_keep_used_hits();
+        prefetch_count_used();
+        io_begin_decode();
+        // The next layer's reads, planned while this one's land.
+        prefetch_schedule(index, !io_requests.empty());
+        const auto wait_start = sink_clock::now();
+        for (size_t ordinal = 0; ordinal < io_requests.size(); ++ordinal) {
+            const size_t i = io_requests[ordinal];
+            sink_slot & slot = slots[ordinal % slots.size()];
+            {
+                std::unique_lock<std::mutex> lock(io_mutex);
+                io_wait(lock, [&] { return (slot.request == i && slot.state == sink_slot::ready) || !io_error.empty(); });
+                if (!io_error.empty()) { throw std::runtime_error(io_error); }
+                slot.state = sink_slot::empty; // its place in the ring
+            }
+            io_cv.notify_all();
+            cache.admit(requests[i], current);
+            cache.entries[size_t(requests[i].cache_admit)].protected_now = true;
+        }
+        {
+            std::unique_lock<std::mutex> lock(io_mutex);
+            io_wait(lock, [&] { return io_done || io_requests.empty() || !io_error.empty(); });
+            if (!io_error.empty()) { throw std::runtime_error(io_error); }
+            io_poll_until(lock, [&] { return !prefetch_hits_pending(); });
+            if (prefetch_hit_failed()) { throw std::runtime_error("CPU sink prefetch read of a used expert failed"); }
+        }
+        current.wait_io_us += elapsed_us(wait_start);
+        ssd::place::observe_read_rate(learning, current.read_bytes, current.io_us);
+        const auto held = std::find_if(cache.layers.begin(), cache.layers.end(), [&](const auto & l) { return l.id == layer; });
+        for (size_t at = 0; at < n; ++at) {
+            const auto & r = requests[size_t(std::max(request_of[at], 0))];
+            const size_t slot = size_t(r.cache_hit >= 0 ? r.cache_hit : r.cache_admit);
+            if (held == cache.layers.end() || !cache.on_device(slot)) {
+                throw std::runtime_error("an expert of routed layer " + std::to_string(layer) + " is in no slot the device maps");
+            }
+            out[at] = int32_t(slot - held->begin);
         }
     }
 
@@ -6308,6 +6420,100 @@ extern "C" bool ssd_cpu_sink_run_rows(
         int nslots, int ntokens, const struct ssd_cpu_sink_activation * activation, float * output,
         struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
     return sink_run_decode(sink, layer, input, ids, weights, nslots, ntokens, activation, output, stats, error, error_size);
+}
+
+extern "C" void ssd_cpu_sink_serve_slots(struct ssd_cpu_sink * sink, void (*let_go)(void *), void * arg) {
+    if (!sink) { return; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    sink->cache.one_range = true;
+    sink->cache.let_go = let_go;
+    sink->cache.let_go_arg = arg;
+    // An expert's bytes start anywhere in the 4 KiB block its read starts with, so a layer's matrices would lie at
+    // different offsets in their slots: each read is then moved to its role's start as it lands.
+    const auto & layout = sink->layout;
+    for (int i = 0; i < layout.n_layers && !sink->payload_align_zero; ++i) {
+        const auto & format = layout.formats[layout.layers[i].format];
+        for (size_t j = 0; j < size_t(layout.experts) * SSD_EXPERT_ROLES; ++j) {
+            if (format.role[j % SSD_EXPERT_ROLES].bytes && layout.layers[i].extents[j].offset % SSD_EXPERT_READ_UNIT) {
+                sink->payload_align_zero = true;
+                break;
+            }
+        }
+    }
+    sink->vram.payload_align_zero = sink->payload_align_zero;
+}
+
+extern "C" int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu_sink_slots * out, int n, bool grow) {
+    if (!sink) { return 0; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    auto & cache = sink->cache;
+    if (!out) { cache.unmap_slots(); return 0; }
+    try {
+        cache.settle(grow);
+    } catch (const std::exception & e) {
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] the slots a GPU maps: %s\n", e.what());
+        cache.release();
+    }
+    sink->vram.set_host_demand(sink->host_demand());
+    const int layers = std::min(n, int(sink->layout.n_layers));
+    for (int i = 0; i < layers; ++i) {
+        out[i] = {};
+        if (!cache.active || cache.paused || !cache.arena) { continue; }
+        for (const auto & l : cache.layers) {
+            if (l.id != sink->layout.layers[i].id || !l.device_slots) { continue; }
+            out[i].base = cache.arena + cache.offsets[l.begin];
+            out[i].stride = l.stride;
+            uint64_t at = 0;
+            for (int role = 0; role < 3; ++role) { out[i].role[role] = at; at += l.role_bytes[role]; }
+            out[i].count = int32_t(l.device_slots);
+            out[i].generation = cache.generation;
+        }
+    }
+    return layers;
+}
+
+extern "C" bool ssd_cpu_sink_resolve_rows(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids,
+        int nslots, int ntokens, int32_t * slots, struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
+    sink_error(error, error_size, "");
+    if (stats) { *stats = {}; }
+    if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    sink->lookahead_quiesce();
+    sink->cache.return_borrowed(-1);
+    const auto start = sink_clock::now();
+    const uint64_t completed_before = sink->ring.completed();
+    sink->current = {};
+    sink->vram.hits = 0;
+    sink->run_rows = ntokens;
+    sink->begin_observation(layer, true);
+    sink->timeline_active = false; // the timeline is of the CPU's phases
+    const auto settle = [&](bool ok) {
+        sink->current.total_us = elapsed_us(start);
+        sink->current.read_completions = sink->ring.completed() - completed_before;
+        sink->current.pending_reads = sink->ring.pending();
+        sink->finish_observation();
+        if (stats) { *stats = sink->current; }
+        sink->print_observation(ok);
+        return sink->publish_observation(ok);
+    };
+    try {
+        const int index = sink->index_of(layer);
+        if (index < 0) { throw std::runtime_error("CPU sink run of a layer that is not a routed layer"); }
+        if (!ids || !slots || nslots < 1 || nslots > 1024 || ntokens < 1) { throw std::runtime_error("invalid CPU sink resolve input"); }
+        if (sink->poisoned) { throw std::runtime_error("CPU sink ring is poisoned after an I/O failure"); }
+        sink->resolve(index, ids, nslots, ntokens, slots);
+        const auto published = settle(true);
+        if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
+        return true;
+    } catch (const std::exception & e) {
+        sink->cancel_and_wait();
+        sink->prefetch_drain();
+        sink->cache.release();
+        sink->vram.set_host_demand(sink->host_demand());
+        (void) settle(false);
+        sink_error(error, error_size, e.what());
+        return false;
+    }
 }
 
 extern "C" bool ssd_cpu_sink_run(
