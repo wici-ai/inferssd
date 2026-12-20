@@ -4548,7 +4548,27 @@ struct test_mul_mat_pos : public test_mul_mat {
     }
 };
 
-static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats) {
+// NVFP4 weights are stored pre-divided by a per-tensor/per-expert scale2, so UE4M3 block scales
+// reach 448 (dequantized entries up to +/-2688) and raw dot products exceed FP16 max (65504).
+struct test_mul_mat_nvfp4_high_scale : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",high_scale=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_NVFP4) {
+                init_tensor_uniform(t, -2688.0f, 2688.0f);
+            } else {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            }
+        }
+    }
+};
+
+static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, float a_min = -1.0f, float a_max = 1.0f, float b_min = -1.0f, float b_max = 1.0f) {
     std::random_device rd;
     std::default_random_engine rng(rd());
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -4563,8 +4583,10 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats) {
                 std::shuffle(data.begin(), data.end(), rng);
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
             }
+        } else if (std::strcmp(t->name, "as") == 0) {
+            init_tensor_uniform(t, a_min, a_max);
         } else {
-            init_tensor_uniform(t);
+            init_tensor_uniform(t, b_min, b_max);
         }
     }
 }
@@ -4632,6 +4654,18 @@ struct test_mul_mat_id : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats);
+    }
+};
+
+struct test_mul_mat_id_nvfp4_high_scale : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",high_scale=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, -2688.0f, 2688.0f, -4.0f, 4.0f);
     }
 };
 
@@ -10117,6 +10151,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
+
+    // high-scale NVFP4 dot products (pre-scale2 range up to +/-2688) must accumulate in FP32
+    test_cases.emplace_back(new test_mul_mat_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32,  32,  32, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32,  64,  64, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 128, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_id_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 64, 64, 2048));
+    test_cases.emplace_back(new test_mul_mat_id_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 64, 2048));
 
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32 /*, GGML_TYPE_F16 */}) {

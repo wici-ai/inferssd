@@ -1840,7 +1840,7 @@ float e8m0_to_fp32(uint8_t x) {
 
 #if defined(DATA_A_NVFP4)
 float ue4m3_to_fp32(uint8_t x) {
-    return ue4m3_fp32_lut[uint(x)];
+    return ue4m3_fp32_lut[uint(x) & 0x7Fu];
 }
 #endif
 
