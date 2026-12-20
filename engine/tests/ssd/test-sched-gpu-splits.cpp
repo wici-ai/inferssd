@@ -617,6 +617,253 @@ void test_qsa_spilled_indexer_placement(ggml_backend_t cpu, bool uma) {
     }
 }
 
+static void sum4_custom_op(ggml_tensor * dst, int ith, int nth, void *) {
+    if (ith != 0 || nth <= 0) {
+        return;
+    }
+    const int64_t n = ggml_nelements(dst);
+    float * out = static_cast<float *>(dst->data);
+    const float * s0 = static_cast<const float *>(dst->src[0]->data);
+    const float * s1 = static_cast<const float *>(dst->src[1]->data);
+    const float * s2 = static_cast<const float *>(dst->src[2]->data);
+    const float * s3 = static_cast<const float *>(dst->src[3]->data);
+    for (int64_t i = 0; i < n; ++i) {
+        out[i] = s0[i] + s1[i] + s2[i] + s3[i];
+    }
+}
+
+// Regression test for split input limit overflow (29 + 2 > GGML_SCHED_MAX_SPLIT_INPUTS=30) on a GPU split:
+// 29 distinct CPU inputs fill split 0 to n_inputs == 29, then one GPU node consumes 2 new distinct CPU inputs.
+void test_split_input_overflow_gpu(ggml_backend_t cpu) {
+    constexpr int k_max_split_inputs = 30;
+    constexpr int k_n_inputs = k_max_split_inputs + 1; // 29 + 2
+    constexpr int64_t k_ne = 4;
+
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, /*uma=*/false, GGML_OP_NONE);
+
+    ggml_backend_t backends[2] = { &gpu.backend, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+
+    ggml_init_params p{ ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(p);
+
+    std::vector<ggml_tensor *> in(k_n_inputs);
+    for (int i = 0; i < k_n_inputs; ++i) {
+        in[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k_ne);
+        ggml_set_input(in[i]);
+    }
+
+    std::vector<ggml_tensor *> gpu_nodes;
+    ggml_tensor * acc = ggml_add(ctx, in[0], in[1]);
+    gpu_nodes.push_back(acc);
+    for (int i = 2; i < k_max_split_inputs - 1; ++i) {
+        acc = ggml_add(ctx, acc, in[i]);
+        gpu_nodes.push_back(acc);
+    }
+    ggml_tensor * pair = ggml_add(ctx, in[k_max_split_inputs - 1], in[k_max_split_inputs]);
+    gpu_nodes.push_back(pair);
+    ggml_tensor * out = ggml_add(ctx, acc, pair);
+    gpu_nodes.push_back(out);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    for (ggml_tensor * t : in) {
+        ggml_backend_sched_set_tensor_backend(sched, t, cpu);
+    }
+    for (ggml_tensor * node : gpu_nodes) {
+        ggml_backend_sched_set_tensor_backend(sched, node, &gpu.backend);
+    }
+
+    check(ggml_backend_sched_alloc_graph(sched, gf), "alloc 29+2 GPU split overflow graph");
+    check(ggml_backend_sched_get_n_splits(sched) == 2, "29+2 GPU split overflow must split cleanly into 2 splits");
+    check(ggml_backend_sched_get_tensor_backend(sched, pair) == &gpu.backend, "pair node must run on GPU");
+    check(ggml_backend_sched_get_tensor_backend(sched, out) == &gpu.backend, "out node must run on GPU");
+
+    float expected = 0.0f;
+    for (int i = 0; i < k_n_inputs; ++i) {
+        const float val = float(i + 1);
+        expected += val;
+        std::vector<float> buf(k_ne, val);
+        ggml_backend_tensor_set(in[i], buf.data(), 0, ggml_nbytes(in[i]));
+    }
+
+    check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "compute 29+2 GPU split overflow graph");
+
+    std::vector<float> got(k_ne, 0.0f);
+    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+    for (int64_t k = 0; k < k_ne; ++k) {
+        check(got[size_t(k)] == expected, "29+2 GPU split overflow output sum mismatch");
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx);
+}
+
+// Regression test for split input limit overflow (27 + 4 > GGML_SCHED_MAX_SPLIT_INPUTS=30) on a CPU split:
+// models a 4-input CPU sink (e.g. ffn_moe_cpu_sink) appended to a CPU split that already holds 27 distinct GPU inputs.
+void test_split_input_overflow_cpu(ggml_backend_t cpu) {
+    constexpr int k_max_split_inputs = 30;
+    constexpr int k_prefix_inputs = k_max_split_inputs - 3; // 27
+    constexpr int k_sink_inputs = 4;
+    constexpr int k_n_inputs = k_prefix_inputs + k_sink_inputs; // 31
+    constexpr int64_t k_ne = 4;
+
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, /*uma=*/false, GGML_OP_NONE);
+
+    ggml_backend_t backends[2] = { &gpu.backend, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+
+    ggml_init_params p{ ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(p);
+
+    std::vector<ggml_tensor *> in(k_n_inputs);
+    for (int i = 0; i < k_n_inputs; ++i) {
+        in[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k_ne);
+        ggml_set_input(in[i]);
+    }
+
+    std::vector<ggml_tensor *> cpu_nodes;
+    ggml_tensor * acc = ggml_add(ctx, in[0], in[1]);
+    cpu_nodes.push_back(acc);
+    for (int i = 2; i < k_prefix_inputs; ++i) {
+        acc = ggml_add(ctx, acc, in[i]);
+        cpu_nodes.push_back(acc);
+    }
+
+    ggml_tensor * sink_args[k_sink_inputs] = {
+        in[k_prefix_inputs + 0],
+        in[k_prefix_inputs + 1],
+        in[k_prefix_inputs + 2],
+        in[k_prefix_inputs + 3],
+    };
+    ggml_tensor * sink = ggml_custom_4d(ctx, GGML_TYPE_F32, k_ne, 1, 1, 1,
+            sink_args, k_sink_inputs, sum4_custom_op, 1, nullptr);
+    cpu_nodes.push_back(sink);
+    ggml_tensor * out = ggml_add(ctx, acc, sink);
+    cpu_nodes.push_back(out);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    for (ggml_tensor * t : in) {
+        ggml_backend_sched_set_tensor_backend(sched, t, &gpu.backend);
+    }
+    for (ggml_tensor * node : cpu_nodes) {
+        ggml_backend_sched_set_tensor_backend(sched, node, cpu);
+    }
+
+    check(ggml_backend_sched_alloc_graph(sched, gf), "alloc 27+4 CPU split overflow graph");
+    check(ggml_backend_sched_get_n_splits(sched) == 2, "27+4 CPU split overflow must split cleanly into 2 splits");
+    check(ggml_backend_sched_get_tensor_backend(sched, sink) == cpu, "sink node must run on CPU");
+    check(ggml_backend_sched_get_tensor_backend(sched, out) == cpu, "out node must run on CPU");
+
+    float expected = 0.0f;
+    for (int i = 0; i < k_n_inputs; ++i) {
+        const float val = float(i + 1);
+        expected += val;
+        std::vector<float> buf(k_ne, val);
+        ggml_backend_tensor_set(in[i], buf.data(), 0, ggml_nbytes(in[i]));
+    }
+
+    check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "compute 27+4 CPU split overflow graph");
+
+    std::vector<float> got(k_ne, 0.0f);
+    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+    for (int64_t k = 0; k < k_ne; ++k) {
+        check(got[size_t(k)] == expected, "27+4 CPU split overflow output sum mismatch");
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx);
+}
+
+// Regression test for the exact-fit boundary at split->n_inputs == 29 (GGML_SCHED_MAX_SPLIT_INPUTS - 1):
+// (a) duplicate src pointer add(in[29], in[29]) adds only 1 distinct input (29 + 1 == 30) -> stays in split 0.
+// (b) already-copied + 1 new add(in[0], in[29]) adds only 1 uncopied input (29 + 1 == 30) -> stays in split 0.
+void test_split_input_exact_fit_boundary(ggml_backend_t cpu) {
+    constexpr int k_max_split_inputs = 30;
+    constexpr int64_t k_ne = 4;
+
+    for (bool duplicate_src : { true, false }) {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, cpu, /*uma=*/false, GGML_OP_NONE);
+
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+
+        ggml_init_params p{ ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        std::vector<ggml_tensor *> in(k_max_split_inputs);
+        for (int i = 0; i < k_max_split_inputs; ++i) {
+            in[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k_ne);
+            ggml_set_input(in[i]);
+        }
+
+        std::vector<ggml_tensor *> gpu_nodes;
+        ggml_tensor * acc = ggml_add(ctx, in[0], in[1]);
+        gpu_nodes.push_back(acc);
+        for (int i = 2; i < k_max_split_inputs - 1; ++i) {
+            acc = ggml_add(ctx, acc, in[i]);
+            gpu_nodes.push_back(acc);
+        }
+
+        ggml_tensor * last_in = in[k_max_split_inputs - 1];
+        ggml_tensor * tail = duplicate_src ? ggml_add(ctx, last_in, last_in) : ggml_add(ctx, in[0], last_in);
+        gpu_nodes.push_back(tail);
+        ggml_tensor * out = ggml_add(ctx, acc, tail);
+        gpu_nodes.push_back(out);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        for (ggml_tensor * t : in) {
+            ggml_backend_sched_set_tensor_backend(sched, t, cpu);
+        }
+        for (ggml_tensor * node : gpu_nodes) {
+            ggml_backend_sched_set_tensor_backend(sched, node, &gpu.backend);
+        }
+
+        check(ggml_backend_sched_alloc_graph(sched, gf), "alloc exact-fit boundary graph");
+        check(ggml_backend_sched_get_n_splits(sched) == 1,
+                duplicate_src ? "duplicate src at 29+1 must stay in 1 split"
+                              : "already-copied + 1 new src at 29+1 must stay in 1 split");
+
+        float prefix_sum = 0.0f;
+        for (int i = 0; i < k_max_split_inputs; ++i) {
+            const float val = float(i + 1);
+            if (i < k_max_split_inputs - 1) {
+                prefix_sum += val;
+            }
+            std::vector<float> buf(k_ne, val);
+            ggml_backend_tensor_set(in[i], buf.data(), 0, ggml_nbytes(in[i]));
+        }
+        const float last_val = float(k_max_split_inputs);
+        const float expected = prefix_sum + (duplicate_src ? (last_val + last_val) : (1.0f + last_val));
+
+        check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS,
+                "compute exact-fit boundary graph");
+
+        std::vector<float> got(k_ne, 0.0f);
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        for (int64_t k = 0; k < k_ne; ++k) {
+            check(got[size_t(k)] == expected, "exact-fit boundary output sum mismatch");
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(ctx);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -637,6 +884,10 @@ int main() {
 
     test_qsa_spilled_indexer_placement(cpu, false);
     test_qsa_spilled_indexer_placement(cpu, true);
+
+    test_split_input_overflow_gpu(cpu);
+    test_split_input_overflow_cpu(cpu);
+    test_split_input_exact_fit_boundary(cpu);
 
     ggml_backend_free(cpu);
     std::printf("PASS: test-sched-gpu-splits\n");

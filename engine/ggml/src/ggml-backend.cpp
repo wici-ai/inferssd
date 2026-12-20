@@ -854,6 +854,7 @@ struct ggml_backend_sched_split {
 };
 
 static_assert(GGML_SCHED_MAX_BACKENDS <= 32, "wait_backend_mask requires GGML_SCHED_MAX_BACKENDS <= 32");
+static_assert(GGML_MAX_SRC <= GGML_SCHED_MAX_SPLIT_INPUTS, "a single node must fit in one split's input list");
 
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
@@ -4915,6 +4916,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 }
             }
             if (node_backend_id == cur_backend_id && !need_new_split && split->n_inputs > 0) {
+                int new_inputs = 0;
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -4936,15 +4938,24 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                             break;
                         }
                     }
-                    // check if the split has too many inputs
-                    // FIXME: count the number of inputs instead of only checking when full
-                    if (split->n_inputs == GGML_SCHED_MAX_SPLIT_INPUTS) {
-                        const size_t id = hash_id(src);
-                        int src_backend_id = sched->hv_tensor_backend_ids[id];
-                        bool supported = ggml_backend_sched_can_read_in_place(sched, src, cur_backend_id);
-                        if (src_backend_id != cur_backend_id && tensor_id_copy(id, cur_backend_id, 0) == NULL && !supported) {
-                            need_new_split = true;
-                            break;
+                    // check if adding this node's distinct uncopied cross-backend inputs would overflow the split
+                    const size_t id = hash_id(src);
+                    const int src_backend_id = sched->hv_tensor_backend_ids[id];
+                    if (src_backend_id != cur_backend_id && tensor_id_copy(id, cur_backend_id, 0) == NULL &&
+                            !ggml_backend_sched_can_read_in_place(sched, src, cur_backend_id)) {
+                        bool dup = false;
+                        for (int k = 0; k < j; k++) {
+                            if (node->src[k] == src) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            new_inputs++;
+                            if (split->n_inputs + new_inputs > GGML_SCHED_MAX_SPLIT_INPUTS) {
+                                need_new_split = true;
+                                break;
+                            }
                         }
                     }
                 }
