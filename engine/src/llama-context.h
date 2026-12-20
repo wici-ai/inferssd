@@ -480,6 +480,7 @@ private:
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
     bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
     uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
+    uint32_t prefill_target_ubatch_for(uint32_t prefill_tokens) const;
     bool fit_prefill_cells(uint32_t rows);
     bool fit_prefill_pass(uint32_t rows);
     uint32_t prefill_horizon_for(uint32_t end) const;
@@ -539,6 +540,7 @@ private:
         none,
         placement, // backend placement / topology refusal (unplaceable op or decode-GPU op moved to CPU)
         memory,    // memory/working-set/buffer allocation refusal
+        other,     // non-memory / I/O error (e.g. unreadable host memory limit)
     };
     struct reserve_failure_info {
         reserve_failure_kind kind             = reserve_failure_kind::none;

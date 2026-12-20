@@ -1694,7 +1694,7 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     };
     const uint32_t prefill_target_ubatch =
         (cpu_sink_enabled && cpu_sink_runtime && cpu_prefill_actual_shape_enabled)
-            ? std::min(cparams.n_ctx, std::max(cpu_prefill_configured_ubatch, cparams.n_ubatch))
+            ? prefill_target_ubatch_for(cparams.causal_attn ? cparams.n_ctx : 0u)
             : 0u;
     const bool is_inkling2_arch =
         model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
@@ -2520,6 +2520,26 @@ uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) c
     return cpu_sink_runtime->reclaimable_tier_device_bytes_for(svc);
 }
 
+uint32_t llama_context::prefill_target_ubatch_for(uint32_t prefill_tokens) const {
+    const llama_expert_homes * homes = model.expert_homes();
+    const int n_trunk = int(model.hparams.n_layer);
+    const size_t trunk_total = homes ? homes->total_layers_before(n_trunk) : 0;
+    const size_t trunk_held  = homes ? homes->held_layers_before(n_trunk) : 0;
+    // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
+    const size_t unheld_routed_layers = homes && homes->total_layers() > 0
+        ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
+        : size_t(1);
+    const uint32_t configured = cpu_prefill_configured_ubatch > 0
+        ? cpu_prefill_configured_ubatch
+        : cparams.n_ubatch;
+    return llama_prefill_target_ubatch(
+        prefill_tokens,
+        configured,
+        cpu_prefill_graph_granularity,
+        cparams.causal_attn,
+        unheld_routed_layers);
+}
+
 uint32_t llama_context::memory_n_pos() const {
     if (!memory) {
         return 0;
@@ -2767,10 +2787,11 @@ void llama_context::sched_reserve() {
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
-            if (last_reserve_failure.kind == reserve_failure_kind::placement) {
-                // Placement / topology refusal (unplaceable op or decode-GPU op pushed to CPU at
-                // this ubatch) cannot be cured by quantizing/spilling KV or evicting weights, and
-                // recovery clears decode_gpu_nodes. Let prefill_refit() shrink the ubatch instead.
+            if (last_reserve_failure.kind == reserve_failure_kind::placement ||
+                    last_reserve_failure.kind == reserve_failure_kind::other) {
+                // Placement / topology refusals or non-memory errors (e.g. unreadable host memory
+                // limit) cannot be cured by quantizing/spilling KV or evicting weights, and
+                // recovery clears decode_gpu_nodes.
                 break;
             }
             if (kv_stage_cache) {
@@ -3531,20 +3552,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 cpu_prefill_reserve_pending = true;
                 return admit_batch(false);
             }
-            const llama_expert_homes * homes = model.expert_homes();
-            const int n_trunk = int(model.hparams.n_layer);
-            const size_t trunk_total = homes ? homes->total_layers_before(n_trunk) : 0;
-            const size_t trunk_held = homes ? homes->held_layers_before(n_trunk) : 0;
-            // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
-            const size_t unheld_routed_layers = homes && homes->total_layers() > 0
-                ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
-                : size_t(1);
-            uint32_t target = llama_prefill_target_ubatch(
-                prefill_tokens,
-                cpu_prefill_configured_ubatch,
-                cpu_prefill_graph_granularity,
-                cparams.causal_attn,
-                unheld_routed_layers);
+            uint32_t target = prefill_target_ubatch_for(prefill_tokens);
             last_prefill_refit_failure = {};
             cpu_prefill_refit = {};
             cpu_prefill_used_memo = false;
@@ -6627,7 +6635,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                 return;
             }
             last_reserve_failure.kind = reserve_failure_kind::memory;
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            const auto dev_type = ggml_backend_dev_type(dev);
+            if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU || dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
                 last_reserve_failure.limiting_dev     = nullptr;
                 last_reserve_failure.host_constrained = true;
             } else {
@@ -6643,7 +6652,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             return true;
         }
         int failed_b = -1;
-        record_sched_failure(ggml_backend_sched_get_reserve_failure(sched.get(), &failed_b), failed_b);
+        const auto sched_fail = ggml_backend_sched_get_reserve_failure(sched.get(), &failed_b);
+        record_sched_failure(sched_fail, failed_b);
         return false;
     }
     const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens) ||
@@ -6669,7 +6679,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // own buffer (a state cache), it cannot move: the scheduler cannot place the graph, and the graph is refused here.
     if (!ggml_backend_sched_prepare_graph(sched.get(), graph, required.data())) {
         int failed_b = -1;
-        record_sched_failure(ggml_backend_sched_get_reserve_failure(sched.get(), &failed_b), failed_b);
+        const auto sched_fail = ggml_backend_sched_get_reserve_failure(sched.get(), &failed_b);
+        record_sched_failure(sched_fail, failed_b);
         ggml_backend_sched_reset(sched.get());
         return false;
     }
@@ -6723,6 +6734,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     last_prefill_refit_failure.needed_bytes > 0) {
                 prefill_memo.bytes_per_tok =
                     double(last_prefill_refit_failure.needed_bytes) / double(pass_tokens);
+                update_kv_q8_limits(/*log_quota=*/false);
             }
             pass_reserved = false;
         }
@@ -6807,18 +6819,22 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (host_bytes > 0 || device_bytes > 0 || pages != UINT64_MAX) {
             auto room = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes, pages);
             if (!room) {
-                if (try_compress_shared_kv()) {
-                    rollback_pass();
-                    ggml_backend_sched_reset(sched.get());
-                    return false;
+                if (room.code == ssd::status::resource) {
+                    if (try_compress_shared_kv()) {
+                        rollback_pass();
+                        ggml_backend_sched_reset(sched.get());
+                        return false;
+                    }
+                    last_reserve_failure.kind             = reserve_failure_kind::memory;
+                    last_reserve_failure.host_constrained = true;
+                } else {
+                    last_reserve_failure.kind = reserve_failure_kind::other;
                 }
                 const auto & observed = room.value.observation();
                 LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
                         "of the limits, %.1f MiB left in the envelope): %s\n", caller, host_bytes/1048576.0,
                         device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
                         room.error.c_str());
-                last_reserve_failure.kind             = reserve_failure_kind::memory;
-                last_reserve_failure.host_constrained = true;
                 rollback_pass();
                 ggml_backend_sched_reset(sched.get());
                 return false;
