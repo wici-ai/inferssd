@@ -683,7 +683,11 @@ private:
     bool sched_need_reserve       = true;
     bool sampler_reserve_deferred = false;
     uint64_t inkling2_rel_bias_budget_override = 0;
-    mutable uint64_t inkling2_rel_bias_budget_cached = 0;
+    mutable uint64_t inkling2_rel_bias_budget_cached     = 0;
+    mutable uint64_t inkling2_rel_bias_budget_homes_gen  = 0;
+    mutable uint64_t inkling2_rel_bias_budget_dense_held = 0;
+    mutable uint32_t inkling2_rel_bias_budget_mem_gen    = 0;
+    mutable uint64_t inkling2_rel_bias_budget_kv_sig     = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

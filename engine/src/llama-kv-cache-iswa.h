@@ -99,8 +99,8 @@ public:
     bool has_compressible_device_f16_layers() const override {
         return kv_base->has_compressible_device_f16_layers() || kv_swa->has_compressible_device_f16_layers();
     }
-    bool compress_one_device_f16_layer() override {
-        return kv_base->compress_one_device_f16_layer() || kv_swa->compress_one_device_f16_layer();
+    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) override {
+        return kv_base->compress_one_device_f16_layer(dev) || kv_swa->compress_one_device_f16_layer(dev);
     }
     bool spill_one_device_layer() override {
         return kv_base->spill_one_device_layer() || kv_swa->spill_one_device_layer();

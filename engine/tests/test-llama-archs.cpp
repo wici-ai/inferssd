@@ -2,6 +2,8 @@
 #include "log.h"
 #include "speculative.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -5040,6 +5042,18 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             llama_inkling2_rel_bias_budget_for_memory(true, 24 * gib, 0) == 2048 * mib &&
             llama_inkling2_rel_bias_budget_for_memory(true, 48 * gib, 0) == 2048 * mib &&
             llama_inkling2_rel_bias_budget_for_memory(true, 24 * gib, 200 * mib) == 100 * mib &&
+            // Available-memory adaptation (18 GiB device with 1 GiB max_buf -> 512 MiB cap when empty):
+            // when homed experts + KV leave 1.5 GiB available, budget shrinks to 128 MiB instead of staying pinned at 512 MiB;
+            // live free below static budget tightens further; exhaustion floors at total/32 (budget total/384 = 48 MiB).
+            llama_inkling2_rel_bias_budget_for_memory(
+                true, llama_inkling2_rel_bias_available_memory(18 * gib, 0, true, 18 * gib), 1 * gib) == 512 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(
+                true, llama_inkling2_rel_bias_available_memory(18 * gib, 16 * gib + 512 * mib, true, 18 * gib), 1 * gib) == 128 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(
+                true, llama_inkling2_rel_bias_available_memory(18 * gib, 10 * gib, true, 1 * gib + 512 * mib), 1 * gib) == 128 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(
+                true, llama_inkling2_rel_bias_available_memory(18 * gib, 18 * gib, true, 0), 1 * gib) == 48 * mib &&
+            llama_inkling2_rel_bias_available_memory(0, 0, true, 0) == 0 &&
             // Alignment boundaries for n_head_q=24: >=64 aligns to GGML_FA_TILE_Q (64),
             // 32..63 -> 32, 16..31 -> 16, <16 -> exact.
             llama_inkling2_rel_bias_q_tile(4096,    24, 2048, 2048 * mib) == 2048 &&
@@ -5231,6 +5245,166 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         const bool ok = ctx && b1 > 0 && b1 == b2 && b1 <= LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
         printf("%s: cpu-derived-budget (budget=%llu MiB) -> %s\n",
             __func__, (unsigned long long) (b1 >> 20), ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    }
+
+    // Verify device-backed Inkling2 context re-evaluates rel-bias budget dynamically when
+    // memory generation changes instead of remaining pinned to the startup 512 MiB cap.
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        constexpr uint64_t gib = 1ull << 30;
+        struct fake_budget_gpu {
+            size_t free_vram  = size_t(18) * gib;
+            size_t total_vram = size_t(18) * gib;
+            size_t max_buf    = size_t(1)  * gib;
+            ggml_backend_buffer_type buft          = {};
+            ggml_backend_buffer_type growable_buft = {};
+            ggml_backend_reg         reg           = {};
+            ggml_backend_device      device        = {};
+            ggml_backend_dev_t       cpu_dev       = nullptr;
+            ggml_backend_reg_t       cpu_reg       = nullptr;
+
+            static fake_budget_gpu * from_dev(ggml_backend_dev_t d) { return static_cast<fake_budget_gpu *>(d->context); }
+            static fake_budget_gpu * from_reg(ggml_backend_reg_t r) { return static_cast<fake_budget_gpu *>(r->context); }
+            static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+            static size_t get_max_buf(ggml_backend_buffer_type_t b) {
+                return b && b->device ? from_dev(b->device)->max_buf : SIZE_MAX;
+            }
+            static const char * dev_name(ggml_backend_dev_t) { return "FakeInkling2BudgetGPU"; }
+            static const char * dev_desc(ggml_backend_dev_t) { return "FakeInkling2BudgetGPU"; }
+            static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+            static void dev_memory(ggml_backend_dev_t d, size_t * f, size_t * t) {
+                auto * self = from_dev(d);
+                *f = self->free_vram;
+                *t = self->total_vram;
+            }
+            static void dev_props(ggml_backend_dev_t d, ggml_backend_dev_props * p) {
+                *p = {};
+                p->name        = dev_name(d);
+                p->description = dev_desc(d);
+                p->type        = dev_type(d);
+                dev_memory(d, &p->memory_free, &p->memory_total);
+            }
+            static ggml_backend_t dev_init_backend(ggml_backend_dev_t d, const char *) {
+                ggml_backend_t b = ggml_backend_cpu_init();
+                if (b) { b->device = d; }
+                return b;
+            }
+            static ggml_backend_buffer_type_t dev_get_buft(ggml_backend_dev_t d) { return &from_dev(d)->buft; }
+            static bool dev_supports_buft(ggml_backend_dev_t d, ggml_backend_buffer_type_t b) {
+                auto * self = from_dev(d);
+                return b == &self->buft || (self->growable_buft.device && b == &self->growable_buft);
+            }
+            static bool dev_supports_op(ggml_backend_dev_t d, const ggml_tensor * op) {
+                auto * self = from_dev(d);
+                return self->cpu_dev->iface.supports_op(self->cpu_dev, op);
+            }
+            static bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) { return true; }
+            static size_t reg_dev_count(ggml_backend_reg_t) { return 1; }
+            static ggml_backend_dev_t reg_dev_get(ggml_backend_reg_t r, size_t i) {
+                return i == 0 ? &from_reg(r)->device : nullptr;
+            }
+            static const char * reg_name(ggml_backend_reg_t) { return "FakeInkling2BudgetGPU"; }
+            static ggml_backend_buffer_type_t get_growable_buft(ggml_backend_dev_t d) {
+                auto * self = from_dev(d);
+                return self->growable_buft.device ? &self->growable_buft : nullptr;
+            }
+            static void * reg_get_proc_address(ggml_backend_reg_t r, const char * proc) {
+                auto * self = from_reg(r);
+                if (std::strcmp(proc, "ggml_backend_dev_buffer_type_growable") == 0) {
+                    return self->growable_buft.device ? reinterpret_cast<void *>(&get_growable_buft) : nullptr;
+                }
+                return self->cpu_reg->iface.get_proc_address
+                    ? self->cpu_reg->iface.get_proc_address(self->cpu_reg, proc)
+                    : nullptr;
+            }
+            fake_budget_gpu() {
+                cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+                buft = *ggml_backend_cpu_buffer_type();
+                buft.iface.is_host      = is_host_false;
+                buft.iface.get_max_size = get_max_buf;
+                buft.device             = &device;
+                if (auto * proc = cpu_reg->iface.get_proc_address
+                        ? reinterpret_cast<ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)>(
+                              cpu_reg->iface.get_proc_address(cpu_reg, "ggml_backend_dev_buffer_type_growable"))
+                        : nullptr) {
+                    if (ggml_backend_buffer_type_t cg = proc(cpu_dev)) {
+                        growable_buft = *cg;
+                        growable_buft.iface.is_host      = is_host_false;
+                        growable_buft.iface.get_max_size = get_max_buf;
+                        growable_buft.device             = &device;
+                    }
+                }
+                reg = *cpu_reg;
+                reg.iface.get_name         = reg_name;
+                reg.iface.get_device_count = reg_dev_count;
+                reg.iface.get_device       = reg_dev_get;
+                reg.iface.get_proc_address = reg_get_proc_address;
+                reg.context                = this;
+                device = *cpu_dev;
+                device.reg                   = &reg;
+                device.context               = this;
+                device.iface.get_name        = dev_name;
+                device.iface.get_description = dev_desc;
+                device.iface.get_memory      = dev_memory;
+                device.iface.get_type        = dev_type;
+                device.iface.get_props       = dev_props;
+                device.iface.init_backend    = dev_init_backend;
+                device.iface.get_buffer_type = dev_get_buft;
+                device.iface.supports_buft   = dev_supports_buft;
+                device.iface.supports_op     = dev_supports_op;
+                device.iface.offload_op      = dev_offload_op;
+            }
+        } gpu;
+
+        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, 24576);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t devs[] = { &gpu.device, nullptr };
+        mparams.devices      = devs;
+        mparams.n_gpu_layers = 999;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 24576;
+        cparams.n_batch         = 128;
+        cparams.n_ubatch        = 128;
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.swa_full        = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr ctx(model ? llama_init_from_model(model.get(), cparams) : nullptr);
+
+        const uint64_t b_start  = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const uint64_t b_stable = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        // Simulate homed experts + KV leaving 1.5 GiB available on the 18 GiB device, then
+        // grow KV cells (bumping memory generation) so the cached startup budget must re-evaluate.
+        gpu.free_vram = size_t(1536) * mib;
+        bool grew_1 = false;
+        if (ctx && ctx->get_memory()) {
+            const uint32_t gen0 = ctx->get_memory()->get_generation();
+            grew_1 = ctx->get_memory()->reserve_cells(16384) && ctx->get_memory()->get_generation() != gen0;
+        }
+        const uint64_t b_tight = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        // Restore ample free memory and grow KV again -> budget recovers back to 512 MiB cap.
+        gpu.free_vram = size_t(18) * gib;
+        bool grew_2 = false;
+        if (ctx && ctx->get_memory()) {
+            const uint32_t gen1 = ctx->get_memory()->get_generation();
+            grew_2 = ctx->get_memory()->reserve_cells(24576) && ctx->get_memory()->get_generation() != gen1;
+        }
+        const uint64_t b_recovered = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const bool ok = ctx && grew_1 && grew_2 &&
+            b_start == 512 * mib && b_stable == b_start &&
+            b_tight >= 128 * mib && b_tight < 160 * mib &&
+            b_recovered == 512 * mib;
+        printf("%s: dynamic-avail-budget (start=%llu MiB tight=%llu MiB recovered=%llu MiB) -> %s\n",
+            __func__,
+            (unsigned long long) (b_start >> 20),
+            (unsigned long long) (b_tight >> 20),
+            (unsigned long long) (b_recovered >> 20),
+            ok ? "OK" : "FAIL");
         all_ok = all_ok && ok;
     }
 

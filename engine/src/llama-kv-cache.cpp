@@ -4012,7 +4012,7 @@ bool llama_kv_cache::has_compressible_device_f16_layers() const {
     return false;
 }
 
-bool llama_kv_cache::compress_one_device_f16_layer() {
+bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev) {
     if (!can_dynamic_q8() || layers.empty()) {
         return false;
     }
@@ -4020,6 +4020,9 @@ bool llama_kv_cache::compress_one_device_f16_layer() {
     for (size_t i = 0; i < layers.size(); ++i) {
         const kv_layer & l = layers[i];
         if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+            continue;
+        }
+        if (dev != nullptr && l.home_dev != dev) {
             continue;
         }
         if (best == SIZE_MAX ||
@@ -4037,6 +4040,9 @@ bool llama_kv_cache::compress_one_device_f16_layer() {
         for (size_t i = 0; i < layers.size(); ++i) {
             const kv_layer & l = layers[i];
             if (l.tier != tier || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+                continue;
+            }
+            if (dev != nullptr && l.home_dev != dev) {
                 continue;
             }
             if (best == SIZE_MAX ||
