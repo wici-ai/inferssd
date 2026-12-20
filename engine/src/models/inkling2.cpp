@@ -225,13 +225,20 @@ ggml_tensor * llm_build_inkling2::build_layer(int il, int ip, ggml_tensor * cur,
 
         if (cparams.flash_attn) {
             // Fused FlashAttention applies position-indexed relative bias and per-query sinks directly.
-            // Preserve strict FP32 precision on the unpadded [n_relative, n_extent] projection (avoiding TF32 on CUDA).
+            // Keep the baseline padded [n_relative, n_extent + 1] projection so CUDA cuBLAS preserves
+            // baseline FP32 precision without altering shared backend precision policies, then compact
+            // the valid n_extent rows for contiguous FlashAttention input.
             sinks = ggml_reshape_2d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), n_head_l, n_tokens);
-            bias  = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
-            ggml_mul_mat_set_prec(bias, GGML_PREC_F32);
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
+
+            const int64_t n_extent = layer.attn_rel_bias->ne[1];
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            bias = ggml_cont_3d(ctx0,
+                    ggml_view_3d(ctx0, bias, n_extent, n_head_l, n_tokens, bias->nb[1], bias->nb[2], 0),
+                    n_extent, n_head_l, n_tokens);
 
             // before the KV stores, so the attention stays with its KV cache under partial offload
-            ggml_build_forward_expand(gf, sinks);
             ggml_build_forward_expand(gf, bias);
         } else {
             sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head_l, n_tokens);
