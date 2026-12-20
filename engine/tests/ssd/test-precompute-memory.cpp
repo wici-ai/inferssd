@@ -398,13 +398,13 @@ static void resident_prefill_ubatch_and_homes_protection() {
     // One-shot estimator & chunk-boundary snapping (e.g. 2669 tokens @ 0.263 MiB/tok):
     // 2048 fails (needed ~538.6 MiB); with 255 MiB available, raw = floor(0.95*2048*255/538.6) = 921
     // -> snaps to 896 (3 balanced chunks: ceil(2669/896)=3). Because 2 chunks could still fit below
-    // 2048, search verifies upward (1408 fails -> proves 2 chunks impossible) and keeps 896.
+    // 2048, search climbs upward to the largest fitting aligned size and re-holds 896 when none fits.
     {
         const uint64_t needed = uint64_t(2048.0 * 0.263 * 1048576.0);
         const uint64_t avail  = uint64_t(255.0 * 1048576.0);
         const uint32_t est = llama_prefill_estimate_ubatch(2048, 2669, 1, avail, needed, 128);
         require(est == 896, "2669-token 255 MiB estimate should pick 896 (3 chunks, not 768 = 4 chunks)");
-        uint32_t probes = 0;
+        uint32_t probes = 0, held = 0;
         llama_prefill_ubatch_hint hint;
         hint.requested_tokens      = 2669;
         hint.initial_probe         = est;
@@ -412,17 +412,34 @@ static void resident_prefill_ubatch_and_homes_protection() {
         hint.target_already_failed = true;
         const uint32_t got = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
             ++probes;
-            return n <= 960;
+            const bool ok = n <= 960;
+            held = ok ? n : 0;
+            return ok;
         }, hint);
-        require(got == 896 && probes == 3, "guided search verifies 2-chunk upper bound and lands on 896");
+        require(got == 896 && held == 896 && probes == 5,
+                "guided search verifies larger aligned sizes and re-holds 896 when none fits");
 
-        // When 896 was underestimated and 2 chunks actually fit, search climbs to 1408 in 2 probes.
+        // When 896 was underestimated and 2 chunks actually fit, search climbs to the largest fitting
+        // aligned size (1408 at limit=1500, and 1536 at limit=1600 to shrink the tail pass).
         probes = 0;
+        held = 0;
         const uint32_t climbed = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
             ++probes;
-            return n <= 1500;
+            const bool ok = n <= 1500;
+            held = ok ? n : 0;
+            return ok;
         }, hint);
-        require(climbed == 1408 && probes == 2, "guided search must climb from 896 to 2-chunk 1408 when room exists");
+        require(climbed == 1408 && held == 1408 && probes == 5,
+                "guided search must climb from 896 to 1408 and hold 1408 when limit=1500");
+
+        held = 0;
+        const uint32_t climbed_hi = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
+            const bool ok = n <= 1600;
+            held = ok ? n : 0;
+            return ok;
+        }, hint);
+        require(climbed_hi == 1536 && held == 1536,
+                "guided search must keep climbing among equal-pass candidates to 1536 when limit=1600");
     }
 
     // A repeat failure can give no useful estimate or suggest a needlessly tiny pass.
@@ -633,16 +650,20 @@ static void rollback_pass_scales_with_ubatch() {
     hint.initial_probe         = est;
     hint.min_step              = 128;
     hint.target_already_failed = true;
+    uint32_t held = 0;
     const uint32_t got = llama_prefill_ubatch_search(target, 1, [&](uint32_t n) {
-        return graph_bytes(n) + pass_bytes(n) <= f_total - keep;
+        const bool ok = graph_bytes(n) + pass_bytes(n) <= f_total - keep;
+        held = ok ? n : 0;
+        return ok;
     }, hint);
-    // True ceiling ~= 2909 (step-128 ceiling = 2816 -> 18 chunks). Refit must land at the
-    // optimal chunk count achievable on the 128-token search grid (>= 2048, not 4).
+    // True ceiling ~= 2909 (step-128 ceiling = 2816 -> 18 chunks). Refit must climb all the way
+    // to the largest fitting aligned size on the 128-token search grid (2816, not 4).
     const uint32_t true_ceiling = uint32_t((f_total - keep - (16ULL << 20)) / ((384ULL + 24ULL) << 10));
     const uint32_t step_ceiling = (true_ceiling / 128) * 128;
     const uint32_t optimal_chunks = (target + step_ceiling - 1) / step_ceiling;
-    require(got >= 2048 && got <= true_ceiling && (target + got - 1) / got == optimal_chunks,
-            "rollback_pass_scales_with_ubatch: refit did not land at chunk-optimal ceiling");
+    require(got == step_ceiling && held == step_ceiling && got >= 2048 && got <= true_ceiling &&
+            (target + got - 1) / got == optimal_chunks,
+            "rollback_pass_scales_with_ubatch: refit did not climb to aligned ceiling");
 }
 
 static void search_climbs_past_underestimated_initial_probe() {
@@ -703,14 +724,17 @@ static void search_climbs_past_underestimated_initial_probe() {
         hint.min_step              = 128;
         hint.target_already_failed = true;
         std::vector<uint32_t> probes;
+        uint32_t held = 0;
         const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
             probes.push_back(n);
-            return n <= 512;
+            const bool ok = n <= 512;
+            held = ok ? n : 0;
+            return ok;
         }, hint);
         require(!probes.empty() && probes[0] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[0] < 557,
                 "557-token prompt must probe (512, 557) before touching <= 512");
-        require(got >= 384 && (557 + got - 1) / got == 2,
-                "557-token prompt must climb out of 122 to optimal 2 chunks");
+        require(got == 512 && held == 512,
+                "557-token prompt with initial_probe=122 must climb to and hold 512 (512+45, not 384+173)");
     }
     {
         // When 540 actually fits above the 512 homes-protection floor, zero <= 512 probes may run.
@@ -843,6 +867,52 @@ static void search_climbs_past_underestimated_initial_probe() {
         }, hint);
         require(got == 384 && held == 384 && (1400 + got - 1) / got == 4,
                 "unaligned initial_probe=320 with target=400 must climb to aligned 384 (4 passes)");
+    }
+
+    // Case 7 (default path with no initial hint must prefer 512 + 45 over equal-pass 384 + 173):
+    // For target=557, requested=557, step=128, granularity=1, limit=512, search must probe 513 first
+    // to protect GPU-homed experts, then climb 256 -> 384 -> 512 and hold 512 (not stop at 384).
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 557;
+        hint.initial_probe         = 0;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        uint32_t held = 0;
+        const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            const bool ok = n <= 512;
+            held = ok ? n : 0;
+            return ok;
+        }, hint);
+        require(probes == std::vector<uint32_t>({513, 256, 384, 512}),
+                "557-token default search with room for 512 must probe 513 then climb 256 -> 384 -> 512");
+        require(got == 512 && held == 512,
+                "557-token default search with room for 512 must select and hold 512 (512+45, not 384+173)");
+    }
+
+    // Deferred step-down p2 must not trigger a second step-down when it also fails:
+    // target=557, requested=557, initial_probe=547 (fails -> deferred p2=419), limit=384 ->
+    // probes 547, 513, 419, then binary searches to 384 rather than stepping down again to 291.
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 557;
+        hint.initial_probe         = 547;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        uint32_t held = 0;
+        const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            const bool ok = n <= 384;
+            held = ok ? n : 0;
+            return ok;
+        }, hint);
+        require(probes == std::vector<uint32_t>({547, 513, 419, 128, 256, 384}),
+                "deferred p2 failure must enter binary search instead of performing a second step-down");
+        require(got == 384 && held == 384,
+                "deferred p2 failure on 557 with room for 384 must select and hold 384");
     }
 }
 

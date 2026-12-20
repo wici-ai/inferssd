@@ -7199,9 +7199,11 @@ uint32_t llama_prefill_ubatch_search(
     }
     // Defer a sub-floor hint while sizes above LLAMA_PREFILL_REFIT_HOMES_FLOOR remain unprobed so an
     // underestimated hint cannot jump below 512 and evict GPU-homed experts early; once (512, failed)
-    // is exhausted, evaluate the deferred hint (and its step-down) before coarse binary search <= 512.
+    // is exhausted, evaluate the deferred hint (and its step-down, if not already stepped down) before
+    // coarse binary search <= 512.
     uint32_t deferred_initial_probe = 0;
-    auto try_hint_probe = [&](uint32_t p) -> bool {
+    bool deferred_allow_step_down = false;
+    auto try_hint_probe = [&](uint32_t p, bool allow_step_down) -> bool {
         if (p == 0 || p >= failed) {
             return false;
         }
@@ -7211,6 +7213,9 @@ uint32_t llama_prefill_ubatch_search(
             return is_chunk_optimal(p, failed);
         }
         failed = p;
+        if (!allow_step_down) {
+            return false;
+        }
         // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
         // of equal or lower chunk count (without crossing the homes-protection floor).
         uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
@@ -7234,6 +7239,7 @@ uint32_t llama_prefill_ubatch_search(
         if (p2 > 0 && p2 < failed) {
             if (failed > floor_above && p2 <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
                 deferred_initial_probe = p2;
+                deferred_allow_step_down = false;
             } else if (reserve(p2)) {
                 lo = found = p2;
                 holds_found = true;
@@ -7248,20 +7254,23 @@ uint32_t llama_prefill_ubatch_search(
         const uint32_t p = hint.initial_probe;
         if (failed > floor_above && p <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
             deferred_initial_probe = p;
-        } else if (try_hint_probe(p)) {
+            deferred_allow_step_down = true;
+        } else if (try_hint_probe(p, true)) {
             return found;
         }
     }
+    // Binary search climbs to the largest fitting step-aligned candidate rather than stopping early
+    // on equal pass counts: larger leading chunks shrink the tail pass and reduce distinct routed
+    // expert work across passes (e.g. 512 + 45 vs 384 + 173 for a 557-token prompt).
     uint32_t recheck_failures = 0;
     for (;;) {
         for (;;) {
-            if (found > 0 && is_chunk_optimal(found, failed)) {
-                break;
-            }
             if (lo == 0 && failed <= floor_above && deferred_initial_probe > 0) {
                 const uint32_t p = deferred_initial_probe;
+                const bool allow_step_down = deferred_allow_step_down;
                 deferred_initial_probe = 0;
-                if (try_hint_probe(p)) {
+                deferred_allow_step_down = false;
+                if (try_hint_probe(p, allow_step_down)) {
                     return found;
                 }
                 continue;
