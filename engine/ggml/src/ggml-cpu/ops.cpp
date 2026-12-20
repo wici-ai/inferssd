@@ -8777,8 +8777,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * mask     = dst->src[3];
+    const ggml_tensor * sinks    = dst->src[4];
+    const ggml_tensor * rel_bias = dst->src[6];
+    const ggml_tensor * kv_pos   = dst->src[7];
+    const ggml_tensor * q_pos    = dst->src[8];
+    const uint32_t n_rel_extent  = rel_bias ? (uint32_t) rel_bias->ne[0] : 0u;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -8883,6 +8887,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const ggml_fp16_t * mp = (mask && !is_range_mask && !is_sparse_idx) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
         const int32_t     * sp = is_sparse_idx ? (const int32_t *)((const char *) mask->data + iq1*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const float       * rb = rel_bias ? (const float *)((const char *) rel_bias->data + iq2*rel_bias->nb[1] + iq1*rel_bias->nb[2] + iq3*rel_bias->nb[3]) : NULL;
+        const int32_t     * kp = kv_pos ? (const int32_t *)((const char *) kv_pos->data + iq3*kv_pos->nb[3]) : NULL;
+        const uint32_t      qp_u = q_pos ? (uint32_t) ((const int32_t *)((const char *) q_pos->data + iq3*q_pos->nb[3]))[iq1] : 0u;
 
         int64_t ic_lo = ic_start;
         int64_t ic_hi = ic_end;
@@ -8943,6 +8950,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             s += mv; // apply mask
 
+            if (rb) {
+                const uint32_t d = qp_u - (uint32_t) kp[ic];
+                if (d < n_rel_extent) {
+                    s += rb[d];
+                }
+            }
+
             const float Mold = M;
 
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
@@ -8999,7 +9013,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
-            const float s = ((float *)((char *) sinks->data))[h];
+            const float s = *(const float *)((const char *) sinks->data + h*sinks->nb[0] + (iq1%sinks->ne[1])*sinks->nb[1] + (iq3%sinks->ne[2])*sinks->nb[2]);
 
             float ms = 1.0f;
             float vs = 1.0f;
@@ -9045,8 +9059,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * mask     = dst->src[3];
+    const ggml_tensor * sinks    = dst->src[4];
+    const ggml_tensor * rel_bias = dst->src[6];
+    const ggml_tensor * kv_pos   = dst->src[7];
+    const ggml_tensor * q_pos    = dst->src[8];
+    const uint32_t n_rel_extent  = rel_bias ? (uint32_t) rel_bias->ne[0] : 0u;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9182,6 +9200,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
 
         const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_RANGE;
+        int32_t qp_tile[Q_TILE_SZ];
+        int32_t min_q_pos = INT32_MAX;
+        const int32_t * kp = kv_pos ? (const int32_t *)((const char *) kv_pos->data + iq3*kv_pos->nb[3]) : nullptr;
+        if (rel_bias) {
+            const int32_t * qp_src = (const int32_t *)((const char *) q_pos->data + iq3*q_pos->nb[3]);
+            for (int tq = 0; tq < tile_rows; ++tq) {
+                qp_tile[tq] = qp_src[iq1 + tq];
+                min_q_pos = std::min(min_q_pos, qp_tile[tq]);
+            }
+        }
         int64_t rng_lo[Q_TILE_SZ];
         int64_t rng_hi[Q_TILE_SZ];
         int64_t ic_begin = 0;
@@ -9290,6 +9318,27 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 ggml_vec_add_f32(tile_rows * KV_TILE_SZ, KQ, KQ, mask32);
             }
 
+            if (rel_bias) {
+                int32_t tile_k_pos_max = INT32_MIN;
+                for (int tk = 0; tk < kv_tile; ++tk) {
+                    tile_k_pos_max = std::max(tile_k_pos_max, kp[ic + tk]);
+                }
+                const bool far_tile = (min_q_pos >= (int32_t) n_rel_extent) && (tile_k_pos_max <= min_q_pos - (int32_t) n_rel_extent);
+                if (!far_tile) {
+                    for (int tq = 0; tq < tile_rows; ++tq) {
+                        const float * rb = (const float *)((const char *) rel_bias->data + iq2*rel_bias->nb[1] + (iq1 + tq)*rel_bias->nb[2] + iq3*rel_bias->nb[3]);
+                        const uint32_t qp_u = (uint32_t) qp_tile[tq];
+                        float * kq_row = KQ + tq * KV_TILE_SZ;
+                        for (int tk = 0; tk < kv_tile; ++tk) {
+                            const uint32_t d = qp_u - (uint32_t) kp[ic + tk];
+                            if (d < n_rel_extent) {
+                                kq_row[tk] += rb[d];
+                            }
+                        }
+                    }
+                }
+            }
+
             bool skip[Q_TILE_SZ] = {};
 
             for (int tq = 0; tq < Q_TILE_SZ; tq++) {
@@ -9337,9 +9386,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
         // sinks (apply only to valid rows in the tile)
         if (sinks) {
-            const float s = ((float *)((char *) sinks->data))[h];
+            const char * sink_base = (const char *) sinks->data + h*sinks->nb[0] + (iq3%sinks->ne[2])*sinks->nb[2];
+            const size_t sink_nb1  = sinks->ne[1] > 1 ? sinks->nb[1] : 0;
 
             for (int tq = 0; tq < tile_rows; tq++) {
+                const float s = *(const float *)(sink_base + (iq1 + tq)*sink_nb1);
                 float ms = 1.0f;
                 float vs = 1.0f;
 
@@ -9934,10 +9985,16 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
         size_t per_thread,
         int64_t row) {
 
-    const ggml_tensor * q    = dst->src[0];
-    const ggml_tensor * k    = dst->src[1];
-    const ggml_tensor * v    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * q        = dst->src[0];
+    const ggml_tensor * k        = dst->src[1];
+    const ggml_tensor * v        = dst->src[2];
+    const ggml_tensor * mask     = dst->src[3];
+    const ggml_tensor * rel_bias = dst->src[6];
+    const ggml_tensor * kv_pos   = dst->src[7];
+    const ggml_tensor * q_pos    = dst->src[8];
+    const uint32_t n_rel_extent  = rel_bias ? (uint32_t) rel_bias->ne[0] : 0u;
+    const int32_t * kp           = kv_pos ? (const int32_t *) kv_pos->data : nullptr;
+    const uint32_t  qp_u         = q_pos ? (uint32_t) ((const int32_t *) q_pos->data)[row] : 0u;
 
     const int64_t DK     = k->ne[0];
     const int64_t DV     = v->ne[0];
@@ -10047,11 +10104,31 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
             q_q[g]    = q_tile_base + (size_t) q_head * q_stride;
         }
 
+        const float * rb_g[G_MAX];
+        uint32_t      rel_dist[KV_BLK];
+        bool          any_rel_near = false;
+        if (rel_bias) {
+            for (int t = 0; t < n_valid; ++t) {
+                const uint32_t d = qp_u - (uint32_t) kp[valid_ic[t]];
+                rel_dist[t] = d;
+                if (d < n_rel_extent) {
+                    any_rel_near = true;
+                }
+            }
+            if (any_rel_near) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    const int64_t q_head = ik2 * rk2 + g0 + g;
+                    rb_g[g] = (const float *) ((const char *) rel_bias->data + q_head * rel_bias->nb[1] + row * rel_bias->nb[2]);
+                }
+            }
+        }
+
         // K * Q: read and convert each K row once, dotting against all ng query heads simultaneously.
         for (int t = 0; t < n_valid; ++t) {
             const char * k_data = k_head_base + valid_ic[t] * nbk1;
             float dots[G_MAX];
             ggml_fa_kq_dot_gqa(k->type, kq_vec_dot, DK, k_data, q_f32, q_q, ng, dots);
+            const bool t_near = any_rel_near && rel_dist[t] < n_rel_extent;
             for (int64_t g = 0; g < ng; ++g) {
                 if (is_dense_mask && !shared_mask && mask_per_head[g][t] == -INFINITY) {
                     scores[g][t] = -INFINITY;
@@ -10065,6 +10142,9 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
                     s += slopes[g] * mask_shared[t];
                 } else if (is_dense_mask && !shared_mask) {
                     s += mask_per_head[g][t];
+                }
+                if (t_near) {
+                    s += rb_g[g][rel_dist[t]];
                 }
                 scores[g][t] = s;
             }
@@ -10346,7 +10426,7 @@ static void ggml_flash_attn_ext_reduce_partials(
 
         // Apply attention sinks once per query head after combining all KV chunks.
         if (sinks) {
-            const float s = ((const float *) sinks->data)[q_head];
+            const float s = *(const float *)((const char *) sinks->data + q_head*sinks->nb[0] + (row%sinks->ne[1])*sinks->nb[1]);
             if (S_final == 0.0f) {
                 M_final = s;
                 S_final = 1.0f;

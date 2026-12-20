@@ -21,6 +21,7 @@ const bool OLD_AMD_WINDOWS = (Flags & 8) != 0;
 const bool SPARSE_MASK     = (Flags & 16) != 0;
 const bool RANGE_MASK      = (Flags & 32) != 0;
 const bool SPARSE_IDX_MASK = (Flags & 64) != 0;
+const bool REL_POS_BIAS    = (Flags & 128) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -61,7 +62,7 @@ layout (push_constant) uniform parameter {
     float logit_softcap;
 
     uint32_t mask_n_head_log2;
-    float m0;
+    uint32_t m0;
     float m1;
 
     uint32_t gqa_ratio;
@@ -70,6 +71,8 @@ layout (push_constant) uniform parameter {
 } p;
 
 #define SINK_ENABLE_BIT (1<<24)
+#define SINK_2D_BIT     (1<<25)
+#define SINK_3D_BIT     (1<<26)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 3) readonly buffer MR {int32_t data_mr[];};
@@ -80,6 +83,10 @@ layout (binding = 5) writeonly buffer O {D_TYPE data_o[];};
 layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
 
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
+
+layout (binding = 7) readonly buffer RB {float data_rb[];};
+layout (binding = 8) readonly buffer KP {int32_t data_kp[];};
+layout (binding = 9) readonly buffer QP {int32_t data_qp[];};
 
 #define MASK_OPT_ALL_NEG_INF 1
 #define MASK_OPT_ALL_ZERO 2
@@ -260,6 +267,11 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
 
+uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
+         gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
+         q_stride, k_stride, v_stride, m_stride,
+         sp_base, sp_nkv;
+
 // Store column zero. This is used to save per-row m and L values for split_k.
 ACC_TYPE perElemOpStoreCol0(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t o_offset, const in uint32_t iq2, const in uint32_t N)
 {
@@ -277,24 +289,25 @@ ACC_TYPE perElemOpComputeSlope(const in uint32_t r, const in uint32_t c, const i
 
     uint32_t n_head_log2 = p.mask_n_head_log2 & N_LOG2_MASK;
 
-    const ACC_TYPE base = ACC_TYPE(h < n_head_log2 ? p.m0 : p.m1);
+    const ACC_TYPE base = ACC_TYPE(h < n_head_log2 ? uintBitsToFloat(p.m0) : p.m1);
     const int      exph = int(h < n_head_log2 ? h + 1 : 2*(h - n_head_log2) + 1);
 
     return ACC_TYPE(pow(base, ACC_TYPE(exph)));
 }
 
-// Load the sink value, indexed by Q's dimension 2.
+// Load the sink value, indexed by Q's dimension 2 (and optionally query row / stream).
 ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t iq2)
 {
     const uint32_t h = iq2 + (r % p.gqa_ratio);
+    const bool has_2d = (p.mask_n_head_log2 & SINK_2D_BIT) != 0u;
+    const bool has_3d = (p.mask_n_head_log2 & SINK_3D_BIT) != 0u;
+    const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : min(i * Br + r, p.ne2 - 1u);
+    const uint32_t q_off = has_2d ? q_row : 0u;
+    const uint32_t s_ne1 = has_2d ? p.ne2 : 1u;
+    const uint32_t s_off = has_3d ? iq3 : 0u;
 
-    return ACC_TYPE(data_s[h]);
+    return ACC_TYPE(data_s[h + (q_off + s_off * s_ne1) * p.ne1]);
 }
-
-uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
-         gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
-         q_stride, k_stride, v_stride, m_stride,
-         sp_base, sp_nkv;
 
 void init_indices()
 {

@@ -220,26 +220,39 @@ ggml_tensor * llm_build_inkling2::build_layer(int il, int ip, ggml_tensor * cur,
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head_l, n_tokens);
+        ggml_tensor * bias  = nullptr;
+        ggml_tensor * sinks = nullptr;
 
-        // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
-        ggml_build_forward_expand(gf, Rcur);
-        ggml_build_forward_expand(gf, sinks);
+        if (cparams.flash_attn) {
+            // Fused FlashAttention applies position-indexed relative bias and per-query sinks directly.
+            sinks = ggml_reshape_2d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), n_head_l, n_tokens);
+            bias  = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            // before the KV stores, so the attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, sinks);
+            ggml_build_forward_expand(gf, bias);
+        } else {
+            sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head_l, n_tokens);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, sinks);
+            // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
 
-        // before the KV stores, so the attention stays with its KV cache under partial offload
-        ggml_build_forward_expand(gf, bias);
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head_l];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head_l), 0.0f);
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, sinks);
+
+            // before the KV stores, so the attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, bias);
+
+            // one zero tensor per head count for the whole graph
+            ggml_tensor *& zero = zero_sinks[n_head_l];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head_l), 0.0f);
+            }
+            sinks = zero;
         }
-        sinks = zero;
 
         cur = build_attn(inp,
                 nullptr, nullptr,

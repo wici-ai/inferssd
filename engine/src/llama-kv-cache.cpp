@@ -6690,6 +6690,62 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     }
 }
 
+void llama_kv_cache::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int64_t n_kv_override) const {
+    if (kv_shared) {
+        kv_shared->set_input_kv_pos(dst, ubatch, n_kv_override);
+        return;
+    }
+
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const int64_t  n_kv     = n_kv_override >= 0 ? n_kv_override : dst->ne[0];
+    const int64_t  n_stream = dst->ne[3];
+
+    GGML_ASSERT(dst->ne[0] == n_kv);
+    GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1);
+    GGML_ASSERT(n_stream > 0 && n_tokens % n_stream == 0);
+
+    const int64_t n_tps = n_tokens / n_stream;
+    int32_t * data = (int32_t *) dst->data;
+
+    // Sentinel far behind any valid query position: unsigned (q_pos - kv_pos) >= extent
+    // without signed overflow, and never raises per-tile max KV position in far-key skipping.
+    constexpr int32_t k_empty_pos = INT32_MIN / 2;
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const llama_seq_id seq_id = ubatch->seq_id[s * n_tps][0];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+        int32_t * row = data + (size_t) s * n_kv;
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (j < (int64_t) cells.size() && !cells.is_empty(j)) {
+                row[j] = cells.pos_get(j);
+            } else {
+                row[j] = k_empty_pos;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_q_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const int64_t  n_stream = dst->ne[3];
+
+    GGML_ASSERT(n_stream > 0 && n_tokens % n_stream == 0);
+    GGML_ASSERT(dst->ne[0] == (int64_t) (n_tokens / n_stream));
+    GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1);
+
+    int32_t * data = (int32_t *) dst->data;
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        data[i] = ubatch->pos[i];
+    }
+}
+
 void llama_kv_cache::set_input_kq_mask_sparse_idx(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv) const {
     const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -8399,6 +8455,14 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent, n_kv);
+}
+
+void llama_kv_cache_context::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_kv_pos(dst, ubatch, n_kv);
+}
+
+void llama_kv_cache_context::set_input_q_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_q_pos(dst, ubatch);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

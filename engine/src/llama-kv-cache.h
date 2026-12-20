@@ -358,6 +358,8 @@ public:
 
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv = -1) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, int64_t n_kv = -1) const;
+    void set_input_kv_pos    (ggml_tensor * dst, const llama_ubatch * ubatch, int64_t n_kv = -1) const;
+    void set_input_q_pos     (ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kq_mask_sparse_idx(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool can_use_kpool_prefix_mask(const llama_ubatch & ubatch) const;
@@ -889,6 +891,8 @@ public:
     void set_input_kq_visible(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_kv_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_q_pos     (ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool can_use_kpool_prefix_mask(const llama_ubatch & ubatch) const;
     void set_input_kpool(

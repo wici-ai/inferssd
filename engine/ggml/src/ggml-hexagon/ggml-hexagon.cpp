@@ -2205,7 +2205,11 @@ static bool ggml_hexagon_supported_flash_attn_ext(const struct ggml_hexagon_sess
         return false;
     }
 
-    if (src4 && src4->type != GGML_TYPE_F32) {  // sinks
+    if (src4 && (src4->type != GGML_TYPE_F32 || src4->ne[1] > 1 || src4->ne[2] > 1)) {  // sinks
+        return false;
+    }
+
+    if (op->src[6] != nullptr) {  // rel_pos_bias
         return false;
     }
 

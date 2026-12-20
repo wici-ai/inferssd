@@ -27,11 +27,27 @@ layout (binding = 3) readonly buffer M {uint8_t data_m[];};
 
 shared int32_t rng_lo[RANGE_MASK ? Br : 1];
 shared int32_t rng_hi[RANGE_MASK ? Br : 1];
+shared int32_t qp_sh[REL_POS_BIAS ? Br : 1];
+shared int32_t kp_sh[REL_POS_BIAS ? Bc : 1];
 
 ACC_TYPE applyRangeMask(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem, const in uint32_t k_base) {
     const int32_t k_col = int32_t(k_base + col);
     if (k_col < rng_lo[row] || k_col >= rng_hi[row]) {
         return ACC_TYPE(uintBitsToFloat(0xFF800000u));
+    }
+    return elem;
+}
+
+ACC_TYPE applyRelPosBias(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem, const in uint32_t k_base, const in uint32_t n_rel_extent) {
+    const bool r_valid = (p.gqa_ratio > 1u) ? (row < N) : (i * Br + row < N);
+    if (r_valid && k_base + col < KV) {
+        const uint32_t d = uint32_t(qp_sh[row]) - uint32_t(kp_sh[col]);
+        if (d < n_rel_extent) {
+            const uint32_t h = (p.gqa_ratio > 1u) ? (iq2 + row) : iq2;
+            const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + row);
+            const uint32_t rb_idx = (((iq3 * p.ne2 + q_row) * p.ne1 + h) * n_rel_extent) + d;
+            return elem + ACC_TYPE(data_rb[rb_idx]);
+        }
     }
     return elem;
 }
@@ -231,6 +247,26 @@ void main() {
         }
     }
 
+    const uint32_t n_rel_extent = REL_POS_BIAS ? p.m0 : 0u;
+    int32_t min_q_pos = 0x7FFFFFFF;
+    if (REL_POS_BIAS) {
+        const uint32_t qp_seq_base = iq3 * p.ne2;
+        [[unroll]] for (uint32_t r = gl_LocalInvocationIndex; r < Br; r += gl_WorkGroupSize.x) {
+            int32_t qp = 0;
+            const bool r_valid = (p.gqa_ratio > 1u) ? (r < N) : (i * Br + r < N);
+            if (r_valid) {
+                const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + r);
+                qp = data_qp[qp_seq_base + q_row];
+            }
+            qp_sh[r] = qp;
+        }
+        barrier();
+        const uint32_t nvalid = (p.gqa_ratio > 1u) ? min(Br, N) : min(Br, N - min(N, i * Br));
+        for (uint32_t r = 0u; r < nvalid; ++r) {
+            min_q_pos = min(min_q_pos, qp_sh[r]);
+        }
+    }
+
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
 
@@ -311,6 +347,22 @@ void main() {
                 }
             } else {
                 S += slopeMat*coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(mv);
+            }
+        }
+
+        if (REL_POS_BIAS) {
+            barrier();
+            [[unroll]] for (uint32_t idx = gl_LocalInvocationIndex; idx < Bc; idx += gl_WorkGroupSize.x) {
+                kp_sh[idx] = (j * Bc + idx < KV) ? data_kp[iq3 * KV + j * Bc + idx] : int32_t(0x80000000u);
+            }
+            barrier();
+            int32_t tile_k_pos_max = int32_t(0x80000000u);
+            for (uint32_t idx = 0u; idx < Bc; ++idx) {
+                tile_k_pos_max = max(tile_k_pos_max, kp_sh[idx]);
+            }
+            const bool far_tile = (min_q_pos >= int32_t(n_rel_extent)) && (tile_k_pos_max <= min_q_pos - int32_t(n_rel_extent));
+            if (!far_tile) {
+                coopMatPerElementNV(S, S, applyRelPosBias, j * Bc, n_rel_extent);
             }
         }
 

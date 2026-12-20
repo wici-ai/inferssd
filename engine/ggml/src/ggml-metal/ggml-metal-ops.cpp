@@ -3861,10 +3861,16 @@ static constexpr size_t  METAL_FA_SPARSE_MAX_BYTES = 256ULL * 1024 * 1024;
 static bool ggml_metal_op_flash_attn_ext_can_chunk(const ggml_tensor * op) {
     const ggml_tensor * q          = op->src[0];
     const ggml_tensor * mask       = op->src[3];
+    const ggml_tensor * sinks      = op->src[4];
     const ggml_tensor * prefix_vis = op->src[5];
+    const ggml_tensor * rel_bias   = op->src[6];
+    const ggml_tensor * q_pos      = op->src[8];
     return q->ne[3] == 1 && op->ne[3] == 1 &&
            (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
-           (!prefix_vis || prefix_vis->ne[3] == 1);
+           (!sinks || sinks->ne[2] == 1) &&
+           (!prefix_vis || prefix_vis->ne[3] == 1) &&
+           (!rel_bias || rel_bias->ne[3] == 1) &&
+           (!q_pos || q_pos->ne[3] == 1);
 }
 
 static int64_t ggml_metal_op_flash_attn_ext_sparse_chunk_rows(const ggml_tensor * op, int32_t sp_max) {
@@ -4093,10 +4099,25 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
         scale /= logit_softcap;
     }
 
-    const bool has_mask  = op->src[3] != NULL;
-    const bool has_sinks = op->src[4] != NULL;
-    const bool has_bias  = max_bias != 0.0f;
-    const bool has_scap  = logit_softcap != 0.0f;
+    const bool has_mask     = op->src[3] != NULL;
+    const bool has_sinks    = op->src[4] != NULL;
+    const bool has_sinks_2d = has_sinks && (op->src[4]->ne[1] > 1 || op->src[4]->ne[2] > 1);
+    const bool has_bias     = max_bias != 0.0f;
+    const bool has_scap     = logit_softcap != 0.0f;
+    const bool has_rel_bias = op->src[6] != NULL;
+
+    const ggml_tensor * rel_bias = op->src[6];
+    const ggml_tensor * kv_pos   = op->src[7];
+    const ggml_tensor * q_pos    = op->src[8];
+
+    const int32_t  n_rel_extent = has_rel_bias ? (int32_t) rel_bias->ne[0] : 0;
+    const uint64_t nb41 = (has_sinks && op->src[4]->ne[1] > 1) ? op->src[4]->nb[1] : 0;
+    const uint64_t nb42 = (has_sinks && op->src[4]->ne[2] > 1) ? op->src[4]->nb[2] : 0;
+    const uint64_t nb61 = has_rel_bias ? rel_bias->nb[1] : 0;
+    const uint64_t nb62 = has_rel_bias ? rel_bias->nb[2] : 0;
+    const uint64_t nb63 = (has_rel_bias && rel_bias->ne[3] > 1) ? rel_bias->nb[3] : 0;
+    const uint64_t nb73 = (has_rel_bias && kv_pos->ne[3] > 1)   ? kv_pos->nb[3]   : 0;
+    const uint64_t nb83 = (has_rel_bias && q_pos->ne[3] > 1)    ? q_pos->nb[3]    : 0;
 
     const uint32_t n_head      = op->src[0]->ne[2];
     const  int32_t n_head_log2 = 1u << (uint32_t) floorf(log2f((float) n_head));
@@ -4109,8 +4130,11 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
-    ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
-    ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src3 = has_mask     ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
+    ggml_metal_buffer_id bid_src4 = has_sinks    ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src6 = has_rel_bias ? ggml_metal_get_buffer_id(op->src[6]) : bid_src0;
+    ggml_metal_buffer_id bid_src7 = has_rel_bias ? ggml_metal_get_buffer_id(op->src[7]) : bid_src0;
+    ggml_metal_buffer_id bid_src8 = has_rel_bias ? ggml_metal_get_buffer_id(op->src[8]) : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -4320,9 +4344,17 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.sp_stride     =*/ use_sparse_mma ? sp_stride : 0,
+            /*.n_rel_extent  =*/ n_rel_extent,
+            /*.nb41          =*/ nb41,
+            /*.nb42          =*/ nb42,
+            /*.nb61          =*/ nb61,
+            /*.nb62          =*/ nb62,
+            /*.nb63          =*/ nb63,
+            /*.nb73          =*/ nb73,
+            /*.nb83          =*/ nb83,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_mma, is_range_mask, is_sparse_idx, nsg);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_mma, is_range_mask, is_sparse_idx, has_rel_bias, has_sinks_2d, nsg);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4334,6 +4366,9 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
+        ggml_metal_encoder_set_buffer  (enc, bid_src6, 9);
+        ggml_metal_encoder_set_buffer  (enc, bid_src7, 10);
+        ggml_metal_encoder_set_buffer  (enc, bid_src8, 11);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4467,9 +4502,17 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.sp_stride     =*/ use_sparse_vec ? sp_stride : 0,
+            /*.n_rel_extent  =*/ n_rel_extent,
+            /*.nb41          =*/ nb41,
+            /*.nb42          =*/ nb42,
+            /*.nb61          =*/ nb61,
+            /*.nb62          =*/ nb62,
+            /*.nb63          =*/ nb63,
+            /*.nb73          =*/ nb73,
+            /*.nb83          =*/ nb83,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_vec, is_range_mask, is_sparse_idx, nsg, nwg);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_vec, is_range_mask, is_sparse_idx, has_rel_bias, has_sinks_2d, nsg, nwg);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4480,6 +4523,9 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
         ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+        ggml_metal_encoder_set_buffer  (enc, bid_src6, 8);
+        ggml_metal_encoder_set_buffer  (enc, bid_src7, 9);
+        ggml_metal_encoder_set_buffer  (enc, bid_src8, 10);
 
         const size_t smem = FATTN_SMEM(nsg);
 
@@ -4568,7 +4614,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     const ggml_tensor * q          = op->src[0];
     const ggml_tensor * mask       = op->src[3];
+    const ggml_tensor * sinks      = op->src[4];
     const ggml_tensor * prefix_vis = op->src[5];
+    const ggml_tensor * rel_bias   = op->src[6];
+    const ggml_tensor * q_pos      = op->src[8];
     const int64_t N = q->ne[1];
     const int32_t sp_max   = ggml_metal_op_flash_attn_ext_sparse_max(op);
     const int64_t max_rows = (sp_max > 0 && ggml_metal_op_flash_attn_ext_can_chunk(op))
@@ -4581,7 +4630,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // the kernel addresses q, the mask and dst as one block of rows per sequence
     GGML_ASSERT(q->ne[3] == 1 && op->ne[3] == 1 &&
                 (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
-                (!prefix_vis || prefix_vis->ne[3] == 1));
+                (!sinks || sinks->ne[2] == 1) &&
+                (!prefix_vis || prefix_vis->ne[3] == 1) &&
+                (!rel_bias || rel_bias->ne[3] == 1) &&
+                (!q_pos || q_pos->ne[3] == 1));
 
     const int64_t ranges = (N + max_rows - 1) / max_rows;
     const int64_t rows   = ((N + ranges - 1) / ranges + 31) / 32 * 32;
@@ -4595,14 +4647,28 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (mask) {
             mask_range = ggml_metal_op_row_range(mask, 1, r0, (r1 == N ? mask->ne[1] : r1) - r0);
         }
+        ggml_tensor sinks_range;
+        const bool slice_sinks = sinks && sinks->ne[1] > 1;
+        if (slice_sinks) {
+            sinks_range = ggml_metal_op_row_range(sinks, 1, r0, r1 - r0);
+        }
         ggml_tensor prefix_range;
         if (prefix_vis) {
             prefix_range = ggml_metal_op_row_range(prefix_vis, 1, r0, (r1 == N ? prefix_vis->ne[1] : r1) - r0);
         }
+        ggml_tensor rel_bias_range;
+        ggml_tensor q_pos_range;
+        if (rel_bias) {
+            rel_bias_range = ggml_metal_op_row_range(rel_bias, 2, r0, r1 - r0);
+            q_pos_range    = ggml_metal_op_row_range(q_pos,    0, r0, r1 - r0);
+        }
         ggml_tensor op_range = ggml_metal_op_row_range(op, 2, r0, r1 - r0);
         op_range.src[0] = &q_range;
         op_range.src[3] = mask ? &mask_range : nullptr;
+        op_range.src[4] = slice_sinks ? &sinks_range : op->src[4];
         op_range.src[5] = prefix_vis ? &prefix_range : nullptr;
+        op_range.src[6] = rel_bias ? &rel_bias_range : nullptr;
+        op_range.src[8] = rel_bias ? &q_pos_range : nullptr;
         ggml_metal_op_flash_attn_ext_rows(ctx, &op_range, bid_pad, bid_blk, bid_tmp);
     }
 

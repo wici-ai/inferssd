@@ -7118,6 +7118,8 @@ constant bool FC_flash_attn_ext_has_kvpad     [[function_constant(FC_FLASH_ATTN_
 constant bool FC_flash_attn_ext_has_sparse    [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 constant bool FC_flash_attn_ext_is_range_mask [[function_constant(FC_FLASH_ATTN_EXT + 6)]];
 constant bool FC_flash_attn_ext_is_sparse_idx [[function_constant(FC_FLASH_ATTN_EXT + 7)]];
+constant bool FC_flash_attn_ext_has_rel_bias  [[function_constant(FC_FLASH_ATTN_EXT + 8)]];
+constant bool FC_flash_attn_ext_has_sinks_2d  [[function_constant(FC_FLASH_ATTN_EXT + 9)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -7169,6 +7171,9 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rel_bias,
+        device const char * kv_pos,
+        device const char * q_pos,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -7358,6 +7363,23 @@ void kernel_flash_attn_ext_impl(
             const short exph = h < args.n_head_log2 ? h + 1 : 2*(h - args.n_head_log2) + 1;
 
             slope = pow(base, exph);
+        }
+
+        device const int32_t * kv_pos_s = nullptr;
+        int32_t qp[NQ];
+        int32_t min_q_pos = int32_t(0x7fffffff);
+        if (FC_flash_attn_ext_has_rel_bias) {
+            kv_pos_s = (device const int32_t *) (kv_pos + (uint64_t) iq3*args.nb73);
+            device const int32_t * q_pos_s = (device const int32_t *) (q_pos + (uint64_t) iq3*args.nb83);
+            FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                const short j = jj*NSG + sgitg;
+                if (iq1 + j < args.ne01) {
+                    qp[jj] = q_pos_s[iq1 + j];
+                    min_q_pos = min(min_q_pos, qp[jj]);
+                } else {
+                    qp[jj] = 0;
+                }
+            }
         }
 
         // loop over the KV cache
@@ -7606,6 +7628,17 @@ void kernel_flash_attn_ext_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // online softmax
+            int32_t kp0 = int32_t(-2147483647 - 1);
+            int32_t kp1 = int32_t(-2147483647 - 1);
+            bool far_tile = true;
+            if (FC_flash_attn_ext_has_rel_bias) {
+                const int k0 = ic_global + 2*tiisg;
+                if (k0     < args.ne11) { kp0 = kv_pos_s[k0];     }
+                if (k0 + 1 < args.ne11) { kp1 = kv_pos_s[k0 + 1]; }
+                const int32_t tile_k_pos_max = simd_max(max(kp0, kp1));
+                far_tile = (min_q_pos >= args.n_rel_extent) && (tile_k_pos_max <= min_q_pos - args.n_rel_extent);
+            }
+
             FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
                 const short j = jj*NSG + sgitg;
 
@@ -7626,6 +7659,27 @@ void kernel_flash_attn_ext_impl(
                         s2 += s2_t(sm2[j*SH + tiisg])*slope;
                     } else {
                         s2 += s2_t(sm2[j*SH + tiisg]);
+                    }
+                }
+
+                if (FC_flash_attn_ext_has_rel_bias && !far_tile && (iq1 + j) < args.ne01) {
+                    device const float * rb = (device const float *) (rel_bias +
+                            (uint64_t) iq2*args.nb61 +
+                            (uint64_t) (iq1 + j)*args.nb62 +
+                            (uint64_t) iq3*args.nb63);
+                    const uint32_t n_ext = (uint32_t) args.n_rel_extent;
+                    const int k0 = ic_global + 2*tiisg;
+                    if (k0 < args.ne11) {
+                        const uint32_t d0 = (uint32_t) qp[jj] - (uint32_t) kp0;
+                        if (d0 < n_ext) {
+                            s2[0] += rb[d0];
+                        }
+                    }
+                    if (k0 + 1 < args.ne11) {
+                        const uint32_t d1 = (uint32_t) qp[jj] - (uint32_t) kp1;
+                        if (d1 < n_ext) {
+                            s2[1] += rb[d1];
+                        }
                     }
                 }
 
@@ -7893,7 +7947,16 @@ void kernel_flash_attn_ext_impl(
                 const short j = jj*NSG + sgitg;
 
                 const float m = M[jj];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[FC_flash_attn_ext_has_sparse ? (iq2 + j) : iq2] : -FLT_MAX/2;
+                float s = -FLT_MAX/2;
+                if (tiisg == 0) {
+                    if (FC_flash_attn_ext_has_sinks_2d) {
+                        if (iq1 + j < args.ne01) {
+                            s = *(device const float *)(sinks + (uint64_t) iq2*sizeof(float) + (uint64_t)(iq1 + j)*args.nb41 + (uint64_t) iq3*args.nb42);
+                        }
+                    } else {
+                        s = ((device const float *) sinks)[FC_flash_attn_ext_has_sparse ? (iq2 + j) : iq2];
+                    }
+                }
 
                 M[jj] = simd_max(max(M[jj], s));
 
@@ -7983,12 +8046,15 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rel_bias,
+        device const char * kv_pos,
+        device const char * q_pos,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, q4_t, q8x8_t, k_t, k4x4_t, k8x8_t, v_t, v4x4_t, v8x8_t, qk_t, qk8x8_t, s_t, s2_t, s8x8_t, o_t, o4_t, o8x8_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel_bias, kv_pos, q_pos, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;
@@ -8174,6 +8240,8 @@ constant bool FC_flash_attn_ext_vec_has_kvpad     [[function_constant(FC_FLASH_A
 constant bool FC_flash_attn_ext_vec_has_sparse    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool FC_flash_attn_ext_vec_is_range_mask [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool FC_flash_attn_ext_vec_is_sparse_idx [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool FC_flash_attn_ext_vec_has_rel_bias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
+constant bool FC_flash_attn_ext_vec_has_sinks_2d  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 9)]];
 
 //constant float FC_flash_attn_ext_vec_scale         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 10)]];
 //constant float FC_flash_attn_ext_vec_max_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 11)]];
@@ -8212,6 +8280,9 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * sinks,
         device const char * pad,
         device       char * dst,
+        device const char * rel_bias,
+        device const char * kv_pos,
+        device const char * q_pos,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -8325,6 +8396,18 @@ kernel void kernel_flash_attn_ext_vec(
             const short exph = h < args.n_head_log2 ? h + 1 : 2*(h - args.n_head_log2) + 1;
 
             slope = pow(base, exph);
+        }
+
+        device const int32_t * kv_pos_s = nullptr;
+        device const float   * rb_s     = nullptr;
+        int32_t qp = 0;
+        if (FC_flash_attn_ext_vec_has_rel_bias) {
+            kv_pos_s = (device const int32_t *) (kv_pos + (uint64_t) iq3*args.nb73);
+            qp = ((device const int32_t *) (q_pos + (uint64_t) iq3*args.nb83))[iq1];
+            rb_s = (device const float *) (rel_bias +
+                    (uint64_t) iq2*args.nb61 +
+                    (uint64_t) iq1*args.nb62 +
+                    (uint64_t) iq3*args.nb63);
         }
 
         // loop over the KV cache
@@ -8538,7 +8621,20 @@ kernel void kernel_flash_attn_ext_vec(
             // online softmax
             {
                 const float m = M;
-                const float s = ss[tiisg];
+                float s = ss[tiisg];
+
+                if (FC_flash_attn_ext_vec_has_rel_bias) {
+                    const int k_col = ic_global + tiisg;
+                    const int32_t kp = (k_col < args.ne11) ? kv_pos_s[k_col] : int32_t(-2147483647 - 1);
+                    const int32_t tile_k_pos_max = simd_max(kp);
+                    const bool far_tile = (qp >= args.n_rel_extent) && (tile_k_pos_max <= qp - args.n_rel_extent);
+                    if (!far_tile && k_col < args.ne11) {
+                        const uint32_t d = (uint32_t) qp - (uint32_t) kp;
+                        if (d < (uint32_t) args.n_rel_extent) {
+                            s += rb_s[d];
+                        }
+                    }
+                }
 
                 M = simd_max(max(M, s));
 
@@ -8664,7 +8760,14 @@ kernel void kernel_flash_attn_ext_vec(
 
         if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
             const float m = M;
-            const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+            float s = -FLT_MAX/2;
+            if (tiisg == 0) {
+                if (FC_flash_attn_ext_vec_has_sinks_2d) {
+                    s = *(device const float *)(sinks + (uint64_t) iq2*sizeof(float) + (uint64_t) iq1*args.nb41 + (uint64_t) iq3*args.nb42);
+                } else {
+                    s = ((device const float *) sinks)[iq2];
+                }
+            }
 
             M = simd_max(max(M, s));
 

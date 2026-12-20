@@ -541,7 +541,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_0,
         const int k_VKQ_max,
         const int col_Q_0,
-        const bool is_range_mask) {
+        const bool is_range_mask,
+        const float   * const __restrict__ rel_bias_s,
+        const int32_t * const __restrict__ kv_pos_s,
+        const int32_t * const __restrict__ q_pos_s,
+        const int32_t n_rel_extent,
+        const int64_t rb_s1,
+        const int64_t rb_s2,
+        const int32_t min_q_pos) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -582,10 +589,28 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
     }
 
+    bool far_tile = true;
+    if (rel_bias_s != nullptr) {
+        const int k_lim = oob_check ? min(nbatch_fa, k_VKQ_sup) : nbatch_fa;
+        int32_t tile_k_pos_max = INT32_MIN;
+        for (int ik = threadIdx.x; ik < k_lim; ik += warp_size) {
+            tile_k_pos_max = max(tile_k_pos_max, kv_pos_s[k_VKQ_0 + ik]);
+        }
+#pragma unroll
+        for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+            tile_k_pos_max = max(tile_k_pos_max, __shfl_xor_sync(0xFFFFFFFF, tile_k_pos_max, offset, warp_size));
+        }
+        far_tile = (min_q_pos >= n_rel_extent) && (tile_k_pos_max <= min_q_pos - n_rel_extent);
+    }
+
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
+        const int jc = jc0 + (threadIdx.y / np)*cpw;
+        const int j  = fastmodulo(col_Q_0 + jc/ncols2, ne01);
+        const int c  = jc % ncols2;
+        const uint32_t qp_u  = (rel_bias_s != nullptr && !far_tile) ? uint32_t(q_pos_s[j]) : 0u;
+        const float * rb_row = (rel_bias_s != nullptr && !far_tile) ? (rel_bias_s + int64_t(j)*rb_s2 + int64_t(c)*rb_s1) : nullptr;
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
@@ -611,6 +636,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 } else {
                     KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask) ?
                         slope*__half2float(mask[int64_t(j)*stride_mask + k_VKQ_0 + i_KQ]) : 0.0f;
+                }
+
+                if (rb_row != nullptr) {
+                    const uint32_t d = qp_u - uint32_t(kv_pos_s[k_VKQ_0 + i_KQ]);
+                    if (d < uint32_t(n_rel_extent)) {
+                        KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += rb_row[d];
+                    }
                 }
 
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
@@ -785,7 +817,8 @@ static __global__ void flash_attn_tile(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const fattn_rel_bias_args rb) {
 #ifdef FLASH_ATTN_AVAILABLE
 
     // Skip unused kernel variants for faster compilation:
@@ -804,7 +837,7 @@ static __global__ void flash_attn_tile(
                   nb11, nb12, nb13,
                   nb21, nb22, nb23,
                   ne31, ne32, ne33,
-                  nb31, nb32, nb33);
+                  nb31, nb32, nb33, rb);
         NO_DEVICE_CODE;
         return;
     }
@@ -952,6 +985,21 @@ static __global__ void flash_attn_tile(
             k_VKQ_max = 0;
         }
     }
+    const float   * rel_bias_s = rb.rel_bias ? (rb.rel_bias + int64_t(sequence)*rb.rb_s3 + int64_t(head0)*rb.rb_s1) : nullptr;
+    const int32_t * kv_pos_s   = rb.rel_bias ? (rb.kv_pos   + int64_t(sequence)*rb.kv_pos_s3) : nullptr;
+    const int32_t * q_pos_s    = rb.rel_bias ? (rb.q_pos    + int64_t(sequence)*rb.q_pos_s3)  : nullptr;
+    int32_t min_q_pos = INT32_MAX;
+    if (rel_bias_s != nullptr) {
+        const int nvalid = min(ncols1, int(ne01.z) - col_Q_0);
+        for (int j = threadIdx.x; j < nvalid; j += warp_size) {
+            min_q_pos = min(min_q_pos, q_pos_s[col_Q_0 + j]);
+        }
+#pragma unroll
+        for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+            min_q_pos = min(min_q_pos, __shfl_xor_sync(0xFFFFFFFF, min_q_pos, offset, warp_size));
+        }
+    }
+
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = k_VKQ_min + blockIdx.y*nbatch_fa;
@@ -959,14 +1007,16 @@ static __global__ void flash_attn_tile(
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask,
+                rel_bias_s, kv_pos_s, q_pos_s, rb.n_extent, rb.rb_s1, rb.rb_s2, min_q_pos);
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask,
+                rel_bias_s, kv_pos_s, q_pos_s, rb.n_extent, rb.rb_s1, rb.rb_s2, min_q_pos);
         }
     } else {
         // Branch without out-of-bounds checks.
@@ -974,7 +1024,8 @@ static __global__ void flash_attn_tile(
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, is_range_mask,
+                rel_bias_s, kv_pos_s, q_pos_s, rb.n_extent, rb.rb_s1, rb.rb_s2, min_q_pos);
         }
     }
 
@@ -1051,10 +1102,13 @@ static __global__ void flash_attn_tile(
 
     // Attention sink: adjust KQ max and sum only for the first of all parallel blocks:
     if (sinks && blockIdx.y == 0) {
+        const float * sinks_s = (const float *) sinks + head0 + int64_t(sequence)*rb.sinks_s2;
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (threadIdx.y/np)*cpw;
-            const float sink = ((const float *) sinks)[head0 + jc % ncols2];
+            const int j  = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+            const int c  = jc % ncols2;
+            const float sink = sinks_s[c + int64_t(j)*rb.sinks_s1];
 
             float KQ_max_new_j = fmaxf(KQ_max[jc0], sink);
             const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new_j);
@@ -1140,7 +1194,7 @@ static __global__ void flash_attn_tile(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, rb);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

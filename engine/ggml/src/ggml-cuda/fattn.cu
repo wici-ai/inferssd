@@ -342,6 +342,33 @@ static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const g
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    const bool has_rel_bias = dst->src[6] != nullptr;
+    const bool has_sinks_2d = dst->src[4] != nullptr && (dst->src[4]->ne[1] > 1 || dst->src[4]->ne[2] > 1);
+    if (dst->src[4] != nullptr && (dst->src[4]->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst->src[4]))) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    if (has_rel_bias) {
+        const ggml_tensor * rel_bias = dst->src[6];
+        const ggml_tensor * kv_pos   = dst->src[7];
+        const ggml_tensor * q_pos    = dst->src[8];
+        if (!kv_pos || !q_pos || is_sparse_idx || max_bias != 0.0f || ggml_cuda_flash_attn_sparse_n_kv_max(dst) > 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (rel_bias->type != GGML_TYPE_F32 || kv_pos->type != GGML_TYPE_I32 || q_pos->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(rel_bias) || !ggml_is_contiguous(kv_pos) || !ggml_is_contiguous(q_pos)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (rel_bias->ne[0] <= 0 || rel_bias->ne[0] > INT32_MAX ||
+                rel_bias->ne[1] != Q->ne[2] || rel_bias->ne[2] != Q->ne[1] || rel_bias->ne[3] != Q->ne[3] ||
+                kv_pos->ne[0] != K->ne[1] || kv_pos->ne[1] != 1 || kv_pos->ne[2] != 1 || kv_pos->ne[3] != Q->ne[3] ||
+                q_pos->ne[0] != Q->ne[1] || q_pos->ne[1] != 1 || q_pos->ne[2] != 1 || q_pos->ne[3] != Q->ne[3]) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    }
+    if (has_sinks_2d && (is_sparse_idx || ggml_cuda_flash_attn_sparse_n_kv_max(dst) > 0)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     if (is_sparse_idx) {
         if (!mask || mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || mask->ne[2] != 1 || max_bias != 0.0f) {
             return BEST_FATTN_KERNEL_NONE;
