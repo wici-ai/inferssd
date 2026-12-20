@@ -411,8 +411,8 @@ struct ssd_vram_host_api {
 // tier excludes them from its active slot-class sequence, logical slot cap, and prefill seed divisor so remaining
 // VRAM concentrates on unheld layers; if the table is already initialized and the set changes, it releases and
 // rebuilds lazily on the next use once quiescent.
-// device_bytes (version 7): on a discrete GPU, the reclaimable slot storage bytes currently held by the tier
-// (0 on unified memory, where host_bytes tracks shared DRAM, or when poisoned).
+// device_bytes (version 7): on a discrete GPU, the reclaimable elastic slot storage bytes currently held by the tier
+// (0 on unified memory, where host_bytes tracks shared DRAM, when non-elastic, or when poisoned).
 // release_storage (version 7): releases the tier's quiescent slot storage/table while preserving per-layer heat
 // counters so elastic full-fit homing can reclaim discrete tier VRAM before holding remaining layers.
 // Returns 0 when released or already empty, 1 when not quiescent, poisoned, or release failed.

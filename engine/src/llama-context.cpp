@@ -2434,6 +2434,17 @@ bool llama_context::prefill_refit_protects_homes(bool prefill, uint32_t pass_tok
         held_bytes);
 }
 
+uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const {
+    if (!dev || !cpu_sink_runtime || !ssd_runtime || ssd::gpu::shares_host_memory(dev)) {
+        return 0;
+    }
+    const ssd::runtime_services * svc = ssd_runtime->bound_services_for(dev);
+    if (!svc) {
+        return 0;
+    }
+    return cpu_sink_runtime->reclaimable_tier_device_bytes_for(svc);
+}
+
 uint32_t llama_context::memory_n_pos() const {
     if (!memory) {
         return 0;
@@ -3457,8 +3468,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
                 if (total > 0) {
-                    if (free > total) { free = 0; }
-                    const uint64_t avail = free > prefill_memo.keep_bytes ? free - prefill_memo.keep_bytes : 0;
+                    const uint64_t avail = llama_prefill_effective_avail_bytes(
+                        free, total, prefill_memo.keep_bytes,
+                        prefill_reclaimable_tier_bytes(prefill_memo.dev));
                     const double needed_d = prefill_memo.bytes_per_tok * double(target);
                     const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
                     if (needed > avail) {
@@ -3795,9 +3807,9 @@ bool llama_context::prefill_refit() {
         ggml_backend_dev_memory(initial_fail.limiting_dev, &free_after_trim, &total_lim);
         if (total_lim > 0) {
             if (free_after_trim > total_lim) { free_after_trim = 0; }
-            refreshed_avail = free_after_trim > initial_fail.limiting_keep
-                ? free_after_trim - initial_fail.limiting_keep
-                : 0;
+            refreshed_avail = llama_prefill_effective_avail_bytes(
+                free_after_trim, total_lim, initial_fail.limiting_keep,
+                prefill_reclaimable_tier_bytes(initial_fail.limiting_dev));
             have_refreshed_mem = true;
         }
     }
@@ -3838,8 +3850,9 @@ bool llama_context::prefill_refit() {
                 size_t f = 0, t = 0;
                 ggml_backend_dev_memory(tel.limiting_dev, &f, &t);
                 if (t > 0) {
-                    if (f > t) { f = 0; }
-                    avail_for_est = f > tel.limiting_keep ? f - tel.limiting_keep : 0;
+                    avail_for_est = llama_prefill_effective_avail_bytes(
+                        f, t, tel.limiting_keep,
+                        prefill_reclaimable_tier_bytes(tel.limiting_dev));
                 }
             }
             if (avail_for_est < tel.needed_bytes) {
@@ -6545,8 +6558,14 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             workspace_reserved = false;
         }
         if (pass_reserved) {
-            llama_prefill_rollback_pass(failed_pass_dev, last_prefill_refit_failure.limiting_keep,
+            llama_prefill_rollback_pass(failed_pass_dev, last_prefill_refit_failure,
                     [&]() { cpu_sink_runtime->release_pass(); });
+            if (failed_pass_dev && prefill_memo.valid && prefill_memo.dev == failed_pass_dev &&
+                    prefill_memo.sample_ubatch == pass_tokens && pass_tokens > 0 &&
+                    last_prefill_refit_failure.needed_bytes > 0) {
+                prefill_memo.bytes_per_tok =
+                    double(last_prefill_refit_failure.needed_bytes) / double(pass_tokens);
+            }
             pass_reserved = false;
         }
     };
@@ -6677,7 +6696,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
                 ? UINT64_MAX
                 : gpu_reserve + rt_headroom;
-            const uint64_t av = f > k ? f - k : 0;
+            const uint64_t av = llama_prefill_effective_avail_bytes(
+                f, t, k, prefill_reclaimable_tier_bytes(d));
             const double ratio = double(av) / double(need);
             if (!fail.valid || ratio < fail.min_avail_ratio) {
                 fail.valid           = true;
@@ -6840,8 +6860,12 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
                 ? UINT64_MAX
                 : gpu_reserve + rt_headroom;
-            // After allocation succeeds, approximate pre-allocation headroom as free + req - keep.
-            const uint64_t pre_free = f <= UINT64_MAX - req ? f + req : UINT64_MAX;
+            const uint64_t reclaimable = prefill_reclaimable_tier_bytes(d);
+            const uint64_t eff_free = std::min<uint64_t>(
+                uint64_t(t),
+                reclaimable > UINT64_MAX - uint64_t(f) ? UINT64_MAX : uint64_t(f) + reclaimable);
+            // After allocation succeeds, approximate pre-allocation headroom as eff_free + req - keep.
+            const uint64_t pre_free = eff_free <= UINT64_MAX - req ? eff_free + req : UINT64_MAX;
             const uint64_t av = pre_free > k ? pre_free - k : 0;
             const double ratio = av > 0 ? double(req) / double(av) : double(req);
             if (!memo.valid || ratio > worst_ratio) {
@@ -7036,17 +7060,41 @@ bool llama_context::ssd_homes_status(llama_ssd_homes_status & out) const {
     return true;
 }
 
-void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release) {
-    // The failed graph was priced with the pass held. Measure just its release so
-    // the next probe still benefits from scheduler and cache reclamation.
+void llama_prefill_rollback_pass(
+        ggml_backend_dev_t dev,
+        llama_prefill_refit_failure & failure,
+        const std::function<void()> & release) {
+    // The failed graph was priced while the pass's working set was held. Measure its release
+    // and fold it into needed_bytes (proportional to failed_ubatch), NOT limiting_keep (fixed
+    // headroom), while restoring avail_bytes by the freed pass memory.
     size_t before = 0, after = 0, total = 0;
     if (dev) { ggml_backend_dev_memory(dev, &before, &total); }
     release();
     if (total == 0 || before > total) { return; }
     ggml_backend_dev_memory(dev, &after, &total);
     if (after > before && after <= total) {
-        keep += std::min<uint64_t>(after - before, UINT64_MAX - keep);
+        const uint64_t released = after - before;
+        failure.needed_bytes += std::min<uint64_t>(released, UINT64_MAX - failure.needed_bytes);
+        failure.avail_bytes  += std::min<uint64_t>(released, UINT64_MAX - failure.avail_bytes);
     }
+}
+
+uint64_t llama_prefill_effective_avail_bytes(
+        uint64_t free_bytes,
+        uint64_t total_bytes,
+        uint64_t keep_bytes,
+        uint64_t reclaimable_tier_bytes) {
+    if (total_bytes == 0) {
+        return 0;
+    }
+    if (free_bytes > total_bytes) {
+        free_bytes = 0;
+    }
+    const uint64_t sum = reclaimable_tier_bytes > UINT64_MAX - free_bytes
+        ? UINT64_MAX
+        : free_bytes + reclaimable_tier_bytes;
+    const uint64_t effective_free = std::min<uint64_t>(total_bytes, sum);
+    return effective_free > keep_bytes ? effective_free - keep_bytes : 0;
 }
 
 uint32_t llama_prefill_estimate_ubatch(
@@ -7112,62 +7160,125 @@ uint32_t llama_prefill_ubatch_search(
     if (!hint.target_already_failed && reserve(target)) {
         return target;
     }
+    const uint64_t gran = std::max<uint32_t>(1u, granularity);
     const uint32_t min_step = hint.min_step > 0 ? hint.min_step : 256u;
     const uint32_t step = std::min<uint32_t>(std::max<uint32_t>(min_step, granularity), std::max<uint32_t>(1, target / 2));
+    const uint64_t floor_above64 = ((uint64_t(LLAMA_PREFILL_REFIT_HOMES_FLOOR) / gran) + 1) * gran;
+    const uint32_t floor_above = floor_above64 < UINT32_MAX ? uint32_t(floor_above64) : UINT32_MAX;
+    const uint64_t step_above64 = ((uint64_t(LLAMA_PREFILL_REFIT_HOMES_FLOOR) / step) + 1) * step;
+
+    auto chunks = [&](uint32_t u) -> uint32_t {
+        return (hint.requested_tokens + u - 1) / u;
+    };
+    auto max_step_probe = [&](uint32_t upper_failed) -> uint32_t {
+        return upper_failed > 1 ? ((upper_failed - 1) / step) * step : 0u;
+    };
+    auto is_chunk_optimal = [&](uint32_t u, uint32_t upper_failed) -> bool {
+        if (upper_failed <= u + step) {
+            return true;
+        }
+        const uint32_t mp = max_step_probe(upper_failed);
+        if (mp <= u) {
+            return true;
+        }
+        if (hint.requested_tokens > 0 && chunks(u) <= chunks(mp)) {
+            return true;
+        }
+        return false;
+    };
+
     // the largest size in (0, target) that reserve accepts, and the smallest it refused
     uint32_t lo = 0, found = 0, failed = target;
     // whether the last reserve was the one of found: a refused probe after it left no graph
     bool holds_found = false;
     // If the real graph keeps refusing successful stand-ins, free bytes measured
     // before or after releasing one can be wildly misleading. Halve and recheck.
-    if (hint.repeated_refit && target / 2 >= step && step % std::max(1u, granularity) == 0) {
+    if (hint.repeated_refit && target / 2 >= step && step % gran == 0) {
         const uint32_t half = (target / 2 / step) * step;
         if (reserve(half)) {
             return half;
         }
         failed = half;
     }
-    // A smaller measured estimate can still fit, even below the binary search step.
+    // Defer a sub-floor initial_probe while sizes above LLAMA_PREFILL_REFIT_HOMES_FLOOR remain
+    // unprobed so an underestimated hint cannot jump below 512 and evict GPU-homed experts early.
+    uint32_t deferred_initial_probe = 0;
     if (hint.initial_probe > 0 && hint.initial_probe < failed) {
         const uint32_t p = hint.initial_probe;
-        if (reserve(p)) {
-            return p;
-        }
-        failed = p;
-        // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
-        // of equal or lower chunk count (without crossing the homes-protection floor).
-        const uint64_t gran = std::max<uint32_t>(1u, granularity);
-        uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
-        if (hint.requested_tokens > 0 && p > 0) {
-            const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
-            const uint32_t k_next = (hint.requested_tokens + p - 1) / p + 1;
-            const uint32_t per = (hint.requested_tokens + k_next - 1) / k_next;
-            const uint64_t aligned64 = ((uint64_t(per) + chunk_align - 1) / chunk_align) * chunk_align;
-            if (aligned64 >= gran && aligned64 < failed) {
-                const uint32_t b = uint32_t(aligned64);
-                const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
-                const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
-                const bool crosses_floor =
-                    p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
-                    b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
-                if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
-                    p2 = b;
+        if (failed > floor_above && p <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+            deferred_initial_probe = p;
+        } else {
+            if (reserve(p)) {
+                if (is_chunk_optimal(p, failed)) {
+                    return p;
+                }
+                lo = found = p;
+                holds_found = true;
+            } else {
+                failed = p;
+                // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
+                // of equal or lower chunk count (without crossing the homes-protection floor).
+                uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
+                if (hint.requested_tokens > 0 && p > 0) {
+                    const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
+                    const uint32_t k_next = (hint.requested_tokens + p - 1) / p + 1;
+                    const uint32_t per = (hint.requested_tokens + k_next - 1) / k_next;
+                    const uint64_t aligned64 = ((uint64_t(per) + chunk_align - 1) / chunk_align) * chunk_align;
+                    if (aligned64 >= gran && aligned64 < failed) {
+                        const uint32_t b = uint32_t(aligned64);
+                        const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
+                        const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
+                        const bool crosses_floor =
+                            p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
+                            b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                        if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
+                            p2 = b;
+                        }
+                    }
+                }
+                if (p2 > 0 && p2 < failed &&
+                        !(failed > floor_above && p2 <= LLAMA_PREFILL_REFIT_HOMES_FLOOR)) {
+                    if (reserve(p2)) {
+                        if (is_chunk_optimal(p2, failed)) {
+                            return p2;
+                        }
+                        lo = found = p2;
+                        holds_found = true;
+                    } else {
+                        failed = p2;
+                    }
                 }
             }
-        }
-        if (p2 > 0 && p2 < failed) {
-            if (reserve(p2)) {
-                return p2;
-            }
-            failed = p2;
         }
     }
     uint32_t recheck_failures = 0;
     for (;;) {
-        while (failed > lo + step) {
-            uint32_t probe = lo + (failed - lo) / 2;
-            probe = std::max(lo + step, probe - probe % step);
-            if (probe >= failed) { break; }
+        for (;;) {
+            if (found > 0 && is_chunk_optimal(found, failed)) {
+                break;
+            }
+            const uint64_t next_lo64 = (uint64_t(lo) / step + 1) * step;
+            uint32_t probe = 0;
+            if (next_lo64 < failed) {
+                probe = lo + (failed - lo) / 2;
+                probe = std::max<uint32_t>(uint32_t(next_lo64), probe - probe % step);
+            } else if (lo == 0 && failed > floor_above) {
+                probe = floor_above;
+            } else {
+                break;
+            }
+            // Exhaust probes strictly above LLAMA_PREFILL_REFIT_HOMES_FLOOR before crossing down to or
+            // below 512 with no accepted size yet, avoiding unnecessary GPU-homed expert evictions.
+            if (lo == 0 && failed > floor_above && probe <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+                if (step_above64 < failed && step_above64 % gran == 0) {
+                    probe = uint32_t(step_above64);
+                } else {
+                    probe = floor_above;
+                }
+            }
+            if (probe >= failed) {
+                break;
+            }
             holds_found = reserve(probe);
             if (holds_found) {
                 lo = found = probe;
@@ -7193,6 +7304,9 @@ uint32_t llama_prefill_ubatch_search(
         lo = 0;
         found = 0;
         holds_found = false;
+    }
+    if (deferred_initial_probe > 1 && deferred_initial_probe < failed && reserve(deferred_initial_probe)) {
+        return deferred_initial_probe;
     }
     if (failed > 1 && reserve(1)) {
         return 1;

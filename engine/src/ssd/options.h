@@ -42,6 +42,7 @@ struct llama_ssd_context {
     std::unique_ptr<ssd::telemetry::writer> events;
     llama_ssd_telemetry diagnostics;
     ssd::runtime_services services;
+    ggml_backend_dev_t primary_device = nullptr;
     std::unique_ptr<void, llama_ssd_source_delete> gpu_transport;
     ssd::stream::runtime stream;
 
@@ -54,6 +55,7 @@ struct llama_ssd_context {
     std::map<ggml_backend_dev_t, device_binding> additional_devices;
     void attach_backend(ggml_backend_t backend, llama_split_mode mode);
     const ssd::runtime_services & services_for(ggml_backend_dev_t device) const;
+    const ssd::runtime_services * bound_services_for(ggml_backend_dev_t device) const;
 };
 
 struct llama_ssd_host_reservation {

@@ -98,9 +98,12 @@ struct llama_ssd_cpu_sink_runtime {
     bool sequence_known = false;
     llama_seq_id sequence = 0;
     bool cache_decode_active = false;
-    // A prefill phase is open from a prefill begin() until phase_complete(true) or a decode begin(); the graph
-    // reserves inside it repeat the request-boundary transition and are skipped. begin_request() opens a new one.
+    // A prefill phase is open from a prefill begin() until phase_complete(true) or a decode begin(); while its
+    // reclaimer is still armed, repeated non-decode reserve calls skip the transition. After phase_complete(false)
+    // disarms the reclaimer (for example after chunk 1 of a multi-chunk prompt), a subsequent non-decode begin()
+    // re-arms it via request_begin() without reopening a new prompt or releasing seeds.
     bool prefill_open = false;
+    bool prefill_reclaim_armed = false;
     bool cache_keep_across_requests = false;
     // The file pages the weight rows of the last prefill graph reserved gather (prefill_room): the load step leaves
     // them uncommitted for the first prefill.
@@ -232,6 +235,19 @@ struct llama_ssd_cpu_sink_runtime {
         return cpu_api->vram_device_bytes(sink);
     }
 
+    uint64_t reclaimable_tier_device_bytes() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !vram_budget || !services.gpu || !services.gpu->residency || !services.gpu->elastic ||
+                !cpu_api || !cpu_api->vram_device_bytes) {
+            return 0;
+        }
+        if (services.gpu->device_is_unified && services.gpu_device >= 0 &&
+                services.gpu->device_is_unified(services.gpu_device)) {
+            return 0;
+        }
+        return cpu_api->vram_device_bytes(sink);
+    }
+
     bool release_tier() {
         std::lock_guard<std::mutex> lock(mutex);
         if (!sink || !cpu_api || !cpu_api->vram_release) { return true; }
@@ -352,14 +368,15 @@ struct llama_ssd_cpu_sink_runtime {
         const bool observe = services.debug && (services.debug->trace || services.debug->profile);
         if (!cache_budget && !vram_budget && !observe) { return; }
         if (decode) { initialize(registry); }
-        if (!sink || (!decode && prefill_open && !request)) { return; }
+        const bool rearm_prefill = !decode && (!prefill_open || !prefill_reclaim_armed);
+        if (!sink || (!decode && !request && !rearm_prefill)) { return; }
         char error[512] = {};
         if (decode && sequence_known && sequence != seq) {
             if (!cache_begin(sink, epoch, token, false, error, sizeof(error))) {
                 GGML_ABORT("CPU sink cache sequence reset failed: %s; no fallback", error);
             }
         }
-        const bool begun = request ? request_begin(sink, epoch, error, sizeof(error)) :
+        const bool begun = (!decode && (request || rearm_prefill)) ? request_begin(sink, epoch, error, sizeof(error)) :
             cache_begin(sink, epoch, token, decode, error, sizeof(error));
         if (!begun) {
             GGML_ABORT("CPU sink cache phase/token transition failed: %s; no fallback", error);
@@ -368,6 +385,7 @@ struct llama_ssd_cpu_sink_runtime {
         sequence = seq;
         cache_decode_active = decode;
         prefill_open = !decode;
+        prefill_reclaim_armed = !decode;
         if (!decode) {
             ssd_cpu_sink_cache_stats stats = {};
             cache_get_stats(sink, &stats);
@@ -500,6 +518,7 @@ struct llama_ssd_cpu_sink_runtime {
     bool phase_complete(bool decode) {
         std::lock_guard<std::mutex> lock(mutex);
         if (decode) { prefill_open = false; }
+        prefill_reclaim_armed = false;
         if (!sink) { return true; }
         char error[512] = {};
         if (!vram_phase_complete(sink, decode, error, sizeof(error))) {
@@ -674,6 +693,17 @@ struct llama_ssd_executor_group {
         for (const auto & executor : executors) {
             if (executor && (!target || &executor->services == target)) {
                 const uint64_t b = executor->tier_device_bytes();
+                total = b > UINT64_MAX - total ? UINT64_MAX : total + b;
+            }
+        }
+        return total;
+    }
+
+    uint64_t reclaimable_tier_device_bytes_for(const ssd::runtime_services * target) const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            if (executor && (!target || &executor->services == target)) {
+                const uint64_t b = executor->reclaimable_tier_device_bytes();
                 total = b > UINT64_MAX - total ? UINT64_MAX : total + b;
             }
         }

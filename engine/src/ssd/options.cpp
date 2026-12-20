@@ -259,9 +259,19 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     if (!provider->attach_services(backend, bound, error, sizeof(error))) {
         throw std::runtime_error(error[0] ? error : "cannot attach context GPU transport");
     }
+    if (bound == &services) {
+        primary_device = dev;
+    }
 }
 
 const ssd::runtime_services & llama_ssd_context::services_for(ggml_backend_dev_t dev) const {
     const auto found = additional_devices.find(dev);
     return found != additional_devices.end() ? found->second.services : services;
+}
+
+const ssd::runtime_services * llama_ssd_context::bound_services_for(ggml_backend_dev_t dev) const {
+    if (!dev) { return nullptr; }
+    const auto found = additional_devices.find(dev);
+    if (found != additional_devices.end()) { return &found->second.services; }
+    return dev == primary_device && services.gpu ? &services : nullptr;
 }

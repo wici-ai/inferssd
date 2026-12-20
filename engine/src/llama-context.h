@@ -87,8 +87,31 @@ struct llama_prefill_refit_state {
     void admitted() { probed_ubatch = 0; }
 };
 
-// Release the failed pass and keep its measured working set out of subsequent graph-only estimates.
-void llama_prefill_rollback_pass(ggml_backend_dev_t dev, uint64_t & keep, const std::function<void()> & release);
+struct llama_prefill_refit_failure {
+    bool               valid             = false;
+    uint32_t           failed_ubatch     = 0;
+    uint64_t           avail_bytes       = 0;
+    uint64_t           needed_bytes      = 0;
+    double             max_bytes_per_tok = 0.0;
+    double             min_avail_ratio   = 1.0;
+    ggml_backend_dev_t limiting_dev      = nullptr;
+    uint64_t           limiting_keep     = 0;
+};
+
+// Release the failed pass and fold its measured working set into needed_bytes (which scales with ubatch)
+// rather than limiting_keep (fixed headroom), restoring avail_bytes by the released pass memory.
+void llama_prefill_rollback_pass(
+    ggml_backend_dev_t dev,
+    llama_prefill_refit_failure & failure,
+    const std::function<void()> & release);
+
+// Effective available device bytes for prefill sizing, adding reclaimable elastic VRAM tier bytes
+// (clamped to total_bytes) before subtracting fixed keep_bytes.
+uint64_t llama_prefill_effective_avail_bytes(
+    uint64_t free_bytes,
+    uint64_t total_bytes,
+    uint64_t keep_bytes,
+    uint64_t reclaimable_tier_bytes = 0);
 
 // One-shot ubatch probe derived from a failed reserve's free/needed ratio, aligned to align_step (and
 // granularity) and snapped to chunk-count boundaries ceil(requested_tokens / k) when beneficial.
@@ -456,6 +479,7 @@ private:
     void hold_expert_layers(bool reserve_after = true);
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
     bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
+    uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
     bool fit_prefill_cells(uint32_t rows);
     bool fit_prefill_pass(uint32_t rows);
     uint32_t prefill_horizon_for(uint32_t end) const;
@@ -512,16 +536,7 @@ private:
     llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
     bool last_reserve_refused_cpu_fallback = false;
-    struct prefill_refit_failure {
-        bool               valid             = false;
-        uint32_t           failed_ubatch     = 0;
-        uint64_t           avail_bytes       = 0;
-        uint64_t           needed_bytes      = 0;
-        double             max_bytes_per_tok = 0.0;
-        double             min_avail_ratio   = 1.0;
-        ggml_backend_dev_t limiting_dev      = nullptr;
-        uint64_t           limiting_keep     = 0;
-    };
+    using prefill_refit_failure = llama_prefill_refit_failure;
     prefill_refit_failure last_prefill_refit_failure;
     struct prefill_cost_memo {
         bool               valid         = false;

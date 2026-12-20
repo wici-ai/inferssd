@@ -373,6 +373,224 @@ static void metis16_looped_latent_case(ggml_backend_t cpu) {
     std::printf("case=metis16_looped_latent status=PASS\n");
 }
 
+static void multi_chunk_prefill_rearm_and_tier_avail_cases() {
+    constexpr int latent = 64, hidden = 64, experts = 8;
+    const auto configured = ssd::settings::parse("", "");
+    require(bool(configured), "tier lifecycle fixture settings rejected");
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> meta(ggml_init({ ggml_tensor_overhead() * 3, nullptr, true }), ggml_free);
+    require(bool(meta), "tier lifecycle metadata context failed");
+    ggml_tensor * up = ggml_new_tensor_3d(meta.get(), GGML_TYPE_Q8_0, latent, hidden, experts);
+    ggml_tensor * gate = ggml_new_tensor_3d(meta.get(), GGML_TYPE_Q8_0, latent, hidden, experts);
+    ggml_tensor * down = ggml_new_tensor_3d(meta.get(), GGML_TYPE_Q8_0, hidden, latent, experts);
+    ggml_set_name(up, "blk.0.ffn_up_exps.weight");
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(down, "blk.0.ffn_down_exps.weight");
+    ssd::store::source_view unread;
+    unread.resolve = [](void *, const char *, int expert, size_t bytes, int64_t, int * fd, uint64_t * offset,
+            size_t * logical) noexcept { *fd = 0; *offset = uint64_t(expert) * bytes; *logical = bytes; return true; };
+    const std::vector<ssd::store::expert_layout::routed_layer> routed = { { 0, { up, gate, down } } };
+
+    struct mock_sink_state {
+        bool     vram_prefill_open       = false;
+        bool     prompt_open             = false;
+        bool     reclaimer_armed         = false;
+        int      prompt_count            = 0;
+        int      seeds_released          = 0;
+        int      tier_begin_prefill_calls = 0;
+        uint64_t device_bytes            = 0;
+    };
+
+    auto apply_vram_begin = [](mock_sink_state & st, bool decode, bool request) {
+        // Mirrors cpu-sink-vram.inc::begin() + vram-tier.cpp::begin().
+        if (st.vram_prefill_open && !decode && !request) {
+            return;
+        }
+        const bool new_prompt = !decode && !st.prompt_open;
+        if (new_prompt) {
+            ++st.prompt_count;
+            ++st.seeds_released;
+        }
+        st.prompt_open = !decode;
+        st.vram_prefill_open = !decode;
+        if (!decode) {
+            st.reclaimer_armed = true;
+            ++st.tier_begin_prefill_calls;
+        }
+    };
+
+    static auto * s_apply = &apply_vram_begin;
+    static const auto mock_cache_begin = [](ssd_cpu_sink * p, uint64_t, uint64_t, bool decode, char *, size_t) -> bool {
+        (*s_apply)(*reinterpret_cast<mock_sink_state *>(p), decode, false);
+        return true;
+    };
+    static const auto mock_request_begin = [](ssd_cpu_sink * p, uint64_t, char *, size_t) -> bool {
+        (*s_apply)(*reinterpret_cast<mock_sink_state *>(p), false, true);
+        return true;
+    };
+    static const auto mock_phase_complete = [](ssd_cpu_sink * p, bool decode, char *, size_t) -> bool {
+        auto & st = *reinterpret_cast<mock_sink_state *>(p);
+        if (decode) {
+            st.vram_prefill_open = false;
+            st.prompt_open = false;
+        }
+        st.reclaimer_armed = false;
+        return true;
+    };
+    static const auto mock_get_stats = [](ssd_cpu_sink *, ssd_cpu_sink_cache_stats * out) {
+        if (out) { *out = {}; }
+    };
+    static const auto mock_destroy = [](ssd_cpu_sink *) {};
+    static const auto mock_device_bytes = [](ssd_cpu_sink * p) -> uint64_t {
+        return reinterpret_cast<const mock_sink_state *>(p)->device_bytes;
+    };
+
+    ssd::cpu::api_v2 mock_cpu_api = {};
+    mock_cpu_api.vram_device_bytes = mock_device_bytes;
+
+    static const ssd_vram_residency_api dummy_residency = { 3, sizeof(ssd_vram_residency_api), nullptr };
+    static const ssd_vram_elastic_api dummy_elastic = { 8, sizeof(ssd_vram_elastic_api), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    auto make_provider = [&](bool has_residency, bool has_elastic, bool unified) {
+        ssd::gpu::provider_v1 p = {};
+        p.version = 2;
+        p.size = sizeof(p);
+        p.residency = has_residency ? &dummy_residency : nullptr;
+        p.elastic = has_elastic ? &dummy_elastic : nullptr;
+        p.device_is_unified = unified
+            ? +[](int) { return true; }
+            : +[](int) { return false; };
+        return p;
+    };
+
+    auto attach_mock = [&](llama_ssd_cpu_sink_runtime & rt, mock_sink_state & st) {
+        rt.sink = reinterpret_cast<ssd_cpu_sink *>(&st);
+        rt.cpu_api = &mock_cpu_api;
+        rt.cache_begin = mock_cache_begin;
+        rt.request_begin = mock_request_begin;
+        rt.vram_phase_complete = mock_phase_complete;
+        rt.cache_get_stats = mock_get_stats;
+        rt.destroy = mock_destroy;
+    };
+
+    // Multi-chunk prefill re-arming: Chunk 1 completes graph reserve via phase_complete(false)
+    // (disarming reclaimer_armed while prompt_open stays true). Mid-graph per-layer cache_begin(false)
+    // stays disarmed, while Chunk 2's reserve_with_tier begin(nullptr, 0, false) MUST re-arm the
+    // elastic reclaimer without double-counting prompts or releasing seeds.
+    {
+        const auto discrete_provider = make_provider(/*residency=*/true, /*elastic=*/true, /*unified=*/false);
+        ssd::runtime_services services;
+        services.gpu = &discrete_provider;
+        services.gpu_device = 0;
+
+        llama_ssd_executor_group runtime;
+        runtime.add(1, routed, configured.value, services, unread);
+        mock_sink_state st;
+        st.device_bytes = 10ULL << 30;
+        attach_mock(runtime.primary(), st);
+
+        // Chunk 1: request start arms reclaimer; duplicate begin(false) inside reserve_with_tier skips.
+        runtime.begin_request();
+        require(st.reclaimer_armed && st.prompt_open && st.prompt_count == 1 &&
+                st.seeds_released == 1 && st.tier_begin_prefill_calls == 1,
+                "chunk 1 begin_request must arm reclaimer and open prompt 1");
+        runtime.begin(nullptr, 0, false);
+        require(st.reclaimer_armed && st.tier_begin_prefill_calls == 1,
+                "duplicate begin(false) while already armed must not redundantly re-arm");
+
+        // Chunk 1 graph reserve finishes: phase_complete(false) disarms reclaimer, prompt stays open.
+        require(runtime.phase_complete(false), "chunk 1 phase_complete(false) failed");
+        require(!st.reclaimer_armed && st.prompt_open,
+                "chunk 1 phase_complete(false) must disarm reclaimer while keeping prompt open");
+
+        // Mid-graph per-layer cache_begin(false) must NOT re-arm OOM reclamation.
+        char err[64] = {};
+        require(runtime.primary().cache_begin(runtime.primary().sink, 1, 0, false, err, sizeof(err)),
+                "per-layer cache_begin(false) failed");
+        require(!st.reclaimer_armed && st.tier_begin_prefill_calls == 1,
+                "mid-graph per-layer cache_begin(false) must not re-arm reclaimer");
+
+        // Chunk 2 reserve_with_tier calls begin(nullptr, 0, false): MUST re-arm without new prompt/seed release.
+        runtime.begin(nullptr, 0, false);
+        require(st.reclaimer_armed,
+                "chunk 2 reserve_with_tier begin(false) must re-arm elastic tier reclaimer");
+        require(st.prompt_open && st.prompt_count == 1 && st.seeds_released == 1 &&
+                st.tier_begin_prefill_calls == 2,
+                "chunk 2 re-arm must not double-count prompts or release unused seeds");
+
+        // Chunk 2 graph reserve finishes, then decode closes the prompt cleanly.
+        require(runtime.phase_complete(false), "chunk 2 phase_complete(false) failed");
+        require(!st.reclaimer_armed && st.prompt_open, "chunk 2 phase_complete(false) must disarm");
+        require(runtime.phase_complete(true), "decode phase_complete(true) failed");
+        require(!st.reclaimer_armed && !st.prompt_open, "decode phase_complete(true) must close prompt");
+
+        // Next request opens prompt 2 and releases unused seeds from prompt 1.
+        runtime.begin_request();
+        require(st.reclaimer_armed && st.prompt_open && st.prompt_count == 2 && st.seeds_released == 2,
+                "next request must open prompt 2 cleanly");
+
+        // Reclaimable elastic tier device-bytes query (discrete elastic residency tier vs unrelated service).
+        ssd::runtime_services other_services;
+        require(runtime.reclaimable_tier_device_bytes_for(&services) == (10ULL << 30),
+                "discrete elastic residency tier must report reclaimable device bytes");
+        require(runtime.reclaimable_tier_device_bytes_for(&other_services) == 0,
+                "reclaimable tier query must not attribute bytes to an unrelated device service");
+    }
+
+    // Lazy-init Chunk 1 -> Chunk 2 edge case: sink initialized after begin_request(), so layer 0
+    // opened vram_prefill_open while runtime.prefill_open stayed false. Chunk 2 begin(false) must still re-arm.
+    {
+        const auto discrete_provider = make_provider(/*residency=*/true, /*elastic=*/true, /*unified=*/false);
+        ssd::runtime_services services;
+        services.gpu = &discrete_provider;
+        services.gpu_device = 0;
+
+        llama_ssd_executor_group runtime;
+        runtime.add(1, routed, configured.value, services, unread);
+        mock_sink_state st;
+        st.vram_prefill_open = true;
+        st.prompt_open = true;
+        st.prompt_count = 1;
+        st.reclaimer_armed = false;
+        attach_mock(runtime.primary(), st);
+
+        runtime.begin(nullptr, 0, false);
+        require(st.reclaimer_armed && st.prompt_count == 1 && st.seeds_released == 0,
+                "lazy-init chunk 2 begin(false) must re-arm even when vram.prefill_open was already open");
+    }
+
+    // Non-reclaimable configurations must report 0 reclaimable tier bytes:
+    // unified memory, non-elastic provider, non-residency provider, and probe/zero budget.
+    {
+        const auto uma_provider = make_provider(/*residency=*/true, /*elastic=*/true, /*unified=*/true);
+        const auto non_elastic_provider = make_provider(/*residency=*/true, /*elastic=*/false, /*unified=*/false);
+        const auto non_residency_provider = make_provider(/*residency=*/false, /*elastic=*/true, /*unified=*/false);
+        const auto discrete_provider = make_provider(/*residency=*/true, /*elastic=*/true, /*unified=*/false);
+
+        const struct {
+            const ssd::gpu::provider_v1 * provider;
+            bool probe_mode;
+            const char * label;
+        } cases[] = {
+            { &uma_provider,           false, "unified memory tier must report 0 discrete reclaimable bytes" },
+            { &non_elastic_provider,   false, "non-elastic provider must report 0 reclaimable bytes" },
+            { &non_residency_provider, false, "non-residency provider must report 0 reclaimable bytes" },
+            { &discrete_provider,      true,  "zero/probe vram budget must report 0 reclaimable bytes" },
+        };
+        for (const auto & c : cases) {
+            ssd::runtime_services services;
+            services.gpu = c.provider;
+            services.gpu_device = 0;
+            llama_ssd_executor_group runtime;
+            runtime.add(1, routed, configured.value, services, unread, c.probe_mode);
+            mock_sink_state st;
+            st.device_bytes = 8ULL << 30;
+            attach_mock(runtime.primary(), st);
+            require(runtime.reclaimable_tier_device_bytes_for(&services) == 0, c.label);
+        }
+    }
+
+    std::printf("case=multi_chunk_prefill_rearm_and_tier_avail status=PASS\n");
+}
+
 int main() {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), ggml_backend_free);
@@ -400,6 +618,7 @@ int main() {
         grovemoe_chexps_separation_case(cpu.get(), 1, false);
         grovemoe_chexps_separation_case(cpu.get(), 1, true);
         metis16_looped_latent_case(cpu.get());
+        multi_chunk_prefill_rearm_and_tier_avail_cases();
         std::printf("CPU_PREFILL_GRAPH_OK execution=not_run kda_validation=not_run\n");
         return 0;
     } catch (const std::exception & e) {

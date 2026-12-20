@@ -4576,7 +4576,7 @@ uint64_t policy_device_bytes(void * p) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return 0; }
     std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
-    return t->poisoned ? 0 : t->capacity_bytes;
+    return (t->poisoned || !t->elastic_active) ? 0 : t->capacity_bytes;
 }
 int policy_release_storage(void * p) {
     auto * t = static_cast<vk_tier *>(p);

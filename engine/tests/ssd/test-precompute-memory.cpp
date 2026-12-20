@@ -397,7 +397,8 @@ static void resident_prefill_ubatch_and_homes_protection() {
 
     // One-shot estimator & chunk-boundary snapping (e.g. 2669 tokens @ 0.263 MiB/tok):
     // 2048 fails (needed ~538.6 MiB); with 255 MiB available, raw = floor(0.95*2048*255/538.6) = 921
-    // -> snaps to 896 (3 balanced chunks: ceil(2669/896)=3) and reserves in 1 single probe!
+    // -> snaps to 896 (3 balanced chunks: ceil(2669/896)=3). Because 2 chunks could still fit below
+    // 2048, search verifies upward (1408 fails -> proves 2 chunks impossible) and keeps 896.
     {
         const uint64_t needed = uint64_t(2048.0 * 0.263 * 1048576.0);
         const uint64_t avail  = uint64_t(255.0 * 1048576.0);
@@ -413,7 +414,15 @@ static void resident_prefill_ubatch_and_homes_protection() {
             ++probes;
             return n <= 960;
         }, hint);
-        require(got == 896 && probes == 1, "guided search lands on 896 in 1 probe");
+        require(got == 896 && probes == 3, "guided search verifies 2-chunk upper bound and lands on 896");
+
+        // When 896 was underestimated and 2 chunks actually fit, search climbs to 1408 in 2 probes.
+        probes = 0;
+        const uint32_t climbed = llama_prefill_ubatch_search(2048, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 1500;
+        }, hint);
+        require(climbed == 1408 && probes == 2, "guided search must climb from 896 to 2-chunk 1408 when room exists");
     }
 
     // A repeat failure can give no useful estimate or suggest a needlessly tiny pass.
@@ -430,10 +439,11 @@ static void resident_prefill_ubatch_and_homes_protection() {
 
     const uint64_t bytes_per_row = 512ULL << 10;
     // Synthetic 4 GiB UMA heap. The Q3_K pass holds 8,192,000 bytes at 256 rows
-    // and 4,915,200 at 128. Releasing it is temporary, trimming other caches is not.
+    // and 4,915,200 at 128. Releasing it folds into proportional needed_bytes (not fixed keep),
+    // while trimming other caches increases available headroom.
     const auto pass_bytes = [](uint32_t rows) { return rows > 1 ? 1638400u + rows * 25600u : 0u; };
-    struct refit_case { uint32_t target, room_mib, trim_mib, expected; };
-    for (const auto c : {refit_case{256, 68, 0, 114}, refit_case{128, 34, 0, 55}, refit_case{256, 68, 8, 128}}) {
+    struct refit_case { uint32_t target, room_mib, trim_mib, expected, max_probes; };
+    for (const auto c : {refit_case{256, 68, 0, 121, 3}, refit_case{128, 34, 0, 60, 3}, refit_case{256, 68, 8, 128, 1}}) {
         const size_t headroom = size_t(256) << 20;
         const size_t capacity = headroom + (size_t(c.room_mib) << 20);
         size_t available = capacity - pass_bytes(c.target);
@@ -443,31 +453,46 @@ static void resident_prefill_ubatch_and_homes_protection() {
             *total = size_t(4) << 30;
             *free = *static_cast<size_t *>(dev->context);
         };
-        uint64_t keep = headroom;
-        llama_prefill_rollback_pass(&device, keep, [&]() { available += pass_bytes(c.target); });
+        llama_prefill_refit_failure fail;
+        fail.valid = true;
+        fail.failed_ubatch = c.target;
+        fail.limiting_dev = &device;
+        fail.limiting_keep = headroom;
+        fail.avail_bytes = available - headroom;
+        fail.needed_bytes = c.target * bytes_per_row;
+        llama_prefill_rollback_pass(&device, fail, [&]() { available += pass_bytes(c.target); });
         require(available == capacity, "refit must release the entire failed pass");
+        require(fail.limiting_keep == headroom, "pass rollback must not inflate fixed limiting_keep");
+        require(fail.needed_bytes == c.target * bytes_per_row + pass_bytes(c.target),
+                "pass rollback must fold released pass memory into proportional needed_bytes");
         available += size_t(c.trim_mib) << 20;
         llama_prefill_ubatch_hint hint;
         hint.requested_tokens = c.target;
         hint.min_step = 128;
         hint.target_already_failed = true;
+        const uint64_t avail_est = llama_prefill_effective_avail_bytes(
+            available, size_t(4) << 30, fail.limiting_keep, 0);
         hint.initial_probe = llama_prefill_estimate_ubatch(c.target, c.target, 1,
-                available - keep, c.target * bytes_per_row, hint.min_step);
+                avail_est, fail.needed_bytes, hint.min_step);
         uint32_t probes = 0;
         const uint32_t got = llama_prefill_ubatch_search(c.target, 1, [&](uint32_t n) {
             ++probes;
             return n * bytes_per_row + pass_bytes(n) <= available - headroom;
         }, hint);
-        require(got == c.expected && probes == 1, "refit must credit real cache gains but reserve space for the pass");
+        require(got == c.expected && probes <= c.max_probes,
+                "refit must credit real cache gains while scaling pass working memory with ubatch");
     }
     {
-        uint64_t keep = 0;
+        llama_prefill_refit_failure fail;
         bool released = false;
-        llama_prefill_rollback_pass(nullptr, keep, [&]() { released = true; });
-        require(released && keep == 0, "host refusals must roll back even without device telemetry");
+        llama_prefill_rollback_pass(nullptr, fail, [&]() { released = true; });
+        require(released && fail.limiting_keep == 0 && fail.needed_bytes == 0,
+                "host refusals must roll back even without device telemetry");
     }
 
     // The geometric probe can fail even though the measured estimate below one search step fits.
+    // Above the 512 homes-protection floor, search probes (512, failed) before touching <= 512,
+    // and still preserves the usable sub-step estimate when all larger sizes fail.
     for (uint32_t target : {256u, 16256u}) {
         llama_prefill_ubatch_hint hint;
         hint.requested_tokens = target == 256 ? 3840 : 23520;
@@ -480,8 +505,22 @@ static void resident_prefill_ubatch_and_homes_protection() {
             probes.push_back(n);
             return n <= 112;
         }, hint);
-        require(got == 106 && probes == std::vector<uint32_t>{target / 256 * 128, 106},
-                "a rejected half-size probe must preserve a usable sub-step estimate");
+        require(got == 106, "a rejected half-size probe must preserve a usable sub-step estimate");
+        if (target == 256) {
+            require(probes == std::vector<uint32_t>{128, 106},
+                    "below homes floor, rejected half-size probe jumps straight to sub-step estimate");
+        } else {
+            bool saw_above_floor = false;
+            bool saw_at_or_below_floor_before_513 = false;
+            bool saw_513 = false;
+            for (uint32_t p : probes) {
+                if (p > LLAMA_PREFILL_REFIT_HOMES_FLOOR) { saw_above_floor = true; }
+                if (p == LLAMA_PREFILL_REFIT_HOMES_FLOOR + 1) { saw_513 = true; }
+                if (p <= LLAMA_PREFILL_REFIT_HOMES_FLOOR && !saw_513) { saw_at_or_below_floor_before_513 = true; }
+            }
+            require(saw_above_floor && saw_513 && !saw_at_or_below_floor_before_513 && probes.back() == 106,
+                    "above homes floor, search must exhaust >512 probes before crossing to sub-step estimate");
+        }
         require(llama_prefill_ubatch_search(target, 1, [](uint32_t) { return false; }, hint) == 0,
                 "report failure when even one row is refused");
     }
@@ -545,10 +584,211 @@ static void resident_prefill_ubatch_and_homes_protection() {
     }
 }
 
+static void rollback_pass_scales_with_ubatch() {
+    // Reproduce a long 49,377-token prompt on a 24 GiB discrete GPU where F_total - keep is just
+    // 2 MiB above P(49377) (~1.15 GiB). Folding P(49377) into fixed limiting_keep collapsed avail
+    // to ~2 MiB (initial_probe = 4); folding it into proportional needed_bytes keeps the estimate
+    // near the true ceiling (>= 2048).
+    constexpr uint32_t target = 49377;
+    constexpr uint64_t total  = 24ULL << 30;
+    constexpr uint64_t keep   = 128ULL << 20;
+    const auto graph_bytes = [](uint32_t rows) -> uint64_t {
+        return uint64_t(rows) * (384ULL << 10);
+    };
+    const auto pass_bytes = [](uint32_t rows) -> uint64_t {
+        return rows > 1 ? (16ULL << 20) + uint64_t(rows) * (24ULL << 10) : 0ULL;
+    };
+
+    const uint64_t p_failed = pass_bytes(target);
+    const uint64_t g_failed = graph_bytes(target);
+    const uint64_t f_total  = keep + p_failed + (2ULL << 20);
+    size_t available = size_t(f_total - p_failed);
+    ggml_backend_device device{};
+    device.context = &available;
+    device.iface.get_memory = [](ggml_backend_dev_t dev, size_t * free, size_t * total_out) {
+        *total_out = size_t(total);
+        *free = *static_cast<size_t *>(dev->context);
+    };
+
+    llama_prefill_refit_failure fail;
+    fail.valid         = true;
+    fail.failed_ubatch = target;
+    fail.limiting_dev  = &device;
+    fail.limiting_keep = keep;
+    fail.avail_bytes   = available > keep ? available - keep : 0;
+    fail.needed_bytes  = g_failed;
+
+    llama_prefill_rollback_pass(&device, fail, [&]() { available += size_t(p_failed); });
+    require(available == size_t(f_total), "rollback_pass_scales_with_ubatch: pass was not fully released");
+    require(fail.limiting_keep == keep, "rollback_pass_scales_with_ubatch: pass bytes leaked into limiting_keep");
+    require(fail.needed_bytes == g_failed + p_failed, "rollback_pass_scales_with_ubatch: needed_bytes missing pass");
+    require(fail.avail_bytes == f_total - keep, "rollback_pass_scales_with_ubatch: avail_bytes not restored");
+
+    const uint64_t avail_for_est = llama_prefill_effective_avail_bytes(available, total, fail.limiting_keep, 0);
+    const uint32_t est = llama_prefill_estimate_ubatch(target, target, 1, avail_for_est, fail.needed_bytes, 128);
+    require(est >= 2048, "rollback_pass_scales_with_ubatch: initial_probe collapsed instead of scaling with ubatch");
+
+    llama_prefill_ubatch_hint hint;
+    hint.requested_tokens      = target;
+    hint.initial_probe         = est;
+    hint.min_step              = 128;
+    hint.target_already_failed = true;
+    const uint32_t got = llama_prefill_ubatch_search(target, 1, [&](uint32_t n) {
+        return graph_bytes(n) + pass_bytes(n) <= f_total - keep;
+    }, hint);
+    // True ceiling ~= 2909 (step-128 ceiling = 2816 -> 18 chunks). Refit must land at the
+    // optimal chunk count achievable on the 128-token search grid (>= 2048, not 4).
+    const uint32_t true_ceiling = uint32_t((f_total - keep - (16ULL << 20)) / ((384ULL + 24ULL) << 10));
+    const uint32_t step_ceiling = (true_ceiling / 128) * 128;
+    const uint32_t optimal_chunks = (target + step_ceiling - 1) / step_ceiling;
+    require(got >= 2048 && got <= true_ceiling && (target + got - 1) / got == optimal_chunks,
+            "rollback_pass_scales_with_ubatch: refit did not land at chunk-optimal ceiling");
+}
+
+static void search_climbs_past_underestimated_initial_probe() {
+    // Case 1: Adversarial initial_probe = 4 on 49,377 tokens (true limit 6144) must climb to 6144
+    // and never touch <= 512 while > 512 fits.
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 49377;
+        hint.initial_probe         = 4;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(49377, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 6144;
+        }, hint);
+        require(got == 6144, "adversarial initial_probe=4 on 49377 must climb to 6144");
+        for (uint32_t p : probes) {
+            require(p > LLAMA_PREFILL_REFIT_HOMES_FLOOR,
+                    "adversarial initial_probe=4 must not probe <= 512 before exhausting > 512");
+        }
+    }
+
+    // Case 2: Underestimated initial_probe = 768 (> 512) on 49,377 tokens (true limit 6144) must climb to 6144.
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 49377;
+        hint.initial_probe         = 768;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        const uint32_t got = llama_prefill_ubatch_search(49377, 1, [&](uint32_t n) {
+            return n <= 6144;
+        }, hint);
+        require(got == 6144, "underestimated initial_probe=768 must climb upward to 6144");
+    }
+
+    // Case 3: initial_probe = 122 on 557 tokens (true limit 512) must probe (512, 557) BEFORE touching <= 512,
+    // and climb to 512 (or chunk-optimal 2 chunks when requested_tokens = 557).
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 0;
+        hint.initial_probe         = 122;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 512;
+        }, hint);
+        require(got == 512, "initial_probe=122 on 557 (limit=512) must climb to 512");
+        require(!probes.empty() && probes[0] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[0] < 557,
+                "initial_probe=122 on 557 must probe (512, 557) before touching <= 512");
+    }
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 557;
+        hint.initial_probe         = 122;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 512;
+        }, hint);
+        require(!probes.empty() && probes[0] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[0] < 557,
+                "557-token prompt must probe (512, 557) before touching <= 512");
+        require(got >= 384 && (557 + got - 1) / got == 2,
+                "557-token prompt must climb out of 122 to optimal 2 chunks");
+    }
+    {
+        // When 540 actually fits above the 512 homes-protection floor, zero <= 512 probes may run.
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 557;
+        hint.initial_probe         = 122;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probes;
+        const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+            probes.push_back(n);
+            return n <= 540;
+        }, hint);
+        require(got > LLAMA_PREFILL_REFIT_HOMES_FLOOR && got <= 540,
+                "557-token prompt with limit=540 must stay above 512 homes floor");
+        for (uint32_t p : probes) {
+            require(p > LLAMA_PREFILL_REFIT_HOMES_FLOOR,
+                    "must not probe <= 512 when a size in (512, 557) fits");
+        }
+    }
+
+    // Case 4: Provably chunk-optimal initial_probe (15381 -> 7744, 2 chunks) must still return in 1 probe.
+    {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 15381;
+        hint.initial_probe         = 7744;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        uint32_t probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(15381, 1, [&](uint32_t n) {
+            ++probes;
+            return n <= 10000;
+        }, hint);
+        require(got == 7744 && probes == 1, "chunk-optimal 15381 -> 7744 must still short-circuit in 1 probe");
+    }
+}
+
+static void reclaimable_elastic_tier_avail() {
+    constexpr uint64_t total       = 24ULL << 30;
+    constexpr uint64_t free_raw    = 256ULL << 20;
+    constexpr uint64_t keep        = 128ULL << 20;
+    constexpr uint64_t reclaimable = 10ULL << 30;
+
+    // Without reclaimable elastic tier bytes, raw availability collapses to 128 MiB.
+    const uint64_t without_tier = llama_prefill_effective_avail_bytes(free_raw, total, keep, 0);
+    require(without_tier == (128ULL << 20), "raw free minus keep should equal 128 MiB");
+
+    // With 10 GiB of reclaimable elastic tier blocks, availability reflects the true ~10.125 GiB headroom.
+    const uint64_t with_tier = llama_prefill_effective_avail_bytes(free_raw, total, keep, reclaimable);
+    require(with_tier == reclaimable + (128ULL << 20),
+            "reclaimable elastic tier bytes must be added to discrete availability");
+
+    const uint64_t needed = 18ULL << 30;
+    const uint32_t est_no_tier   = llama_prefill_estimate_ubatch(49377, 49377, 1, without_tier, needed, 128);
+    const uint32_t est_with_tier = llama_prefill_estimate_ubatch(49377, 49377, 1, with_tier, needed, 128);
+    require(est_no_tier < 512 && est_with_tier >= 24576,
+            "elastic tier availability prevents catastrophic memo/refit collapse on full discrete tiers");
+
+    // Clamping and boundary checks: never exceed total - keep, handle overflow, total == 0, free > total.
+    require(llama_prefill_effective_avail_bytes(20ULL << 30, total, keep, 10ULL << 30) == total - keep,
+            "free + reclaimable must clamp to total_bytes");
+    require(llama_prefill_effective_avail_bytes(free_raw, total, keep, UINT64_MAX) == total - keep,
+            "reclaimable overflow must clamp cleanly to total_bytes");
+    require(llama_prefill_effective_avail_bytes(free_raw, 0, keep, reclaimable) == 0,
+            "zero total_bytes must return zero availability");
+    require(llama_prefill_effective_avail_bytes(total + 1, total, keep, reclaimable) == reclaimable - keep,
+            "bogus free > total must reset free to 0 before adding reclaimable tier bytes");
+    require(llama_prefill_effective_avail_bytes(64ULL << 20, total, keep, 0) == 0,
+            "effective_free <= keep must saturate to zero");
+}
+
 int main() {
     cells_partial_insert_oom();
     refit_search_holds_selected();
     resident_prefill_ubatch_and_homes_protection();
+    rollback_pass_scales_with_ubatch();
+    search_climbs_past_underestimated_initial_probe();
+    reclaimable_elastic_tier_avail();
     llama_model model(llama_model_default_params());
     model.hparams = {};
     model.arch = LLM_ARCH_LLAMA;

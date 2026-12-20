@@ -266,13 +266,16 @@ int main() {
     inputs.set("tier.max_slots", "53");
 
     // Non-global uniform policy keeps the same single allocation
-    // even when the process-wide elastic request is present.
+    // even when the process-wide elastic request is present, and must not report reclaimable elastic bytes.
     inputs.set("tier.global", "0");
     {
         tier t(2*stride, inputs.tier_policy());int slot=-1;
         t.begin(19,1,true);lifecycle_prepare(t,&key,1,&slot);t.finish(output.data(),256);
         require(!t.elastic_active && t.arena && t.blocks.empty() &&
                 t.slot_base(1)==t.arena+stride,"non-global path no longer uses its single arena");
+        const auto * policy = ssd_vram_policy_get_api();
+        require(policy && policy->device_bytes(&t) == 0,
+                "non-elastic arena must report 0 reclaimable device_bytes");
     }
 
     // Replacements are priced from the second decode token, by the costs the sink reports for each layer of the first
@@ -381,7 +384,15 @@ int main() {
             t.phase_complete(true);
             const uint64_t load_prompt=t.prompt_count;
             t.begin(23,0,false);
-            require(t.prompt_count==load_prompt+1,"a prefill after a decode phase without tokens did not begin a prompt");
+            require(t.prompt_count==load_prompt+1 && t.reclaimer_armed,
+                    "a prefill after a decode phase without tokens did not begin a prompt and arm reclaimer");
+            t.phase_complete(false);
+            require(!t.reclaimer_armed && t.prompt_open,
+                    "chunk 1 phase_complete(false) did not disarm reclaimer while keeping prompt open");
+            const uint64_t seeds_before_chunk2=t.seeds_released;
+            t.begin(23,0,false);
+            require(t.reclaimer_armed && t.prompt_count==load_prompt+1 && t.seeds_released==seeds_before_chunk2,
+                    "chunk 2 begin(false) did not re-arm reclaimer without double-counting prompt or releasing seeds");
             t.table->adopt_preloaded(&used,1);
             ssd_vram_request cold=r;cold.expert=6;
             t.plan_sink_seeds(&cold,1,{2});
