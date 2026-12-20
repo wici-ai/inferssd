@@ -541,10 +541,9 @@ private:
         memory,    // memory/working-set/buffer allocation refusal
     };
     struct reserve_failure_info {
-        reserve_failure_kind            kind             = reserve_failure_kind::none;
-        bool                            host_constrained = false;
-        ggml_backend_dev_t              limiting_dev     = nullptr;
-        std::vector<ggml_backend_dev_t> constrained_devs;
+        reserve_failure_kind kind             = reserve_failure_kind::none;
+        bool                 host_constrained = false;
+        ggml_backend_dev_t   limiting_dev     = nullptr;
     };
     reserve_failure_info last_reserve_failure;
     using prefill_refit_failure = llama_prefill_refit_failure;

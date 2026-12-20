@@ -513,6 +513,7 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+    int last_failed_buffer_id;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -562,6 +563,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     }
     galloc->auto_reserve = true;
     galloc->n_buffers = n_bufs;
+    galloc->last_failed_buffer_id = -1;
 
     return galloc;
 }
@@ -1705,6 +1707,7 @@ static bool ggml_gallocr_buffer_needs_realloc(ggml_gallocr_t galloc, int i, size
 }
 
 static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
+    galloc->last_failed_buffer_id = -1;
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -1746,6 +1749,7 @@ static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
                 }
             }
             if (!no_alloc && galloc->buffers[i] == NULL) {
+                galloc->last_failed_buffer_id = i;
                 GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                 return false;
             }
@@ -1964,6 +1968,10 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+int ggml_gallocr_get_last_failed_buffer(ggml_gallocr_t galloc) {
+    return galloc ? galloc->last_failed_buffer_id : -1;
 }
 
 uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc) {

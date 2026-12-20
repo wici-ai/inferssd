@@ -344,10 +344,22 @@ extern "C" {
     // admission between prepare and reserve, then allocate the prepared graph.
     // Do not mutate or re-split it. Reset/failure invalidates the transaction;
     // discard that graph before starting another one.
+    enum ggml_backend_sched_reserve_failure {
+        GGML_BACKEND_SCHED_RESERVE_FAIL_NONE      = 0,
+        GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT = 1,
+        GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER    = 2,
+        GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH   = 3,
+    };
+
     GGML_API bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);
     GGML_API bool ggml_backend_sched_prepared_needs_realloc(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API bool ggml_backend_sched_alloc_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    // Cause and failing backend index (or -1) of the most recent prepare_graph/reserve call.
+    // Preserved across ggml_backend_sched_reset() until the next prepare_graph/reserve attempt.
+    GGML_API enum ggml_backend_sched_reserve_failure ggml_backend_sched_get_reserve_failure(
+        ggml_backend_sched_t sched,
+        int * failed_backend_id);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);

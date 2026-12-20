@@ -275,3 +275,15 @@ const ssd::runtime_services * llama_ssd_context::bound_services_for(ggml_backend
     if (found != additional_devices.end()) { return &found->second.services; }
     return dev == primary_device && services.gpu ? &services : nullptr;
 }
+
+ggml_backend_dev_t llama_ssd_context::device_for(const ssd::runtime_services & target) const {
+    if (&target == &services) {
+        return primary_device;
+    }
+    for (const auto & entry : additional_devices) {
+        if (&entry.second.services == &target) {
+            return entry.first;
+        }
+    }
+    return nullptr;
+}
