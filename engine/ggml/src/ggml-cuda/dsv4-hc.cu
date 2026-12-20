@@ -148,6 +148,70 @@ static __global__ void dsv4_hc_pre_vec4_f32(
         const int64_t sx2_4,
         const int64_t nbw0,
         const int64_t nbw1,
+        const int64_t sd1_4) {
+    const int64_t iv0    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+
+    for (int64_t b = blockIdx.y; b < n_tokens; b += gridDim.y) {
+        const float4 * xb = x + b * sx2_4;
+        const char   * wb = w + b * nbw1;
+        float4       * db = dst + b * sd1_4;
+
+        float wv[c_hc];
+#pragma unroll
+        for (int h = 0; h < c_hc; ++h) {
+            wv[h] = *(const float *) (wb + h * nbw0);
+        }
+
+        if constexpr (c_hc == 4) {
+            const float w0 = wv[0];
+            const float w1 = wv[1];
+            const float w2 = wv[2];
+            const float w3 = wv[3];
+            for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                const float4 v0 = xb[0 * sx1_4 + iv];
+                const float4 v1 = xb[1 * sx1_4 + iv];
+                const float4 v2 = xb[2 * sx1_4 + iv];
+                const float4 v3 = xb[3 * sx1_4 + iv];
+                db[iv] = make_float4(
+                    v0.x * w0 + v1.x * w1 + v2.x * w2 + v3.x * w3,
+                    v0.y * w0 + v1.y * w1 + v2.y * w2 + v3.y * w3,
+                    v0.z * w0 + v1.z * w1 + v2.z * w2 + v3.z * w3,
+                    v0.w * w0 + v1.w * w1 + v2.w * w2 + v3.w * w3);
+            }
+        } else {
+            for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                const float4 v0 = xb[0 * sx1_4 + iv];
+                float s0 = v0.x * wv[0];
+                float s1 = v0.y * wv[0];
+                float s2 = v0.z * wv[0];
+                float s3 = v0.w * wv[0];
+#pragma unroll
+                for (int h = 1; h < c_hc; ++h) {
+                    const float4 v = xb[h * sx1_4 + iv];
+                    const float  c = wv[h];
+                    s0 += v.x * c;
+                    s1 += v.y * c;
+                    s2 += v.z * c;
+                    s3 += v.w * c;
+                }
+                db[iv] = make_float4(s0, s1, s2, s3);
+            }
+        }
+    }
+}
+
+template <int c_hc>
+static __global__ void dsv4_hc_pre_vec4_typed_f32(
+        const float4 * __restrict__ x,
+        const char   * __restrict__ w,
+        float4       * __restrict__ dst,
+        const int64_t n_vec,
+        const int64_t n_tokens,
+        const int64_t sx1_4,
+        const int64_t sx2_4,
+        const int64_t nbw0,
+        const int64_t nbw1,
         const int64_t sd1_4,
         const int     w_type) {
     const int64_t iv0    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -384,6 +448,108 @@ static __global__ void dsv4_hc_pre_gated_f32(
 
 template <bool has_comb, int c_hc, bool fused_post_act = false>
 static __global__ void dsv4_hc_post_vec4_f32(
+        const float4 * x,
+        const float4 * residual,
+        const float  * post,
+        const float  * comb,
+        float4       * dst,
+        int64_t n_vec,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx1_4,
+        int64_t sr1_4,
+        int64_t sr2_4,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sc0,
+        int64_t sc1,
+        int64_t sc2,
+        int64_t sd1_4,
+        int64_t sd2_4,
+        float   post_pre_scale  = 1.0f,
+        float   post_post_scale = 1.0f) {
+    const int64_t iv0    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+
+    for (int64_t it = blockIdx.z; it < n_tokens; it += gridDim.z) {
+        const float4 * xt = x        + it * sx1_4;
+        const float4 * rt = residual + it * sr2_4;
+        float4       * dt = dst      + it * sd2_4;
+
+        for (int64_t idst = blockIdx.y; idst < hc; idst += gridDim.y) {
+            float post_w = post[idst * sp0 + it * sp1];
+            if constexpr (fused_post_act) {
+                post_w = post_post_scale * (1.0f / (1.0f + expf(-(post_pre_scale * post_w))));
+            } else {
+                (void) post_pre_scale;
+                (void) post_post_scale;
+            }
+            float4 * dtd = dt + idst * sd1_4;
+
+            if constexpr (has_comb) {
+                if constexpr (c_hc > 0) {
+                    float cw[c_hc > 0 ? c_hc : 1];
+#pragma unroll
+                    for (int isrc = 0; isrc < c_hc; ++isrc) {
+                        cw[isrc] = comb[idst * sc0 + isrc * sc1 + it * sc2];
+                    }
+                    for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                        const float4 xv = xt[iv];
+                        float sum0 = xv.x * post_w;
+                        float sum1 = xv.y * post_w;
+                        float sum2 = xv.z * post_w;
+                        float sum3 = xv.w * post_w;
+#pragma unroll
+                        for (int isrc = 0; isrc < c_hc; ++isrc) {
+                            const float4 rv = rt[isrc * sr1_4 + iv];
+                            const float c = cw[isrc];
+                            sum0 += rv.x * c;
+                            sum1 += rv.y * c;
+                            sum2 += rv.z * c;
+                            sum3 += rv.w * c;
+                        }
+                        dtd[iv] = make_float4(sum0, sum1, sum2, sum3);
+                    }
+                } else {
+                    for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                        const float4 xv = xt[iv];
+                        float sum0 = xv.x * post_w;
+                        float sum1 = xv.y * post_w;
+                        float sum2 = xv.z * post_w;
+                        float sum3 = xv.w * post_w;
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            const float4 rv = rt[isrc * sr1_4 + iv];
+                            const float c = comb[idst * sc0 + isrc * sc1 + it * sc2];
+                            sum0 += rv.x * c;
+                            sum1 += rv.y * c;
+                            sum2 += rv.z * c;
+                            sum3 += rv.w * c;
+                        }
+                        dtd[iv] = make_float4(sum0, sum1, sum2, sum3);
+                    }
+                }
+            } else {
+                (void) comb;
+                (void) sc0;
+                (void) sc1;
+                (void) sc2;
+                const float4 * rtd = rt + idst * sr1_4;
+                for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                    const float4 xv = xt[iv];
+                    const float4 rv = rtd[iv];
+                    dtd[iv] = make_float4(
+                        xv.x * post_w + rv.x,
+                        xv.y * post_w + rv.y,
+                        xv.z * post_w + rv.z,
+                        xv.w * post_w + rv.w);
+                }
+            }
+        }
+    }
+}
+
+template <bool has_comb, int c_hc, bool fused_post_act = false>
+static __global__ void dsv4_hc_post_vec4_typed_f32(
         const float4 * x,
         const float4 * residual,
         const char   * post,
@@ -680,12 +846,21 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const int block_size = dsv4_hc_pick_block_size(n_vec * n_tokens);
                 const dim3 block_dims((unsigned int) block_size, 1, 1);
                 const dim3 block_nums((unsigned int) ((n_vec + block_size - 1) / block_size), grid_y, 1);
-                dsv4_hc_pre_vec4_f32<c_hc><<<block_nums, block_dims, 0, ctx.stream()>>>(
-                        (const float4 *) x->data, w_d, (float4 *) dst->data,
-                        n_vec, n_tokens,
-                        (int64_t) (x->nb[1] / sizeof(float4)), (int64_t) (x->nb[2] / sizeof(float4)),
-                        (int64_t) weights->nb[0], nbw1,
-                        (int64_t) (dst->nb[1] / sizeof(float4)), w_type);
+                if (weights->type == GGML_TYPE_F32) {
+                    dsv4_hc_pre_vec4_f32<c_hc><<<block_nums, block_dims, 0, ctx.stream()>>>(
+                            (const float4 *) x->data, w_d, (float4 *) dst->data,
+                            n_vec, n_tokens,
+                            (int64_t) (x->nb[1] / sizeof(float4)), (int64_t) (x->nb[2] / sizeof(float4)),
+                            (int64_t) weights->nb[0], nbw1,
+                            (int64_t) (dst->nb[1] / sizeof(float4)));
+                } else {
+                    dsv4_hc_pre_vec4_typed_f32<c_hc><<<block_nums, block_dims, 0, ctx.stream()>>>(
+                            (const float4 *) x->data, w_d, (float4 *) dst->data,
+                            n_vec, n_tokens,
+                            (int64_t) (x->nb[1] / sizeof(float4)), (int64_t) (x->nb[2] / sizeof(float4)),
+                            (int64_t) weights->nb[0], nbw1,
+                            (int64_t) (dst->nb[1] / sizeof(float4)), w_type);
+                }
                 return;
             }
             const int block_size = dsv4_hc_pick_block_size(n_embd * n_tokens);
@@ -765,20 +940,39 @@ static void dsv4_hc_post_launch(
         const int block_size = dsv4_hc_pick_block_size(n_vec * hc * n_tokens);
         const dim3 block_dims((unsigned int) block_size, 1, 1);
         const dim3 block_nums((unsigned int) ((n_vec + block_size - 1) / block_size), grid_y, grid_z);
+        const bool all_f32 = (post->type == GGML_TYPE_F32) && (comb == nullptr || comb->type == GGML_TYPE_F32);
+        const int64_t sp0 = (int64_t) (post->nb[0] / sizeof(float));
+        const int64_t sp1 = post->ne[1] == 1 ? 0 : (int64_t) (post->nb[1] / sizeof(float));
+        const int64_t sc0 = comb ? (int64_t) (comb->nb[0] / sizeof(float)) : 0;
+        const int64_t sc1 = comb ? (int64_t) (comb->nb[1] / sizeof(float)) : 0;
+        const int64_t sc2 = (comb && comb->ne[2] != 1) ? (int64_t) (comb->nb[2] / sizeof(float)) : 0;
         const auto launch_post_vec4 = [&](auto has_comb_tag, auto hc_tag) {
             constexpr bool has_comb = decltype(has_comb_tag)::value;
             constexpr int  c_hc     = decltype(hc_tag)::value;
-            dsv4_hc_post_vec4_f32<has_comb, c_hc, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
-                    (const float4 *) x->data, (const float4 *) residual->data,
-                    (const char *) post->data, comb ? (const char *) comb->data : nullptr, (float4 *) dst->data,
-                    n_vec, hc, n_tokens,
-                    (int64_t) (x->nb[1] / sizeof(float4)),
-                    (int64_t) (residual->nb[1] / sizeof(float4)), (int64_t) (residual->nb[2] / sizeof(float4)),
-                    nbp0, nbp1,
-                    nbc0, nbc1, nbc2,
-                    (int64_t) (dst->nb[1] / sizeof(float4)), (int64_t) (dst->nb[2] / sizeof(float4)),
-                    post_type, comb_type,
-                    post_pre_scale, post_post_scale);
+            if (all_f32) {
+                dsv4_hc_post_vec4_f32<has_comb, c_hc, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
+                        (const float4 *) x->data, (const float4 *) residual->data,
+                        (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float4 *) dst->data,
+                        n_vec, hc, n_tokens,
+                        (int64_t) (x->nb[1] / sizeof(float4)),
+                        (int64_t) (residual->nb[1] / sizeof(float4)), (int64_t) (residual->nb[2] / sizeof(float4)),
+                        sp0, sp1,
+                        sc0, sc1, sc2,
+                        (int64_t) (dst->nb[1] / sizeof(float4)), (int64_t) (dst->nb[2] / sizeof(float4)),
+                        post_pre_scale, post_post_scale);
+            } else {
+                dsv4_hc_post_vec4_typed_f32<has_comb, c_hc, fused_post_act><<<block_nums, block_dims, 0, ctx.stream()>>>(
+                        (const float4 *) x->data, (const float4 *) residual->data,
+                        (const char *) post->data, comb ? (const char *) comb->data : nullptr, (float4 *) dst->data,
+                        n_vec, hc, n_tokens,
+                        (int64_t) (x->nb[1] / sizeof(float4)),
+                        (int64_t) (residual->nb[1] / sizeof(float4)), (int64_t) (residual->nb[2] / sizeof(float4)),
+                        nbp0, nbp1,
+                        nbc0, nbc1, nbc2,
+                        (int64_t) (dst->nb[1] / sizeof(float4)), (int64_t) (dst->nb[2] / sizeof(float4)),
+                        post_type, comb_type,
+                        post_pre_scale, post_post_scale);
+            }
         };
         if (comb) {
             if (hc == 3) {
