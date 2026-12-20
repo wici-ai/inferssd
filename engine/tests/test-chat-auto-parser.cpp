@@ -2682,6 +2682,10 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             check_f1_prefix_pattern("F1 non-greedy printable-ascii prefix", "^[ -~]*?(<ctrl3>).*$", true);
             check_f1_prefix_pattern("F1 non-greedy negated-lt prefix", "^[^<]*?(<ctrl3>).*$", false);
             check_f1_prefix_pattern("F1 non-greedy capture alternation", "^.*?(<ctrl3>|<ctrl4>).*$", true);
+            check_f1_prefix_pattern("F5 empty leading capture group", "^(\\s*).*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F5 capture inside positive lookahead", "^.*?(?=(<ctrl3>)).*$", true);
+            check_f1_prefix_pattern("F5 top-level alternation with full-match branch", "(<ctrl4>)|<ctrl3>", true);
+            check_f1_prefix_pattern("F5 non-capturing alternation with full-match branch", "(?:(<ctrl4>)|<ctrl3>)", true);
         }
 
         // F2: overlapping trigger patterns must preserve configured pattern order rather than
