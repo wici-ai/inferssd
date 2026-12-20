@@ -613,7 +613,7 @@ struct expert_cache {
         const bool resident_only = guard_reclaim && !strict && arena && target != 0;
         if (resident_only && !stats.committed_bytes) { return before; }
         const auto idle = [resident_only](const entry & e) {
-            return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+            return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
         };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
@@ -945,7 +945,7 @@ struct expert_cache {
             return;
         }
         const auto idle = [](const entry & e) {
-            return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+            return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
         };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
@@ -2111,14 +2111,12 @@ struct expert_cache {
         return e.enabled && e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
     }
     // The slots a prefill read-ahead for `layer_id`, planned in the call for `calling`, may borrow once the layer has
-    // no slot of its own left (prefetch_reserve), in the order its plan takes them (prefetch_borrow): idle slots of any
-    // layer but these two, the calling one's entries being what its call is about to read. A borrowed slot serves the
-    // borrower's prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so that
-    // a pass's read-ahead cycles one pool of slots, as large at the pass's first layers as at its last. The order costs
-    // the pass the least first: empty slots, then backups, then the coldest entries of the layers this pass finished
-    // (ones a later pass or decode may read), then the coldest of the layers it has yet to reach (ones this pass may
-    // read). The first `costless` hold nothing the pass reads again; the rest may each cost the pass a hit. Ranked once
-    // a plan: while a plan is made nothing else takes a slot, and its own layer's are not here.
+    // no slot of its own left (prefetch_reserve), in the order its plan takes them (prefetch_borrow): idle empty or
+    // redundant VRAM-backup slots of any other layer with compatible stride. A borrowed slot serves the borrower's
+    // prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so unique valid
+    // RAM entries of other layers are never lent or destroyed. Ranked once a plan: empty slots first, then VRAM
+    // backups; within each rank, smallest compatible donor stride first (when allocation != global) so smaller-stride
+    // borrowers preserve larger-stride empty slots for larger-stride layers. Every returned slot is costless.
     struct lendable_slots {
         std::vector<size_t> order;
         size_t costless = 0;
@@ -2128,6 +2126,7 @@ struct expert_cache {
         if (!prefill_read || paused || !stats.budget_bytes || !arena || !stride) { return slots; }
         struct candidate {
             int rank;
+            uint64_t donor_stride; // smallest compatible stride first when allocation != global
             std::pair<uint64_t, double> score; // as colder() compares two entries
             uint64_t touch;
             size_t index;
@@ -2139,22 +2138,25 @@ struct expert_cache {
             // a slot of another layer holds the borrower's expert only when it is as large as the borrower's own
             if (l.id == calling || l.id == layer_id || (allocation != global && l.stride < borrower->stride)) { continue; }
             find_backups(l, size_t(&l - layers.data()));
+            const uint64_t donor_stride = allocation != global ? l.stride : 0;
             for (size_t i = l.begin; i < l.begin + l.count; ++i) {
                 const auto & e = entries[i];
                 if (!lendable_now(e)) { continue; }
-                const int rank = !e.valid ? 0 : backup_slots[i - l.begin] ? 1 : l.id < calling ? 2 : 3;
+                if (e.valid && !backup_slots[i - l.begin]) { continue; }
+                const int rank = !e.valid ? 0 : 1;
                 const auto cold = rank && policy != lru ? score(e.layer_index, e.id) : std::pair<uint64_t, double>{};
-                candidates.push_back({ rank, cold, rank ? e.last_touch : 0, i });
+                candidates.push_back({ rank, donor_stride, cold, rank ? e.last_touch : 0, i });
             }
         }
         std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
-            return std::tie(a.rank, a.score, a.touch, a.index) < std::tie(b.rank, b.score, b.touch, b.index);
+            return std::tie(a.rank, a.donor_stride, a.score, a.touch, a.index) <
+                   std::tie(b.rank, b.donor_stride, b.score, b.touch, b.index);
         });
         slots.order.reserve(candidates.size());
         for (const auto & c : candidates) {
             slots.order.push_back(c.index);
-            slots.costless += c.rank < 3;
         }
+        slots.costless = slots.order.size();
         return slots;
     }
     // A grouped prefill's call for `layer_id`, its requests known: of the layer's entries its prefill read could serve

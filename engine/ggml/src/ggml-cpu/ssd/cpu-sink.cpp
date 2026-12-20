@@ -849,10 +849,8 @@ struct ssd_cpu_sink {
         int32_t window_layer = -1;
         bool window_open = false;
         int32_t pass_layer = -1;                   // the last grouped-prefill call's layer: a pass runs in layer order
-        // The pass so far (run_mutex): its idle windows, and of the entries its calls' prefill reads could serve (what
-        // the read-ahead read for them aside), how many there were and how many the calls used.
+        // The pass so far (run_mutex): its idle windows.
         std::vector<double> pass_windows_us;
-        uint64_t pass_retained = 0, pass_retained_used = 0;
         // The plan in progress (io_mutex): experts issued, landed whole, failed.
         uint64_t issued = 0, landed = 0, failed = 0;
         // The cache slots the handover published for the call in progress: its prefill read counts the hits among them.
@@ -4165,7 +4163,6 @@ struct ssd_cpu_sink {
     void lookahead_end_pass() {
         lookahead.pass_layer = -1;
         lookahead.pass_windows_us.clear();
-        lookahead.pass_retained = lookahead.pass_retained_used = 0;
     }
     void lookahead_quiesce() {
         {
@@ -4250,8 +4247,8 @@ struct ssd_cpu_sink {
     // decode prefetch takes one: a free slot first, else the coldest entry of an expert the prediction does not name),
     // else one of the layer's fresh slots, which have no pages yet (decode's admissions commit them as they fill the
     // cache: the read-ahead commits them earlier, within the cache's budget, and its expert stays in its own layer),
-    // else one other layers lend (prefetch_borrow): first those that hold nothing the pass reads again, then entries
-    // of layers it has yet to reach, each a hit the pass loses as often as its calls so far used what they retained.
+    // else one other layers lend (prefetch_borrow): only idle empty or redundant VRAM-backup slots, so borrowing
+    // never evicts unique valid RAM entries of other layers.
     // The fresh slots' room comes from the host ledger as a decode admission's does (sink_cache::take_fresh), for the
     // plan at once; a ledger without it leaves the plan the one made without fresh slots.
     // The I/O thread reads them in that order from the end of this call's reads until the next call starts, whatever
@@ -4295,19 +4292,6 @@ struct ssd_cpu_sink {
         std::iota(ids.begin(), ids.end(), 0);
         std::vector<uint8_t> held(size_t(experts), 0);
         vram.held(next, ids.data(), experts, held.data());
-        // The calling layer's entries its prefill read could serve, what its read-ahead read aside, and those its
-        // routes use: over the pass so far, the chance an entry of a layer the pass has yet to reach is a hit it loses.
-        {
-            std::vector<uint8_t> requested(size_t(experts), 0);
-            for (const auto & request : requests) {
-                if (request.id >= 0 && request.id < experts) { requested[size_t(request.id)] = 1; }
-            }
-            const auto retained = cache.retained_use(layer, requested, lookahead.landed_entries);
-            lookahead.pass_retained += retained.first;
-            lookahead.pass_retained_used += retained.second;
-        }
-        const double unreached_use = ssd::place::prefetch_use_probability(lookahead.pass_retained_used,
-            lookahead.pass_retained);
         // The experts the prediction names (P > 0); the next layer's entries of those keep their slots, as the decode
         // prefetch keeps the hint's: a read takes the slot of an entry the prediction does not name.
         std::vector<double> use(size_t(experts), 0.0);
@@ -4365,15 +4349,13 @@ struct ssd_cpu_sink {
                 bool resolved = true;
                 for (int role = 0; role < 3 && resolved; ++role) { resolved = source_of(next_index, read.expert, role, &read.role[role]); }
                 if (!resolved) { ++unresolved; ++skipped; continue; }
-                double gain = use[size_t(read.expert)];
+                const double gain = use[size_t(read.expert)];
                 read.entry = cache.prefetch_reserve(next, read.expert, read.role, &keep, &read.prior, fresh);
                 if (read.entry == -2) { ++skipped; continue; } // cached, or on its way
                 if (read.entry < 0) {                           // the layer has no idle slot left: one another layer lends
                     if (!ranked) { lendable = cache.lendable(next, layer); ranked = true; }
                     if (lent_next >= lendable.order.size()) { ++r.no_slot; break; }
-                    // past the slots that hold nothing the pass reads again, each may cost it a hit
-                    if (lent_next >= lendable.costless) { gain -= unreached_use; }
-                    if (!(gain > 0)) { break; }
+                    // lendable() only returns empty or redundant VRAM-backup slots (every slot is costless).
                     read.entry = cache.prefetch_borrow(lendable.order[lent_next++], next, read.expert, read.role,
                         &read.prior);
                     if (read.entry < 0) { ++r.no_slot; break; }
