@@ -118,9 +118,10 @@ struct llama_grammar_parser {
 };
 
 struct llama_grammar_trigger_match {
-    size_t start           = std::string::npos;
-    size_t end             = std::string::npos;
-    bool   used_full_match = false;
+    size_t start          = std::string::npos;
+    size_t end            = std::string::npos;
+    size_t full_match_pos = std::string::npos;
+    size_t winning_group  = 0;
 };
 
 struct llama_grammar_trigger_pattern {

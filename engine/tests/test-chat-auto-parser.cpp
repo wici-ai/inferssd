@@ -2686,6 +2686,53 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             check_f1_prefix_pattern("F5 capture inside positive lookahead", "^.*?(?=(<ctrl3>)).*$", true);
             check_f1_prefix_pattern("F5 top-level alternation with full-match branch", "(<ctrl4>)|<ctrl3>", true);
             check_f1_prefix_pattern("F5 non-capturing alternation with full-match branch", "(?:(<ctrl4>)|<ctrl3>)", true);
+            check_f1_prefix_pattern("F5 nested capture inside empty outer capture lookahead", "^.*?((?=(<ctrl3>))).*$", true);
+            check_f1_prefix_pattern("F5 later nonselecting capture after lookahead capture", "^(?=.*?(<ctrl3>))(.*)$", true);
+            check_f1_prefix_pattern("F5 anchored non-capturing alternation with capture branch", "^(?:<ctrl3>|.*?text (<ctrl3>)).*$", true);
+
+            // Verify prefixed ordinary prose with ^.*?((?=(<ctrl3>))).*$ stays unconstrained
+            // (rejecting byte 8 must not cause a spurious full-match replay at byte 0), and a
+            // subsequent real control ID enforces '{' while rejecting EOS and 'x'.
+            {
+                const char * nested_la_pats[] = { "^.*?((?=(<ctrl3>))).*$" };
+                sampler_ptr smpl_la(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        nested_la_pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F5 prefixed prose nested-lookahead sampler created", smpl_la != nullptr)) {
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, "Mention <ctrl3>", false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_la.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' stays unconstrained without error", ordinary_ok)) {
+                        t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' keeps EOS allowed",
+                            sampler_allowed(smpl_la.get(), eos));
+                        t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' keeps 'x' allowed",
+                            sampler_allowed(smpl_la.get(), tok_x));
+
+                        bool real_ok = true;
+                        try {
+                            llama_sampler_accept(smpl_la.get(), ctrl3_id);
+                        } catch (const std::exception &) {
+                            real_ok = false;
+                        }
+                        if (t.assert_true("F5 prefixed prose accepts subsequent real control <ctrl3>", real_ok)) {
+                            t.assert_true("F5 prefixed prose allows '{' after real <ctrl3>",
+                                sampler_allowed(smpl_la.get(), tok_lbrace));
+                            t.assert_true("F5 prefixed prose rejects EOS before '{'",
+                                !sampler_allowed(smpl_la.get(), eos));
+                            t.assert_true("F5 prefixed prose rejects 'x' before '{'",
+                                !sampler_allowed(smpl_la.get(), tok_x));
+                        }
+                    }
+                }
+            }
         }
 
         // F2: overlapping trigger patterns must preserve configured pattern order rather than

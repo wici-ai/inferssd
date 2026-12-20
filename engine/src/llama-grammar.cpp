@@ -434,19 +434,21 @@ static llama_grammar_trigger_match llama_grammar_regex_find_match_from(
         size_t              search_offset) {
     auto make_match = [search_offset](const std::smatch & match) -> llama_grammar_trigger_match {
         // get from the first matched capturing group to the end of the string
-        size_t start = std::string::npos;
+        size_t start         = std::string::npos;
+        size_t winning_group = 0;
         for (auto i = 1u; i < match.size(); i++) {
             if (match.length(i) > 0) {
-                start = search_offset + (size_t) match.position(i);
+                start         = search_offset + (size_t) match.position(i);
+                winning_group = i;
                 break;
             }
         }
-        const bool used_full_match = (start == std::string::npos);
-        if (used_full_match) {
-            start = search_offset + (size_t) match.position(0);
+        const size_t full_match_pos = search_offset + (size_t) match.position(0);
+        if (start == std::string::npos) {
+            start = full_match_pos;
         }
-        const size_t end = search_offset + (size_t) (match.position(0) + match.length(0));
-        return { start, end, used_full_match };
+        const size_t end = full_match_pos + (size_t) match.length(0);
+        return { start, end, full_match_pos, winning_group };
     };
 
     if (is_full_anchored) {
@@ -534,251 +536,924 @@ static std::string llama_grammar_build_excluded_starts_lookahead(
     return "(?!" + expr + "$)";
 }
 
-static size_t llama_grammar_find_matching_paren(const std::string & seg, size_t open_pos) {
-    bool escaped       = false;
-    bool in_char_class = false;
-    int  depth         = 1;
-    for (size_t i = open_pos + 1; i < seg.size(); ++i) {
-        const char c = seg[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (c == '\\') {
-            escaped = true;
-            continue;
-        }
-        if (in_char_class) {
-            if (c == ']') {
-                in_char_class = false;
-            }
-            continue;
-        }
-        if (c == '[') {
-            in_char_class = true;
-            continue;
-        }
-        if (c == '(') {
-            ++depth;
-        } else if (c == ')') {
-            if (--depth == 0) {
-                return i;
-            }
-        }
-    }
-    return std::string::npos;
-}
-
-// Convert every capturing group '(' in seg to '(?:' while preserving escapes, character
-// classes, and existing '(?...' groups so capture group indices remain unchanged.
-static std::string llama_grammar_strip_captures(const std::string & seg) {
-    std::string out;
-    out.reserve(seg.size() + 16);
-    bool escaped       = false;
-    bool in_char_class = false;
-    for (size_t i = 0; i < seg.size(); ++i) {
-        const char c = seg[i];
-        if (escaped) {
-            out.push_back(c);
-            escaped = false;
-            continue;
-        }
-        if (c == '\\') {
-            out.push_back(c);
-            escaped = true;
-            continue;
-        }
-        if (in_char_class) {
-            out.push_back(c);
-            if (c == ']') {
-                in_char_class = false;
-            }
-            continue;
-        }
-        if (c == '[') {
-            out.push_back(c);
-            in_char_class = true;
-            continue;
-        }
-        if (c == '(' && !(i + 1 < seg.size() && seg[i + 1] == '?')) {
-            out += "(?:";
-            continue;
-        }
-        out.push_back(c);
-    }
-    return out;
-}
-
-static std::vector<std::string> llama_grammar_split_top_level_alts(const std::string & pattern) {
-    std::vector<std::string> branches;
-    bool escaped       = false;
-    bool in_char_class = false;
-    int  depth         = 0;
-    size_t start       = 0;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        const char c = pattern[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (c == '\\') {
-            escaped = true;
-            continue;
-        }
-        if (in_char_class) {
-            if (c == ']') {
-                in_char_class = false;
-            }
-            continue;
-        }
-        if (c == '[') {
-            in_char_class = true;
-            continue;
-        }
-        if (c == '(') {
-            ++depth;
-        } else if (c == ')') {
-            if (depth > 0) {
-                --depth;
-            }
-        } else if (c == '|' && depth == 0) {
-            branches.push_back(pattern.substr(start, i - start));
-            start = i + 1;
-        }
-    }
-    branches.push_back(pattern.substr(start));
-    return branches;
-}
-
-// Rewrite pattern to exclude rejected replay-start offsets on the exact unmodified input:
-// - Capturing groups (including inside positive lookarounds (?=...) / (?<=...)) forbid
-//   non-empty matches starting at rejected offsets while still permitting empty matches
-//   (matching make_match, which skips empty captures).
-// - Negative lookarounds ((?!...) / (?<!...)) are left untouched so negation semantics hold.
-// - Top-level alternation branches with no capturing groups guard their branch start directly.
-static std::string llama_grammar_rewrite_excluded_starts(
-        const std::string      & pattern,
-        const std::string      & input,
-        const std::set<size_t> & rejected_starts) {
-    const std::string exclusion = llama_grammar_build_excluded_starts_lookahead(input, rejected_starts);
-    if (exclusion.empty()) {
-        return pattern;
-    }
-
-    std::vector<std::string> rejected_suffixes;
-    rejected_suffixes.reserve(rejected_starts.size());
-    for (const size_t pos : rejected_starts) {
-        if (pos <= input.size()) {
-            rejected_suffixes.push_back(llama_grammar_regex_escape(input.substr(pos)));
-        }
-    }
-
-    auto rewrite_segment = [&](auto & self, const std::string & seg, bool & has_capture) -> std::string {
-        std::string out;
-        out.reserve(seg.size() + exclusion.size() + 32);
-        bool escaped       = false;
-        bool in_char_class = false;
-        for (size_t i = 0; i < seg.size(); ++i) {
-            const char c = seg[i];
-            if (escaped) {
-                out.push_back(c);
-                escaped = false;
-                continue;
-            }
-            if (c == '\\') {
-                out.push_back(c);
-                escaped = true;
-                continue;
-            }
-            if (in_char_class) {
-                out.push_back(c);
-                if (c == ']') {
-                    in_char_class = false;
-                }
-                continue;
-            }
-            if (c == '[') {
-                out.push_back(c);
-                in_char_class = true;
-                continue;
-            }
-            if (c == '(') {
-                const size_t close = llama_grammar_find_matching_paren(seg, i);
-                if (close == std::string::npos) {
-                    out.push_back(c);
-                    continue;
-                }
-                if (i + 1 < seg.size() && seg[i + 1] == '?') {
-                    // Determine the group prefix: (?:, (?=, (?!, (?<=, (?<!
-                    size_t body_start = i + 2;
-                    bool is_negative_lookaround = false;
-                    if (body_start < close) {
-                        if (seg[body_start] == ':' || seg[body_start] == '=') {
-                            ++body_start;
-                        } else if (seg[body_start] == '!') {
-                            is_negative_lookaround = true;
-                            ++body_start;
-                        } else if (seg[body_start] == '<' && body_start + 1 < close &&
-                                   (seg[body_start + 1] == '=' || seg[body_start + 1] == '!')) {
-                            is_negative_lookaround = (seg[body_start + 1] == '!');
-                            body_start += 2;
-                        }
-                    }
-                    if (is_negative_lookaround) {
-                        out.append(seg, i, close - i + 1);
-                    } else {
-                        out.append(seg, i, body_start - i);
-                        out += self(self, seg.substr(body_start, close - body_start), has_capture);
-                        out.push_back(')');
-                    }
-                } else {
-                    has_capture = true;
-                    const std::string inner = seg.substr(i + 1, close - i - 1);
-                    const std::string inner_rewritten = self(self, inner, has_capture);
-                    const std::string inner_noncap    = llama_grammar_strip_captures(inner);
-                    out += "((?:";
-                    out += exclusion;
-                    out += "(?:";
-                    out += inner_rewritten;
-                    out += "))";
-                    for (const auto & suf : rejected_suffixes) {
-                        out += "|(?=";
-                        out += suf;
-                        out += "$)(?:";
-                        out += inner_noncap;
-                        out += ")(?=";
-                        out += suf;
-                        out += "$)";
-                    }
-                    out.push_back(')');
-                }
-                i = close;
-                continue;
-            }
-            out.push_back(c);
-        }
-        return out;
+// Small ECMAScript regex AST used to decompose trigger matching per winning replay source:
+//   - k = 1..C: capturing group k is the FIRST non-empty capture (groups < k are empty/unmatched,
+//               group k starts at a non-excluded offset and consumes >= 1 byte, groups > k are
+//               completely unconstrained).
+//   - k = 0:    all capturing groups 1..C are empty/unmatched, and the full match starts at a
+//               non-excluded offset.
+struct llama_grammar_regex_ast {
+    enum node_kind {
+        NODE_ALT,
+        NODE_CONCAT,
+        NODE_QUANT,
+        NODE_GROUP,
+        NODE_CHAR_CLASS,
+        NODE_ANCHOR,
+        NODE_BACKREF,
+        NODE_ATOM,
     };
 
-    const auto branches = llama_grammar_split_top_level_alts(pattern);
-    std::string out;
-    for (size_t b = 0; b < branches.size(); ++b) {
-        if (b > 0) {
-            out.push_back('|');
+    enum group_kind {
+        GROUP_CAP,
+        GROUP_NONCAP,
+        GROUP_POS_LOOKAHEAD,
+        GROUP_NEG_LOOKAHEAD,
+        GROUP_POS_LOOKBEHIND,
+        GROUP_NEG_LOOKBEHIND,
+    };
+
+    static constexpr int QUANT_UNBOUNDED = -1;
+
+    struct node {
+        node_kind           kind       = NODE_CONCAT;
+        group_kind          gkind      = GROUP_NONCAP;
+        size_t              group_id   = 0; // 1-based for GROUP_CAP
+        int                 qmin       = 0;
+        int                 qmax       = 0; // QUANT_UNBOUNDED for unbounded
+        bool                qlazy      = false;
+        size_t              backref_id = 0; // 1-based for NODE_BACKREF
+        std::string         text;
+        std::vector<size_t> children;
+    };
+
+    struct fragment {
+        std::string text;
+        bool        impossible = false;
+    };
+
+    std::vector<node> nodes;
+    size_t            root       = 0;
+    size_t            n_captures = 0;
+    bool              valid      = false;
+
+    static bool is_hex_digit(char c) {
+        return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F');
+    }
+
+    static bool is_ascii_alpha(char c) {
+        return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+    }
+
+    size_t add_node(node n) {
+        const size_t idx = nodes.size();
+        nodes.push_back(std::move(n));
+        return idx;
+    }
+
+    bool parse(const std::string & src) {
+        nodes.clear();
+        n_captures = 0;
+        valid      = true;
+        size_t pos = 0;
+        root = parse_alt(src, pos);
+        if (!valid || pos != src.size()) {
+            valid = false;
+            return false;
         }
-        bool branch_has_capture = false;
-        const std::string rewritten = rewrite_segment(rewrite_segment, branches[b], branch_has_capture);
-        if (branch_has_capture) {
-            out += rewritten;
+        // Reclassify numeric escapes > n_captures as literal/octal atoms.
+        for (auto & n : nodes) {
+            if (n.kind == NODE_BACKREF && n.backref_id > n_captures) {
+                n.kind       = NODE_ATOM;
+                n.backref_id = 0;
+            }
+        }
+        return true;
+    }
+
+    size_t parse_alt(const std::string & src, size_t & pos) {
+        std::vector<size_t> branches;
+        branches.push_back(parse_concat(src, pos));
+        while (valid && pos < src.size() && src[pos] == '|') {
+            ++pos;
+            branches.push_back(parse_concat(src, pos));
+        }
+        if (branches.size() == 1) {
+            return branches[0];
+        }
+        node n;
+        n.kind     = NODE_ALT;
+        n.children = std::move(branches);
+        return add_node(std::move(n));
+    }
+
+    size_t parse_concat(const std::string & src, size_t & pos) {
+        std::vector<size_t> items;
+        while (valid && pos < src.size() && src[pos] != '|' && src[pos] != ')') {
+            size_t term = parse_atom(src, pos);
+            if (!valid) {
+                return 0;
+            }
+            if (nodes[term].kind != NODE_ANCHOR) {
+                int  qmin  = 0;
+                int  qmax  = 0;
+                bool qlazy = false;
+                if (try_parse_quantifier(src, pos, qmin, qmax, qlazy)) {
+                    node q;
+                    q.kind     = NODE_QUANT;
+                    q.qmin     = qmin;
+                    q.qmax     = qmax;
+                    q.qlazy    = qlazy;
+                    q.children = { term };
+                    term = add_node(std::move(q));
+                }
+            }
+            items.push_back(term);
+        }
+        if (items.size() == 1) {
+            return items[0];
+        }
+        node n;
+        n.kind     = NODE_CONCAT;
+        n.children = std::move(items);
+        return add_node(std::move(n));
+    }
+
+    bool try_parse_quantifier(const std::string & src, size_t & pos, int & qmin, int & qmax, bool & qlazy) {
+        if (pos >= src.size()) {
+            return false;
+        }
+        const size_t saved = pos;
+        const char c = src[pos];
+        if (c == '*') {
+            qmin = 0;
+            qmax = QUANT_UNBOUNDED;
+            ++pos;
+        } else if (c == '+') {
+            qmin = 1;
+            qmax = QUANT_UNBOUNDED;
+            ++pos;
+        } else if (c == '?') {
+            qmin = 0;
+            qmax = 1;
+            ++pos;
+        } else if (c == '{') {
+            ++pos;
+            auto parse_uint = [&](int & out) -> bool {
+                if (pos >= src.size() || !is_digit_char(src[pos])) {
+                    return false;
+                }
+                long long val = 0;
+                while (pos < src.size() && is_digit_char(src[pos])) {
+                    val = val * 10 + (src[pos] - '0');
+                    if (val > 1000000) {
+                        return false;
+                    }
+                    ++pos;
+                }
+                out = (int) val;
+                return true;
+            };
+            if (!parse_uint(qmin)) {
+                pos = saved;
+                return false;
+            }
+            if (pos < src.size() && src[pos] == '}') {
+                qmax = qmin;
+                ++pos;
+            } else if (pos < src.size() && src[pos] == ',') {
+                ++pos;
+                if (pos < src.size() && src[pos] == '}') {
+                    qmax = QUANT_UNBOUNDED;
+                    ++pos;
+                } else if (parse_uint(qmax) && pos < src.size() && src[pos] == '}' && qmax >= qmin) {
+                    ++pos;
+                } else {
+                    pos = saved;
+                    return false;
+                }
+            } else {
+                pos = saved;
+                return false;
+            }
         } else {
-            out += "(?:";
-            out += exclusion;
-            out += "(?:";
-            out += rewritten;
-            out += "))";
+            return false;
+        }
+
+        qlazy = false;
+        if (pos < src.size() && src[pos] == '?') {
+            qlazy = true;
+            ++pos;
+        }
+        return true;
+    }
+
+    size_t parse_atom(const std::string & src, size_t & pos) {
+        const char c = src[pos];
+        if (c == '^' || c == '$') {
+            node n;
+            n.kind = NODE_ANCHOR;
+            n.text.assign(1, c);
+            ++pos;
+            return add_node(std::move(n));
+        }
+        if (c == '[') {
+            const size_t start = pos++;
+            bool escaped = false;
+            while (pos < src.size()) {
+                const char ch = src[pos++];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (ch == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (ch == ']') {
+                    node n;
+                    n.kind = NODE_CHAR_CLASS;
+                    n.text = src.substr(start, pos - start);
+                    return add_node(std::move(n));
+                }
+            }
+            valid = false;
+            return 0;
+        }
+        if (c == '(') {
+            ++pos;
+            group_kind gk = GROUP_CAP;
+            size_t gid    = 0;
+            if (pos < src.size() && src[pos] == '?') {
+                ++pos;
+                if (pos >= src.size()) {
+                    valid = false;
+                    return 0;
+                }
+                if (src[pos] == ':') {
+                    gk = GROUP_NONCAP;
+                    ++pos;
+                } else if (src[pos] == '=') {
+                    gk = GROUP_POS_LOOKAHEAD;
+                    ++pos;
+                } else if (src[pos] == '!') {
+                    gk = GROUP_NEG_LOOKAHEAD;
+                    ++pos;
+                } else if (src[pos] == '<' && pos + 1 < src.size() &&
+                           (src[pos + 1] == '=' || src[pos + 1] == '!')) {
+                    gk = (src[pos + 1] == '=') ? GROUP_POS_LOOKBEHIND : GROUP_NEG_LOOKBEHIND;
+                    pos += 2;
+                } else {
+                    valid = false;
+                    return 0;
+                }
+            } else {
+                gid = ++n_captures;
+            }
+            const size_t child = parse_alt(src, pos);
+            if (!valid || pos >= src.size() || src[pos] != ')') {
+                valid = false;
+                return 0;
+            }
+            ++pos;
+            node n;
+            n.kind     = NODE_GROUP;
+            n.gkind    = gk;
+            n.group_id = gid;
+            n.children = { child };
+            return add_node(std::move(n));
+        }
+        if (c == '\\') {
+            if (pos + 1 >= src.size()) {
+                valid = false;
+                return 0;
+            }
+            const char next = src[pos + 1];
+            if (next == 'b' || next == 'B') {
+                node n;
+                n.kind = NODE_ANCHOR;
+                n.text = src.substr(pos, 2);
+                pos += 2;
+                return add_node(std::move(n));
+            }
+            if (next >= '1' && next <= '9') {
+                const size_t start = pos;
+                pos += 2;
+                size_t ref = (size_t) (next - '0');
+                while (pos < src.size() && is_digit_char(src[pos])) {
+                    ref = ref * 10 + (size_t) (src[pos] - '0');
+                    ++pos;
+                }
+                node n;
+                n.kind       = NODE_BACKREF;
+                n.backref_id = ref;
+                n.text       = src.substr(start, pos - start);
+                return add_node(std::move(n));
+            }
+            size_t len = 2;
+            if (next == 'x' && pos + 3 < src.size() && is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3])) {
+                len = 4;
+            } else if (next == 'u' && pos + 5 < src.size() &&
+                       is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3]) &&
+                       is_hex_digit(src[pos + 4]) && is_hex_digit(src[pos + 5])) {
+                len = 6;
+            } else if (next == 'c' && pos + 2 < src.size() && is_ascii_alpha(src[pos + 2])) {
+                len = 3;
+            }
+            node n;
+            n.kind = NODE_ATOM;
+            n.text = src.substr(pos, len);
+            pos += len;
+            return add_node(std::move(n));
+        }
+        node n;
+        n.kind = NODE_ATOM;
+        n.text.assign(1, c);
+        ++pos;
+        return add_node(std::move(n));
+    }
+
+    static std::string format_quant(int qmin, int qmax, bool qlazy) {
+        std::string q;
+        if (qmin == 0 && qmax == QUANT_UNBOUNDED) {
+            q = "*";
+        } else if (qmin == 1 && qmax == QUANT_UNBOUNDED) {
+            q = "+";
+        } else if (qmin == 0 && qmax == 1) {
+            q = "?";
+        } else if (qmin == qmax) {
+            q = "{" + std::to_string(qmin) + "}";
+        } else if (qmax == QUANT_UNBOUNDED) {
+            q = "{" + std::to_string(qmin) + ",}";
+        } else {
+            q = "{" + std::to_string(qmin) + "," + std::to_string(qmax) + "}";
+        }
+        if (qlazy) {
+            q.push_back('?');
+        }
+        return q;
+    }
+
+    static std::string make_dead_captures(size_t count) {
+        std::string out;
+        out.reserve(count * 2);
+        for (size_t i = 0; i < count; ++i) {
+            out += "()";
+        }
+        return out;
+    }
+
+    static std::string wrap_group_prefix(group_kind gk, bool strip_caps) {
+        switch (gk) {
+            case GROUP_CAP:            return strip_caps ? "(?:" : "(";
+            case GROUP_NONCAP:         return "(?:";
+            case GROUP_POS_LOOKAHEAD:  return "(?=";
+            case GROUP_NEG_LOOKAHEAD:  return "(?!";
+            case GROUP_POS_LOOKBEHIND: return "(?<=";
+            case GROUP_NEG_LOOKBEHIND: return "(?<!";
+        }
+        return "(?:";
+    }
+
+    size_t count_captures(size_t idx) const {
+        const auto & n = nodes[idx];
+        size_t total = (n.kind == NODE_GROUP && n.gkind == GROUP_CAP) ? 1 : 0;
+        for (const size_t c : n.children) {
+            total += count_captures(c);
+        }
+        return total;
+    }
+
+    // Whether target_k is reachable outside negative lookarounds (captures inside
+    // negative lookarounds never survive a successful match).
+    bool contains_group(size_t idx, size_t target_k) const {
+        if (target_k == 0) {
+            return false;
+        }
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_GROUP:
+                if (n.gkind == GROUP_NEG_LOOKAHEAD || n.gkind == GROUP_NEG_LOOKBEHIND) {
+                    return false;
+                }
+                if (n.gkind == GROUP_CAP && n.group_id == target_k) {
+                    return true;
+                }
+                return contains_group(n.children[0], target_k);
+            case NODE_QUANT:
+                return n.qmax != 0 && contains_group(n.children[0], target_k);
+            case NODE_ALT:
+            case NODE_CONCAT:
+                for (const size_t c : n.children) {
+                    if (contains_group(c, target_k)) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                return false;
         }
     }
-    return out;
+
+    bool is_nullable(size_t idx) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+                return false;
+            case NODE_ANCHOR:
+            case NODE_BACKREF:
+                return true;
+            case NODE_GROUP:
+                if (n.gkind == GROUP_CAP || n.gkind == GROUP_NONCAP) {
+                    return is_nullable(n.children[0]);
+                }
+                return true; // lookarounds consume 0 bytes
+            case NODE_QUANT:
+                return n.qmin == 0 || is_nullable(n.children[0]);
+            case NODE_CONCAT:
+                for (const size_t c : n.children) {
+                    if (!is_nullable(c)) {
+                        return false;
+                    }
+                }
+                return true;
+            case NODE_ALT:
+                for (const size_t c : n.children) {
+                    if (is_nullable(c)) {
+                        return true;
+                    }
+                }
+                return false;
+        }
+        return true;
+    }
+
+    std::string serialize(size_t idx, bool strip_caps) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+            case NODE_ANCHOR:
+            case NODE_BACKREF:
+                return n.text;
+            case NODE_CONCAT: {
+                std::string out;
+                for (const size_t c : n.children) {
+                    out += serialize(c, strip_caps);
+                }
+                return out;
+            }
+            case NODE_ALT: {
+                std::string out;
+                for (size_t i = 0; i < n.children.size(); ++i) {
+                    if (i > 0) {
+                        out.push_back('|');
+                    }
+                    out += serialize(n.children[i], strip_caps);
+                }
+                return out;
+            }
+            case NODE_QUANT: {
+                const size_t child = n.children[0];
+                const std::string ct = serialize(child, strip_caps);
+                const bool atomic = (nodes[child].kind == NODE_ATOM ||
+                                     nodes[child].kind == NODE_CHAR_CLASS ||
+                                     nodes[child].kind == NODE_GROUP ||
+                                     nodes[child].kind == NODE_BACKREF);
+                return (atomic ? ct : ("(?:" + ct + ")")) + format_quant(n.qmin, n.qmax, n.qlazy);
+            }
+            case NODE_GROUP: {
+                const bool neg = (n.gkind == GROUP_NEG_LOOKAHEAD || n.gkind == GROUP_NEG_LOOKBEHIND);
+                return wrap_group_prefix(n.gkind, strip_caps) + serialize(n.children[0], neg ? false : strip_caps) + ")";
+            }
+        }
+        return "";
+    }
+
+    // Restrict node idx to match 0 consumed bytes, while still enforcing winner k if
+    // target k appears inside a nested positive lookaround.
+    fragment transform_empty(size_t idx, size_t k, bool must_enter, const std::string & exclusion, bool strip_caps = false) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+                return { "", true };
+            case NODE_ANCHOR:
+            case NODE_BACKREF:
+                return must_enter ? fragment{ "", true } : fragment{ n.text, false };
+            case NODE_GROUP: {
+                if (n.gkind == GROUP_NEG_LOOKAHEAD || n.gkind == GROUP_NEG_LOOKBEHIND) {
+                    return must_enter ? fragment{ "", true } : fragment{ serialize(idx, false), false };
+                }
+                if (n.gkind == GROUP_POS_LOOKAHEAD || n.gkind == GROUP_POS_LOOKBEHIND) {
+                    // A positive lookaround consumes 0 bytes of its enclosing group even when its
+                    // inner body consumes bytes, so evaluate its body with transform_node.
+                    const auto inner = transform_node(n.children[0], k, must_enter, exclusion, strip_caps);
+                    if (inner.impossible) {
+                        return { "", true };
+                    }
+                    return { wrap_group_prefix(n.gkind, strip_caps) + inner.text + ")", false };
+                }
+                if (n.gkind == GROUP_CAP && k > 0 && n.group_id == k) {
+                    return { "", true }; // winning group k must be non-empty
+                }
+                const auto inner = transform_empty(n.children[0], k, must_enter, exclusion, strip_caps);
+                if (inner.impossible) {
+                    return { "", true };
+                }
+                return { wrap_group_prefix(n.gkind, strip_caps) + inner.text + ")", false };
+            }
+            case NODE_CONCAT: {
+                std::string out;
+                for (const size_t c : n.children) {
+                    const bool c_must = must_enter && contains_group(c, k);
+                    const auto cf     = transform_empty(c, k, c_must, exclusion, strip_caps);
+                    if (cf.impossible) {
+                        return { "", true };
+                    }
+                    out += cf.text;
+                }
+                return { out, false };
+            }
+            case NODE_ALT: {
+                std::vector<std::string> parts;
+                bool any_live = false;
+                for (const size_t c : n.children) {
+                    const bool eligible = !must_enter || contains_group(c, k);
+                    fragment cf = eligible ? transform_empty(c, k, must_enter, exclusion, strip_caps) : fragment{ "", true };
+                    if (!cf.impossible) {
+                        parts.push_back(std::move(cf.text));
+                        any_live = true;
+                    } else if (!strip_caps) {
+                        const size_t caps = count_captures(c);
+                        if (caps > 0) {
+                            parts.push_back("(?!)" + make_dead_captures(caps));
+                        }
+                    }
+                }
+                if (!any_live) {
+                    return { "", true };
+                }
+                if (parts.size() == 1) {
+                    return { parts[0], false };
+                }
+                std::string out = "(?:";
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i > 0) {
+                        out.push_back('|');
+                    }
+                    out += parts[i];
+                }
+                out.push_back(')');
+                return { out, false };
+            }
+            case NODE_QUANT: {
+                const size_t child = n.children[0];
+                if (must_enter) {
+                    if (n.qmax == 0) {
+                        return { "", true };
+                    }
+                    const auto ec = transform_empty(child, k, true, exclusion, strip_caps);
+                    if (ec.impossible) {
+                        return { "", true };
+                    }
+                    return { "(?:" + ec.text + ")", false };
+                }
+                if (n.qmin == 0) {
+                    if (!strip_caps) {
+                        const size_t caps = count_captures(child);
+                        if (caps > 0) {
+                            return { "(?:(?!)" + make_dead_captures(caps) + ")?", false };
+                        }
+                    }
+                    return { "", false };
+                }
+                const auto ec = transform_empty(child, k, false, exclusion, strip_caps);
+                if (ec.impossible) {
+                    return { "", true };
+                }
+                return { "(?:" + ec.text + ")", false };
+            }
+        }
+        return { "", true };
+    }
+
+    // Restrict node idx (body of winning group k) to consume >= 1 byte.
+    // Every capturing group inside idx has id > k and is unconstrained.
+    fragment transform_nonempty(size_t idx, size_t k, const std::string & exclusion, bool strip_caps = false) const {
+        if (!is_nullable(idx)) {
+            return { serialize(idx, strip_caps), false };
+        }
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+                return { n.text, false };
+            case NODE_ANCHOR:
+                return { "", true };
+            case NODE_BACKREF:
+                return { n.text, false };
+            case NODE_GROUP: {
+                if (n.gkind == GROUP_POS_LOOKAHEAD || n.gkind == GROUP_NEG_LOOKAHEAD ||
+                    n.gkind == GROUP_POS_LOOKBEHIND || n.gkind == GROUP_NEG_LOOKBEHIND) {
+                    return { "", true };
+                }
+                const auto inner = transform_nonempty(n.children[0], k, exclusion, strip_caps);
+                if (inner.impossible) {
+                    return { "", true };
+                }
+                return { wrap_group_prefix(n.gkind, strip_caps) + inner.text + ")", false };
+            }
+            case NODE_ALT: {
+                std::vector<std::string> parts;
+                bool any_live = false;
+                for (const size_t c : n.children) {
+                    const auto cf = transform_nonempty(c, k, exclusion, strip_caps);
+                    if (!cf.impossible) {
+                        parts.push_back(cf.text);
+                        any_live = true;
+                    } else if (!strip_caps) {
+                        const size_t caps = count_captures(c);
+                        if (caps > 0) {
+                            parts.push_back("(?!)" + make_dead_captures(caps));
+                        }
+                    }
+                }
+                if (!any_live) {
+                    return { "", true };
+                }
+                if (parts.size() == 1) {
+                    return { parts[0], false };
+                }
+                std::string out = "(?:";
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i > 0) {
+                        out.push_back('|');
+                    }
+                    out += parts[i];
+                }
+                out.push_back(')');
+                return { out, false };
+            }
+            case NODE_QUANT: {
+                if (n.qmax == 0) {
+                    return { "", true };
+                }
+                const size_t child = n.children[0];
+                const auto ne = transform_nonempty(child, k, exclusion, strip_caps);
+                if (ne.impossible) {
+                    return { "", true };
+                }
+                if (n.qmax == 1) {
+                    return ne;
+                }
+                const int rem_min = (n.qmin > 0) ? (n.qmin - 1) : 0;
+                const int rem_max = (n.qmax == QUANT_UNBOUNDED) ? QUANT_UNBOUNDED : (n.qmax - 1);
+                const std::string rem_body = serialize(child, /* strip_caps = */ true);
+                return { "(?:(?:" + ne.text + ")(?:" + rem_body + ")" + format_quant(rem_min, rem_max, n.qlazy) + ")", false };
+            }
+            case NODE_CONCAT: {
+                if (n.children.empty()) {
+                    return { "", true };
+                }
+                if (n.children.size() > 16) {
+                    // Bound expansion on pathological sequences; post-match validation checks length > 0.
+                    return { serialize(idx, strip_caps), false };
+                }
+                std::vector<std::string> branches;
+                for (size_t i = 0; i < n.children.size(); ++i) {
+                    // Keep captures only in the first surviving branch so capture indices never shift.
+                    const bool sc = strip_caps || !branches.empty();
+                    std::string branch;
+                    bool ok = true;
+                    for (size_t j = 0; j < i; ++j) {
+                        const auto ef = transform_empty(n.children[j], /* k = */ 0, false, exclusion, sc);
+                        if (ef.impossible) {
+                            ok = false;
+                            break;
+                        }
+                        branch += ef.text;
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    const auto nef = transform_nonempty(n.children[i], k, exclusion, sc);
+                    if (nef.impossible) {
+                        continue;
+                    }
+                    branch += nef.text;
+                    for (size_t j = i + 1; j < n.children.size(); ++j) {
+                        branch += serialize(n.children[j], sc);
+                    }
+                    branches.push_back(std::move(branch));
+                }
+                if (branches.empty()) {
+                    return { "", true };
+                }
+                if (branches.size() == 1) {
+                    return { branches[0], false };
+                }
+                std::string out = "(?:";
+                for (size_t i = 0; i < branches.size(); ++i) {
+                    if (i > 0) {
+                        out.push_back('|');
+                    }
+                    out += branches[i];
+                }
+                out.push_back(')');
+                return { out, false };
+            }
+        }
+        return { "", true };
+    }
+
+    // Transform node idx for target winner k (k >= 1: group k is first non-empty capture;
+    // k == 0: all capturing groups 1..C are empty/unmatched).
+    fragment transform_node(size_t idx, size_t k, bool must_enter, const std::string & exclusion, bool strip_caps = false) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+            case NODE_ANCHOR:
+            case NODE_BACKREF:
+                return must_enter ? fragment{ "", true } : fragment{ n.text, false };
+            case NODE_GROUP: {
+                if (n.gkind == GROUP_NEG_LOOKAHEAD || n.gkind == GROUP_NEG_LOOKBEHIND) {
+                    return must_enter ? fragment{ "", true } : fragment{ serialize(idx, false), false };
+                }
+                if (n.gkind == GROUP_NONCAP || n.gkind == GROUP_POS_LOOKAHEAD || n.gkind == GROUP_POS_LOOKBEHIND) {
+                    const auto inner = transform_node(n.children[0], k, must_enter, exclusion, strip_caps);
+                    if (inner.impossible) {
+                        return { "", true };
+                    }
+                    return { wrap_group_prefix(n.gkind, strip_caps) + inner.text + ")", false };
+                }
+                // GROUP_CAP
+                if (k == 0 || n.group_id < k) {
+                    const auto inner = transform_empty(n.children[0], k, must_enter, exclusion, strip_caps);
+                    if (inner.impossible) {
+                        return { "", true };
+                    }
+                    return { wrap_group_prefix(GROUP_CAP, strip_caps) + inner.text + ")", false };
+                }
+                if (n.group_id == k) {
+                    const auto inner = transform_nonempty(n.children[0], k, exclusion, strip_caps);
+                    if (inner.impossible) {
+                        return { "", true };
+                    }
+                    return { wrap_group_prefix(GROUP_CAP, strip_caps) + exclusion + "(?:" + inner.text + "))", false };
+                }
+                // n.group_id > k: unconstrained once group k is non-empty.
+                return { serialize(idx, strip_caps), false };
+            }
+            case NODE_CONCAT: {
+                std::string out;
+                for (const size_t c : n.children) {
+                    const bool c_must = must_enter && contains_group(c, k);
+                    const auto cf     = transform_node(c, k, c_must, exclusion, strip_caps);
+                    if (cf.impossible) {
+                        return { "", true };
+                    }
+                    out += cf.text;
+                }
+                return { out, false };
+            }
+            case NODE_ALT: {
+                std::vector<std::string> parts;
+                bool any_live = false;
+                for (const size_t c : n.children) {
+                    const bool eligible = !must_enter || contains_group(c, k);
+                    fragment cf = eligible ? transform_node(c, k, must_enter, exclusion, strip_caps) : fragment{ "", true };
+                    if (!cf.impossible) {
+                        parts.push_back(std::move(cf.text));
+                        any_live = true;
+                    } else if (!strip_caps) {
+                        const size_t caps = count_captures(c);
+                        if (caps > 0) {
+                            parts.push_back("(?!)" + make_dead_captures(caps));
+                        }
+                    }
+                }
+                if (!any_live) {
+                    return { "", true };
+                }
+                if (parts.size() == 1) {
+                    return { parts[0], false };
+                }
+                std::string out = "(?:";
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i > 0) {
+                        out.push_back('|');
+                    }
+                    out += parts[i];
+                }
+                out.push_back(')');
+                return { out, false };
+            }
+            case NODE_QUANT: {
+                const size_t child = n.children[0];
+                if (must_enter) {
+                    if (n.qmax == 0) {
+                        return { "", true };
+                    }
+                    const auto t_enter = transform_node(child, k, true, exclusion, strip_caps);
+                    if (t_enter.impossible) {
+                        return { "", true };
+                    }
+                    if (n.qmax == 1) {
+                        return { "(?:" + t_enter.text + ")", false };
+                    }
+                    // In ECMAScript, each repetition of a quantifier clears captures inside its
+                    // body, so g_k only survives if t_enter is the final repetition.
+                    const int pre_min = (n.qmin > 0) ? (n.qmin - 1) : 0;
+                    const int pre_max = (n.qmax == QUANT_UNBOUNDED) ? QUANT_UNBOUNDED : (n.qmax - 1);
+                    const std::string pre_body = serialize(child, /* strip_caps = */ true);
+                    return { "(?:(?:" + pre_body + ")" + format_quant(pre_min, pre_max, n.qlazy) +
+                             "(?:" + t_enter.text + "))", false };
+                }
+                const auto tc = transform_node(child, k, false, exclusion, strip_caps);
+                if (tc.impossible) {
+                    if (n.qmin == 0) {
+                        if (!strip_caps) {
+                            const size_t caps = count_captures(child);
+                            if (caps > 0) {
+                                return { "(?:(?!)" + make_dead_captures(caps) + ")?", false };
+                            }
+                        }
+                        return { "", false };
+                    }
+                    return { "", true };
+                }
+                const bool atomic = (nodes[child].kind == NODE_ATOM ||
+                                     nodes[child].kind == NODE_CHAR_CLASS ||
+                                     nodes[child].kind == NODE_GROUP ||
+                                     nodes[child].kind == NODE_BACKREF);
+                return { (atomic ? tc.text : ("(?:" + tc.text + ")")) + format_quant(n.qmin, n.qmax, n.qlazy), false };
+            }
+        }
+        return { "", true };
+    }
+
+    fragment build_for_winner(size_t k, const std::string & exclusion) const {
+        if (!valid) {
+            return { "", true };
+        }
+        if (k == 0) {
+            const auto body = transform_node(root, 0, false, exclusion);
+            if (body.impossible) {
+                return { "", true };
+            }
+            return { "(?:" + exclusion + "(?:" + body.text + "))", false };
+        }
+        if (!contains_group(root, k)) {
+            return { "", true };
+        }
+        return transform_node(root, k, /* must_enter = */ true, exclusion);
+    }
+};
+
+static llama_grammar_trigger_match llama_grammar_find_match_excluding(
+        const std::string      & pattern,
+        const std::string      & input,
+        const std::set<size_t> & rejected_starts,
+        bool                     is_full_anchored) {
+    const std::string exclusion = llama_grammar_build_excluded_starts_lookahead(input, rejected_starts);
+    if (exclusion.empty()) {
+        return {};
+    }
+
+    llama_grammar_regex_ast ast;
+    if (!ast.parse(pattern)) {
+        return {};
+    }
+
+    // Evaluate each possible winning replay source k in { 1..C, 0 }:
+    // prefer earliest full-match position (ECMAScript leftmost match), breaking ties by
+    // smallest winning group order (1 < 2 < ... < C < 0).
+    llama_grammar_trigger_match best;
+    size_t best_order = std::string::npos;
+
+    for (size_t order = 0; order <= ast.n_captures; ++order) {
+        const size_t k = (order < ast.n_captures) ? (order + 1) : 0;
+        const auto frag = ast.build_for_winner(k, exclusion);
+        if (frag.impossible) {
+            continue;
+        }
+
+        std::regex rx;
+        try {
+            rx = std::regex(frag.text);
+        } catch (const std::regex_error &) {
+            continue;
+        }
+
+        const auto cand = llama_grammar_regex_find_match_from(input, rx, is_full_anchored, 0);
+        if (cand.start == std::string::npos ||
+            rejected_starts.count(cand.start) != 0 ||
+            cand.winning_group != k) {
+            continue;
+        }
+
+        if (best.start == std::string::npos ||
+            cand.full_match_pos < best.full_match_pos ||
+            (cand.full_match_pos == best.full_match_pos && order < best_order)) {
+            best       = cand;
+            best_order = order;
+        }
+    }
+
+    return best;
 }
 
 size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
@@ -1896,25 +2571,8 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                             continue;
                         }
                     } else {
-                        const std::string excluded_pattern = llama_grammar_rewrite_excluded_starts(
-                            trigger_pattern.pattern, grammar.trigger_buffer, rejected_starts);
-                        const std::regex excluded_regex(excluded_pattern);
-                        size_t search_offset = 0;
-                        while (true) {
-                            match = llama_grammar_regex_find_match_from(
-                                grammar.trigger_buffer, excluded_regex, is_full_anchored, search_offset);
-                            if (match.start == std::string::npos) {
-                                break;
-                            }
-                            if (rejected_starts.count(match.start) == 0) {
-                                break;
-                            }
-                            if (!match.used_full_match || is_full_anchored || match.start >= grammar.trigger_buffer.size()) {
-                                match = {};
-                                break;
-                            }
-                            search_offset = match.start + 1;
-                        }
+                        match = llama_grammar_find_match_excluding(
+                            trigger_pattern.pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
                         if (match.start == std::string::npos) {
                             break;
                         }
