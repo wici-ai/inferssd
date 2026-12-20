@@ -2576,5 +2576,144 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false }
             }));
     });
+
+    t.test("lazy grammar trigger replay edge cases", [&](testing & t) {
+        const auto ctrl3_ids = common_tokenize(vocab, "<ctrl3>", /* add_special= */ false, /* parse_special= */ true);
+        if (!t.assert_equal("ctrl3 single control token", 1u, ctrl3_ids.size())) {
+            return;
+        }
+        const llama_token ctrl3_id = ctrl3_ids[0];
+        const std::string ctrl3_grammar = "root ::= <[" + std::to_string(ctrl3_id) + "]> \"{\"";
+
+        auto single_tok = [&](const std::string & s) -> llama_token {
+            const auto ids = common_tokenize(vocab, s, /* add_special= */ false, /* parse_special= */ false);
+            return ids.size() == 1 ? ids[0] : LLAMA_TOKEN_NULL;
+        };
+
+        const llama_token tok_lbrace = single_tok("{");
+        const llama_token tok_x      = single_tok("x");
+        const llama_token tok_A      = single_tok("A");
+        const llama_token tok_B      = single_tok("B");
+        const llama_token tok_X      = single_tok("X");
+        const llama_token tok_Y      = single_tok("Y");
+
+        // F1: anchored pattern ^.*(<ctrl3>)$ must still trigger on a later real control token
+        // after an earlier ordinary-text "<ctrl3>" was rejected as a token-provenance mismatch.
+        {
+            const char * patterns[] = { "^.*(<ctrl3>)$" };
+            sampler_ptr smpl(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F1 lazy sampler created", smpl != nullptr)) {
+                bool ordinary_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3>", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true("F1 ordinary <ctrl3> rolled back without error", ordinary_ok);
+                t.assert_true("F1 stays awaiting trigger after ordinary <ctrl3>", sampler_allowed(smpl.get(), eos));
+
+                bool real_ok = true;
+                try {
+                    llama_sampler_accept(smpl.get(), ctrl3_id);
+                } catch (const std::exception &) {
+                    real_ok = false;
+                }
+                t.assert_true("F1 accepts subsequent real control <ctrl3>", real_ok);
+                t.assert_true("F1 anchored trigger allows '{' after real <ctrl3>", sampler_allowed(smpl.get(), tok_lbrace));
+                t.assert_true("F1 anchored trigger rejects EOS before '{'", !sampler_allowed(smpl.get(), eos));
+                t.assert_true("F1 anchored trigger rejects 'x' before '{'", !sampler_allowed(smpl.get(), tok_x));
+            }
+        }
+
+        // F2: overlapping trigger patterns must preserve configured pattern order rather than
+        // choosing the smallest capture offset.
+        {
+            const char * overlap_grammar = "root ::= \"ABX\" | \"BY\"";
+            const char * patterns_b_first[] = { "^A(B)$", "^(AB)$" };
+            sampler_ptr smpl_b(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, overlap_grammar, "root",
+                    patterns_b_first, 2, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F2 first-order sampler created", smpl_b != nullptr)) {
+                llama_sampler_accept(smpl_b.get(), tok_A);
+                llama_sampler_accept(smpl_b.get(), tok_B);
+                t.assert_true("F2 ^A(B)$ first allows 'Y'", sampler_allowed(smpl_b.get(), tok_Y));
+                t.assert_true("F2 ^A(B)$ first rejects 'X'", !sampler_allowed(smpl_b.get(), tok_X));
+            }
+
+            const char * patterns_ab_first[] = { "^(AB)$", "^A(B)$" };
+            sampler_ptr smpl_ab(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, overlap_grammar, "root",
+                    patterns_ab_first, 2, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F2 second-order sampler created", smpl_ab != nullptr)) {
+                llama_sampler_accept(smpl_ab.get(), tok_A);
+                llama_sampler_accept(smpl_ab.get(), tok_B);
+                t.assert_true("F2 ^(AB)$ first allows 'X'", sampler_allowed(smpl_ab.get(), tok_X));
+                t.assert_true("F2 ^(AB)$ first rejects 'Y'", !sampler_allowed(smpl_ab.get(), tok_Y));
+            }
+        }
+
+        // F3: a genuine control-token trigger followed by an invalid payload must remain an
+        // observable replay error (not silently drop the constraint), whereas an ordinary-text
+        // false marker before 'x' rolls back cleanly.
+        {
+            const char * patterns[] = { "(<ctrl3>)." };
+            sampler_ptr smpl_real(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F3 real-trigger sampler created", smpl_real != nullptr)) {
+                llama_sampler_accept(smpl_real.get(), ctrl3_id);
+                bool threw = false;
+                try {
+                    llama_sampler_accept(smpl_real.get(), tok_x);
+                } catch (const std::runtime_error &) {
+                    threw = true;
+                }
+                t.assert_true("F3 genuine trigger + invalid 'x' reports replay error", threw);
+            }
+
+            sampler_ptr smpl_false(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F3 false-marker sampler created", smpl_false != nullptr)) {
+                bool ordinary_x_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3>x", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl_false.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_x_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true("F3 ordinary <ctrl3> + 'x' rolls back without error", ordinary_x_ok);
+                t.assert_true("F3 stays awaiting trigger after ordinary <ctrl3> + 'x'", sampler_allowed(smpl_false.get(), eos));
+
+                // Subsequent genuine <ctrl3> + '{' still triggers and accepts EOS.
+                bool real_brace_ok = true;
+                try {
+                    llama_sampler_accept(smpl_false.get(), ctrl3_id);
+                    llama_sampler_accept(smpl_false.get(), tok_lbrace);
+                } catch (const std::exception &) {
+                    real_brace_ok = false;
+                }
+                t.assert_true("F3 triggers on subsequent real <ctrl3> + '{'", real_brace_ok);
+                t.assert_true("F3 allows EOS after real <ctrl3> + '{'", sampler_allowed(smpl_false.get(), eos));
+            }
+        }
+    });
 }
 
