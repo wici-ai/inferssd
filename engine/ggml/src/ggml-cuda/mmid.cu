@@ -23,7 +23,9 @@ static_assert(sizeof(mm_ids_helper_store) == 4, "unexpected size for mm_ids_help
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
 // The upper and lower bounds for the ith expert in the compact src1 tensor are stored in expert_bounds[i:i+1].
-template <int n_expert_used_template>
+// When use_shared is false (batch exceeds shared memory or packed index bit-widths), a two-pass global-memory path is
+// used: Pass 1 computes nex_prev, and Pass 2 rescans ids to write ids_src1 and ids_dst directly.
+template <int n_expert_used_template, bool use_shared>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
@@ -34,9 +36,20 @@ static __global__ void mm_ids_helper(
 
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
+    GGML_UNUSED(store);
 
     int nex_prev   = 0; // Number of columns for experts with a lower index.
     int it_compact = 0; // Running index for the compact slice of this expert.
+
+    if constexpr (!use_shared) {
+        // Pass 1: count columns belonging to experts with a lower index so Pass 2 can write directly to global memory.
+        for (int it = threadIdx.x; it < n_tokens; it += warp_size) {
+            for (int iex = 0; iex < n_expert_used; ++iex) {
+                nex_prev += ids[it*si1 + iex] < expert;
+            }
+        }
+        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+    }
 
     if constexpr (n_expert_used_template == 0) {
         // Generic implementation:
@@ -44,14 +57,22 @@ static __global__ void mm_ids_helper(
             int iex_used = -1; // The index at which the expert is used, if any.
             for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
                 const int expert_used = ids[it*si1 + iex];
-                nex_prev += expert_used < expert;
+                if constexpr (use_shared) {
+                    nex_prev += expert_used < expert;
+                }
                 if (expert_used == expert) {
                     iex_used = iex;
                 }
             }
 
             if (iex_used != -1) {
-                store[it_compact] = mm_ids_helper_store(it, iex_used);
+                if constexpr (use_shared) {
+                    store[it_compact] = mm_ids_helper_store(it, iex_used);
+                } else {
+                    const int idx = nex_prev + it_compact;
+                    ids_src1[idx] = it*sis1          + iex_used % nchannels_y;
+                    ids_dst [idx] = it*n_expert_used + iex_used;
+                }
             }
 
             if (warp_reduce_any<warp_size>(iex_used != -1)) {
@@ -69,7 +90,9 @@ static __global__ void mm_ids_helper(
             const int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
                 ids[it*si1 + iex] : INT_MAX;
             const int iex_used = expert_used == expert ? iex : -1;
-            nex_prev += expert_used < expert;
+            if constexpr (use_shared) {
+                nex_prev += expert_used < expert;
+            }
 
             // Whether the threads at this token position have used the expert:
             const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
@@ -85,21 +108,30 @@ static __global__ void mm_ids_helper(
             }
 
             if (iex_used != -1) {
-                store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
+                if constexpr (use_shared) {
+                    store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
+                } else {
+                    const int idx = nex_prev + it_compact + it_compact_add_lower;
+                    ids_src1[idx] = it*sis1          + iex_used % nchannels_y;
+                    ids_dst [idx] = it*n_expert_used + iex_used;
+                }
             }
 
             // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
             it_compact += __shfl_sync(0xFFFFFFFF, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
         }
     }
-    nex_prev = warp_reduce_sum<warp_size>(nex_prev);
 
-    for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
-        const mm_ids_helper_store store_it = store[itc];
-        const int it       = store_it.it();
-        const int iex_used = store_it.iex_used();
-        ids_src1[nex_prev + itc] = it*sis1          + iex_used % nchannels_y;
-        ids_dst [nex_prev + itc] = it*n_expert_used + iex_used;
+    if constexpr (use_shared) {
+        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+
+        for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
+            const mm_ids_helper_store store_it = store[itc];
+            const int it       = store_it.it();
+            const int iex_used = store_it.iex_used();
+            ids_src1[nex_prev + itc] = it*sis1          + iex_used % nchannels_y;
+            ids_dst [nex_prev + itc] = it*n_expert_used + iex_used;
+        }
     }
 
     if (threadIdx.x != 0) {
@@ -119,20 +151,22 @@ template <int n_expert_used_template>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, cudaStream_t stream) {
-    GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
-    GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
-
     const int id = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_helper<n_expert_used_template>, smpbo);
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
-    const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
-    GGML_ASSERT(nbytes_shared <= smpbo);
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1);
+    const size_t nbytes_shared = size_t(n_tokens)*sizeof(mm_ids_helper_store);
+
+    if (n_tokens < (1 << 22) && n_expert_used_var < (1 << 10) && nbytes_shared <= smpbo) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, true>), smpbo);
+        mm_ids_helper<n_expert_used_template, true><<<num_blocks, block_size, nbytes_shared, stream>>>
+            (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1);
+    } else {
+        mm_ids_helper<n_expert_used_template, false><<<num_blocks, block_size, 0, stream>>>
+            (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1);
+    }
 }
 
 void ggml_cuda_launch_mm_ids_helper(
