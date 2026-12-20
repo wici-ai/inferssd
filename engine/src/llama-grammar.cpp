@@ -91,6 +91,59 @@ static std::pair<std::vector<uint32_t>, llama_partial_utf8> decode_utf8(
     return std::make_pair(std::move(code_points), llama_partial_utf8{ value, n_remain });
 }
 
+static std::vector<std::pair<uint32_t, size_t>> decode_utf8_with_offsets(
+        const std::string & src,
+        llama_partial_utf8 partial_start) {
+    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
+    const char * base = src.c_str();
+    const char * pos  = base;
+    std::vector<std::pair<uint32_t, size_t>> code_points;
+    code_points.reserve(src.size());
+
+    uint32_t value    = partial_start.value;
+    int      n_remain = partial_start.n_remain;
+
+    while (*pos != 0 && n_remain > 0) {
+        uint8_t next_byte = static_cast<uint8_t>(*pos);
+        if ((next_byte >> 6) != 2) {
+            return {};
+        }
+        value = (value << 6) + (next_byte & 0x3F);
+        ++pos;
+        --n_remain;
+    }
+
+    if (partial_start.n_remain > 0 && n_remain == 0) {
+        code_points.emplace_back(value, 0);
+    }
+
+    while (*pos != 0) {
+        const size_t cp_offset = (size_t) (pos - base);
+        uint8_t first_byte = static_cast<uint8_t>(*pos);
+        uint8_t highbits   = first_byte >> 4;
+        n_remain = lookup[highbits] - 1;
+
+        if (n_remain < 0) {
+            return {};
+        }
+
+        uint8_t mask = (1 << (7 - n_remain)) - 1;
+        value = first_byte & mask;
+
+        ++pos;
+        while (*pos != 0 && n_remain > 0) {
+            value = (value << 6) + (static_cast<uint8_t>(*pos) & 0x3F);
+            ++pos;
+            --n_remain;
+        }
+        if (n_remain == 0) {
+            code_points.emplace_back(value, cp_offset);
+        }
+    }
+
+    return code_points;
+}
+
 static bool is_digit_char(char c) {
     return '0' <= c && c <= '9';
 }
@@ -375,32 +428,27 @@ static void print_rule(
 //
 
 size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
-    return find_from(input, 0).start;
+    return find_match(input).start;
 }
 
-llama_grammar_trigger_match llama_grammar_trigger_pattern::find_from(
-        const std::string & input, size_t search_offset) const {
-    auto make_match = [search_offset](const std::smatch & match) -> llama_grammar_trigger_match {
+llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std::string & input) const {
+    auto make_match = [](const std::smatch & match) -> llama_grammar_trigger_match {
         // get from the first matched capturing group to the end of the string
         size_t start = std::string::npos;
         for (auto i = 1u; i < match.size(); i++) {
             if (match.length(i) > 0) {
-                start = search_offset + (size_t) match.position(i);
+                start = (size_t) match.position(i);
                 break;
             }
         }
         if (start == std::string::npos) {
-            start = search_offset + (size_t) match.position(0);
+            start = (size_t) match.position(0);
         }
-        const size_t end = search_offset + (size_t) (match.position(0) + match.length(0));
+        const size_t end = (size_t) (match.position(0) + match.length(0));
         return { start, end };
     };
 
-    const bool is_full_anchored = !pattern.empty() && pattern.front() == '^' && pattern.back() == '$';
-    if (is_full_anchored) {
-        if (search_offset > 0) {
-            return {};
-        }
+    if (!pattern.empty() && pattern.front() == '^' && pattern.back() == '$') {
         // match against the entire input
         std::smatch match;
         if (std::regex_match(input, match, regex)) {
@@ -408,14 +456,9 @@ llama_grammar_trigger_match llama_grammar_trigger_pattern::find_from(
         }
     }
 
-    if (search_offset > input.size()) {
-        return {};
-    }
-
-    // search anywhere from search_offset
+    // search anywhere
     std::smatch match;
-    const auto flags = search_offset > 0 ? std::regex_constants::match_not_bol : std::regex_constants::match_default;
-    if (std::regex_search(input.cbegin() + search_offset, input.cend(), match, regex, flags)) {
+    if (std::regex_search(input, match, regex)) {
         return make_match(match);
     }
 
@@ -1029,7 +1072,7 @@ llama_grammar_stacks & llama_grammar_get_stacks(struct llama_grammar * grammar) 
 }
 
 static void llama_grammar_accept_chr(
-        struct llama_grammar       & grammar,
+        const struct llama_grammar & grammar,
         const llama_grammar_stack  & stack,
               uint32_t               chr,
               llama_grammar_stacks & new_stacks) {
@@ -1204,7 +1247,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
-        /* .trigger_rejected_starts = */  {},
+        /* .trigger_rejected_bytes = */   {},
     };
 }
 
@@ -1337,7 +1380,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
-        grammar.trigger_rejected_starts,
+        grammar.trigger_rejected_bytes,
     };
 
     // redirect elements in stacks to point to new rules
@@ -1399,33 +1442,82 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     }
 }
 
-static bool llama_grammar_is_token_provenance_mismatch(
+static size_t llama_grammar_find_control_provenance_mismatch(
         const struct llama_grammar & grammar,
         const llama_grammar_stacks & stacks_before_token,
+        const llama_partial_utf8   & partial_utf8_before_token,
         llama_token                  token,
+        const std::string          & piece,
         size_t                       piece_start,
         size_t                       match_end) {
     if (grammar.vocab == nullptr) {
-        return false;
+        return std::string::npos;
     }
+
+    auto check_control_token_elem = [&](const llama_grammar_element * pos, size_t fail_byte, bool require_different_token) -> bool {
+        if (pos->type != LLAMA_GRETYPE_TOKEN) {
+            return false;
+        }
+        if (require_different_token && llama_grammar_match_token(pos, token)) {
+            return false;
+        }
+        const llama_token expected_id = (llama_token) pos->value;
+        if (expected_id < 0 || expected_id >= (llama_token) grammar.vocab->n_tokens()) {
+            return false;
+        }
+        if (!grammar.vocab->is_control(expected_id)) {
+            return false;
+        }
+        const std::string & expected_piece = grammar.vocab->token_to_piece(expected_id);
+        return !expected_piece.empty() &&
+               fail_byte + expected_piece.size() <= match_end &&
+               grammar.trigger_buffer.compare(fail_byte, expected_piece.size(), expected_piece) == 0;
+    };
+
+    // 1. Direct control-token requirement at the start of this token.
+    for (const auto & stack : stacks_before_token) {
+        if (!stack.empty() && check_control_token_elem(stack.back(), piece_start, /* require_different_token = */ true)) {
+            return piece_start;
+        }
+    }
+
+    // 2. Mid-token boundary where a text token spans a literal prefix into a control marker
+    // (e.g. a single token containing a leading space and the start of a control marker).
+    const auto decoded = decode_utf8_with_offsets(piece, partial_utf8_before_token);
+    if (decoded.empty()) {
+        return std::string::npos;
+    }
+
     for (const auto & stack : stacks_before_token) {
         if (stack.empty()) {
             continue;
         }
         const llama_grammar_element * pos = stack.back();
-        if (pos->type == LLAMA_GRETYPE_TOKEN && !llama_grammar_match_token(pos, token)) {
-            const llama_token expected_id = (llama_token) pos->value;
-            if (expected_id >= 0 && expected_id < (llama_token) grammar.vocab->n_tokens()) {
-                const std::string & expected_piece = grammar.vocab->token_to_piece(expected_id);
-                if (!expected_piece.empty() &&
-                    piece_start + expected_piece.size() <= match_end &&
-                    grammar.trigger_buffer.compare(piece_start, expected_piece.size(), expected_piece) == 0) {
-                    return true;
+        if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
+            continue;
+        }
+
+        llama_grammar_stacks current_stacks = { stack };
+        for (const auto & [cp, byte_off] : decoded) {
+            const size_t fail_byte = piece_start + byte_off;
+            for (const auto & cur_stack : current_stacks) {
+                if (!cur_stack.empty() && check_control_token_elem(cur_stack.back(), fail_byte, /* require_different_token = */ false)) {
+                    return fail_byte;
                 }
+            }
+
+            llama_grammar_stacks next_stacks;
+            for (const auto & cur_stack : current_stacks) {
+                llama_grammar_accept_chr(grammar, cur_stack, cp, next_stacks);
+            }
+            current_stacks = std::move(next_stacks);
+            if (current_stacks.empty()) {
+                break;
             }
         }
     }
-    return false;
+
+    return std::string::npos;
 }
 
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
@@ -1437,7 +1529,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
         auto clear_trigger_state = [&grammar]() {
             grammar.trigger_buffer.clear();
             grammar.trigger_buffer_positions.clear();
-            for (auto & rejected : grammar.trigger_rejected_starts) {
+            for (auto & rejected : grammar.trigger_rejected_bytes) {
                 rejected.clear();
             }
         };
@@ -1453,32 +1545,35 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
 
-            if (grammar.trigger_rejected_starts.size() != grammar.trigger_patterns.size()) {
-                grammar.trigger_rejected_starts.resize(grammar.trigger_patterns.size());
+            if (grammar.trigger_rejected_bytes.size() != grammar.trigger_patterns.size()) {
+                grammar.trigger_rejected_bytes.resize(grammar.trigger_patterns.size());
             }
 
             // Preserve configured trigger_patterns order (first matching pattern wins).
             for (size_t pi = 0; pi < grammar.trigger_patterns.size(); ++pi) {
                 const auto & trigger_pattern = grammar.trigger_patterns[pi];
-                auto & rejected_starts = grammar.trigger_rejected_starts[pi];
+                auto & rejected_bytes = grammar.trigger_rejected_bytes[pi];
 
-                size_t search_offset = 0;
-                while (search_offset <= grammar.trigger_buffer.size()) {
-                    const auto match = trigger_pattern.find_from(grammar.trigger_buffer, search_offset);
+                while (true) {
+                    llama_grammar_trigger_match match;
+                    if (rejected_bytes.empty()) {
+                        match = trigger_pattern.find_match(grammar.trigger_buffer);
+                    } else {
+                        std::string masked = grammar.trigger_buffer;
+                        for (const size_t idx : rejected_bytes) {
+                            if (idx < masked.size()) {
+                                masked[idx] = (masked[idx] == '\x01') ? '\x02' : '\x01';
+                            }
+                        }
+                        match = trigger_pattern.find_match(masked);
+                    }
                     if (match.start == std::string::npos) {
                         break;
-                    }
-                    if (rejected_starts.count(match.start) != 0) {
-                        if (match.start >= grammar.trigger_buffer.size()) {
-                            break;
-                        }
-                        search_offset = match.start + 1;
-                        continue;
                     }
 
                     const auto saved_stacks       = grammar.stacks;
                     const auto saved_partial_utf8 = grammar.partial_utf8;
-                    bool provenance_mismatch      = false;
+                    size_t mismatch_byte          = std::string::npos;
 
                     // replay tokens that overlap with [match.start, end)
                     for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
@@ -1490,13 +1585,14 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                         size_t piece_start = (tok_start < match.start) ? match.start : tok_start; // allow for partial token pieces
                         size_t piece_len   = tok_end - piece_start;
                         auto tok_piece     = grammar.trigger_buffer.substr(piece_start, piece_len);
-                        const auto stacks_before_tok = grammar.stacks;
+                        const auto stacks_before_tok       = grammar.stacks;
+                        const auto partial_utf8_before_tok = grammar.partial_utf8;
                         try {
                             llama_grammar_accept_token(grammar, tok, tok_piece);
                         } catch (const std::runtime_error &) {
-                            if (llama_grammar_is_token_provenance_mismatch(
-                                    grammar, stacks_before_tok, tok, piece_start, match.end)) {
-                                provenance_mismatch = true;
+                            mismatch_byte = llama_grammar_find_control_provenance_mismatch(
+                                grammar, stacks_before_tok, partial_utf8_before_tok, tok, tok_piece, piece_start, match.end);
+                            if (mismatch_byte != std::string::npos) {
                                 break;
                             }
                             // Genuine trigger followed by a real grammar violation: leave the grammar
@@ -1507,7 +1603,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                         }
                     }
 
-                    if (!provenance_mismatch) {
+                    if (mismatch_byte == std::string::npos) {
                         grammar.awaiting_trigger = false;
                         auto constrained_str = grammar.trigger_buffer.substr(match.start);
                         clear_trigger_state();
@@ -1515,16 +1611,14 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                         return;
                     }
 
-                    // False trigger (ordinary text spelling of a required <[token_id]> marker):
-                    // restore grammar state, remember this rejected capture start without trimming
-                    // trigger_buffer, and continue searching.
+                    // False trigger (ordinary text spelling of a required CONTROL <[token_id]> marker):
+                    // restore grammar state, mask the rejected marker byte for this pattern without
+                    // trimming trigger_buffer, and continue searching.
                     grammar.stacks       = saved_stacks;
                     grammar.partial_utf8 = saved_partial_utf8;
-                    rejected_starts.insert(match.start);
-                    if (match.start >= grammar.trigger_buffer.size()) {
+                    if (!rejected_bytes.insert(mismatch_byte).second) {
                         break;
                     }
-                    search_offset = match.start + 1;
                 }
             }
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());

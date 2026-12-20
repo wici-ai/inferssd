@@ -2630,6 +2630,40 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 t.assert_true("F1 anchored trigger rejects EOS before '{'", !sampler_allowed(smpl.get(), eos));
                 t.assert_true("F1 anchored trigger rejects 'x' before '{'", !sampler_allowed(smpl.get(), tok_x));
             }
+
+            // F1 (non-greedy prefix): ^.*?(<ctrl3>).*$ keeps its first capture at byte 0 unless
+            // the rejected occurrence is excluded while preserving the full anchored string.
+            const char * nongreedy_patterns[] = { "^.*?(<ctrl3>).*$" };
+            sampler_ptr smpl_ng(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    nongreedy_patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F1 non-greedy lazy sampler created", smpl_ng != nullptr)) {
+                bool ordinary_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3> text ", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl_ng.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true("F1 non-greedy ordinary '<ctrl3> text ' rolled back without error", ordinary_ok);
+                t.assert_true("F1 non-greedy stays awaiting trigger after ordinary '<ctrl3> text '",
+                    sampler_allowed(smpl_ng.get(), eos));
+
+                bool real_ok = true;
+                try {
+                    llama_sampler_accept(smpl_ng.get(), ctrl3_id);
+                } catch (const std::exception &) {
+                    real_ok = false;
+                }
+                t.assert_true("F1 non-greedy accepts subsequent real control <ctrl3>", real_ok);
+                t.assert_true("F1 non-greedy allows '{' after real <ctrl3>", sampler_allowed(smpl_ng.get(), tok_lbrace));
+                t.assert_true("F1 non-greedy rejects EOS before '{'", !sampler_allowed(smpl_ng.get(), eos));
+                t.assert_true("F1 non-greedy rejects 'x' before '{'", !sampler_allowed(smpl_ng.get(), tok_x));
+            }
         }
 
         // F2: overlapping trigger patterns must preserve configured pattern order rather than
@@ -2712,6 +2746,103 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 }
                 t.assert_true("F3 triggers on subsequent real <ctrl3> + '{'", real_brace_ok);
                 t.assert_true("F3 allows EOS after real <ctrl3> + '{'", sampler_allowed(smpl_false.get(), eos));
+            }
+        }
+
+        // F3 (ordinary payload token ID) and F4 (multi-char token spanning prefix + control marker)
+        // using the real Qwen2 vocabulary.
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> qmodel(
+            llama_model_load_from_file("models/ggml-vocab-qwen2.gguf", mparams), llama_model_free);
+        if (t.assert_true("qwen2 vocab model loads", qmodel != nullptr)) {
+            const llama_vocab * qvocab = llama_model_get_vocab(qmodel.get());
+            const llama_token   qeos   = llama_vocab_eos(qvocab);
+            constexpr llama_token im_start_id = 151644; // "<|im_start|>" (CONTROL)
+            constexpr llama_token ok_tok_id   = 3925;   // "OK" (NORMAL)
+            constexpr llama_token o_tok_id    = 46;     // "O" (NORMAL)
+            constexpr llama_token k_tok_id    = 42;     // "K" (NORMAL)
+
+            t.assert_true("qwen2 <|im_start|> is control token", llama_vocab_is_control(qvocab, im_start_id));
+            t.assert_true("qwen2 'OK' token is ordinary non-control token", !llama_vocab_is_control(qvocab, ok_tok_id));
+            t.assert_equal("qwen2 'OK' piece", "OK", common_token_to_piece(qvocab, ok_tok_id, true));
+
+            // F3: genuine control opener followed by an ordinary token-ID mismatch ('O' + 'K'
+            // where grammar requires single normal token <[3925]> "OK") must still throw.
+            {
+                const char * qgrammar  = "root ::= <[151644]> <[3925]>";
+                const char * qpatterns[] = { "(<\\|im_start\\|>).." };
+                sampler_ptr smpl_ok(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        qvocab, qgrammar, "root",
+                        qpatterns, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F3 qwen2 ordinary token-id sampler created", smpl_ok != nullptr)) {
+                    llama_sampler_accept(smpl_ok.get(), im_start_id);
+                    llama_sampler_accept(smpl_ok.get(), o_tok_id);
+                    bool threw = false;
+                    try {
+                        llama_sampler_accept(smpl_ok.get(), k_tok_id);
+                    } catch (const std::runtime_error &) {
+                        threw = true;
+                    }
+                    t.assert_true("F3 ordinary token-ID mismatch on 'O'+'K' vs <[3925]> still throws", threw);
+                }
+            }
+
+            // F4: a single text token (" <", ID 366) spanning a literal prefix and the start of a
+            // control marker must be recognized as a false control marker and rolled back cleanly;
+            // a subsequent space + real control ID 151644 must trigger and enforce '{'.
+            {
+                const std::vector<llama_token> false_marker_ids = { 366, 91, 318, 62, 2468, 91, 29 };
+                std::string decoded_false;
+                for (const auto id : false_marker_ids) {
+                    decoded_false += common_token_to_piece(qvocab, id, true);
+                }
+                t.assert_equal("F4 ordinary tokens spell ' <|im_start|>'", " <|im_start|>", decoded_false);
+                t.assert_equal("F4 token 366 spans leading space and '<'", " <", common_token_to_piece(qvocab, 366, true));
+
+                const auto qspace_ids  = common_tokenize(qvocab, " ", false, false);
+                const auto qlbrace_ids = common_tokenize(qvocab, "{", false, false);
+                const auto qx_ids      = common_tokenize(qvocab, "x", false, false);
+                if (t.assert_equal("qwen2 single space token", 1u, qspace_ids.size()) &&
+                    t.assert_equal("qwen2 single '{' token", 1u, qlbrace_ids.size()) &&
+                    t.assert_equal("qwen2 single 'x' token", 1u, qx_ids.size())) {
+                    const char * f4_grammar   = "root ::= \" \" <[151644]> \"{\"";
+                    const char * f4_patterns[] = { " <\\|im_start\\|>" };
+                    sampler_ptr smpl_f4(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            qvocab, f4_grammar, "root",
+                            f4_patterns, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (t.assert_true("F4 boundary-token sampler created", smpl_f4 != nullptr)) {
+                        bool ordinary_ok = true;
+                        for (const auto id : false_marker_ids) {
+                            try {
+                                llama_sampler_accept(smpl_f4.get(), id);
+                            } catch (const std::exception &) {
+                                ordinary_ok = false;
+                                break;
+                            }
+                        }
+                        if (t.assert_true("F4 boundary-spanning ordinary ' <|im_start|>' rolls back without error", ordinary_ok)) {
+                            t.assert_true("F4 stays unconstrained (allows EOS) after ordinary ' <|im_start|>'",
+                                sampler_allowed(smpl_f4.get(), qeos));
+
+                            bool real_ok = true;
+                            try {
+                                llama_sampler_accept(smpl_f4.get(), qspace_ids[0]);
+                                llama_sampler_accept(smpl_f4.get(), im_start_id);
+                            } catch (const std::exception &) {
+                                real_ok = false;
+                            }
+                            if (t.assert_true("F4 accepts subsequent space + real control <|im_start|>", real_ok)) {
+                                t.assert_true("F4 enforces '{' after space + real <|im_start|>",
+                                    sampler_allowed(smpl_f4.get(), qlbrace_ids[0]));
+                                t.assert_true("F4 rejects EOS before '{'", !sampler_allowed(smpl_f4.get(), qeos));
+                                t.assert_true("F4 rejects 'x' before '{'", !sampler_allowed(smpl_f4.get(), qx_ids[0]));
+                            }
+                        }
+                    }
+                }
             }
         }
     });

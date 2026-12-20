@@ -127,7 +127,7 @@ struct llama_grammar_trigger_pattern {
     std::regex  regex;
 
     size_t find(const std::string & input) const;
-    llama_grammar_trigger_match find_from(const std::string & input, size_t search_offset) const;
+    llama_grammar_trigger_match find_match(const std::string & input) const;
 };
 
 struct llama_grammar {
@@ -155,7 +155,7 @@ struct llama_grammar {
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
     std::vector<std::unordered_set<size_t>>
-                             trigger_rejected_starts;  // Per-pattern capture start offsets rejected due to token-provenance mismatch.
+                             trigger_rejected_bytes;   // Per-pattern byte offsets of rejected ordinary-text control markers in trigger_buffer.
 
 };
 
