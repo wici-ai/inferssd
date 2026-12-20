@@ -739,12 +739,110 @@ static void search_climbs_past_underestimated_initial_probe() {
         hint.initial_probe         = 7744;
         hint.min_step              = 128;
         hint.target_already_failed = true;
-        uint32_t probes = 0;
+        uint32_t probes = 0, held = 0;
         const uint32_t got = llama_prefill_ubatch_search(15381, 1, [&](uint32_t n) {
             ++probes;
-            return n <= 10000;
+            const bool ok = n <= 10000;
+            held = ok ? n : 0;
+            return ok;
         }, hint);
-        require(got == 7744 && probes == 1, "chunk-optimal 15381 -> 7744 must still short-circuit in 1 probe");
+        require(got == 7744 && held == 7744 && probes == 1,
+                "chunk-optimal 15381 -> 7744 must still short-circuit in 1 probe");
+    }
+
+    // Case 5 (deferred sub-floor hint must run right after (512, failed) fails, before coarse binary search <= 512):
+    // Graph cost 150 + n MiB with 260 MiB avail on target=557 -> estimator yields 192.
+    {
+        const uint64_t avail  = 260ULL << 20;
+        const uint64_t needed = (150ULL + 557ULL) << 20;
+        const uint32_t est = llama_prefill_estimate_ubatch(557, 557, 1, avail, needed, 128);
+        require(est == 192, "557-token 150+n MiB @ 260 MiB estimate should yield 192");
+
+        // Subcase 5a: limit = 110 -> probes (512, 557) first, then tries deferred 192 (fails) -> step-down 64 (holds 64, 9 passes; not 1 = 557 passes).
+        {
+            llama_prefill_ubatch_hint hint;
+            hint.requested_tokens      = 557;
+            hint.initial_probe         = est;
+            hint.min_step              = 128;
+            hint.target_already_failed = true;
+            std::vector<uint32_t> probes;
+            uint32_t held = 0;
+            const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+                probes.push_back(n);
+                const bool ok = n <= 110;
+                held = ok ? n : 0;
+                return ok;
+            }, hint);
+            require(!probes.empty() && probes[0] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[0] < 557,
+                    "deferred hint case 5a must probe (512, 557) first");
+            require(got == 64 && held == 64 && (557 + got - 1) / got <= 9,
+                    "deferred hint case 5a must evaluate step-down 64 instead of falling to 1");
+        }
+
+        // Subcase 5b: limit = 205 -> probes (512, 557) first, then tries deferred 192 -> holds 192 (3 passes; not 128 = 5 passes).
+        {
+            llama_prefill_ubatch_hint hint;
+            hint.requested_tokens      = 557;
+            hint.initial_probe         = est;
+            hint.min_step              = 128;
+            hint.target_already_failed = true;
+            std::vector<uint32_t> probes;
+            uint32_t held = 0;
+            const uint32_t got = llama_prefill_ubatch_search(557, 1, [&](uint32_t n) {
+                probes.push_back(n);
+                const bool ok = n <= 205;
+                held = ok ? n : 0;
+                return ok;
+            }, hint);
+            require(!probes.empty() && probes[0] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[0] < 557,
+                    "deferred hint case 5b must probe (512, 557) first");
+            require(got >= 192 && got <= 205 && held == got && (557 + got - 1) / got <= 3,
+                    "deferred hint case 5b must preserve 192 (3 passes) instead of dropping to 128");
+        }
+
+        // Subcase 5c: initial_probe = 600 (> 512) fails and p2 crosses <= 512 -> must probe (512, 600) first,
+        // then evaluate deferred p2 without regressing to coarse binary search.
+        {
+            llama_prefill_ubatch_hint hint;
+            hint.requested_tokens      = 700;
+            hint.initial_probe         = 600;
+            hint.min_step              = 128;
+            hint.target_already_failed = true;
+            std::vector<uint32_t> probes;
+            uint32_t held = 0;
+            const uint32_t got = llama_prefill_ubatch_search(700, 1, [&](uint32_t n) {
+                probes.push_back(n);
+                const bool ok = n <= 480;
+                held = ok ? n : 0;
+                return ok;
+            }, hint);
+            require(probes.size() >= 2 && probes[0] == 600 &&
+                    probes[1] > LLAMA_PREFILL_REFIT_HOMES_FLOOR && probes[1] < 600,
+                    "sub-floor p2 must probe (512, 600) before crossing <= 512");
+            require(got >= 448 && got <= 480 && held == got && (700 + got - 1) / got == 2,
+                    "sub-floor deferred p2 must still find 2-chunk ubatch <= 480");
+        }
+    }
+
+    // Case 6 (unaligned initial_probe below target must still try larger step-aligned probe when it cuts chunks):
+    // requested=1400, target=400, step=128, granularity=1, room=384 -> estimator returns 320 (5 passes);
+    // search must climb to aligned 384 (4 passes) instead of stopping because 400 <= 320 + 128.
+    {
+        const uint32_t est = llama_prefill_estimate_ubatch(400, 1400, 1, 384, 400, 128);
+        require(est == 320, "1400-token target=400 room=384 estimate should yield 320");
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = 1400;
+        hint.initial_probe         = est;
+        hint.min_step              = 128;
+        hint.target_already_failed = true;
+        uint32_t held = 0;
+        const uint32_t got = llama_prefill_ubatch_search(400, 1, [&](uint32_t n) {
+            const bool ok = n <= 384;
+            held = ok ? n : 0;
+            return ok;
+        }, hint);
+        require(got == 384 && held == 384 && (1400 + got - 1) / got == 4,
+                "unaligned initial_probe=320 with target=400 must climb to aligned 384 (4 passes)");
     }
 }
 

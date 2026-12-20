@@ -7174,9 +7174,6 @@ uint32_t llama_prefill_ubatch_search(
         return upper_failed > 1 ? ((upper_failed - 1) / step) * step : 0u;
     };
     auto is_chunk_optimal = [&](uint32_t u, uint32_t upper_failed) -> bool {
-        if (upper_failed <= u + step) {
-            return true;
-        }
         const uint32_t mp = max_step_probe(upper_failed);
         if (mp <= u) {
             return true;
@@ -7200,55 +7197,59 @@ uint32_t llama_prefill_ubatch_search(
         }
         failed = half;
     }
-    // Defer a sub-floor initial_probe while sizes above LLAMA_PREFILL_REFIT_HOMES_FLOOR remain
-    // unprobed so an underestimated hint cannot jump below 512 and evict GPU-homed experts early.
+    // Defer a sub-floor hint while sizes above LLAMA_PREFILL_REFIT_HOMES_FLOOR remain unprobed so an
+    // underestimated hint cannot jump below 512 and evict GPU-homed experts early; once (512, failed)
+    // is exhausted, evaluate the deferred hint (and its step-down) before coarse binary search <= 512.
     uint32_t deferred_initial_probe = 0;
+    auto try_hint_probe = [&](uint32_t p) -> bool {
+        if (p == 0 || p >= failed) {
+            return false;
+        }
+        if (reserve(p)) {
+            lo = found = p;
+            holds_found = true;
+            return is_chunk_optimal(p, failed);
+        }
+        failed = p;
+        // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
+        // of equal or lower chunk count (without crossing the homes-protection floor).
+        uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
+        if (hint.requested_tokens > 0 && p > 0) {
+            const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
+            const uint32_t k_next = (hint.requested_tokens + p - 1) / p + 1;
+            const uint32_t per = (hint.requested_tokens + k_next - 1) / k_next;
+            const uint64_t aligned64 = ((uint64_t(per) + chunk_align - 1) / chunk_align) * chunk_align;
+            if (aligned64 >= gran && aligned64 < failed) {
+                const uint32_t b = uint32_t(aligned64);
+                const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
+                const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
+                const bool crosses_floor =
+                    p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
+                    b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
+                    p2 = b;
+                }
+            }
+        }
+        if (p2 > 0 && p2 < failed) {
+            if (failed > floor_above && p2 <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+                deferred_initial_probe = p2;
+            } else if (reserve(p2)) {
+                lo = found = p2;
+                holds_found = true;
+                return is_chunk_optimal(p2, failed);
+            } else {
+                failed = p2;
+            }
+        }
+        return false;
+    };
     if (hint.initial_probe > 0 && hint.initial_probe < failed) {
         const uint32_t p = hint.initial_probe;
         if (failed > floor_above && p <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
             deferred_initial_probe = p;
-        } else {
-            if (reserve(p)) {
-                if (is_chunk_optimal(p, failed)) {
-                    return p;
-                }
-                lo = found = p;
-                holds_found = true;
-            } else {
-                failed = p;
-                // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
-                // of equal or lower chunk count (without crossing the homes-protection floor).
-                uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
-                if (hint.requested_tokens > 0 && p > 0) {
-                    const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
-                    const uint32_t k_next = (hint.requested_tokens + p - 1) / p + 1;
-                    const uint32_t per = (hint.requested_tokens + k_next - 1) / k_next;
-                    const uint64_t aligned64 = ((uint64_t(per) + chunk_align - 1) / chunk_align) * chunk_align;
-                    if (aligned64 >= gran && aligned64 < failed) {
-                        const uint32_t b = uint32_t(aligned64);
-                        const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
-                        const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
-                        const bool crosses_floor =
-                            p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
-                            b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
-                        if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
-                            p2 = b;
-                        }
-                    }
-                }
-                if (p2 > 0 && p2 < failed &&
-                        !(failed > floor_above && p2 <= LLAMA_PREFILL_REFIT_HOMES_FLOOR)) {
-                    if (reserve(p2)) {
-                        if (is_chunk_optimal(p2, failed)) {
-                            return p2;
-                        }
-                        lo = found = p2;
-                        holds_found = true;
-                    } else {
-                        failed = p2;
-                    }
-                }
-            }
+        } else if (try_hint_probe(p)) {
+            return found;
         }
     }
     uint32_t recheck_failures = 0;
@@ -7256,6 +7257,14 @@ uint32_t llama_prefill_ubatch_search(
         for (;;) {
             if (found > 0 && is_chunk_optimal(found, failed)) {
                 break;
+            }
+            if (lo == 0 && failed <= floor_above && deferred_initial_probe > 0) {
+                const uint32_t p = deferred_initial_probe;
+                deferred_initial_probe = 0;
+                if (try_hint_probe(p)) {
+                    return found;
+                }
+                continue;
             }
             const uint64_t next_lo64 = (uint64_t(lo) / step + 1) * step;
             uint32_t probe = 0;
@@ -7304,9 +7313,6 @@ uint32_t llama_prefill_ubatch_search(
         lo = 0;
         found = 0;
         holds_found = false;
-    }
-    if (deferred_initial_probe > 1 && deferred_initial_probe < failed && reserve(deferred_initial_probe)) {
-        return deferred_initial_probe;
     }
     if (failed > 1 && reserve(1)) {
         return 1;
