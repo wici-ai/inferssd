@@ -487,6 +487,10 @@ struct llama_memory_i {
     // Whether at least one resident GPU F16 layer can currently compress in-place to Q8_0 (+Hadamard).
     virtual bool has_compressible_device_f16_layers() const { return false; }
 
+    // Total net device bytes reclaimable by compressing all currently resident GPU F16 KV layers
+    // in-place to RESIDENT Q8_0 (+Hadamard). When `dev` is non-null, restricts sum to `dev`.
+    virtual size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const { (void) dev; return 0; }
+
     // Compress one resident GPU F16 KV layer in-place to RESIDENT Q8_0 (+Hadamard) without spilling off-device.
     // When `dev` is non-null, restricts selection to layers whose home device is `dev`.
     virtual bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) { (void) dev; return false; }

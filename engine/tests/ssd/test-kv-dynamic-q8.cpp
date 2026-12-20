@@ -2213,110 +2213,112 @@ bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_
 
 bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_partial_residency_short_prompt_shortfall(const std::filesystem::path & directory);
 bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+
+bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert) {
+    constexpr uint32_t n_embd   = 256;
+    constexpr uint32_t n_ff     = 256;
+    constexpr uint32_t n_head   = 4;
+    constexpr uint32_t n_kv     = 2;
+    constexpr uint32_t head_dim = n_embd / n_head; // 64 (multiple of 64 for dynamic Q8_0)
+    constexpr uint32_t n_layer  = 4;
+    constexpr uint32_t n_used   = 1;
+    constexpr uint32_t n_vocab  = 64;
+    constexpr uint32_t n_train  = 32768;
+    const int32_t rope_sections[4] = { 11, 11, 10, 0 };
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", n_train);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_shared_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.value_length", head_dim);
+    gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.rope.dimension_count", head_dim);
+    gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.time_step_rank", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.group_count", n_kv);
+
+    const size_t ctx_bytes = (size_t(32) << 20) + size_t(n_expert) * (size_t(1) << 20);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
+    if (!require(w != nullptr, "8: alloc tiny moe ggml context")) {
+        return false;
+    }
+    const auto add1 = [&](const std::string & name, int64_t ne0) {
+        auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    add2("token_embd.weight", n_embd, n_vocab);
+    add1("output_norm.weight", n_embd);
+    add2("output.weight", n_embd, n_vocab);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add1(p + "attn_norm.weight", n_embd);
+        add1(p + "post_attention_norm.weight", n_embd);
+        if (il % 2 == 0) {
+            const int64_t conv_dim = 2 * n_kv * head_dim + n_embd;
+            add2(p + "attn_qkv.weight", n_embd, conv_dim);
+            add2(p + "attn_gate.weight", n_embd, n_embd);
+            add2(p + "ssm_conv1d.weight", 4, conv_dim);
+            add1(p + "ssm_dt.bias", n_head);
+            add1(p + "ssm_a", n_head);
+            add2(p + "ssm_beta.weight", n_embd, n_head);
+            add2(p + "ssm_alpha.weight", n_embd, n_head);
+            add1(p + "ssm_norm.weight", head_dim);
+            add2(p + "ssm_out.weight", n_embd, n_embd);
+        } else {
+            add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
+            add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_output.weight", head_dim * n_head, n_embd);
+            add1(p + "attn_q_norm.weight", head_dim);
+            add1(p + "attn_k_norm.weight", head_dim);
+        }
+        add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
+        add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
+        add1(p + "ffn_gate_inp_shexp.weight", n_embd);
+        add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
+    }
+    return require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "8: write tiny moe gguf");
+}
 
 bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
-    {
-        constexpr uint32_t n_embd   = 256;
-        constexpr uint32_t n_ff     = 256;
-        constexpr uint32_t n_head   = 4;
-        constexpr uint32_t n_kv     = 2;
-        constexpr uint32_t head_dim = n_embd / n_head; // 64 (multiple of 64 for dynamic Q8_0)
-        constexpr uint32_t n_layer  = 4;
-        constexpr uint32_t n_expert = 2;
-        constexpr uint32_t n_used   = 1;
-        constexpr uint32_t n_vocab  = 64;
-        constexpr uint32_t n_train  = 32768;
-        const int32_t rope_sections[4] = { 11, 11, 10, 0 };
-
-        gguf_context_ptr gguf(gguf_init_empty());
-        gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
-        gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "no_vocab");
-        gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", n_vocab);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", n_train);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_shared_feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count", n_head);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count_kv", n_kv);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.key_length", head_dim);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.value_length", head_dim);
-        gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.rope.dimension_count", head_dim);
-        gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.time_step_rank", n_head);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.group_count", n_kv);
-
-        const size_t ctx_bytes = size_t(32) << 20;
-        std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
-        if (!require(w != nullptr, "8: alloc tiny moe ggml context")) {
-            return false;
-        }
-        const auto add1 = [&](const std::string & name, int64_t ne0) {
-            auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
-            auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
-            auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        add2("token_embd.weight", n_embd, n_vocab);
-        add1("output_norm.weight", n_embd);
-        add2("output.weight", n_embd, n_vocab);
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            const std::string p = "blk." + std::to_string(il) + ".";
-            add1(p + "attn_norm.weight", n_embd);
-            add1(p + "post_attention_norm.weight", n_embd);
-            if (il % 2 == 0) {
-                const int64_t conv_dim = 2 * n_kv * head_dim + n_embd;
-                add2(p + "attn_qkv.weight", n_embd, conv_dim);
-                add2(p + "attn_gate.weight", n_embd, n_embd);
-                add2(p + "ssm_conv1d.weight", 4, conv_dim);
-                add1(p + "ssm_dt.bias", n_head);
-                add1(p + "ssm_a", n_head);
-                add2(p + "ssm_beta.weight", n_embd, n_head);
-                add2(p + "ssm_alpha.weight", n_embd, n_head);
-                add1(p + "ssm_norm.weight", head_dim);
-                add2(p + "ssm_out.weight", n_embd, n_embd);
-            } else {
-                add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
-                add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
-                add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
-                add2(p + "attn_output.weight", head_dim * n_head, n_embd);
-                add1(p + "attn_q_norm.weight", head_dim);
-                add1(p + "attn_k_norm.weight", head_dim);
-            }
-            add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
-            add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
-            add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
-            add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
-            add1(p + "ffn_gate_inp_shexp.weight", n_embd);
-            add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
-            add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
-            add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
-        }
-        if (!require(gguf_write_to_file(gguf.get(), moe_path.string().c_str(), false), "8: write tiny moe gguf")) {
-            return false;
-        }
+    if (!write_tiny_moe_gguf(moe_path, /*n_expert=*/2)) {
+        return false;
     }
 
     std::string escaped;
@@ -2336,8 +2338,9 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
     const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
     const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());
+    const bool partial_shortfall_ok = test_partial_residency_short_prompt_shortfall(directory);
     const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
-    return pass_kv && guard_ok && q8_before_refit_ok && headroom_ok;
+    return pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && headroom_ok;
 }
 
 // Test 9: Regression for report c45b7fc3 (Root Cause B):
@@ -3236,6 +3239,192 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
         if (!reserved_res) {
             (void) ctx->reserve_graph_ubatch(16, 16384);
         }
+    }
+
+    return ok;
+}
+
+// Test 10h: Partially resident MoE trunk with context-sized configured maximum (32768) and a
+//   short 557-token prompt on a shared-memory GPU:
+//   - 10h-1: Soft KV quota prices the actual 557-token pass (not 32768), keeping grow_cells(16384)
+//     (16 MiB F16) in lossless F16. When live free VRAM falls below reserved runtime headroom so
+//     the full shortfall (graph_growth + keep - free = ~9.45 MiB) exceeds all reclaimable KV
+//     (7.5 MiB) — even though `graph_growth - avail` (~3.45 MiB) alone looks smaller than 7.5 MiB —
+//     futile KV conversion is skipped across both reservation and refit probes, 0 layers quantize,
+//     and the batch still reaches the 512-token fallback cleanly.
+//   - 10h-2: When the full shortfall (~1.95 MiB) IS within reclaimable KV (7.5 MiB), targeted
+//     compression runs in-place and preserves the full 557-token batch with zero expert evictions.
+bool test_partial_residency_short_prompt_shortfall(const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 192 experts -> ~20.25 MiB/layer (~81 MiB across 4 layers). On an 84 MiB free / 128 MiB total
+    // shared-memory GPU (rt_headroom = safety = 8 MiB), hold_expert_layers() natively holds 2 of 4
+    // trunk routed layers (~40.5 MiB), leaving 2 unheld trunk layers (partial residency) with no
+    // explicit vram.budget override.
+    const auto partial_path = directory / "tiny-moe-partial.gguf";
+    if (!write_tiny_moe_gguf(partial_path, /*n_expert=*/192)) {
+        return false;
+    }
+
+    std::string escaped;
+    for (char c : partial_path.string()) {
+        if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+        escaped.push_back(c);
+    }
+    const std::string expert_src = "[\"" + escaped + "\"]";
+    const llama_ssd_override ovs[] = {
+        { "expert.source", expert_src.c_str() },
+    };
+    char err[256] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    if (!require(bool(opts), "10h: created partial-residency SSD options")) { return false; }
+
+    auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
+        auto * mem = ctx->get_memory();
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) { return kv; }
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { return hyb->get_mem_attn(); }
+        return nullptr;
+    };
+
+    // 10h-1: Short 557-token prompt with context-sized max (32768) and unrecoverable full shortfall.
+    {
+        fake_fit_gpu igpu("FakePartialUnrecoverableGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10h-1: loaded partial-fit tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 32768;
+        cp.n_ubatch        = 32768;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10h-1: created context-sized partial-residency SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        ok = require(llama_n_ctx(ctx.get()) == 32768 && ehomes != nullptr &&
+                     ehomes->total_layers_before(4) == 4 &&
+                     ehomes->held_layers_before(4) == 2 && ehomes->held_bytes() > 38 * MiB,
+                     "10h-1: partial residency holds 2/4 trunk routed layers with n_ctx=32768") && ok;
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "10h-1: dynamic Q8 KV armed")) { return false; }
+
+        constexpr int n_prompt = 557;
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, n_prompt, n_prompt) &&
+                     llama_n_ubatch(ctx.get()) == uint32_t(n_prompt) &&
+                     kv->get_n_layers_quantized() == 0,
+                     "10h-1: short 557-token pass admitted in F16 despite 32768 configured max") && ok;
+        // Growing from 8192 -> 16384 cells (16 MiB F16) must stay 100% F16 because soft_q8_limit
+        // prices the actual 557-token pass (~1.7 MiB -> soft ~16.6 MiB) rather than the 32768-token
+        // configured maximum (~96 MiB -> soft = 0).
+        ok = require(kv->grow_cells(16384) && kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10h-1: growing to 16 MiB F16 KV stays lossless F16 under actual-pass soft quota") && ok;
+        const size_t reclaimable = ctx->get_memory()->reclaimable_device_f16_bytes(&igpu.device);
+        const size_t expected_reclaimable = 2 * (512 - 272) * size_t(kv->get_size()); // 7.5 MiB at 16384 cells
+        ok = require(reclaimable == expected_reclaimable,
+                     "10h-1: reclaimable_device_f16_bytes reports exact net savings (7.5 MiB)") && ok;
+
+        // Place free VRAM at 2.0 MiB (< rt_headroom = 8 MiB):
+        //   - 557-token graph growth (~3.45 MiB) + 8 MiB keep - 2.0 MiB free = ~9.45 MiB > 7.5 MiB reclaimable!
+        //     (Ignoring keep - free would look like 3.45 MiB <= 7.5 MiB and falsely quantize!)
+        //   - 512-token fallback (~3.17 MiB) has ~9.17 MiB shortfall > 7.5 MiB reclaimable; evicting 1 homed
+        //     expert layer (+20.25 MiB -> 22.25 MiB free, 14.25 MiB avail >= 3.17 MiB) fits 512 cleanly in F16.
+        {
+            std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+            igpu.free_vram = 2 * MiB;
+        }
+
+        std::vector<llama_token> tokens(n_prompt, 1);
+        llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_synchronize(ctx.get());
+        const uint32_t fallback = llama_n_ubatch(ctx.get());
+        ok = require(rc == 0 && fallback == 512 &&
+                     llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == n_prompt - 1,
+                     "10h-1: unrecoverable 557-token pass refitted to 512 fallback and evaluated all 557 tokens") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10h-1: futile conversion skipped across reservation and refit probes (0/2 layers quantized)") && ok;
+    }
+
+    // 10h-2: Recoverable shortfall (<= 7.5 MiB reclaimable) preserves the full 557-token batch
+    //        with zero homed expert evictions.
+    {
+        fake_fit_gpu igpu("FakePartialRecoverableGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10h-2: loaded partial-fit tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 32768;
+        cp.n_ubatch        = 32768;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10h-2: created partial-residency SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(ehomes != nullptr && ehomes->held_layers_before(4) == 2 && homes_before > 38 * MiB,
+                     "10h-2: partial residency holds 2/4 trunk routed layers") && ok;
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "10h-2: dynamic Q8 KV armed")) { return false; }
+
+        constexpr int n_prompt = 557;
+        ok = require(llama_ssd_prefill_begin_batch(ctx.get(), n_prompt, n_prompt, n_prompt) == uint32_t(n_prompt) &&
+                     kv->grow_cells(16384) && kv->get_n_layers_quantized() == 0,
+                     "10h-2: 16 MiB F16 KV starts 100% uncompressed for 557-token pass") && ok;
+
+        // Free VRAM = 9.5 MiB -> avail = 1.5 MiB, growth ~3.45 MiB -> full shortfall ~1.95 MiB <= 7.5 MiB reclaimable!
+        {
+            std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+            igpu.free_vram = (9 * MiB) + (512ull << 10);
+        }
+
+        std::vector<llama_token> tokens(n_prompt, 1);
+        llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_synchronize(ctx.get());
+        ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == uint32_t(n_prompt),
+                     "10h-2: recoverable shortfall preserved the full 557-token batch without refit") && ok;
+        ok = require(kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10h-2: recoverable shortfall compressed F16 KV in-place to RESIDENT Q8_0") && ok;
+        ok = require(ehomes->held_bytes() == homes_before,
+                     "10h-2: zero homed expert layers evicted on recoverable batch") && ok;
     }
 
     return ok;

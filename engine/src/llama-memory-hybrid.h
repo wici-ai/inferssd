@@ -91,6 +91,7 @@ public:
     uint32_t max_context_cells() const override { return mem_attn->max_context_cells(); }
     bool can_spill() const override { return mem_attn->can_spill(); }
     bool has_compressible_device_f16_layers() const override { return mem_attn->has_compressible_device_f16_layers(); }
+    size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const override { return mem_attn->reclaimable_device_f16_bytes(dev); }
     bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) override { return mem_attn->compress_one_device_f16_layer(dev); }
     bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }
     bool cells_short(uint32_t n_tokens) const override { return mem_attn->cells_short(n_tokens); }

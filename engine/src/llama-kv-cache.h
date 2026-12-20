@@ -202,6 +202,7 @@ public:
     // a cache that grows (or would, sized with no_alloc) can spill layers as it grows past memory
     bool can_spill() const override { return get_can_grow(); }
     bool has_compressible_device_f16_layers() const override;
+    size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const override;
     bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) override;
     bool spill_one_device_layer() override;
     bool get_can_grow() const override;

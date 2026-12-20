@@ -4012,6 +4012,27 @@ bool llama_kv_cache::has_compressible_device_f16_layers() const {
     return false;
 }
 
+size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) const {
+    if (!can_dynamic_q8() || layers.empty()) {
+        return 0;
+    }
+    size_t total_saved = 0;
+    for (const auto & l : layers) {
+        if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+            continue;
+        }
+        if (dev != nullptr && l.home_dev != dev) {
+            continue;
+        }
+        const size_t new_row = layer_q8_row_bytes(l);
+        if (l.row_bytes > new_row) {
+            const size_t saved = (l.row_bytes - new_row) * size_t(l.n_committed);
+            total_saved = saved > SIZE_MAX - total_saved ? SIZE_MAX : total_saved + saved;
+        }
+    }
+    return total_saved;
+}
+
 bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev) {
     if (!can_dynamic_q8() || layers.empty()) {
         return false;

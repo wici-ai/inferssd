@@ -543,9 +543,11 @@ private:
         other,     // non-memory / I/O error (e.g. unreadable host memory limit)
     };
     struct reserve_failure_info {
-        reserve_failure_kind kind             = reserve_failure_kind::none;
-        bool                 host_constrained = false;
-        ggml_backend_dev_t   limiting_dev     = nullptr;
+        reserve_failure_kind kind                    = reserve_failure_kind::none;
+        bool                 host_constrained        = false;
+        bool                 kv_compression_feasible = true;
+        ggml_backend_dev_t   limiting_dev            = nullptr;
+        uint64_t             shortfall_bytes         = 0;
     };
     reserve_failure_info last_reserve_failure;
     using prefill_refit_failure = llama_prefill_refit_failure;
@@ -565,6 +567,7 @@ private:
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;
+    uint32_t cpu_prefill_quota_ubatch = 0;
     uint32_t cpu_prefill_buffer_ubatch = 0;
     uint32_t cpu_prefill_graph_granularity = 1;
     // The names of the decode graph's nodes the scheduler runs on a GPU, and nowhere else: a prompt's graph has to run
