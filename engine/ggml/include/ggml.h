@@ -1472,6 +1472,7 @@ extern "C" {
 
     // DeepSeek-V4 hyper-connection reduction:
     //   x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
+    //   weights may be F32, F16 or BF16, with a singleton token dimension for broadcast
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]
     GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(
             struct ggml_context * ctx,
@@ -1489,6 +1490,7 @@ extern "C" {
     // DeepSeek-V4 hyper-connection expansion:
     //   x [n_embd, n_tokens], residual [n_embd, hc, n_tokens], post [hc, n_tokens],
     //   comb [dst_hc, src_hc, n_tokens] -> [n_embd, hc, n_tokens]
+    //   post and comb may each be F32, F16 or BF16, with a singleton token dimension for broadcast
     //   result[i, dst, t] = x[i, t]*post[dst, t] + sum_src residual[i, src, t]*comb[dst, src, t]
     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(

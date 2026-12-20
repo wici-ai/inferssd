@@ -58,8 +58,17 @@ ggml_tensor * llm_build_nemochonk::build_trunk(llm_graph_input_mem_hybrid * inp)
     }
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto hc_weight_supported = [](const ggml_tensor * t) {
-        return t == nullptr || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+    auto hc_weight_supported = [&](ggml_tensor * t) {
+        if (!t) {
+            return true;
+        }
+        // The fused ops read the base weights directly. Keep build_lora_mm for adapted weights.
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(t)) {
+                return false;
+            }
+        }
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
     };
     bool use_hc_fused = cparams.ssd_hc_fused && hc_weight_supported(model.hc_head_read);
     for (int il = 0; il < n_layer && use_hc_fused; ++il) {

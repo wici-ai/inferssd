@@ -5431,6 +5431,29 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
             }
             node_counts.push_back(ggml_graph_n_nodes(gf));
 
+            if (spec.arch == LLM_ARCH_NEMOCHONK && n_tokens == 1) {
+                // A rank-one adapter on the stream mix must contribute to the graph even with HC fusion enabled.
+                llm_graph_result adapted(init_max_nodes);
+                const auto * mix = model->layers[0].hc_attn_mix;
+                auto * a = ggml_new_tensor_2d(adapted.get_ctx(), GGML_TYPE_F32, mix->ne[0], 1);
+                auto * b = ggml_new_tensor_2d(adapted.get_ctx(), GGML_TYPE_F32, 1, mix->ne[1]);
+                ggml_set_name(a, "mix.lora_a");
+                ggml_set_name(b, "mix.lora_b");
+                llama_adapter_lora adapter(model.get());
+                adapter.alpha = 1.0f;
+                adapter.ab_map[mix->name] = { a, b };
+                llama_adapter_loras active = { { &adapter, 1.0f } };
+                auto adapted_params = gp;
+                adapted_params.loras = &active;
+                adapted_params.res = &adapted;
+                ggml_cgraph * ag = model->build_graph(adapted_params);
+                if (!ag || ggml_graph_get_tensor(ag, a->name) != a || ggml_graph_get_tensor(ag, b->name) != b) {
+                    fprintf(stderr, "FAIL [%s]: stream mix lost its LoRA weights\n", aname);
+                    arch_ok = false;
+                    break;
+                }
+            }
+
             if ((int64_t) n_tokens == kQuadCheckTokens) {
                 // Dense [n_kv, n_tokens] masks and scores have two axes at least this large.
                 // The synthetic hidden, vocabulary, window and top-k dimensions are all smaller.
