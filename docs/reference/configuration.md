@@ -139,9 +139,16 @@ after the same host-memory check, and reads nothing into it when the check finds
 room. When the target layer runs out of slots, the read-ahead can borrow idle
 resident slots from other layers except the one currently computing. It borrows
 empty slots first, then RAM copies of experts the GPU tier also holds. Within
-each group it prefers the smallest slot that fits the target layer's expert.
-If neither kind is available, the plan stops. A borrowed slot serves one
-layer's read and returns empty. Reads into the layer's own slots stay cached.
+each group it prefers the smallest slot that fits the target layer's expert,
+leaving unique valid entries in other layers intact. When no non-destructive
+donor slot is available, the read-ahead falls back to a bounded transient
+staging pool (at most 256 MiB, sized by the host ledger and recycled across
+layers). On a host with free headroom, staging uses free room without touching
+the persistent RAM cache; on a full cache with partial reclaim enabled, it may
+reclaim a bounded slice (at most 256 MiB or one-sixteenth of committed cache
+memory) and gives the staging pool back when decode begins or host memory
+pressure rises. A borrowed or staged slot serves one layer's read and is then
+recycled. Reads into the layer's own slots stay cached.
 The planner stops issuing reads when the next layer's call starts. A reserved
 slot keeps its original entry unless a read into it was issued. Lookahead
 requires a RAM cache that the prompt pass reads. `0` disables it for A/B timing.

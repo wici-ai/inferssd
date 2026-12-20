@@ -49,6 +49,8 @@ struct sink_vram {
     // Whether a RAM cache slot is page-locked (the sink's decode registrar; unset: none is), and whether the read
     // ring is (B3: registered when a GPU lane copies from it).
     std::function<bool(int)> ram_slot_locked;
+    std::function<bool(int)> staging_slot_locked;
+    std::function<const char *(int, int)> staging_slot_data;
     bool ring_locked = false;
     bool payload_align_zero = false;
     std::vector<ssd_vram_prefill_transient> prefill_transient;
@@ -749,8 +751,12 @@ struct sink_vram {
             x.mb_early = double(r.role[0].nbytes + r.role[1].nbytes) / 1e6;
             x.resident = r.vram_slot >= 0;
             if (x.resident || x.routes <= 0) { continue; }
-            x.read = r.cache_hit < 0;
-            x.locked = r.cache_hit >= 0 ? locked(r.cache_hit) : r.cache_admit >= 0 ? locked(r.cache_admit) : ring_locked;
+            const bool in_ram = r.cache_hit >= 0 || r.staging_hit >= 0;
+            x.read = !in_ram;
+            x.locked = r.cache_hit >= 0 ? locked(r.cache_hit)
+                : r.staging_hit >= 0 ? (staging_slot_locked && staging_slot_locked(r.staging_hit))
+                : r.cache_admit >= 0 ? locked(r.cache_admit)
+                : ring_locked;
             x.movable = movable(i);
             x.needs_slot = needs_slot(i);
         }
@@ -799,13 +805,18 @@ struct sink_vram {
             return source[i].role[0].nbytes + source[i].role[1].nbytes + source[i].role[2].nbytes;
         };
         auto ram_movable = [&](size_t i) {
-            return source[i].cache_hit >= 0 && source[i].cache_lease && token_routes[i] > 0;
+            return ((source[i].cache_hit >= 0 && source[i].cache_lease) || source[i].staging_hit >= 0) &&
+                token_routes[i] > 0;
         };
-        auto ssd_movable = [&](size_t i) { return source[i].cache_hit < 0 && token_routes[i] > 0; };
+        auto ssd_movable = [&](size_t i) {
+            return source[i].cache_hit < 0 && source[i].staging_hit < 0 && token_routes[i] > 0;
+        };
         prefill_policy_experts.resize(source.size());
         for (size_t i = 0; i < source.size(); ++i) {
+            const bool in_ram = source[i].cache_hit >= 0 || source[i].staging_hit >= 0;
+            const bool leased = source[i].cache_lease || source[i].staging_hit >= 0;
             prefill_policy_experts[i] = { source[i].id, source[i].vram_slot >= 0,
-                source[i].cache_hit >= 0, source[i].cache_lease, expert_bytes(i) };
+                in_ram, leased, expert_bytes(i) };
         }
         std::vector<ssd_place_item> items;
         const ssd::place::prefill_input input = {prefill_policy_experts, token_routes, items, table,
@@ -829,7 +840,10 @@ struct sink_vram {
                 for (int role = 0; role < 3; ++role) {
                     if (!source[index].role[role].nbytes) { continue; }
                     const size_t offset = payload_align_zero ? size_t(0) : source[index].role[role].data_offset;
-                    selected.role[role] = static_cast<const char *>(cache.data(source[index].cache_hit, role)) + offset;
+                    const char * base = source[index].cache_hit >= 0
+                        ? static_cast<const char *>(cache.data(source[index].cache_hit, role))
+                        : staging_slot_data(source[index].staging_hit, role);
+                    selected.role[role] = base + offset;
                 }
                 ++ram_selected;
                 ram_selected_routes += uint64_t(routes);

@@ -2285,7 +2285,7 @@ struct expert_cache {
             const bool want_gpu = (pass == 1);
             for (size_t ri = 0; ri < requests.size(); ++ri) {
                 const auto & r = requests[ri];
-                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
+                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.staging_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
                 if (r.vram_ssd_transient != want_gpu) { continue; }
                 bool fits_roles = true;
                 for (int role = 0; role < 3; ++role) {
