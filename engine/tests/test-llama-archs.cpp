@@ -5085,9 +5085,9 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         ggml_backend_dev_t    target_gpu_dev      = nullptr;
         std::vector<int64_t>  gather_tiles;
         std::vector<int64_t>  fa_tiles;
-        size_t                fa_rel_bias_nodes     = 0;
-        size_t                fa_rel_bias_f32_nodes = 0;
-        size_t                fa_target_gpu_nodes   = 0;
+        size_t                fa_rel_bias_nodes   = 0;
+        size_t                fa_bias_f32_nodes   = 0;
+        size_t                fa_target_gpu_nodes = 0;
         size_t                fa_cpu_nodes        = 0;
         std::set<std::string> fa_exec_devs;
         bool                  aligned_ok          = true;
@@ -5112,7 +5112,7 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
                     rb = rb->src[0];
                 }
                 if (rb && rb->op == GGML_OP_MUL_MAT && rb->op_params[0] == GGML_PREC_F32) {
-                    ++st->fa_rel_bias_f32_nodes;
+                    ++st->fa_bias_f32_nodes;
                 }
             }
             ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
@@ -5405,7 +5405,7 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         const bool zero_dense_gather = fa_trace.gather_tiles.empty();
         const bool exact_fa_count = fa_trace.fa_tiles.size() == n_attn_layers * n_steps &&
             fa_trace.fa_rel_bias_nodes == fa_trace.fa_tiles.size() &&
-            fa_trace.fa_rel_bias_f32_nodes == fa_trace.fa_rel_bias_nodes;
+            fa_trace.fa_bias_f32_nodes == fa_trace.fa_rel_bias_nodes;
         bool untiled_fa_shapes = exact_fa_count;
         if (exact_fa_count) {
             size_t idx = 0;
@@ -5510,6 +5510,17 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         ggml_tensor * out_dec  = ggml_mul_mat(ctx, w, r_dec);
         ggml_mul_mat_set_prec(out_dec, GGML_PREC_F32);
 
+        // Direct graph execution has no scheduler to move unsupported projections to the CPU.
+        if (dev == gpu_dev && (!ggml_backend_dev_supports_op(dev, out_pad) ||
+                               !ggml_backend_dev_supports_op(dev, out_pref) ||
+                               !ggml_backend_dev_supports_op(dev, out_dec))) {
+            printf("%s: %s (dev=%s does not support these F32 projections) -> SKIP\n",
+                   __func__, label, ggml_backend_dev_name(dev));
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            return;
+        }
+
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out_pad);
         ggml_build_forward_expand(gf, out_pref);
@@ -5608,6 +5619,7 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             max_abs_f64_pref <= max_abs_f64_pad + 1e-5 &&
             max_abs_f64_dec  <= max_abs_f64_pad + 1e-5;
         const bool ok = status == GGML_STATUS_SUCCESS &&
+            std::all_of(h_dec.begin(), h_dec.end(), [](float x) { return std::isfinite(x); }) &&
             std::isfinite(nmse_vs_pad) && no_precision_loss &&
             (is_vulkan
                 ? (nmse_vs_pad < 1e-6)
