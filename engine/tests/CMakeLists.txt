@@ -1500,6 +1500,8 @@ endif()
 
 set(LLAMA_BACKEND_OPS_SMOKE_FILTER
     "DSV4_HC_PRE(n_embd=64,hc_mult=4,n_tokens=1,gated=0,slice=0),\
+DSV4_HC_PRE(n_embd=64,hc_mult=3,n_tokens=17,gated=0,slice=0,broadcast=1,w_type=bf16),\
+DSV4_HC_POST(n_embd=64,n_tokens=17,identity=0,slice=0,hc_mult=3,broadcast=1,transpose_comb=1,c_type=bf16),\
 MUL_MAT(type_a=iq4_xs,type_b=f32,m=16,n=1,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1),\
 MUL_MAT(type_a=iq1_s,type_b=f32,m=16,n=1,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1),\
 MUL_MAT(type_a=iq1_m,type_b=f32,m=16,n=1,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1),\

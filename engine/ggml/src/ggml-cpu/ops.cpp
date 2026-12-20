@@ -1649,6 +1649,15 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
+static inline float ggml_dsv4_hc_read_f32(enum ggml_type type, const void * ptr) {
+    switch (type) {
+        case GGML_TYPE_F32:  return *(const float *) ptr;
+        case GGML_TYPE_F16:  return GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ptr);
+        case GGML_TYPE_BF16: return GGML_BF16_TO_FP32(*(const ggml_bf16_t *) ptr);
+        default:             GGML_ABORT("unsupported dsv4_hc weight type");
+    }
+}
+
 static void ggml_compute_forward_dsv4_hc_pre_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -1656,7 +1665,6 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const ggml_tensor * weights = dst->src[1];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -1669,17 +1677,21 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     GGML_ASSERT(dst->ne[0] == n_embd);
     GGML_ASSERT(dst->ne[1] == n_tokens);
     if (gated) {
+        GGML_ASSERT(weights->type == GGML_TYPE_F32);
         GGML_ASSERT(weights->ne[0] == n_embd);
         GGML_ASSERT(weights->ne[1] == hc);
         GGML_ASSERT(weights->ne[2] == n_tokens);
     } else {
+        GGML_ASSERT(weights->type == GGML_TYPE_F32 || weights->type == GGML_TYPE_F16 || weights->type == GGML_TYPE_BF16);
         GGML_ASSERT(weights->ne[0] == hc);
-        GGML_ASSERT(weights->ne[1] == n_tokens);
+        GGML_ASSERT(weights->ne[1] == n_tokens || weights->ne[1] == 1);
     }
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,       nb);
     GGML_TENSOR_LOCALS(size_t, nbw, weights, nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,     nb);
+
+    const size_t nbw1_eff = (!gated && weights->ne[1] == 1) ? 0 : nbw1;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -1701,7 +1713,7 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
                 const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                wv = ggml_dsv4_hc_read_f32(weights->type, (const char *) weights->data + ih*nbw0 + it*nbw1_eff);
             }
             sum += xv * wv;
         }
@@ -1739,7 +1751,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(post->type == GGML_TYPE_F32 || post->type == GGML_TYPE_F16 || post->type == GGML_TYPE_BF16);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -1752,26 +1764,28 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     GGML_ASSERT(residual->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[2] == n_tokens);
     GGML_ASSERT(post->ne[0] == hc);
-    GGML_ASSERT(post->ne[1] == n_tokens);
+    GGML_ASSERT(post->ne[1] == n_tokens || post->ne[1] == 1);
 
     // comb == NULL: identity mixing, each stream keeps its own residual
     size_t nbc0 = 0;
     size_t nbc1 = 0;
     size_t nbc2 = 0;
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(comb->type == GGML_TYPE_F32 || comb->type == GGML_TYPE_F16 || comb->type == GGML_TYPE_BF16);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
-        GGML_ASSERT(comb->ne[2] == n_tokens);
+        GGML_ASSERT(comb->ne[2] == n_tokens || comb->ne[2] == 1);
         nbc0 = comb->nb[0];
         nbc1 = comb->nb[1];
-        nbc2 = comb->nb[2];
+        nbc2 = comb->ne[2] == 1 ? 0 : comb->nb[2];
     }
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
     GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
+
+    const size_t nbp1_eff = post->ne[1] == 1 ? 0 : nbp1;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -1786,14 +1800,14 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t idst = (ir / n_embd) % hc;
         const int64_t it   = ir / (n_embd * hc);
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + it*nbx1);
+        const float pv = ggml_dsv4_hc_read_f32(post->type, (const char *) post->data + idst*nbp0 + it*nbp1_eff);
 
         float sum = xv * pv;
         if (comb) {
             for (int64_t isrc = 0; isrc < hc; ++isrc) {
                 const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                const float cv = ggml_dsv4_hc_read_f32(comb->type, (const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
                 sum += rv * cv;
             }
         } else {

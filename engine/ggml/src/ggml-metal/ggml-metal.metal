@@ -3063,6 +3063,16 @@ kernel void kernel_dsv4_hc_comb_f32(
     }
 }
 
+static inline float dsv4_hc_load_f32(device const char * ptr, int type_code) {
+    if (type_code == 1) {
+        return float(*((device const half *) ptr));
+    }
+    if (type_code == 2) {
+        return as_type<float>(uint(*((device const ushort *) ptr)) << 16);
+    }
+    return *((device const float *) ptr);
+}
+
 kernel void kernel_dsv4_hc_pre_f32(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
@@ -3094,7 +3104,7 @@ kernel void kernel_dsv4_hc_pre_f32(
             device const char * wt = weights + (uint64_t) it * args.nbw1;
             for (int ih = 0; ih < args.hc; ++ih) {
                 const float4 xv = *((device const float4 *) (xt + (uint64_t) ih * args.nbx1));
-                const float  wv = *((device const float *)  (wt + (uint64_t) ih * args.nbw0));
+                const float  wv = dsv4_hc_load_f32(wt + (uint64_t) ih * args.nbw0, args.w_type);
                 sum = fma(xv, float4(wv), sum);
             }
         }
@@ -3110,7 +3120,7 @@ kernel void kernel_dsv4_hc_pre_f32(
             if (args.gated) {
                 wv = 1.0f / (1.0f + exp(-*((device const float *) (weights + (uint64_t) idx * args.nbw0 + (uint64_t) ih * args.nbw1 + (uint64_t) it * args.nbw2))));
             } else {
-                wv = *((device const float *) (weights + (uint64_t) ih * args.nbw0 + (uint64_t) it * args.nbw1));
+                wv = dsv4_hc_load_f32(weights + (uint64_t) ih * args.nbw0 + (uint64_t) it * args.nbw1, args.w_type);
             }
             sum += xv * wv;
         }
@@ -3131,7 +3141,7 @@ kernel void kernel_dsv4_hc_post_f32(
     const int idst = (int) tgpig.y;
     const int it   = (int) tgpig.z;
     const int idx  = (int) tgpig.x * (int) ntg.x + (int) tpitg.x;
-    const float pv = *((device const float *) (post + (uint64_t) idst * args.nbp0 + (uint64_t) it * args.nbp1));
+    const float pv = dsv4_hc_load_f32(post + (uint64_t) idst * args.nbp0 + (uint64_t) it * args.nbp1, args.p_type);
 
     if (args.vec4) {
         const int n4 = args.n_embd >> 2;
@@ -3145,7 +3155,7 @@ kernel void kernel_dsv4_hc_post_f32(
             device const char * ct = comb + (uint64_t) idst * args.nbc0 + (uint64_t) it * args.nbc2;
             for (int isrc = 0; isrc < args.hc; ++isrc) {
                 const float4 rv = *((device const float4 *) (rt + (uint64_t) isrc * args.nbr1));
-                const float  cv = *((device const float *)  (ct + (uint64_t) isrc * args.nbc1));
+                const float  cv = dsv4_hc_load_f32(ct + (uint64_t) isrc * args.nbc1, args.c_type);
                 sum = fma(rv, float4(cv), sum);
             }
         } else {
@@ -3160,7 +3170,7 @@ kernel void kernel_dsv4_hc_post_f32(
         if (args.has_comb) {
             for (int isrc = 0; isrc < args.hc; ++isrc) {
                 const float rv = *((device const float *) (residual + (uint64_t) idx * args.nbr0 + (uint64_t) isrc * args.nbr1 + (uint64_t) it * args.nbr2));
-                const float cv = *((device const float *) (comb + (uint64_t) idst * args.nbc0 + (uint64_t) isrc * args.nbc1 + (uint64_t) it * args.nbc2));
+                const float cv = dsv4_hc_load_f32(comb + (uint64_t) idst * args.nbc0 + (uint64_t) isrc * args.nbc1 + (uint64_t) it * args.nbc2, args.c_type);
                 sum += rv * cv;
             }
         } else {

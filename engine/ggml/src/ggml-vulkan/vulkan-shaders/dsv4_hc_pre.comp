@@ -1,13 +1,33 @@
 #version 450
 
+#ifdef DATA_W_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
 #include "dsv4_hc_head.glsl"
 
-// ne0 = n_embd, flag = gated, param = scale. One invocation per output element: x = embedding, y = token.
+// ne0 = n_embd, flag bit 0 = gated (F32 variant only), flag bits 1..2 = w_type (U16 variant: 1 = F16, 2 = BF16),
+// param = scale. One invocation per output element: x = embedding, y = token.
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer X {float data_x[];};
+#ifdef DATA_W_U16
+layout (binding = 1) readonly buffer W {uint16_t data_w[];};
+#else
 layout (binding = 1) readonly buffer W {float data_w[];};
+#endif
 layout (binding = 2) writeonly buffer D {float data_d[];};
+
+#ifdef DATA_W_U16
+float load_w(uint idx, uint type_code) {
+    const uint v = uint(data_w[idx]);
+    if (type_code == 1u) {
+        return unpackHalf2x16(v).x;
+    }
+    return uintBitsToFloat(v << 16);
+}
+#endif
 
 void main() {
     const uint i0 = gl_GlobalInvocationID.x;
@@ -20,12 +40,16 @@ void main() {
         float sum = 0.0;
         for (uint ih = 0; ih < p.hc; ++ih) {
             const float xv = data_x[p.offs0 + i0*p.nb00 + ih*p.nb01 + it*p.nb02];
+#ifdef DATA_W_U16
+            const float wv = load_w(p.offs1 + ih*p.nb10 + it*p.nb11, (p.flag >> 1) & 3u);
+#else
             float wv;
-            if (p.flag != 0) {
+            if ((p.flag & 1u) != 0u) {
                 wv = 1.0 / (1.0 + exp(-data_w[p.offs1 + i0*p.nb10 + ih*p.nb11 + it*p.nb12]));
             } else {
                 wv = data_w[p.offs1 + ih*p.nb10 + it*p.nb11];
             }
+#endif
             sum += xv * wv;
         }
 

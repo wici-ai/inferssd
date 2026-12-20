@@ -1,16 +1,52 @@
 #version 450
 
+#ifdef DATA_W_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
 #include "dsv4_hc_head.glsl"
 
-// ne0 = n_embd, hc = streams, flag = a comb is bound; without one each stream keeps its own residual.
+// ne0 = n_embd, hc = streams, flag bit 0 = a comb is bound; without one each stream keeps its own residual.
+// In the U16 variant, flag bits 1..2 = p_type and bits 3..4 = c_type (0 = F32, 1 = F16, 2 = BF16), and
+// offsets/strides for P and C are in 16-bit units so mixed F32/F16/BF16 buffers work without over-reading.
 // One invocation per output element: x = embedding, y = stream, z = token.
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer X {float data_x[];};
 layout (binding = 1) readonly buffer R {float data_r[];};
+#ifdef DATA_W_U16
+layout (binding = 2) readonly buffer P {uint16_t data_p[];};
+layout (binding = 3) readonly buffer C {uint16_t data_c[];};
+#else
 layout (binding = 2) readonly buffer P {float data_p[];};
 layout (binding = 3) readonly buffer C {float data_c[];};
+#endif
 layout (binding = 4) writeonly buffer D {float data_d[];};
+
+#ifdef DATA_W_U16
+float load_p(uint idx, uint type_code) {
+    if (type_code == 0u) {
+        return uintBitsToFloat(uint(data_p[idx]) | (uint(data_p[idx + 1u]) << 16));
+    }
+    const uint v = uint(data_p[idx]);
+    if (type_code == 1u) {
+        return unpackHalf2x16(v).x;
+    }
+    return uintBitsToFloat(v << 16);
+}
+
+float load_c(uint idx, uint type_code) {
+    if (type_code == 0u) {
+        return uintBitsToFloat(uint(data_c[idx]) | (uint(data_c[idx + 1u]) << 16));
+    }
+    const uint v = uint(data_c[idx]);
+    if (type_code == 1u) {
+        return unpackHalf2x16(v).x;
+    }
+    return uintBitsToFloat(v << 16);
+}
+#endif
 
 void main() {
     const uint i0   = gl_GlobalInvocationID.x;
@@ -20,12 +56,27 @@ void main() {
         return;
     }
 
+    const bool has_comb = (p.flag & 1u) != 0u;
+#ifdef DATA_W_U16
+    const uint p_type = (p.flag >> 1) & 3u;
+    const uint c_type = (p.flag >> 3) & 3u;
+#endif
+
     for (uint it = gl_GlobalInvocationID.z; it < p.n_tok; it += gl_NumWorkGroups.z) {
-        float sum = data_x[p.offs0 + i0*p.nb00 + it*p.nb01] * data_p[p.offs2 + idst*p.nb20 + it*p.nb21];
-        if (p.flag != 0) {
+#ifdef DATA_W_U16
+        const float pv = load_p(p.offs2 + idst*p.nb20 + it*p.nb21, p_type);
+#else
+        const float pv = data_p[p.offs2 + idst*p.nb20 + it*p.nb21];
+#endif
+        float sum = data_x[p.offs0 + i0*p.nb00 + it*p.nb01] * pv;
+        if (has_comb) {
             for (uint isrc = 0; isrc < p.hc; ++isrc) {
-                sum += data_r[p.offs1 + i0*p.nb10 + isrc*p.nb11 + it*p.nb12] *
-                       data_c[p.offs3 + idst*p.nb30 + isrc*p.nb31 + it*p.nb32];
+#ifdef DATA_W_U16
+                const float cv = load_c(p.offs3 + idst*p.nb30 + isrc*p.nb31 + it*p.nb32, c_type);
+#else
+                const float cv = data_c[p.offs3 + idst*p.nb30 + isrc*p.nb31 + it*p.nb32];
+#endif
+                sum += data_r[p.offs1 + i0*p.nb10 + isrc*p.nb11 + it*p.nb12] * cv;
             }
         } else {
             sum += data_r[p.offs1 + i0*p.nb10 + idst*p.nb11 + it*p.nb12];

@@ -6275,6 +6275,15 @@ int ggml_metal_op_dsv4_hc_comb(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int32_t ggml_metal_dsv4_hc_weight_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:  return 0;
+        case GGML_TYPE_F16:  return 1;
+        case GGML_TYPE_BF16: return 2;
+        default:             GGML_ABORT("unsupported dsv4_hc weight type");
+    }
+}
+
 int ggml_metal_op_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -6306,12 +6315,12 @@ int ggml_metal_op_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
         /*.nbx1   =*/ x->nb[1],
         /*.nbx2   =*/ x->nb[2],
         /*.nbw0   =*/ weights->nb[0],
-        /*.nbw1   =*/ weights->nb[1],
+        /*.nbw1   =*/ (!gated && weights->ne[1] == 1) ? 0 : weights->nb[1],
         /*.nbw2   =*/ weights->nb[2],
         /*.nbd0   =*/ op->nb[0],
         /*.nbd1   =*/ op->nb[1],
         /*.vec4   =*/ can_vec4 ? 1 : 0,
-        /*._pad   =*/ 0,
+        /*.w_type =*/ ggml_metal_dsv4_hc_weight_type(weights->type),
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(lib, op);
@@ -6368,13 +6377,15 @@ int ggml_metal_op_dsv4_hc_post(ggml_metal_op_t ctx, int idx) {
         /*.nbr1     =*/ residual->nb[1],
         /*.nbr2     =*/ residual->nb[2],
         /*.nbp0     =*/ post->nb[0],
-        /*.nbp1     =*/ post->nb[1],
+        /*.nbp1     =*/ post->ne[1] == 1 ? 0 : post->nb[1],
         /*.nbc0     =*/ comb ? comb->nb[0] : 0,
         /*.nbc1     =*/ comb ? comb->nb[1] : 0,
-        /*.nbc2     =*/ comb ? comb->nb[2] : 0,
+        /*.nbc2     =*/ (comb && comb->ne[2] != 1) ? comb->nb[2] : 0,
         /*.nbd0     =*/ op->nb[0],
         /*.nbd1     =*/ op->nb[1],
         /*.nbd2     =*/ op->nb[2],
+        /*.p_type   =*/ ggml_metal_dsv4_hc_weight_type(post->type),
+        /*.c_type   =*/ comb ? ggml_metal_dsv4_hc_weight_type(comb->type) : 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(lib, op);

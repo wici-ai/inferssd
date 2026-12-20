@@ -989,7 +989,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_clamp_f32;
     vk_pipeline pipeline_pad_f32;
     vk_pipeline pipeline_roll_f32;
-    vk_pipeline pipeline_dsv4_hc_comb_f32, pipeline_dsv4_hc_pre_f32, pipeline_dsv4_hc_post_f32;
+    vk_pipeline pipeline_dsv4_hc_comb_f32, pipeline_dsv4_hc_pre_f32, pipeline_dsv4_hc_pre_u16, pipeline_dsv4_hc_post_f32, pipeline_dsv4_hc_post_u16;
     vk_pipeline pipeline_repeat_f32, pipeline_repeat_u16, pipeline_repeat_back_f32;
     vk_pipeline pipeline_cpy_f32_f32, pipeline_cpy_f32_f16, pipeline_cpy_f16_f16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
     vk_pipeline pipeline_contig_cpy_f32_f32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_f16_f16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
@@ -1587,10 +1587,42 @@ struct vk_op_dsv4_hc_push_constants {
     uint32_t flag;
     float param;
     uint32_t n_tok;
-    // src0 to src3, then dst, in floats
+    // src0 to src3, then dst, in shader storage element units (floats, or uint16_t for weight/post/comb in _u16 shaders)
     uint32_t offsets[5];
     uint32_t nb[5][3];
 };
+
+static uint32_t ggml_vk_dsv4_hc_weight_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:  return 0u;
+        case GGML_TYPE_F16:  return 1u;
+        case GGML_TYPE_BF16: return 2u;
+        default:             GGML_ABORT("unsupported dsv4_hc weight type");
+    }
+}
+
+static bool ggml_vk_dsv4_hc_uses_u16(const ggml_tensor * dst) {
+    if (dst->op == GGML_OP_DSV4_HC_PRE) {
+        return dst->src[1]->type != GGML_TYPE_F32;
+    }
+    if (dst->op == GGML_OP_DSV4_HC_POST) {
+        return dst->src[2]->type != GGML_TYPE_F32 ||
+               (dst->src[3] != nullptr && dst->src[3]->type != GGML_TYPE_F32);
+    }
+    return false;
+}
+
+static size_t ggml_vk_dsv4_hc_elem_unit(const ggml_tensor * dst, int tensor_idx) {
+    if (ggml_vk_dsv4_hc_uses_u16(dst)) {
+        if (dst->op == GGML_OP_DSV4_HC_PRE && tensor_idx == 1) {
+            return sizeof(uint16_t);
+        }
+        if (dst->op == GGML_OP_DSV4_HC_POST && (tensor_idx == 2 || tensor_idx == 3)) {
+            return sizeof(uint16_t);
+        }
+    }
+    return sizeof(float);
+}
 
 struct vk_op_multi_add_push_constants {
     // shape for dst
@@ -5457,7 +5489,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_comb_f32, "dsv4_hc_comb_f32", dsv4_hc_comb_f32_len, dsv4_hc_comb_f32_data, "main", 4, sizeof(vk_op_dsv4_hc_push_constants), {64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32, "dsv4_hc_pre_f32", dsv4_hc_pre_f32_len, dsv4_hc_pre_f32_data, "main", 3, sizeof(vk_op_dsv4_hc_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_u16, "dsv4_hc_pre_u16", dsv4_hc_pre_u16_len, dsv4_hc_pre_u16_data, "main", 3, sizeof(vk_op_dsv4_hc_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32, "dsv4_hc_post_f32", dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_u16, "dsv4_hc_post_u16", dsv4_hc_post_u16_len, dsv4_hc_post_u16_data, "main", 5, sizeof(vk_op_dsv4_hc_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_repeat_f32, "repeat_f32", repeat_f32_len, repeat_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_repeat_u16, "repeat_u16", repeat_u16_len, repeat_u16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -11125,9 +11159,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_DSV4_HC_COMB:
         return ctx->device->pipeline_dsv4_hc_comb_f32;
     case GGML_OP_DSV4_HC_PRE:
-        return ctx->device->pipeline_dsv4_hc_pre_f32;
+        return ggml_vk_dsv4_hc_uses_u16(dst) ? ctx->device->pipeline_dsv4_hc_pre_u16 : ctx->device->pipeline_dsv4_hc_pre_f32;
     case GGML_OP_DSV4_HC_POST:
-        return ctx->device->pipeline_dsv4_hc_post_f32;
+        return ggml_vk_dsv4_hc_uses_u16(dst) ? ctx->device->pipeline_dsv4_hc_post_u16 : ctx->device->pipeline_dsv4_hc_post_f32;
     case GGML_OP_REPEAT:
         if (ggml_type_size(src0->type) == sizeof(float) && ggml_type_size(dst->type) == sizeof(float)) {
             return ctx->device->pipeline_repeat_f32;
@@ -11596,7 +11630,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
 template <> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_dsv4_hc_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     const ggml_tensor * tensors[5] = { src0, src1, src2, src3, dst };
     for (int i = 0; i < 5; ++i) {
-        p.offsets[i] = tensors[i] ? get_misalign_bytes(ctx, tensors[i]) / sizeof(float) : 0;
+        p.offsets[i] = tensors[i] ? get_misalign_bytes(ctx, tensors[i]) / ggml_vk_dsv4_hc_elem_unit(dst, i) : 0;
     }
 }
 
@@ -12791,24 +12825,40 @@ static void ggml_vk_dsv4_hc(ggml_backend_vk_context * ctx, vk_context& subctx, g
             p.flag = (uint32_t)ggml_get_op_params_i32(dst, 1);
             p.param = ggml_get_op_params_f32(dst, 0);
             break;
-        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_PRE: {
+            const uint32_t gated = ggml_get_op_params_i32(dst, 1) != 0 ? 1u : 0u;
             p.ne0 = (uint32_t)dst->ne[0];
             p.hc = (uint32_t)src0->ne[1];
-            p.flag = (uint32_t)ggml_get_op_params_i32(dst, 1);
+            p.flag = gated | (ggml_vk_dsv4_hc_weight_type(src1->type) << 1);
             p.param = ggml_get_op_params_f32(dst, 0);
             p.n_tok = (uint32_t)dst->ne[1];
             break;
-        default:
+        }
+        default: {
+            const uint32_t p_type = ggml_vk_dsv4_hc_weight_type(src2->type);
+            const uint32_t c_type = src3 ? ggml_vk_dsv4_hc_weight_type(src3->type) : 0u;
             p.ne0 = (uint32_t)dst->ne[0];
             p.hc = (uint32_t)src1->ne[1];
-            p.flag = src3 != nullptr;
+            p.flag = (src3 != nullptr ? 1u : 0u) | (p_type << 1) | (c_type << 3);
             p.n_tok = (uint32_t)dst->ne[2];
             break;
+        }
     }
     const ggml_tensor * tensors[5] = { src0, src1, src2, src3, dst };
     for (int i = 0; i < 5; ++i) {
+        const size_t unit = ggml_vk_dsv4_hc_elem_unit(dst, i);
         for (int j = 0; tensors[i] && j < 3; ++j) {
-            p.nb[i][j] = (uint32_t)(tensors[i]->nb[j] / sizeof(float));
+            p.nb[i][j] = (uint32_t)(tensors[i]->nb[j] / unit);
+        }
+    }
+    if (dst->op == GGML_OP_DSV4_HC_PRE && (p.flag & 1u) == 0u && src1->ne[1] == 1) {
+        p.nb[1][1] = 0;
+    } else if (dst->op == GGML_OP_DSV4_HC_POST) {
+        if (src2->ne[1] == 1) {
+            p.nb[2][1] = 0;
+        }
+        if (src3 != nullptr && src3->ne[2] == 1) {
+            p.nb[3][2] = 0;
         }
     }
 
@@ -18548,12 +18598,22 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             {
-                // float storage only, and a token per invocation or row of invocations in the dispatch
                 const auto is_f32 = [](const ggml_tensor * t) { return t == nullptr || t->type == GGML_TYPE_F32; };
+                const auto is_wt  = [](const ggml_tensor * t) {
+                    return t == nullptr || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+                };
                 const int64_t n_tokens = op->op == GGML_OP_DSV4_HC_PRE ? op->ne[1] : op->ne[2];
                 const int axis = op->op == GGML_OP_DSV4_HC_POST ? 2 : op->op == GGML_OP_DSV4_HC_PRE ? 1 : 0;
-                return is_f32(op) && is_f32(op->src[0]) && is_f32(op->src[1]) && is_f32(op->src[2]) && is_f32(op->src[3]) &&
-                    n_tokens <= (int64_t)device->properties.limits.maxComputeWorkGroupCount[axis];
+                bool types_ok = is_f32(op) && is_f32(op->src[0]);
+                if (op->op == GGML_OP_DSV4_HC_COMB) {
+                    types_ok = types_ok && is_f32(op->src[1]) && is_f32(op->src[2]) && is_f32(op->src[3]);
+                } else if (op->op == GGML_OP_DSV4_HC_PRE) {
+                    const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+                    types_ok = types_ok && (gated ? is_f32(op->src[1]) : is_wt(op->src[1]));
+                } else {
+                    types_ok = types_ok && is_f32(op->src[1]) && is_wt(op->src[2]) && is_wt(op->src[3]);
+                }
+                return types_ok && n_tokens <= (int64_t)device->properties.limits.maxComputeWorkGroupCount[axis];
             }
         case GGML_OP_DIAG_MASK_INF:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;

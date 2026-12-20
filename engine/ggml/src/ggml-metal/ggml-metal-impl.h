@@ -1351,7 +1351,7 @@ typedef struct {
     uint64_t nbd0;
     uint64_t nbd1;
      int32_t vec4;
-     int32_t _pad;
+     int32_t w_type; // 0 = F32, 1 = F16, 2 = BF16
 } ggml_metal_kargs_dsv4_hc_pre;
 
 typedef struct {
@@ -1372,6 +1372,8 @@ typedef struct {
     uint64_t nbd0;
     uint64_t nbd1;
     uint64_t nbd2;
+     int32_t p_type; // 0 = F32, 1 = F16, 2 = BF16
+     int32_t c_type; // 0 = F32, 1 = F16, 2 = BF16
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

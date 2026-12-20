@@ -1250,11 +1250,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[2]->nb[0] == ggml_type_size(op->src[2]->type) &&
                 op->src[3]->nb[0] == ggml_type_size(op->src[3]->type);
         case GGML_OP_DSV4_HC_COMB:
-        case GGML_OP_DSV4_HC_PRE:
-        case GGML_OP_DSV4_HC_POST:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_F32);
+        case GGML_OP_DSV4_HC_PRE: {
+            const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+            const enum ggml_type wt = op->src[1]->type;
+            const bool w_ok = gated
+                ? (wt == GGML_TYPE_F32)
+                : (wt == GGML_TYPE_F32 || wt == GGML_TYPE_F16 || wt == GGML_TYPE_BF16);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && w_ok;
+        }
+        case GGML_OP_DSV4_HC_POST: {
+            const enum ggml_type pt = op->src[2]->type;
+            const bool p_ok = pt == GGML_TYPE_F32 || pt == GGML_TYPE_F16 || pt == GGML_TYPE_BF16;
+            const bool c_ok = op->src[3] == NULL ||
+                op->src[3]->type == GGML_TYPE_F32 ||
+                op->src[3]->type == GGML_TYPE_F16 ||
+                op->src[3]->type == GGML_TYPE_BF16;
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->type == GGML_TYPE_F32 && p_ok && c_ok;
+        }
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
