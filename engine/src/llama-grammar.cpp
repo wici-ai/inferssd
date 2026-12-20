@@ -612,31 +612,27 @@ struct llama_grammar_regex_ast {
         }
     }
 
-    void mark_prune_flags(size_t idx, bool in_repeat, bool in_cap, bool in_pos_lookahead) {
+    void mark_prune_flags(size_t idx, bool in_repeat, bool in_cap) {
         auto & n = nodes[idx];
         if (n.kind == NODE_GROUP) {
             if (n.gkind == GROUP_CAP) {
-                n.can_prune_excluded = !in_repeat && !in_cap && !in_pos_lookahead;
-                mark_prune_flags(n.children[0], in_repeat, /* in_cap = */ true, in_pos_lookahead);
-                return;
-            }
-            if (n.gkind == GROUP_POS_LOOKAHEAD) {
-                mark_prune_flags(n.children[0], in_repeat, in_cap, /* in_pos_lookahead = */ true);
+                n.can_prune_excluded = !in_repeat && !in_cap;
+                mark_prune_flags(n.children[0], in_repeat, /* in_cap = */ true);
                 return;
             }
             if (n.gkind == GROUP_NEG_LOOKAHEAD) {
                 return;
             }
-            mark_prune_flags(n.children[0], in_repeat, in_cap, in_pos_lookahead);
+            mark_prune_flags(n.children[0], in_repeat, in_cap);
             return;
         }
         if (n.kind == NODE_QUANT) {
             const bool child_repeat = in_repeat || (n.qmax == QUANT_UNBOUNDED || n.qmax > 1);
-            mark_prune_flags(n.children[0], child_repeat, in_cap, in_pos_lookahead);
+            mark_prune_flags(n.children[0], child_repeat, in_cap);
             return;
         }
         for (const size_t c : n.children) {
-            mark_prune_flags(c, in_repeat, in_cap, in_pos_lookahead);
+            mark_prune_flags(c, in_repeat, in_cap);
         }
     }
 
@@ -703,7 +699,11 @@ struct llama_grammar_regex_ast {
             return false;
         }
         // Reclassify numeric escapes > n_captures and precompile byte masks.
+        bool has_positive_lookahead = false;
         for (auto & n : nodes) {
+            if (n.kind == NODE_GROUP && n.gkind == GROUP_POS_LOOKAHEAD) {
+                has_positive_lookahead = true;
+            }
             if (n.kind == NODE_BACKREF && n.backref_id > n_captures) {
                 n.kind       = NODE_ATOM;
                 n.backref_id = 0;
@@ -721,7 +721,11 @@ struct llama_grammar_regex_ast {
             }
         }
         collect_contained_caps(root);
-        mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false, /* in_pos_lookahead = */ false);
+        // Only enable early exclusion pruning when no positive lookahead exists in the pattern;
+        // positive lookaheads observe the difference between nomatch (commit) and excluded (retry).
+        if (!has_positive_lookahead) {
+            mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false);
+        }
         return true;
     }
 

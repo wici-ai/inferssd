@@ -2693,6 +2693,7 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             check_f1_prefix_pattern("F5 nested lookahead with consuming tail", "^.*?((?=(<ctrl3>)).*)$", true);
             check_f1_prefix_pattern("F5 later nonselecting capture after lookahead capture", "^(?=.*?(<ctrl3>))(.*)$", true);
             check_f1_prefix_pattern("F5 anchored non-capturing alternation with capture branch", "^(?:<ctrl3>|.*?text (<ctrl3>)).*$", true);
+            check_f1_prefix_pattern("F10 failed backreference after lookahead", R"(^(?:(?=.*(<ctrl3>|$))(<ctrl3>) text \1|(<ctrl3>).*)$)", false);
 
             // F7: preserve ECMAScript traversal order across eligible matches (lazy vs greedy).
             {
@@ -2801,26 +2802,37 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 check_f9_ambiguous_suffix("F9 20x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 20);
                 check_f9_ambiguous_suffix("F9 40x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 40);
                 check_f9_ambiguous_suffix("F9 40x ambiguous suffix inside lookahead", "^(?=.*?(<ctrl3>)(?:.|\\s)*$).*$", 40);
+                check_f9_ambiguous_suffix("F9 20x ambiguous suffix after preceding lookahead", "^.*?(?=.*)(<ctrl3>)(?:.|\\s)*$", 20);
 
                 // Verify search-budget exhaustion is surfaced as an error (distinct from no match).
-                const char * exhaust_pats[] = { "^(?:(<ctrl3>)(?:(a)|a)*x)*$" };
+                // Guard intermediate prefixes with (?=.*x$) so fast-path std::regex never fails
+                // before the final 'x' token arrives, and check the specific budget diagnostic.
+                const char * exhaust_pats[] = { "^(?=.*x$)(?:(<ctrl3>)(?:(a)|a)*x)*$" };
                 sampler_ptr smpl_ex(
                     llama_sampler_init_grammar_lazy_patterns(
                         vocab, ctrl3_grammar.c_str(), "root",
                         exhaust_pats, 1, nullptr, 0),
                     llama_sampler_free);
                 if (t.assert_true("F9 exhaustion sampler created", smpl_ex != nullptr)) {
-                    const std::string ex_input = "<ctrl3>" + std::string(22, 'a') + "x";
-                    bool threw_exhausted = false;
-                    for (const auto id : common_tokenize(vocab, ex_input, false, false)) {
+                    const std::string ex_prefix = "<ctrl3>" + std::string(22, 'a');
+                    bool prefix_ok = true;
+                    for (const auto id : common_tokenize(vocab, ex_prefix, false, false)) {
                         try {
                             llama_sampler_accept(smpl_ex.get(), id);
-                        } catch (const std::runtime_error &) {
-                            threw_exhausted = true;
+                        } catch (const std::exception &) {
+                            prefix_ok = false;
                             break;
                         }
                     }
-                    t.assert_true("F9 budget exhaustion reports error instead of silently returning no match", threw_exhausted);
+                    t.assert_true("F9 exhaustion prefix tokens before 'x' succeed without error", prefix_ok);
+
+                    bool threw_budget_msg = false;
+                    try {
+                        llama_sampler_accept(smpl_ex.get(), tok_x);
+                    } catch (const std::runtime_error & e) {
+                        threw_budget_msg = std::string(e.what()).find("search budget exhausted") != std::string::npos;
+                    }
+                    t.assert_true("F9 budget exhaustion reports specific budget error on final token", threw_budget_msg);
                 }
             }
 
