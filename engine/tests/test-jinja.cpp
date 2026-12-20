@@ -677,6 +677,12 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string with invalid base",
+        "{{ 'abc'|int(default=7, base=-366) }}|{{ 'abc'|int(base=99) }}|{{ 'abc'|int(base=1) }}",
+        json::object(),
+        "7|0|0"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),
@@ -1592,6 +1598,38 @@ static void test_array_methods(testing & t) {
         "[{\"id\": \"a\"}]|[{\"id\": \"a\"}]|[{\"id\": null}, {\"other\": 1}]|[{\"id\": null}]|[{\"v\": [1, 2]}]"
     );
 
+    test_template(t, "array|selectattr eq/ne on nested lists and reordered dicts",
+        "{{ [{'v': [[1]]}] | selectattr('v', 'ne', [[1]]) | list | length }}|"
+        "{{ [{'v': [[1]]}, {'v': [[2]]}] | selectattr('v', 'eq', [[1]]) | list | tojson }}|"
+        "{{ [{'v': [[1]]}, {'v': [[2]]}] | selectattr('v', 'ne', [[1]]) | list | tojson }}|"
+        "{{ items | selectattr('m', 'eq', {'b': 2, 'a': 1}) | list | length }}|"
+        "{{ items | selectattr('m', 'ne', {'b': 2, 'a': 1}) | list | length }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is eq({'a': [1, {'y': 2, 'x': 1}]}) }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is ne({'a': [1, {'y': 2, 'x': 1}]}) }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is ne({'a': [1, {'y': 3, 'x': 1}]}) }}|"
+        "{{ [1, 2] is eq((1, 2)) }}|{{ [1, 2] is ne((1, 2)) }}",
+        {{"items", json::array({
+            json({{"m", json({{"a", 1}, {"b", 2}})}}),
+            json({{"m", json({{"a", 1}, {"b", 3}})}}),
+        })}},
+        "0|[{\"v\": [[1]]}]|[{\"v\": [[2]]}]|1|1|True|False|True|False|True"
+    );
+
+    test_template(t, "array|selectattr and rejectattr with string indices",
+        "{{ ['ax', 'by', 'az'] | selectattr(0, 'eq', 'a') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr('0', 'eq', 'a') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr(-1, 'eq', 'z') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr('-1', 'eq', 'z') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr(true, 'eq', 'y') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(1, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(5, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(-5, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | rejectattr(1, 'defined') | list | string }}|"
+        "{{ ['αβ', 'αγ', 'βγ'] | selectattr(-1, 'eq', 'γ') | join(',') }}",
+        json::object(),
+        "['ax', 'az']|['ax', 'az']|['az']|[]|['by']|['ax', 'by']|[]|[]|['a']|αγ,βγ"
+    );
+
     test_template(t, "array|unique basic",
         "{{ [1, 2, 1, 3, 2] | unique | list | string }}",
         json::object(),
@@ -1630,6 +1668,19 @@ static void test_array_methods(testing & t) {
         "{{ [] | unique | list | string }}",
         json::object(),
         "[1, '1', 0, None, (1, 2)]|[]"
+    );
+
+    test_template(t, "array|unique with string indices",
+        "{{ ['ax', 'by', 'az'] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'By', 'az', 'bZ'] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'By', 'az', 'bZ'] | unique(case_sensitive=true, attribute=0) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=-1) | list | string }}|"
+        "{{ ['ax', 'by', ''] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=5) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=-5) | list | string }}|"
+        "{{ ['αβ', 'αγ', 'βγ'] | unique(attribute=0) | join(',') }}",
+        json::object(),
+        "['ax', 'by']|['ax', 'By']|['ax', 'By', 'bZ']|['ax', 'by', 'az']|['ax', 'by', '']|['ax']|['ax']|αβ,βγ"
     );
 
     if (!g_python_mode) {

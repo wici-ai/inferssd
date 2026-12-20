@@ -225,6 +225,25 @@ static value tojson(const func_args & args) {
     return mk_val<value_string>(json_str);
 }
 
+static bool try_parse_attr_index(const value & attr, int64_t & out_idx) {
+    if (is_val<value_int>(attr) || is_val<value_bool>(attr)) {
+        out_idx = attr->as_int();
+        return true;
+    }
+    if (is_val<value_string>(attr)) {
+        const std::string s = attr->as_string().str();
+        if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            try {
+                out_idx = std::stoll(s);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
 static value get_attribute_part(const value & val, const value & attr, value & default_val) {
     if (is_val<value_object>(val)) {
         if (attr->is_immutable() && attr->is_hashable()) {
@@ -232,34 +251,60 @@ static value get_attribute_part(const value & val, const value & attr, value & d
                 return val->at(attr, default_val);
             }
             if (is_val<value_string>(attr)) {
-                const std::string s = attr->as_string().str();
-                if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
-                    try {
-                        value int_key = mk_val<value_int>(std::stoll(s));
-                        if (val->has_key(int_key)) {
-                            return val->at(int_key, default_val);
-                        }
-                    } catch (...) {}
+                int64_t idx = 0;
+                if (try_parse_attr_index(attr, idx)) {
+                    value int_key = mk_val<value_int>(idx);
+                    if (val->has_key(int_key)) {
+                        return val->at(int_key, default_val);
+                    }
                 }
             }
         }
         return default_val;
     }
     if (is_val<value_array>(val)) {
-        if (is_val<value_int>(attr) || is_val<value_bool>(attr)) {
-            return val->at(attr->as_int(), default_val);
-        }
-        if (is_val<value_string>(attr)) {
-            const std::string s = attr->as_string().str();
-            if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
-                try {
-                    return val->at(std::stoll(s), default_val);
-                } catch (...) {
-                    return default_val;
-                }
-            }
+        int64_t idx = 0;
+        if (try_parse_attr_index(attr, idx)) {
+            return val->at(idx, default_val);
         }
         return default_val;
+    }
+    if (is_val<value_string>(val)) {
+        int64_t idx = 0;
+        if (!try_parse_attr_index(attr, idx)) {
+            return default_val;
+        }
+        const string origin = val->as_string();
+        const std::string text = origin.str();
+        const bool is_ascii = std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x80; });
+        if (is_ascii) {
+            const int64_t len = static_cast<int64_t>(text.size());
+            if (idx < 0) {
+                idx += len;
+            }
+            if (idx < 0 || idx >= len) {
+                return default_val;
+            }
+            return mk_val<value_string>(origin.substr(static_cast<size_t>(idx), 1));
+        }
+        std::vector<std::pair<size_t, size_t>> spans;
+        for (size_t pos = 0; pos < text.size();) {
+            const auto parsed = common_parse_utf8_codepoint(text, pos);
+            const size_t size = (parsed.status == utf8_parse_result::SUCCESS && parsed.bytes_consumed > 0)
+                ? parsed.bytes_consumed
+                : 1;
+            spans.push_back({pos, size});
+            pos += size;
+        }
+        const int64_t len = static_cast<int64_t>(spans.size());
+        if (idx < 0) {
+            idx += len;
+        }
+        if (idx < 0 || idx >= len) {
+            return default_val;
+        }
+        const auto & [offset, size] = spans[static_cast<size_t>(idx)];
+        return mk_val<value_string>(origin.substr(offset, size));
     }
     return default_val;
 }
@@ -484,8 +529,15 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_divisibleby", [](const func_args & args) -> value {
             args.ensure_vals<value_int, value_int>();
-            bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
-            return mk_val<value_bool>(res);
+            const int64_t lhs = args.get_pos(0)->val_int;
+            const int64_t rhs = args.get_pos(1)->val_int;
+            if (rhs == 0) {
+                throw raised_exception("division by zero");
+            }
+            if (rhs == -1) {
+                return mk_val<value_bool>(true);
+            }
+            return mk_val<value_bool>(lhs % rhs == 0);
         }},
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
@@ -801,13 +853,16 @@ const func_builtins & value_string_t::get_builtins() const {
             value val_input   = args.get_pos(0);
             value val_default = args.get_kwarg_or_pos("default", 1);
             value val_base    = args.get_kwarg_or_pos("base",    2);
-            const int base = val_base->is_undefined() ? 10 : val_base->as_int();
+            const int64_t base = val_base->is_undefined() ? 10 : val_base->as_int();
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
             std::string str = val_input->as_string().str();
             try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
+                if (base != 0 && (base < 2 || base > 36)) {
+                    throw std::invalid_argument("int() base must be 0 or between 2 and 36");
+                }
+                return mk_val<value_int>(std::stoi(str, nullptr, static_cast<int>(base)));
             } catch (...) {
                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
             }
@@ -893,7 +948,10 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = val_width->as_int();
+                if (width > 0) {
+                    indent.assign(static_cast<size_t>(width), ' ');
+                }
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
@@ -1380,6 +1438,41 @@ static value from_json(const nlohmann::ordered_json & j, bool mark_input) {
     }
 }
 
+// Deep structural equality for comparison tests (eq/equalto/ne), independent of container hashability and key insertion order.
+static bool value_deep_equal(const value & a, const value & b) {
+    if (is_val<value_array>(a) && is_val<value_array>(b)) {
+        if (typeid(*a) != typeid(*b)) {
+            return false;
+        }
+        const auto & arr_a = a->as_array();
+        const auto & arr_b = b->as_array();
+        if (arr_a.size() != arr_b.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < arr_a.size(); ++i) {
+            if (!value_deep_equal(arr_a[i], arr_b[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (is_val<value_object>(a) && is_val<value_object>(b)) {
+        const auto * obj_a = cast_val<value_object>(a);
+        const auto * obj_b = cast_val<value_object>(b);
+        if (obj_a->unordered.size() != obj_b->unordered.size()) {
+            return false;
+        }
+        for (const auto & [k, v] : obj_a->unordered) {
+            auto it = obj_b->unordered.find(k);
+            if (it == obj_b->unordered.end() || !value_deep_equal(v, it->second)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return *a == *b;
+}
+
 // compare operator for value_t
 bool value_compare(const value & a, const value & b, value_compare_op op) {
     auto cmp = [&]() {
@@ -1434,9 +1527,9 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
             }
         }
         if (op == value_compare_op::eq) {
-            return *a == *b;
+            return value_deep_equal(a, b);
         } else if (op == value_compare_op::ne) {
-            return !(*a == *b);
+            return !value_deep_equal(a, b);
         }
         return false;
     };
