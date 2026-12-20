@@ -65,28 +65,6 @@ class llama_kv_cache_dsv4_context;
 //   each 4 B/elem tensor stays <= max_buf_bytes / 4.
 static constexpr uint64_t LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES = 2048ull << 20;
 
-// Effective available memory on a backend device for Inkling2 relative-position bias scratch:
-// deducts accounted committed allocations (static model weights, homed expert/dense layers, and
-// live KV cache) from device total memory, caps by live free memory (plus any currently held
-// scheduler compute buffer on the same device) when valid live telemetry is lower, and floors
-// at total_bytes / 32 (yielding a budget floor of total_bytes / 384, ~0.26% of device memory)
-// so transient tightness before KV compression or ubatch refit does not collapse q_tile to 1
-// and explode graph_max_nodes().
-inline uint64_t llama_inkling2_rel_bias_available_memory(
-        uint64_t total_bytes,
-        uint64_t committed_bytes,
-        bool     has_live_free,
-        uint64_t live_free_bytes) {
-    if (total_bytes == 0) {
-        return 0ull;
-    }
-    uint64_t avail = total_bytes > committed_bytes ? total_bytes - committed_bytes : 0ull;
-    if (has_live_free) {
-        avail = std::min(avail, std::min(total_bytes, live_free_bytes));
-    }
-    return std::max<uint64_t>(avail, total_bytes / uint64_t(32));
-}
-
 inline uint64_t llama_inkling2_rel_bias_budget_for_memory(bool has_mem, uint64_t mem_bytes, uint64_t max_buf_bytes) {
     if (has_mem && mem_bytes == 0) {
         return 1ull;

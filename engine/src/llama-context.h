@@ -535,7 +535,18 @@ private:
     bool in_prefill_refit_probe = false;
     llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
-    bool last_reserve_refused_cpu_fallback = false;
+    enum class reserve_failure_kind {
+        none,
+        placement, // backend placement / topology refusal (unplaceable op or decode-GPU op moved to CPU)
+        memory,    // memory/working-set/buffer allocation refusal
+    };
+    struct reserve_failure_info {
+        reserve_failure_kind            kind             = reserve_failure_kind::none;
+        bool                            host_constrained = false;
+        ggml_backend_dev_t              limiting_dev     = nullptr;
+        std::vector<ggml_backend_dev_t> constrained_devs;
+    };
+    reserve_failure_info last_reserve_failure;
     using prefill_refit_failure = llama_prefill_refit_failure;
     prefill_refit_failure last_prefill_refit_failure;
     struct prefill_cost_memo {
@@ -683,11 +694,7 @@ private:
     bool sched_need_reserve       = true;
     bool sampler_reserve_deferred = false;
     uint64_t inkling2_rel_bias_budget_override = 0;
-    mutable uint64_t inkling2_rel_bias_budget_cached     = 0;
-    mutable uint64_t inkling2_rel_bias_budget_homes_gen  = 0;
-    mutable uint64_t inkling2_rel_bias_budget_dense_held = 0;
-    mutable uint32_t inkling2_rel_bias_budget_mem_gen    = 0;
-    mutable uint64_t inkling2_rel_bias_budget_kv_sig     = 0;
+    mutable uint64_t inkling2_rel_bias_budget_cached = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
