@@ -4262,9 +4262,19 @@ struct ssd_cpu_sink {
         }
         lookahead.staging[index].locked = false;
     }
+    bool lookahead_staging_should_lock() const {
+        if (!vram.context || !vram.host_api) { return false; }
+        ssd_vram_host_costs c = {};
+        vram.host_api->costs2(vram.context, &c);
+        // Bounded in-place backends (e.g. Vulkan UMA) manage host imports through slot_import_pass() with
+        // speed probing and active-byte caps; never register per-slot transient staging buffers on them.
+        if (c.in_place) {
+            return host_gpu_enabled && c.in_place_only >= SSD_VRAM_IN_PLACE_PERSISTENT;
+        }
+        return vram.ring_locked;
+    }
     void lookahead_staging_lock_resident() {
-        if (!lookahead.staging_arena || !vram.context || !vram.host_api) { return; }
-        if (!vram.ring_locked && !slot_imports.persistent) { return; }
+        if (!lookahead.staging_arena || !lookahead_staging_should_lock()) { return; }
         for (size_t i = 0; i < lookahead.staging.size(); ++i) {
             auto & s = lookahead.staging[i];
             if (!s.resident || s.locked) { continue; }
@@ -4449,6 +4459,7 @@ struct ssd_cpu_sink {
             take_n /= 2;
         }
         if (!take_n) { return 0; }
+        const bool lock_staging = lookahead_staging_should_lock();
         size_t committed = 0;
         for (size_t k = 0; k < take_n; ++k) {
             const size_t idx = free_uncommitted[k];
@@ -4462,7 +4473,7 @@ struct ssd_cpu_sink {
             s.layer = -1;
             s.id = -1;
             s.nbytes = 0;
-            if (vram.context && vram.host_api && (vram.ring_locked || slot_imports.persistent)) {
+            if (lock_staging) {
                 s.locked = vram.register_host(base, lookahead.staging_slot_stride);
             }
             ++committed;
