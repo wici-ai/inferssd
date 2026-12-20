@@ -225,8 +225,10 @@ ggml_tensor * llm_build_inkling2::build_layer(int il, int ip, ggml_tensor * cur,
 
         if (cparams.flash_attn) {
             // Fused FlashAttention applies position-indexed relative bias and per-query sinks directly.
+            // Preserve strict FP32 precision on the unpadded [n_relative, n_extent] projection (avoiding TF32 on CUDA).
             sinks = ggml_reshape_2d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), n_head_l, n_tokens);
             bias  = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
+            ggml_mul_mat_set_prec(bias, GGML_PREC_F32);
 
             // before the KV stores, so the attention stays with its KV cache under partial offload
             ggml_build_forward_expand(gf, sinks);

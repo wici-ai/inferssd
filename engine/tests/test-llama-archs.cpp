@@ -5085,8 +5085,9 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         ggml_backend_dev_t    target_gpu_dev      = nullptr;
         std::vector<int64_t>  gather_tiles;
         std::vector<int64_t>  fa_tiles;
-        size_t                fa_rel_bias_nodes   = 0;
-        size_t                fa_target_gpu_nodes = 0;
+        size_t                fa_rel_bias_nodes     = 0;
+        size_t                fa_rel_bias_f32_nodes = 0;
+        size_t                fa_target_gpu_nodes   = 0;
         size_t                fa_cpu_nodes        = 0;
         std::set<std::string> fa_exec_devs;
         bool                  aligned_ok          = true;
@@ -5106,6 +5107,13 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             st->fa_tiles.push_back(t->src[0]->ne[1]);
             if (t->src[6] != nullptr) {
                 ++st->fa_rel_bias_nodes;
+                const ggml_tensor * rb = t->src[6];
+                while (rb && rb->op == GGML_OP_RESHAPE && rb->src[0]) {
+                    rb = rb->src[0];
+                }
+                if (rb && rb->op == GGML_OP_MUL_MAT && rb->op_params[0] == GGML_PREC_F32) {
+                    ++st->fa_rel_bias_f32_nodes;
+                }
             }
             ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
             ggml_backend_t exec_backend = sched ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
@@ -5396,7 +5404,8 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         const size_t n_steps = prefill_chunks.size() + n_decode_steps;
         const bool zero_dense_gather = fa_trace.gather_tiles.empty();
         const bool exact_fa_count = fa_trace.fa_tiles.size() == n_attn_layers * n_steps &&
-            fa_trace.fa_rel_bias_nodes == fa_trace.fa_tiles.size();
+            fa_trace.fa_rel_bias_nodes == fa_trace.fa_tiles.size() &&
+            fa_trace.fa_rel_bias_f32_nodes == fa_trace.fa_rel_bias_nodes;
         bool untiled_fa_shapes = exact_fa_count;
         if (exact_fa_count) {
             size_t idx = 0;
@@ -5465,6 +5474,154 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         run_fused_fa_case(LLM_ARCH_INKLING2,      512, 96, { 96, 96, 96 },  8, true, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-wrap-gpu");
         run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 96, 96 },  8, true, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-loop-wrap-gpu");
         run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 48 },      4, true, LLAMA_FLASH_ATTN_TYPE_AUTO,    false, "fused-fa-auto-gpu");
+    }
+
+    // 4. Verify Inkling-2-Mini unpadded [16, 1024] x [16, 24, 512] (and decode [16, 24, 1]) relative-bias
+    //    F32 projection with GGML_PREC_F32 preserves strict FP32 precision (no CUDA TF32 downcast) and matches
+    //    the padded [16, 1025] baseline projection.
+    auto check_rel_bias_proj_fp32 = [&](ggml_backend_dev_t dev, const char * label) {
+        if (!dev) {
+            return;
+        }
+        constexpr int64_t K = 16;
+        constexpr int64_t M = 1024;
+        constexpr int64_t Mp = 1025;
+        constexpr int64_t H = 24;
+        constexpr int64_t B = 512;
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            printf("%s: %s (dev=%s init failed) -> FAIL\n", __func__, label, ggml_backend_dev_name(dev));
+            all_ok = false;
+            return;
+        }
+        const size_t ctx_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ ctx_buf.size(), ctx_buf.data(), /* no_alloc = */ true });
+
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+        ggml_tensor * w_pad  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, Mp);
+        ggml_tensor * r_pref = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, H, B);
+        ggml_tensor * r_dec  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, H, 1);
+
+        ggml_tensor * out_pad  = ggml_mul_mat(ctx, w_pad, r_pref);
+        ggml_tensor * out_pref = ggml_mul_mat(ctx, w, r_pref);
+        ggml_mul_mat_set_prec(out_pref, GGML_PREC_F32);
+        ggml_tensor * out_dec  = ggml_mul_mat(ctx, w, r_dec);
+        ggml_mul_mat_set_prec(out_dec, GGML_PREC_F32);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out_pad);
+        ggml_build_forward_expand(gf, out_pref);
+        ggml_build_forward_expand(gf, out_dec);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (!buf) {
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            printf("%s: %s (dev=%s alloc failed) -> FAIL\n", __func__, label, ggml_backend_dev_name(dev));
+            all_ok = false;
+            return;
+        }
+
+        std::mt19937 rng(uint32_t(seed + 101));
+        std::normal_distribution<float> dis(0.0f, 1.0f);
+        std::vector<float> hw(M * K), hw_pad(Mp * K, 0.0f), hr(B * H * K);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t k = 0; k < K; ++k) {
+                const float v = dis(rng);
+                hw[r * K + k] = v;
+                hw_pad[r * K + k] = v;
+            }
+        }
+        for (float & x : hr) {
+            x = dis(rng);
+        }
+        ggml_backend_tensor_set(w,      hw.data(),     0, hw.size() * sizeof(float));
+        ggml_backend_tensor_set(w_pad,  hw_pad.data(), 0, hw_pad.size() * sizeof(float));
+        ggml_backend_tensor_set(r_pref, hr.data(),     0, hr.size() * sizeof(float));
+        ggml_backend_tensor_set(r_dec,  hr.data(),     0, (size_t) H * K * sizeof(float));
+
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+
+        std::vector<float> h_pad((size_t) B * H * Mp);
+        std::vector<float> h_pref((size_t) B * H * M);
+        std::vector<float> h_dec((size_t) H * M);
+        if (status == GGML_STATUS_SUCCESS) {
+            ggml_backend_tensor_get(out_pad,  h_pad.data(),  0, h_pad.size() * sizeof(float));
+            ggml_backend_tensor_get(out_pref, h_pref.data(), 0, h_pref.size() * sizeof(float));
+            ggml_backend_tensor_get(out_dec,  h_dec.data(),  0, h_dec.size() * sizeof(float));
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+
+        size_t diffs_vs_pad = 0;
+        const size_t total = (size_t) B * H * M;
+        double max_abs_vs_pad = 0.0;
+        double mse_diff = 0.0;
+        double mse_ref  = 0.0;
+        if (status == GGML_STATUS_SUCCESS) {
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t h = 0; h < H; ++h) {
+                    const float * p_pad  = h_pad.data()  + ((size_t) b * H + h) * Mp;
+                    const float * p_pref = h_pref.data() + ((size_t) b * H + h) * M;
+                    for (int64_t m = 0; m < M; ++m) {
+                        const float ref = p_pad[m];
+                        const float got = p_pref[m];
+                        if (memcmp(&ref, &got, sizeof(float)) != 0) {
+                            ++diffs_vs_pad;
+                        }
+                        const double d = (double) ref - (double) got;
+                        max_abs_vs_pad = std::max(max_abs_vs_pad, std::abs(d));
+                        mse_diff += d * d;
+                        mse_ref  += (double) ref * (double) ref;
+                    }
+                }
+            }
+        }
+        const double nmse_vs_pad = mse_ref > 0.0 ? mse_diff / mse_ref : 0.0;
+
+        double max_abs_f64_pad  = 0.0;
+        double max_abs_f64_pref = 0.0;
+        double max_abs_f64_dec  = 0.0;
+        if (status == GGML_STATUS_SUCCESS) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t m = 0; m < M; ++m) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        acc += (double) hw[m * K + k] * (double) hr[h * K + k];
+                    }
+                    max_abs_f64_pad  = std::max(max_abs_f64_pad,  std::abs(acc - (double) h_pad [h * Mp + m]));
+                    max_abs_f64_pref = std::max(max_abs_f64_pref, std::abs(acc - (double) h_pref[h * M  + m]));
+                    max_abs_f64_dec  = std::max(max_abs_f64_dec,  std::abs(acc - (double) h_dec [h * M  + m]));
+                }
+            }
+        }
+        // Vulkan FP16-capable matmul shaders stage F32 inputs in FP16 for both padded and unpadded shapes
+        // (and coopmat2 upgrades GGML_PREC_F32 from f16acc to f32acc). All other backends (CPU, CUDA, ROCm,
+        // Metal) must preserve strict FP32 precision (~1-2e-6 vs double; TF32 degrades to ~3-8e-3).
+        const char * dev_reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        const bool is_vulkan = strcmp(dev_reg, "Vulkan") == 0;
+        const bool no_precision_loss =
+            max_abs_f64_pref <= max_abs_f64_pad + 1e-5 &&
+            max_abs_f64_dec  <= max_abs_f64_pad + 1e-5;
+        const bool ok = status == GGML_STATUS_SUCCESS &&
+            std::isfinite(nmse_vs_pad) && no_precision_loss &&
+            (is_vulkan
+                ? (nmse_vs_pad < 1e-6)
+                : (nmse_vs_pad < 1e-11 && max_abs_vs_pad < 1e-5 &&
+                   max_abs_f64_pref < 1e-5 && max_abs_f64_dec < 1e-5));
+        printf("%s: %s (dev=%s diffs_vs_pad=%zu/%zu max_abs_pad=%.3e max_abs_f64=pad:%.3e/pref:%.3e/dec:%.3e nmse=%.3e) -> %s\n",
+            __func__, label, ggml_backend_dev_name(dev), diffs_vs_pad, total,
+            max_abs_vs_pad, max_abs_f64_pad, max_abs_f64_pref, max_abs_f64_dec, nmse_vs_pad, ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+
+    check_rel_bias_proj_fp32(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), "rel-bias-proj-fp32-cpu");
+    if (gpu_dev != nullptr) {
+        check_rel_bias_proj_fp32(gpu_dev, "rel-bias-proj-fp32-gpu");
     }
 
     // Verify CPU-only context derives a stable host-memory budget (no fixed 256 MiB cap).
