@@ -164,18 +164,40 @@ static __global__ void dsv4_hc_pre_vec4_f32(
             wv[h] = dsv4_hc_load_scalar_f32(wb + h * nbw0, w_type);
         }
 
-        for (int64_t iv = iv0; iv < n_vec; iv += stride) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-#pragma unroll
-            for (int h = 0; h < c_hc; ++h) {
-                const float4 v = xb[h * sx1_4 + iv];
-                const float  c = wv[h];
-                s0 += v.x * c;
-                s1 += v.y * c;
-                s2 += v.z * c;
-                s3 += v.w * c;
+        if constexpr (c_hc == 4) {
+            const float w0 = wv[0];
+            const float w1 = wv[1];
+            const float w2 = wv[2];
+            const float w3 = wv[3];
+            for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                const float4 v0 = xb[0 * sx1_4 + iv];
+                const float4 v1 = xb[1 * sx1_4 + iv];
+                const float4 v2 = xb[2 * sx1_4 + iv];
+                const float4 v3 = xb[3 * sx1_4 + iv];
+                db[iv] = make_float4(
+                    v0.x * w0 + v1.x * w1 + v2.x * w2 + v3.x * w3,
+                    v0.y * w0 + v1.y * w1 + v2.y * w2 + v3.y * w3,
+                    v0.z * w0 + v1.z * w1 + v2.z * w2 + v3.z * w3,
+                    v0.w * w0 + v1.w * w1 + v2.w * w2 + v3.w * w3);
             }
-            db[iv] = make_float4(s0, s1, s2, s3);
+        } else {
+            for (int64_t iv = iv0; iv < n_vec; iv += stride) {
+                const float4 v0 = xb[0 * sx1_4 + iv];
+                float s0 = v0.x * wv[0];
+                float s1 = v0.y * wv[0];
+                float s2 = v0.z * wv[0];
+                float s3 = v0.w * wv[0];
+#pragma unroll
+                for (int h = 1; h < c_hc; ++h) {
+                    const float4 v = xb[h * sx1_4 + iv];
+                    const float  c = wv[h];
+                    s0 += v.x * c;
+                    s1 += v.y * c;
+                    s2 += v.z * c;
+                    s3 += v.w * c;
+                }
+                db[iv] = make_float4(s0, s1, s2, s3);
+            }
         }
     }
 }
@@ -209,14 +231,29 @@ static __global__ void dsv4_hc_pre_static_f32(
             wv[h] = dsv4_hc_load_scalar_f32(wb + h * nbw0, w_type);
         }
 
-        for (int64_t e = tid; e < n_embd; e += stride) {
-            const char * xe = xb + e*nbx0;
-            float v = 0.0f;
-#pragma unroll
-            for (int h = 0; h < c_hc; ++h) {
-                v += *(const float *) (xe + h*nbx1) * wv[h];
+        if constexpr (c_hc == 4) {
+            const float w0 = wv[0];
+            const float w1 = wv[1];
+            const float w2 = wv[2];
+            const float w3 = wv[3];
+            for (int64_t e = tid; e < n_embd; e += stride) {
+                const char * xe = xb + e*nbx0;
+                const float v = *(const float *) (xe + 0*nbx1) * w0
+                              + *(const float *) (xe + 1*nbx1) * w1
+                              + *(const float *) (xe + 2*nbx1) * w2
+                              + *(const float *) (xe + 3*nbx1) * w3;
+                *(float *) (db + e*nbd0) = v;
             }
-            *(float *) (db + e*nbd0) = v;
+        } else {
+            for (int64_t e = tid; e < n_embd; e += stride) {
+                const char * xe = xb + e*nbx0;
+                float v = *(const float *) (xe + 0*nbx1) * wv[0];
+#pragma unroll
+                for (int h = 1; h < c_hc; ++h) {
+                    v += *(const float *) (xe + h*nbx1) * wv[h];
+                }
+                *(float *) (db + e*nbd0) = v;
+            }
         }
     }
 }
