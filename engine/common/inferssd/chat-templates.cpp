@@ -276,7 +276,7 @@ common_chat_params deepseek(const common_chat_template &    tmpl,
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -411,7 +411,7 @@ common_chat_params muse(const common_chat_template &          tmpl,
                 auto schema = tool.at("function").value("parameters", json::object());
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
         data.grammar_triggers = {
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
@@ -513,7 +513,7 @@ common_chat_params inkling(const common_chat_template &          tmpl,
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         if (data.grammar_lazy) {

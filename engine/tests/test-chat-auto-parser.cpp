@@ -2398,5 +2398,183 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             }
         }
     });
+
+    // When initialized with a model vocabulary, control-token protocol markers must be
+    // constrained to their exact CONTROL token IDs in GBNF so the grammar cannot emit
+    // ordinary text spellings ("<", "ctrl", "4", ">") that common_chat_source_allows_literal rejects.
+    t.test("control token grammar enforcement and streaming diff", [&](testing & t) {
+        const auto ctrl3_ids = common_tokenize(vocab, "<ctrl3>", /* add_special= */ false, /* parse_special= */ true);
+        const auto ctrl4_ids = common_tokenize(vocab, "<ctrl4>", /* add_special= */ false, /* parse_special= */ true);
+        if (!t.assert_equal("ctrl3 single control token", 1u, ctrl3_ids.size()) ||
+            !t.assert_equal("ctrl4 single control token", 1u, ctrl4_ids.size())) {
+            return;
+        }
+        const std::string ctrl3_rule = "<[" + std::to_string(ctrl3_ids[0]) + "]>";
+        const std::string ctrl4_rule = "<[" + std::to_string(ctrl4_ids[0]) + "]>";
+
+        auto model_tmpls = common_chat_templates_init(vmodel.get(), tmpl_src);
+        const auto model_params = common_chat_templates_apply(model_tmpls.get(), inputs);
+
+        t.assert_true("model grammar constrains <ctrl3> by token id",
+            model_params.grammar.find(ctrl3_rule) != std::string::npos);
+        t.assert_true("model grammar constrains <ctrl4> by token id",
+            model_params.grammar.find(ctrl4_rule) != std::string::npos);
+        t.assert_true("model grammar does not allow ordinary text <ctrl3>",
+            model_params.grammar.find("\"<ctrl3>\"") == std::string::npos);
+        t.assert_true("model grammar does not allow ordinary text <ctrl4>",
+            model_params.grammar.find("\"<ctrl4>\"") == std::string::npos);
+
+        using segment = std::pair<std::string, bool>;  // (text, parse_special)
+        auto feed_segments = [&](llama_sampler * smpl, const std::vector<segment> & segs) -> bool {
+            for (const auto & [text, parse_special] : segs) {
+                const auto toks = common_tokenize(vocab, text, /* add_special= */ false, parse_special);
+                for (const auto id : toks) {
+                    if (!sampler_allowed(smpl, id)) {
+                        return false;
+                    }
+                    try {
+                        llama_sampler_accept(smpl, id);
+                    } catch (const std::exception &) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto required_accepts_segments = [&](const std::vector<segment> & segs) -> bool {
+            sampler_ptr smpl(llama_sampler_init_grammar(vocab, model_params.grammar.c_str(), "root"), llama_sampler_free);
+            if (!smpl) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), {{ model_params.generation_prompt, true }})) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), segs)) {
+                return false;
+            }
+            return sampler_allowed(smpl.get(), eos);
+        };
+
+        const std::string call_json_nl = R"({"name":"lookup","arguments":{"key":"A"}})" "\n\n";
+
+        t.assert_true("rejects ordinary-text <ctrl3> opener",
+            !required_accepts_segments({{ "<ctrl3>", false }, { call_json_nl, false }, { "<ctrl4>", true }}));
+        t.assert_true("rejects ordinary-text <ctrl4> closer after newlines",
+            !required_accepts_segments({{ "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", false }, { "\n  ", false }}));
+        t.assert_true("accepts real control <ctrl3> and <ctrl4> with inner and trailing whitespace",
+            required_accepts_segments({{ "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false }}));
+        t.assert_true("still rejects second real control <ctrl3> when parallel_tool_calls=false",
+            !required_accepts_segments({
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }
+            }));
+
+        // Incremental token-by-token streaming parse with control-token provenance and diff checks.
+        common_chat_parser_params stream_pp(model_params);
+        stream_pp.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        stream_pp.parser.load(model_params.parser);
+        stream_pp.set_vocab(vocab);
+
+        const std::vector<segment> stream_segs = {
+            { "<ctrl3>", true },
+            { call_json_nl, false },
+            { "<ctrl4>", true },
+            { "\n  ", false },
+        };
+        std::string accumulated;
+        common_chat_output_source source;
+        source.valid = true;
+        common_chat_msg prev_msg;
+        prev_msg.role = "assistant";
+        bool diff_ok = true;
+        for (const auto & [text, parse_special] : stream_segs) {
+            for (const auto id : common_tokenize(vocab, text, /* add_special= */ false, parse_special)) {
+                const std::string piece = common_token_to_piece(vocab, id, /* special= */ true);
+                if (llama_vocab_is_control(vocab, id)) {
+                    source.controls.push_back({ accumulated.size(), accumulated.size() + piece.size(), id });
+                }
+                accumulated += piece;
+                try {
+                    const auto cur_msg = common_chat_parse(accumulated, /* is_partial= */ true, stream_pp, &source);
+                    if (!cur_msg.empty()) {
+                        (void) common_chat_msg_diff::compute_diffs(prev_msg, cur_msg);
+                        prev_msg = cur_msg;
+                    }
+                } catch (const std::exception &) {
+                    diff_ok = false;
+                    break;
+                }
+            }
+            if (!diff_ok) {
+                break;
+            }
+        }
+        t.assert_true("incremental partial streaming diffs succeed without error", diff_ok);
+
+        common_chat_msg final_msg;
+        bool final_ok = true;
+        try {
+            final_msg = common_chat_parse(accumulated, /* is_partial= */ false, stream_pp, &source);
+            (void) common_chat_msg_diff::compute_diffs(prev_msg, final_msg);
+        } catch (const std::exception &) {
+            final_ok = false;
+        }
+        t.assert_true("final non-partial parse and diff succeed", final_ok);
+        t.assert_equal("final streamed tool_calls count", 1u, final_msg.tool_calls.size());
+        if (!final_msg.tool_calls.empty()) {
+            t.assert_equal("final streamed tool name", "lookup", final_msg.tool_calls[0].name);
+            t.assert_equal("final streamed tool key", "A", json::parse(final_msg.tool_calls[0].arguments).value("key", ""));
+        }
+
+        // Lazy grammar (tool_choice=AUTO): ordinary text "<ctrl3>" in prose must not crash or
+        // falsely trigger; a subsequent real control <ctrl3> must trigger and enforce real <ctrl4>.
+        common_chat_templates_inputs model_auto_inputs = auto_inputs;
+        model_auto_inputs.parallel_tool_calls = false;
+        const auto model_auto_params = common_chat_templates_apply(model_tmpls.get(), model_auto_inputs);
+
+        auto lazy_accepts_segments = [&](const std::vector<segment> & segs) -> bool {
+            std::vector<std::string> patterns;
+            for (const auto & trig : model_auto_params.grammar_triggers) {
+                if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                    patterns.push_back(regex_escape(trig.value));
+                }
+            }
+            std::vector<const char *> pattern_ptrs;
+            for (const auto & pat : patterns) {
+                pattern_ptrs.push_back(pat.c_str());
+            }
+            sampler_ptr smpl(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, model_auto_params.grammar.c_str(), "root",
+                    pattern_ptrs.data(), pattern_ptrs.size(), nullptr, 0),
+                llama_sampler_free);
+            if (!smpl) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), segs)) {
+                return false;
+            }
+            return sampler_allowed(smpl.get(), eos);
+        };
+
+        t.assert_true("lazy grammar ignores ordinary-text <ctrl3> in prose",
+            lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Mentioning <ctrl3> as literal prose.", false }
+            }));
+        t.assert_true("lazy grammar triggers on real <ctrl3> after literal <ctrl3> and rejects ordinary <ctrl4>",
+            !lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Example <ctrl3>: ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", false }, { "\n  ", false }
+            }));
+        t.assert_true("lazy grammar triggers on real <ctrl3> after literal <ctrl3> and accepts real <ctrl4>",
+            lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Example <ctrl3>: ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false }
+            }));
+    });
 }
 

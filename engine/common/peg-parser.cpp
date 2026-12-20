@@ -1611,8 +1611,59 @@ static std::unordered_set<std::string> collect_reachable_rules(
     return reachable;
 }
 
+static std::string gbnf_format_literal_with_controls(
+    const std::string &                                  literal,
+    const std::vector<std::pair<std::string, int32_t>> & control_tokens) {
+    if (control_tokens.empty() || literal.empty()) {
+        return gbnf_format_literal(literal);
+    }
+
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < literal.size()) {
+        size_t  best_pos = std::string::npos;
+        size_t  best_len = 0;
+        int32_t best_id  = -1;
+        for (const auto & [piece, id] : control_tokens) {
+            if (piece.empty()) {
+                continue;
+            }
+            const size_t found = literal.find(piece, pos);
+            if (found != std::string::npos &&
+                (best_pos == std::string::npos || found < best_pos ||
+                 (found == best_pos && piece.size() > best_len))) {
+                best_pos = found;
+                best_len = piece.size();
+                best_id  = id;
+            }
+        }
+        if (best_pos == std::string::npos) {
+            break;
+        }
+        if (best_pos > pos) {
+            parts.push_back(gbnf_format_literal(literal.substr(pos, best_pos - pos)));
+        }
+        parts.push_back("<[" + std::to_string(best_id) + "]>");
+        pos = best_pos + best_len;
+    }
+
+    if (parts.empty()) {
+        return gbnf_format_literal(literal);
+    }
+    if (pos < literal.size()) {
+        parts.push_back(gbnf_format_literal(literal.substr(pos)));
+    }
+    if (parts.size() == 1) {
+        return parts[0];
+    }
+    return "(" + string_join(parts, " ") + ")";
+}
+
 // GBNF generation implementation
-void common_peg_arena::build_grammar(const common_grammar_builder & builder, bool lazy) const {
+void common_peg_arena::build_grammar(
+    const common_grammar_builder &                       builder,
+    bool                                                 lazy,
+    const std::vector<std::pair<std::string, int32_t>> & control_tokens) const {
     auto schema_delegates = [](const common_peg_schema_parser & s) -> bool {
         if (!s.schema) {
             return true;
@@ -1671,7 +1722,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
                           std::is_same_v<T, common_peg_end_parser>) {
                 return "";
             } else if constexpr (std::is_same_v<T, common_peg_literal_parser>) {
-                return gbnf_format_literal(p.literal);
+                return gbnf_format_literal_with_controls(p.literal, control_tokens);
             } else if constexpr (std::is_same_v<T, common_peg_sequence_parser>) {
                 std::string s;
                 for (const auto & child : p.children) {

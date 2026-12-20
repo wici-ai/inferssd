@@ -70,6 +70,9 @@ struct generation_params {
     bool                                  is_inference  = true;
     bool                                  add_inference = false;
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
+    // Non-EOG CONTROL tokens from the model vocabulary (piece -> token id, longest-first),
+    // so GBNF protocol literals constrain to the actual CONTROL token instead of ordinary text.
+    std::vector<std::pair<std::string, int32_t>> control_tokens;
 };
 
 // ============================================================================

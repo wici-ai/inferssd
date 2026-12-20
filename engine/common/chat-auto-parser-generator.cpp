@@ -73,7 +73,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         // Set grammar triggers based on tool section markers (fall back to per-call markers)

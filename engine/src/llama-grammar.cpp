@@ -1185,6 +1185,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .partial_utf8 = */             {},
         /* .lazy = */                     false,
         /* .awaiting_trigger = */         false,
+        /* .trigger_buffer_trimmed = */   false,
         /* .trigger_buffer = */           "",
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
@@ -1291,6 +1292,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .partial_utf8 = */             {},
         /* .lazy = */                     lazy,
         /* .awaiting_trigger = */         lazy,
+        /* .trigger_buffer_trimmed = */   false,
         /* .trigger_buffer = */           "",
         /* .trigger_buffer_positions = */ {},
         std::move(vec_trigger_tokens),
@@ -1314,6 +1316,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.partial_utf8,
         grammar.lazy,
         grammar.awaiting_trigger,
+        grammar.trigger_buffer_trimmed,
         grammar.trigger_buffer,
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
@@ -1388,6 +1391,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
             grammar.awaiting_trigger = false;
             grammar.trigger_buffer.clear();
+            grammar.trigger_buffer_positions.clear();
             llama_grammar_accept_token(grammar, token, piece);
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
@@ -1396,30 +1400,81 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
 
-            for (const auto & trigger_pattern : grammar.trigger_patterns) {
-                auto start = trigger_pattern.find(grammar.trigger_buffer);
-                if (start != std::string::npos) {
-                    grammar.awaiting_trigger = false;
+            while (true) {
+                size_t best_start = std::string::npos;
+                for (const auto & trigger_pattern : grammar.trigger_patterns) {
+                    if (grammar.trigger_buffer_trimmed &&
+                        !trigger_pattern.pattern.empty() &&
+                        trigger_pattern.pattern.front() == '^' &&
+                        trigger_pattern.pattern.back() == '$') {
+                        continue;
+                    }
+                    auto start = trigger_pattern.find(grammar.trigger_buffer);
+                    if (start != std::string::npos && (best_start == std::string::npos || start < best_start)) {
+                        best_start = start;
+                    }
+                }
+                if (best_start == std::string::npos) {
+                    break;
+                }
 
-                    // replay tokens that overlap with [start, end)
-                    for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
-                        auto [tok_start, tok_end] = tok_pos;
-                        if (tok_end <= start) {
-                            continue;
-                        }
+                const auto saved_stacks       = grammar.stacks;
+                const auto saved_partial_utf8 = grammar.partial_utf8;
+                bool accepted = true;
 
-                        size_t piece_start = (tok_start < start) ? start : tok_start; // allow for partial token pieces
-                        size_t piece_len = tok_end - piece_start;
-                        auto tok_piece = grammar.trigger_buffer.substr(piece_start, piece_len);
-                        llama_grammar_accept_token(grammar, tok, tok_piece);
+                // replay tokens that overlap with [best_start, end)
+                for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
+                    auto [tok_start, tok_end] = tok_pos;
+                    if (tok_end <= best_start) {
+                        continue;
                     }
 
-                    auto constrained_str = grammar.trigger_buffer.substr(start);
+                    size_t piece_start = (tok_start < best_start) ? best_start : tok_start; // allow for partial token pieces
+                    size_t piece_len = tok_end - piece_start;
+                    auto tok_piece = grammar.trigger_buffer.substr(piece_start, piece_len);
+                    try {
+                        llama_grammar_accept_token(grammar, tok, tok_piece);
+                    } catch (const std::runtime_error &) {
+                        accepted = false;
+                        break;
+                    }
+                }
+
+                if (accepted) {
+                    grammar.awaiting_trigger = false;
+                    auto constrained_str = grammar.trigger_buffer.substr(best_start);
                     grammar.trigger_buffer.clear();
                     grammar.trigger_buffer_positions.clear();
                     LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", constrained_str.c_str());
                     return;
                 }
+
+                // False trigger (e.g. ordinary text spelling of a control-token marker):
+                // restore grammar state and advance past the rejected match start.
+                grammar.stacks       = saved_stacks;
+                grammar.partial_utf8 = saved_partial_utf8;
+                size_t drop_to = best_start + 1;
+                for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
+                    if (tok_pos.second > best_start) {
+                        drop_to = tok_pos.second;
+                        break;
+                    }
+                }
+                grammar.trigger_buffer_trimmed = true;
+                if (drop_to >= grammar.trigger_buffer.size()) {
+                    grammar.trigger_buffer.clear();
+                    grammar.trigger_buffer_positions.clear();
+                    break;
+                }
+                grammar.trigger_buffer.erase(0, drop_to);
+                std::vector<llama_grammar::token_pos> next_positions;
+                next_positions.reserve(grammar.trigger_buffer_positions.size());
+                for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
+                    if (tok_pos.second > drop_to) {
+                        next_positions.push_back({ tok, { tok_pos.first > drop_to ? tok_pos.first - drop_to : 0, tok_pos.second - drop_to } });
+                    }
+                }
+                grammar.trigger_buffer_positions = std::move(next_positions);
             }
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
             return;

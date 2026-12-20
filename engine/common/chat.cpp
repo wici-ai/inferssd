@@ -227,6 +227,8 @@ struct common_chat_templates {
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
+    // Non-EOG CONTROL tokens from the model vocabulary (piece -> token id, longest-first).
+    std::vector<std::pair<std::string, int32_t>> control_tokens;
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -738,6 +740,27 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
     tmpls->has_explicit_template = has_explicit_template;
     tmpls->add_bos               = add_bos;
     tmpls->add_eos               = add_eos;
+    if (model) {
+        const auto * vocab = llama_model_get_vocab(model);
+        for (llama_token id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
+            if (llama_vocab_is_control(vocab, id) && !llama_vocab_is_eog(vocab, id)) {
+                const auto piece = common_token_to_piece(vocab, id, true);
+                if (!piece.empty()) {
+                    const auto ids = common_tokenize(vocab, piece, /* add_special = */ false, /* parse_special = */ true);
+                    if (ids.size() == 1 && ids[0] == id) {
+                        tmpls->control_tokens.emplace_back(piece, id);
+                    }
+                }
+            }
+        }
+        std::sort(tmpls->control_tokens.begin(), tmpls->control_tokens.end(),
+            [](const auto & a, const auto & b) {
+                if (a.first.size() != b.first.size()) {
+                    return a.first.size() > b.first.size();
+                }
+                return a.second < b.second;
+            });
+    }
     try {
         tmpls->template_default = std::make_unique<common_chat_template>(default_template_src, token_bos, token_eos);
     } catch (const std::exception & e) {
@@ -1045,7 +1068,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         if (data.grammar_lazy) {
@@ -1197,7 +1220,7 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -1344,7 +1367,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -1435,7 +1458,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
                 auto         schema   = function.at("parameters");
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         // Grammar trigger for when the model starts outputting a tool call
@@ -1556,7 +1579,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
                 auto         schema   = function.at("parameters");
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -1731,7 +1754,7 @@ static common_chat_params common_chat_params_init_kimi_k3(const common_chat_temp
     if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
         data.grammar_triggers = {{ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<|open|>tools<|sep|>" }};
     }
@@ -1807,7 +1830,7 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
                 auto         schema   = function.at("parameters");
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -1881,7 +1904,7 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
                 auto         schema   = function.at("parameters");
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
         foreach_function(inputs.tools, [&](const json & tool) {
             const std::string name = tool.at("function").at("name");
@@ -1955,7 +1978,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
                 auto schema = function.at("parameters");
                 builder.resolve_refs(schema);
             });
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         data.grammar_triggers = {
@@ -2354,6 +2377,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.now              = inputs.now;
     params.add_bos          = tmpls->add_bos;
     params.add_eos          = tmpls->add_eos;
+    params.control_tokens   = tmpls->control_tokens;
 
     if (src.find("<|channel|>") == std::string::npos) {
         // map developer to system for all models except for GPT-OSS
