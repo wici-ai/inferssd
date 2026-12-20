@@ -862,8 +862,9 @@ struct ssd_cpu_sink {
         int32_t window_layer = -1;
         bool window_open = false;
         int32_t pass_layer = -1;                   // the last grouped-prefill call's layer: a pass runs in layer order
-        // The pass so far (run_mutex): its idle windows.
+        // The pass so far (run_mutex): its idle windows, plus optional test-only fixed windows (empty in production).
         std::vector<double> pass_windows_us;
+        std::vector<double> fixed_windows_us;
         // The plan in progress (io_mutex): experts issued, landed whole, failed.
         uint64_t issued = 0, landed = 0, failed = 0;
         // The cache and staging slots the handover published for the call in progress: prefill read counts the hits among them.
@@ -1197,6 +1198,7 @@ struct ssd_cpu_sink {
         };
         lookahead.enabled = configuration.policy.prefill_lookahead;
         lookahead.fail_every = configuration.policy.lookahead_fail_every;
+        if (!configuration.production) { lookahead.fixed_windows_us = configuration.policy.lookahead_windows_us; }
         // the reads into the arena (the decode prefetch's, the grouped prefill's read-ahead) land before it goes
         cache.before_unmap = [](void * p) {
             auto * sink = static_cast<ssd_cpu_sink *>(p);
@@ -4322,6 +4324,23 @@ struct ssd_cpu_sink {
         lookahead.staging_slot_stride = 0;
         lookahead.staging.clear();
     }
+    size_t lookahead_staging_active_layers() const {
+        size_t active_layers = 0;
+        for (const auto & l : cache.layers) {
+            if (!l.homed && l.count) { ++active_layers; }
+        }
+        return active_layers;
+    }
+    bool lookahead_staging_can_reclaim() const {
+        return lookahead_staging_active_layers() >= 4 && cache.partial_reclaim && !cache.elastic &&
+            cache.arena && cache.stride && cache.page_slots();
+    }
+    uint64_t lookahead_staging_slot_cost_bytes() const {
+        size_t role_off[3] = {};
+        const size_t stride_bytes = lookahead.staging_arena
+            ? lookahead.staging_slot_stride : lookahead_staging_layout(role_off);
+        return stride_bytes ? cache.slot_cost(stride_bytes) : 0;
+    }
     // Commit up to `want` uncommitted staging slots within host-ledger headroom. When free headroom is exhausted and
     // partial reclaim is enabled across at least 4 active cache layers (so a 2-layer ping-pong pool serves >= 3
     // handovers and strictly amortizes its 2x double-buffer footprint), reclaim at most one average active layer's
@@ -4332,6 +4351,13 @@ struct ssd_cpu_sink {
         uint64_t surplus = 0;
         if (cache.check_room(0, nullptr, &surplus, true) != sink_cache::room_ok) { return 0; }
         const uint64_t arena_overhead = lookahead.staging_arena ? 0 : uint64_t(64) << 10;
+        const uint64_t per_slot_est = lookahead_staging_slot_cost_bytes();
+        if (!per_slot_est) { return 0; }
+        const uint64_t free_usable_est = surplus > arena_overhead ? surplus - arena_overhead : 0;
+        const size_t active_layers = lookahead_staging_active_layers();
+        const bool can_reclaim = active_layers >= 4 && cache.partial_reclaim && !cache.elastic &&
+            cache.arena && cache.stride && cache.page_slots();
+        if (free_usable_est < per_slot_est && !can_reclaim) { return 0; }
         if (!lookahead_staging_init()) { return 0; }
         std::vector<size_t> free_uncommitted;
         for (size_t i = 0; i < lookahead.staging.size(); ++i) {
@@ -4344,12 +4370,7 @@ struct ssd_cpu_sink {
         const uint64_t free_usable = surplus > arena_overhead ? surplus - arena_overhead : 0;
         const size_t free_fit = std::min(grow, size_t(free_usable / per_slot));
         size_t target = free_fit;
-        size_t active_layers = 0;
-        for (const auto & l : cache.layers) {
-            if (!l.homed && l.count) { ++active_layers; }
-        }
-        if (target < grow && active_layers >= 4 && cache.partial_reclaim && !cache.elastic &&
-                cache.arena && cache.stride && cache.page_slots()) {
+        if (target < grow && can_reclaim) {
             const uint64_t combined_committed = sink_cache::add(
                 cache.stats.committed_bytes, lookahead.staging_reclaimed_bytes);
             const uint64_t total_cap = std::min<uint64_t>(
@@ -4669,7 +4690,9 @@ struct ssd_cpu_sink {
         // expert's read time at the drive's calibrated rate. The I/O thread keeps `depth` experts in flight: the drive
         // gets to the j-th read j reads after the window opens, and issues it as the read `depth` ahead of it ends.
         std::vector<std::pair<double, double>> windows;
-        for (const double w : lookahead.pass_windows_us) { windows.emplace_back(w, 1.0); }
+        const auto & window_samples = lookahead.fixed_windows_us.empty()
+            ? lookahead.pass_windows_us : lookahead.fixed_windows_us;
+        for (const double w : window_samples) { windows.emplace_back(w, 1.0); }
         const double drive_us_per_mb = place_table(ntokens).drive_us_per_mb;
         const size_t depth = std::max<size_t>(slots.size(), 1);
         struct resolved_candidate {
@@ -4731,24 +4754,27 @@ struct ssd_cpu_sink {
             plan.resize(from);
             worths.resize(from);
         };
-        // The plan, with the layer's fresh slots or without them (using existing free staging slots only;
-        // new staging growth and final best_read_run trimming happen after persistent fresh-slot room is settled
-        // so candidate order is preserved and a temporary dip before later positive reads never disables staging).
-        auto make = [&](bool fresh) {
+        // The plan, using up to `max_fresh` fresh slots (plus resident, borrowed, and already-resident free staging
+        // slots). New staging growth and final best_read_run trimming happen after persistent fresh-slot room is
+        // settled so candidate order is preserved, affordable persistent fresh slots are kept when full staging
+        // cannot fit, and only surviving fresh slots remain reserved in the host ledger.
+        auto make = [&](size_t max_fresh) {
             plan.clear();
             worths.clear();
             skipped = unresolved;
             next_candidate = 0;
-            r.no_slot = r.borrowed = r.staged = 0;
+            r.no_slot = r.borrowed = r.staged = r.fresh = 0;
             sink_cache::lendable_slots lendable; // the slots other layers lend, ranked when the layer's own run out
             size_t lent_next = 0;
             bool ranked = false;
+            size_t used_fresh = 0;
             for (; next_candidate < resolved_list.size() && plan.size() < best_possible; ++next_candidate) {
                 const auto & rc = resolved_list[next_candidate];
                 sink_lookahead_read read;
                 read.expert = rc.expert;
                 for (int role = 0; role < 3; ++role) { read.role[role] = rc.role[role]; }
-                read.entry = cache.prefetch_reserve(next, read.expert, read.role, &keep, &read.prior, fresh);
+                read.entry = cache.prefetch_reserve(next, read.expert, read.role, &keep, &read.prior,
+                    used_fresh < max_fresh);
                 if (read.entry == -2) { ++skipped; continue; } // cached, or on its way
                 if (read.entry < 0) {                           // the layer has no idle slot left: borrow or stage
                     if (!ranked) { lendable = cache.lendable(next, layer); ranked = true; }
@@ -4766,67 +4792,147 @@ struct ssd_cpu_sink {
                 if (read.staging < 0) {
                     read.generation = cache.generation;
                     read.fresh = !cache.entries[size_t(read.entry)].resident;
+                    if (read.fresh) { ++used_fresh; }
                 }
                 worths.push_back(worth_at(rc.gain, read.role, plan.size()));
                 plan.push_back(read);
             }
         };
-        // fresh slots: the arena's, or those of a cache no decode token has sized yet
-        make(cache.arena || cache.readahead_geometry(size_t(nslots)));
-        if (!r.no_slot) { restore_plan_from(ssd::place::best_read_run(worths)); }
-        r.fresh = size_t(std::count_if(plan.begin(), plan.end(),
-            [](const sink_lookahead_read & read) { return read.fresh; }));
-        if (r.fresh) {
-            lookahead.fresh_room = cache.take_fresh(r.fresh);
-            if (!lookahead.fresh_room) {
-                ++r.no_room;
-                restore_plan_from(0);
-                make(false);
-                r.fresh = 0;
+        auto count_fresh = [&]() {
+            return size_t(std::count_if(plan.begin(), plan.end(),
+                [](const sink_lookahead_read & read) { return read.fresh; }));
+        };
+        auto projected_target = [&]() -> size_t {
+            if (!r.no_slot || plan.size() >= best_possible || next_candidate >= resolved_list.size()) {
+                return plan.size();
             }
-        }
-        // Evaluate feasible staging capacity over the untrimmed candidate sequence BEFORE the final best_read_run
-        // trim, so a non-monotonic prefix dip (e.g. an in-flight read on short gaps followed by a positive read on
-        // longer gaps) still considers staging the remaining candidates to reach the higher-value run.
-        if (r.no_slot && plan.size() < best_possible && next_candidate < resolved_list.size()) {
             const size_t max_grow = lookahead_staging_max_addable(windows.empty(), depth);
-            if (max_grow > 0) {
-                std::vector<double> projected = worths;
-                size_t added = 0;
-                for (size_t k = next_candidate;
-                        k < resolved_list.size() && projected.size() < best_possible && added < max_grow; ++k) {
-                    const auto & rc = resolved_list[k];
-                    if (cache.prefill_holds(next, rc.expert)) { continue; }
-                    projected.push_back(worth_at(rc.gain, rc.role, projected.size()));
-                    ++added;
+            if (!max_grow) { return plan.size(); }
+            std::vector<double> projected = worths;
+            size_t added = 0;
+            for (size_t k = next_candidate;
+                    k < resolved_list.size() && projected.size() < best_possible && added < max_grow; ++k) {
+                const auto & rc = resolved_list[k];
+                if (cache.prefill_holds(next, rc.expert)) { continue; }
+                projected.push_back(worth_at(rc.gain, rc.role, projected.size()));
+                ++added;
+            }
+            const size_t target = ssd::place::best_read_run(projected);
+            return target > plan.size() ? target : plan.size();
+        };
+        // fresh slots: the arena's, or those of a cache no decode token has sized yet
+        const bool can_fresh = cache.arena || cache.readahead_geometry(size_t(nslots));
+        make(can_fresh ? best_possible : 0);
+        size_t target_len = projected_target();
+        if (target_len <= plan.size()) {
+            restore_plan_from(ssd::place::best_read_run(worths));
+            target_len = plan.size();
+        }
+        size_t need_fresh = count_fresh();
+        size_t reserved_fresh = 0;
+        if (need_fresh) {
+            // If keeping extra untrimmed fresh slots only pays when staging can also grow, verify that at least one
+            // staging slot can fit beside those fresh slots (or be reclaimed) before reserving the larger count.
+            if (target_len > plan.size()) {
+                const size_t best_now = ssd::place::best_read_run(worths);
+                size_t fresh_now = 0;
+                for (size_t j = 0; j < best_now; ++j) { fresh_now += plan[j].fresh; }
+                if (need_fresh > fresh_now && !lookahead_staging_can_reclaim()) {
+                    uint64_t surplus = 0;
+                    const uint64_t fresh_cost = sink_cache::add(cache.first_touch_bytes(need_fresh),
+                        cache.arena ? 0 : uint64_t(64) << 10);
+                    const uint64_t staging_one = sink_cache::add(lookahead_staging_slot_cost_bytes(),
+                        lookahead.staging_arena ? 0 : uint64_t(64) << 10);
+                    if (cache.check_room(0, nullptr, &surplus, true) != sink_cache::room_ok ||
+                            !staging_one || surplus < sink_cache::add(fresh_cost, staging_one)) {
+                        restore_plan_from(best_now);
+                        target_len = plan.size();
+                        need_fresh = count_fresh();
+                    }
                 }
-                const size_t target_len = ssd::place::best_read_run(projected);
-                if (target_len > plan.size()) {
-                    const size_t want = target_len - plan.size();
-                    if (lookahead_staging_grow(want, layer, next, keep) > 0) {
-                        r.no_slot = 0;
-                        for (; next_candidate < resolved_list.size() && plan.size() < target_len; ++next_candidate) {
-                            const auto & rc = resolved_list[next_candidate];
-                            if (cache.prefill_holds(next, rc.expert)) { ++skipped; continue; }
-                            const int st = lookahead_staging_take_free();
-                            if (st < 0) { ++r.no_slot; break; }
-                            sink_lookahead_read read;
-                            read.expert = rc.expert;
-                            for (int role = 0; role < 3; ++role) { read.role[role] = rc.role[role]; }
-                            bind_staging(read, st);
-                            worths.push_back(worth_at(rc.gain, read.role, plan.size()));
-                            plan.push_back(read);
+            }
+            if (need_fresh) {
+                lookahead.fresh_room = cache.take_fresh(need_fresh);
+                if (lookahead.fresh_room) {
+                    reserved_fresh = need_fresh;
+                } else {
+                    // Could not afford all `need_fresh` slots: first keep the trimmed best persistent prefix (dropping
+                    // any dip slot kept only for staging), then the largest affordable persistent fresh count before
+                    // falling back to non-fresh slots.
+                    if (target_len > plan.size()) {
+                        restore_plan_from(ssd::place::best_read_run(worths));
+                        target_len = plan.size();
+                        need_fresh = count_fresh();
+                        if (need_fresh) {
+                            lookahead.fresh_room = cache.take_fresh(need_fresh);
+                            if (lookahead.fresh_room) { reserved_fresh = need_fresh; }
+                        }
+                    }
+                    if (need_fresh && !lookahead.fresh_room) {
+                        const size_t fit = cache.fit_fresh_slots(need_fresh - 1, cache.first_touch_bytes(1), false);
+                        if (fit > 0) {
+                            restore_plan_from(0);
+                            make(fit);
+                            target_len = projected_target();
+                            if (target_len <= plan.size()) {
+                                restore_plan_from(ssd::place::best_read_run(worths));
+                                target_len = plan.size();
+                            }
+                            need_fresh = count_fresh();
+                            if (need_fresh) {
+                                lookahead.fresh_room = cache.take_fresh(need_fresh);
+                                if (lookahead.fresh_room) { reserved_fresh = need_fresh; }
+                            }
+                        }
+                        if (need_fresh && !lookahead.fresh_room) {
+                            ++r.no_room;
+                            restore_plan_from(0);
+                            make(0);
+                            target_len = projected_target();
+                            need_fresh = 0;
                         }
                     }
                 }
             }
         }
-        // Final trim on the actual available run.
+        // Evaluate feasible staging capacity over the untrimmed candidate sequence BEFORE the final best_read_run
+        // trim, so a non-monotonic prefix dip (e.g. an in-flight read on short gaps followed by a positive read on
+        // longer gaps) still considers staging the remaining candidates to reach the higher-value run.
+        if (target_len > plan.size()) {
+            const size_t want = target_len - plan.size();
+            if (lookahead_staging_grow(want, layer, next, keep) > 0) {
+                r.no_slot = 0;
+                for (; next_candidate < resolved_list.size() && plan.size() < target_len; ++next_candidate) {
+                    const auto & rc = resolved_list[next_candidate];
+                    if (cache.prefill_holds(next, rc.expert)) { ++skipped; continue; }
+                    const int st = lookahead_staging_take_free();
+                    if (st < 0) { ++r.no_slot; break; }
+                    sink_lookahead_read read;
+                    read.expert = rc.expert;
+                    for (int role = 0; role < 3; ++role) { read.role[role] = rc.role[role]; }
+                    bind_staging(read, st);
+                    worths.push_back(worth_at(rc.gain, read.role, plan.size()));
+                    plan.push_back(read);
+                }
+            }
+        }
+        // Final trim on the actual available run, reserving only the surviving fresh slots.
         const size_t best = ssd::place::best_read_run(worths);
         restore_plan_from(best);
-        r.fresh = size_t(std::count_if(plan.begin(), plan.end(),
-            [](const sink_lookahead_read & read) { return read.fresh; }));
-        if (!r.fresh && lookahead.fresh_room) { lookahead.fresh_room.cancel(); }
+        r.fresh = count_fresh();
+        if (lookahead.fresh_room && r.fresh != reserved_fresh) {
+            lookahead.fresh_room.cancel();
+            if (r.fresh > 0) {
+                lookahead.fresh_room = cache.take_fresh(r.fresh);
+                if (!lookahead.fresh_room) {
+                    ++r.no_room;
+                    restore_plan_from(0);
+                    make(0);
+                    restore_plan_from(ssd::place::best_read_run(worths));
+                    r.fresh = 0;
+                }
+            }
+        }
         if (plan.size() >= best_possible) { r.no_slot = 0; }
         r.declined = candidates.size() - skipped - plan.size();
         lookahead.unresolved += unresolved;
@@ -6245,6 +6351,22 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         sink->refresh_floor(decode ? "decode" : "prefill");
         sink->file_identities.clear();
         sink->vram.begin(epoch, token, decode, sink->cache, request);
+        if (!decode && sink->lookahead.fresh_room) {
+            bool active = false;
+            {
+                std::lock_guard<std::mutex> lock(sink->io_mutex);
+                active = sink->lookahead.active;
+            }
+            if (!active) {
+                sink->lookahead.fresh_room.commit();
+            } else if (sink->cache.check_room(0, nullptr, nullptr, true) == sink_cache::room_pressure) {
+                {
+                    std::unique_lock<std::mutex> lock(sink->io_mutex);
+                    sink->lookahead_stop(lock);
+                }
+                sink->lookahead.fresh_room.commit();
+            }
+        }
         if (!decode && sink->lookahead.staging_arena &&
                 sink->cache.check_room(0, nullptr, nullptr, true) == sink_cache::room_pressure) {
             // Between prefill layer calls, no stream_hybrid is executing; non-inflight staging slots

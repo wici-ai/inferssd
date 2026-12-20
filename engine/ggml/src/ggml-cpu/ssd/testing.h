@@ -24,6 +24,7 @@ struct execution_policy {
     // read-ahead completion fails.
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
+    std::vector<double> lookahead_windows_us; // explicit test windows fed to the lookahead planner (empty: measured clock)
     std::string cache_policy = "window", cache_allocation = "priority";
     bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;

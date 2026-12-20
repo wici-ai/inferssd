@@ -102,7 +102,7 @@ struct fixture_inputs {
             "ready_first", "early_up_gate", "role_major", "nonblocking_down_sched",
             "dynamic_rows", "read_fixed", "poll_us", "dynamic_chunk_rows", "row_weights",
             "io_cpus", "decode_participants", "prefetch_depth", "prefetch_fail_every", "prefetch_throw_drain",
-            "prefetch_throw_schedule", "prefill_lookahead", "lookahead_fail_every",
+            "prefetch_throw_schedule", "prefill_lookahead", "lookahead_fail_every", "lookahead_windows_us",
             "cache_policy", "cache_allocation", "cache_keep", "cache_prefill_read", "cache_prefill_admit",
             "cache_elastic", "cache_partial_reclaim", "cache_reclaimable_file", "cache_reserve_bytes",
             "host_machine_room",
@@ -228,6 +228,20 @@ struct fixture_inputs {
                 if (!out.place_costs.emplace(word.substr(0, equal), term.real("value", -1)).second) {
                     throw std::runtime_error("duplicate fixture cost term");
                 }
+            }
+        }
+        if (const char * text = get("lookahead_windows_us")) {
+            while (*text) {
+                char * end = nullptr;
+                errno = 0;
+                const double value = std::strtod(text, &end);
+                if (errno || end == text || !std::isfinite(value) || value < 0 || (*end && *end != ',')) {
+                    throw std::runtime_error("invalid fixture lookahead window");
+                }
+                out.lookahead_windows_us.push_back(value);
+                if (!*end) { break; }
+                text = end + 1;
+                if (!*text) { throw std::runtime_error("trailing fixture lookahead window separator"); }
             }
         }
         if (const char * text = get("row_weights")) {
