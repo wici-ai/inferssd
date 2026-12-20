@@ -2116,10 +2116,9 @@ struct expert_cache {
     // prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so unique valid
     // RAM entries of other layers are never lent or destroyed. Ranked once a plan: empty slots first, then VRAM
     // backups; within each rank, smallest compatible donor stride first (when allocation != global) so smaller-stride
-    // borrowers preserve larger-stride empty slots for larger-stride layers. Every returned slot is costless.
+    // borrowers preserve larger-stride empty slots for larger-stride layers.
     struct lendable_slots {
         std::vector<size_t> order;
-        size_t costless = 0;
     };
     lendable_slots lendable(int32_t layer_id, int32_t calling) {
         lendable_slots slots;
@@ -2156,27 +2155,7 @@ struct expert_cache {
         for (const auto & c : candidates) {
             slots.order.push_back(c.index);
         }
-        slots.costless = slots.order.size();
         return slots;
-    }
-    // A grouped prefill's call for `layer_id`, its requests known: of the layer's entries its prefill read could serve
-    // (prefill_holds), leaving out `landed` (what the read-ahead read for it), how many there are and how many hold an
-    // expert `requested` names (indexed by expert id).
-    std::pair<uint64_t, uint64_t> retained_use(int32_t layer_id, const std::vector<uint8_t> & requested,
-            const std::vector<int> & landed) const {
-        std::pair<uint64_t, uint64_t> use{ 0, 0 };
-        if (!prefill_read || !arena || !stride) { return use; }
-        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end()) { return use; }
-        const size_t layer_index = size_t(found - layers.begin());
-        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
-            const auto & e = entries[i];
-            if (!e.enabled || !e.valid || !e.resident || e.layer_index != layer_index || e.id < 0) { continue; }
-            if (std::find(landed.begin(), landed.end(), int(i)) != landed.end()) { continue; }
-            ++use.first;
-            use.second += size_t(e.id) < requested.size() && requested[size_t(e.id)];
-        }
-        return use;
     }
     // Slot `index`, one lendable named, lent to a prefill read-ahead for `layer_id`; -1 when it is not idle any more.
     int prefetch_borrow(size_t index, int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,

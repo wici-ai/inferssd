@@ -4317,10 +4317,8 @@ struct ssd_cpu_sink {
         std::vector<sink_lookahead_read> plan;
         plan.reserve(candidates.size());
         uint64_t unresolved = 0;
-        // A read's worth (ssd::place::prefetch_read_value, the decode prefetch's rule): what it gains if it lands, the
-        // chance the next layer uses the expert less the chance the pass would have used what its slot held, against
-        // the share of it a window leaves in flight. Reads go likeliest first into the slots that cost the pass least,
-        // so once a read gains nothing no later one does. The plan keeps the run of reads worth the most
+        // prefetch_read_value weighs the chance the next layer uses the expert against the share of the read
+        // a window leaves in flight. Reads go likeliest first. The plan keeps the run of reads worth the most
         // (best_read_run): a pass's windows are not alike (a layer with more to compute before its experts has a longer
         // one), and past the length where most of them end a read is worth something again in the longer ones.
         std::vector<double> worths;
@@ -4355,7 +4353,6 @@ struct ssd_cpu_sink {
                 if (read.entry < 0) {                           // the layer has no idle slot left: one another layer lends
                     if (!ranked) { lendable = cache.lendable(next, layer); ranked = true; }
                     if (lent_next >= lendable.order.size()) { ++r.no_slot; break; }
-                    // lendable() only returns empty or redundant VRAM-backup slots (every slot is costless).
                     read.entry = cache.prefetch_borrow(lendable.order[lent_next++], next, read.expert, read.role,
                         &read.prior);
                     if (read.entry < 0) { ++r.no_slot; break; }
