@@ -81,6 +81,9 @@ static void test_normalize_quotes_with_embedded_quotes(testing & t);
 // TAG_WITH_TAGGED argument parsing tests
 static void test_tagged_args_with_embedded_quotes(testing & t);
 
+// Inline synthetic control-token template with selectattr/unique tool-call grouping
+static void test_ctrl_token_tool_calls_analysis(testing & t);
+
 int main(int argc, char * argv[]) {
     testing t(std::cout);
     t.verbose = true;
@@ -103,6 +106,7 @@ int main(int argc, char * argv[]) {
     t.test("standard_json_tools", test_standard_json_tools_formats);
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
+    t.test("ctrl_token_tool_calls", test_ctrl_token_tool_calls_analysis);
 
     return t.summary();
 }
@@ -1965,5 +1969,189 @@ static void test_tagged_args_with_embedded_quotes(testing & t) {
             t.assert_true(std::string("arguments should be valid JSON: ") + e.what(), false);
         }
     }
+}
+
+// ============================================================================
+// Synthetic Control-Token Template (selectattr('id', 'defined') + unique +
+// undefined membership in tool-call IDs + tool_choice=required)
+// ============================================================================
+
+static void test_ctrl_token_tool_calls_analysis(testing & t) {
+    static const std::string tmpl_src = R"jinja(
+{%- if tools is defined and tools -%}
+<|system|>Tools: {{ tools | tojson }}<|end|>
+{%- endif -%}
+{%- set ns = namespace(skip_until=0) -%}
+{%- for message in messages -%}
+  {%- if loop.index0 < ns.skip_until -%}
+  {%- elif message.role == 'system' -%}
+<|system|>{{ message.content }}<|end|>
+  {%- elif message.role == 'user' -%}
+<|user|>{{ message.content }}<|end|>
+  {%- elif message.role == 'assistant' -%}
+<|assistant|>
+    {%- if message.reasoning_content is defined and message.reasoning_content -%}
+<ctrl1>{{ message.reasoning_content }}<ctrl2>
+    {%- endif -%}
+    {%- if message.content is defined and message.content -%}
+{{ message.content }}
+    {%- endif -%}
+    {%- if message.tool_calls is defined and message.tool_calls -%}
+      {%- set call_ids = message.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}
+      {%- for tc in message.tool_calls -%}
+<ctrl3>{{ {'name': tc.function.name, 'arguments': tc.function.arguments} | tojson }}<ctrl4>
+      {%- endfor -%}
+      {%- set results = namespace(messages=[]) -%}
+      {%- for next_msg in messages[loop.index:] -%}
+        {%- if next_msg.role == 'tool' -%}
+          {%- set _ = results.messages.append(next_msg) -%}
+        {%- else -%}
+          {%- break -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- if results.messages -%}
+        {%- set ns.skip_until = loop.index + results.messages | length -%}
+<|end|><|tool|>
+        {%- for cid in call_ids -%}
+          {%- for result in results.messages if result.tool_call_id is defined and result.tool_call_id == cid -%}
+<ctrl5>{{ result.content }}<ctrl6>
+          {%- endfor -%}
+        {%- endfor -%}
+        {%- for result in results.messages if result.tool_call_id not in call_ids -%}
+<ctrl5>{{ result.content }}<ctrl6>
+        {%- endfor -%}
+      {%- endif -%}
+    {%- endif -%}
+<|end|>
+  {%- elif message.role == 'tool' -%}
+<|tool|><ctrl5>{{ message.content }}<ctrl6><|end|>
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<|assistant|>
+  {%- if enable_thinking is defined and enable_thinking == false -%}
+<ctrl1><ctrl2>
+  {%- else -%}
+<ctrl1>
+  {%- endif -%}
+{%- endif -%}
+)jinja";
+
+    common_chat_template tmpl(tmpl_src, "", "");
+    const auto & caps = tmpl.original_caps();
+    t.assert_true("caps.supports_tools", caps.supports_tools);
+    t.assert_true("caps.supports_tool_calls", caps.supports_tool_calls);
+    t.assert_true("caps.supports_object_arguments", caps.supports_object_arguments);
+    t.assert_true("caps.supports_parallel_tool_calls", caps.supports_parallel_tool_calls);
+
+    struct autoparser analysis;
+    analysis.analyze_template(tmpl);
+
+    t.assert_equal("reasoning mode should be TAG_BASED", reasoning_mode::TAG_BASED, analysis.reasoning.mode);
+    t.assert_equal("reasoning start should be <ctrl1>", "<ctrl1>", analysis.reasoning.start);
+    t.assert_equal("reasoning end should be <ctrl2>", "<ctrl2>", analysis.reasoning.end);
+
+    t.assert_equal("tool mode should be JSON_NATIVE", tool_format::JSON_NATIVE, analysis.tools.format.mode);
+    t.assert_equal("tool section_start should be empty", "", analysis.tools.format.section_start);
+    t.assert_equal("per_call_start should be <ctrl3>", "<ctrl3>", analysis.tools.format.per_call_start);
+    t.assert_equal("per_call_end should be <ctrl4>", "<ctrl4>", analysis.tools.format.per_call_end);
+
+    for (const std::string & tok : {std::string("<ctrl1>"), std::string("<ctrl2>"), std::string("<ctrl3>"), std::string("<ctrl4>")}) {
+        const bool found = std::find(analysis.preserved_tokens.begin(), analysis.preserved_tokens.end(), tok) != analysis.preserved_tokens.end();
+        t.assert_true("preserved_tokens should contain " + tok, found);
+    }
+
+    auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src);
+
+    common_chat_tool lookup_tool;
+    lookup_tool.name = "lookup";
+    lookup_tool.description = "Look up a key";
+    lookup_tool.parameters = R"({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]})";
+
+    common_chat_msg user_msg;
+    user_msg.role = "user";
+    user_msg.content = "Look up key A";
+
+    // Turn 1: tool_choice=required with enable_thinking=false and parallel_tool_calls=false
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user_msg};
+    inputs.tools = {lookup_tool};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    inputs.enable_thinking = false;
+    inputs.parallel_tool_calls = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+    t.assert_equal("format should be PEG_NATIVE", COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+    t.assert_true("grammar should be non-empty for tool_choice=required", !params.grammar.empty());
+    t.assert_true("grammar_lazy should be false for tool_choice=required", !params.grammar_lazy);
+    t.assert_true("required grammar should reference <ctrl3>", params.grammar.find("<ctrl3>") != std::string::npos);
+    t.assert_true("required grammar should reference <ctrl4>", params.grammar.find("<ctrl4>") != std::string::npos);
+
+    common_chat_parser_params parse_params(params);
+    parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    parse_params.parser.load(params.parser);
+
+    const std::string model_output = R"(<ctrl3>{"name":"lookup","arguments":{"key":"A"}}<ctrl4>)";
+    const auto parsed = common_chat_parse(model_output, /* is_partial= */ false, parse_params);
+    t.assert_equal("parsed tool_calls count", 1u, parsed.tool_calls.size());
+    if (!parsed.tool_calls.empty()) {
+        t.assert_equal("parsed tool name", "lookup", parsed.tool_calls[0].name);
+        const auto args_json = json::parse(parsed.tool_calls[0].arguments);
+        t.assert_equal("parsed tool arg key", "A", args_json.value("key", ""));
+    }
+
+    // Turn 1b: tool_choice=auto with enable_thinking=true parses reasoning + tool call and plain text
+    common_chat_templates_inputs auto_inputs = inputs;
+    auto_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    auto_inputs.enable_thinking = true;
+    const auto auto_params = common_chat_templates_apply(tmpls.get(), auto_inputs);
+    t.assert_true("auto grammar should be non-empty", !auto_params.grammar.empty());
+    t.assert_true("auto grammar should be lazy", auto_params.grammar_lazy);
+    t.assert_true("auto grammar triggers should not be empty", !auto_params.grammar_triggers.empty());
+
+    common_chat_parser_params auto_parse_params(auto_params);
+    auto_parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    auto_parse_params.parser.load(auto_params.parser);
+
+    const auto parsed_think_tool = common_chat_parse(
+        R"(plan<ctrl2><ctrl3>{"name":"lookup","arguments":{"key":"A"}}<ctrl4>)",
+        /* is_partial= */ false, auto_parse_params);
+    t.assert_equal("auto parsed reasoning", "plan", parsed_think_tool.reasoning_content);
+    t.assert_equal("auto parsed tool_calls count", 1u, parsed_think_tool.tool_calls.size());
+
+    const auto parsed_plain = common_chat_parse(
+        "plan<ctrl2>The answer is 42.",
+        /* is_partial= */ false, auto_parse_params);
+    t.assert_equal("plain parsed reasoning", "plan", parsed_plain.reasoning_content);
+    t.assert_equal("plain parsed content", "The answer is 42.", parsed_plain.content);
+    t.assert_equal("plain parsed tool_calls count", 0u, parsed_plain.tool_calls.size());
+
+    // Turn 2: render tool history including a tool call without id and a tool result without tool_call_id
+    common_chat_msg assistant_msg;
+    assistant_msg.role = "assistant";
+    assistant_msg.tool_calls = {
+        {"lookup", R"({"key":"A"})", "call_1"},
+        {"lookup", R"({"key":"B"})", ""},
+    };
+
+    common_chat_msg matched_tool_result;
+    matched_tool_result.role = "tool";
+    matched_tool_result.tool_call_id = "call_1";
+    matched_tool_result.content = "val_A";
+
+    common_chat_msg unmatched_tool_result;
+    unmatched_tool_result.role = "tool";
+    unmatched_tool_result.content = "val_B_no_id";
+
+    common_chat_templates_inputs turn2_inputs = inputs;
+    turn2_inputs.messages = {user_msg, assistant_msg, matched_tool_result, unmatched_tool_result};
+    turn2_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+
+    const auto turn2_params = common_chat_templates_apply(tmpls.get(), turn2_inputs);
+    t.assert_true("turn 2 prompt should contain matched tool result",
+        turn2_params.prompt.find("<ctrl5>val_A<ctrl6>") != std::string::npos);
+    t.assert_true("turn 2 prompt should contain unmatched tool result (missing tool_call_id)",
+        turn2_params.prompt.find("<ctrl5>val_B_no_id<ctrl6>") != std::string::npos);
 }
 

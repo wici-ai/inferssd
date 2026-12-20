@@ -191,9 +191,18 @@ value binary_expression::execute_impl(context & ctx) {
 
     // Handle undefined and null values
     if (is_val<value_undefined>(left_val) || is_val<value_undefined>(right_val)) {
-        if (is_val<value_undefined>(right_val) && (op.value == "in" || op.value == "not in")) {
-            // Special case: `anything in undefined` is `false` and `anything not in undefined` is `true`
-            return mk_val<value_bool>(op.value == "not in");
+        if (op.value == "in" || op.value == "not in") {
+            if (is_val<value_undefined>(right_val)) {
+                // Special case: `anything in undefined` is `false` and `anything not in undefined` is `true`
+                return mk_val<value_bool>(op.value == "not in");
+            }
+            if (is_val<value_array>(right_val)) {
+                const bool member = test_is_in();
+                return mk_val<value_bool>(op.value == "in" ? member : !member);
+            }
+            if (is_val<value_object>(right_val)) {
+                return mk_val<value_bool>(op.value == "not in");
+            }
         }
         if (op.value == "+" || op.value == "~") {
             value res = mk_val<value_undefined>();

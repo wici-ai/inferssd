@@ -1459,6 +1459,201 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|select 0 args (truthy)",
+        "{{ [0, 1, '', 'a', none, true, false] | select | list | string }}",
+        json::object(),
+        "[1, 'a', True]"
+    );
+
+    test_template(t, "array|reject 0 args (falsy)",
+        "{{ [0, 1, '', 'a', none, true, false] | reject | list | string }}",
+        json::object(),
+        "[0, '', None, False]"
+    );
+
+    test_template(t, "array|select 1 arg (test)",
+        "{{ [1, 2, 3, 4] | select('odd') | list | string }}",
+        json::object(),
+        "[1, 3]"
+    );
+
+    test_template(t, "array|reject 1 arg (test)",
+        "{{ [1, 2, 3, 4] | reject('odd') | list | string }}",
+        json::object(),
+        "[2, 4]"
+    );
+
+    test_template(t, "array|select 2 args (test + arg)",
+        "{{ [1, 2, 3, 4] | select('gt', 2) | list | string }}",
+        json::object(),
+        "[3, 4]"
+    );
+
+    test_template(t, "array|reject 2 args (test + arg)",
+        "{{ [1, 2, 3, 4] | reject('gt', 2) | list | string }}",
+        json::object(),
+        "[1, 2]"
+    );
+
+    test_template(t, "array|selectattr 1 arg with mixed items",
+        "{{ items | selectattr('id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+            nullptr,
+        })}},
+        "[{\"id\": \"a\"}]"
+    );
+
+    test_template(t, "array|rejectattr 1 arg with mixed items",
+        "{{ items | rejectattr('id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"id\": \"\"}, {\"x\": 1}, 42]"
+    );
+
+    test_template(t, "array|selectattr 2 args (defined)",
+        "{{ items | selectattr('id', 'defined') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"id\": \"a\"}, {\"id\": \"\"}]"
+    );
+
+    test_template(t, "array|rejectattr 2 args (defined)",
+        "{{ items | rejectattr('id', 'defined') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"x\": 1}, 42]"
+    );
+
+    test_template(t, "array|selectattr 2 args attribute named like test",
+        "{{ items | selectattr('odd', 'even') | list | tojson }}",
+        {{"items", json::array({
+            json({{"odd", 1}}),
+            json({{"odd", 2}}),
+            json({{"odd", 4}}),
+        })}},
+        "[{\"odd\": 2}, {\"odd\": 4}]"
+    );
+
+    test_template(t, "array|rejectattr 2 args attribute named like test",
+        "{{ items | rejectattr('odd', 'even') | list | tojson }}",
+        {{"items", json::array({
+            json({{"odd", 1}}),
+            json({{"odd", 2}}),
+            json({{"odd", 4}}),
+        })}},
+        "[{\"odd\": 1}]"
+    );
+
+    test_template(t, "array|selectattr numeric and bool attributes on arrays",
+        "{{ items | selectattr(0, 'odd') | list | tojson }}|"
+        "{{ items | selectattr('0', 'odd') | list | tojson }}|"
+        "{{ items | selectattr(true, 'equalto', 'b') | list | tojson }}",
+        {{"items", json::array({
+            json::array({1, "a"}),
+            json::array({2, "b"}),
+            json::array({3, "c"}),
+        })}},
+        "[[1, \"a\"], [3, \"c\"]]|[[1, \"a\"], [3, \"c\"]]|[[2, \"b\"]]"
+    );
+
+    test_template(t, "array|selectattr 3 args (in, ne, eq none, eq array)",
+        "{{ items | selectattr('id', 'in', ['a', 'c']) | list | tojson }}|"
+        "{{ items | selectattr('id', 'in', {'a': 1}) | list | tojson }}|"
+        "{{ items | selectattr('id', 'ne', 'a') | list | tojson }}|"
+        "{{ items | selectattr('id', 'eq', none) | list | tojson }}|"
+        "{{ pairs | selectattr('v', 'equalto', [1, 2]) | list | tojson }}",
+        {
+            {"items", json::array({
+                json({{"id", "a"}}),
+                json({{"id", nullptr}}),
+                json({{"other", 1}}),
+            })},
+            {"pairs", json::array({
+                json({{"v", json::array({1, 2})}}),
+                json({{"v", json::array({3, 4})}}),
+            })},
+        },
+        "[{\"id\": \"a\"}]|[{\"id\": \"a\"}]|[{\"id\": null}, {\"other\": 1}]|[{\"id\": null}]|[{\"v\": [1, 2]}]"
+    );
+
+    test_template(t, "array|unique basic",
+        "{{ [1, 2, 1, 3, 2] | unique | list | string }}",
+        json::object(),
+        "[1, 2, 3]"
+    );
+
+    test_template(t, "array|unique case_sensitive default false",
+        "{{ ['foo', 'bar', 'foobar', 'FooBar'] | unique | list | string }}",
+        json::object(),
+        "['foo', 'bar', 'foobar']"
+    );
+
+    test_template(t, "array|unique case_sensitive true",
+        "{{ ['foo', 'bar', 'foobar', 'FooBar'] | unique(case_sensitive=true) | list | string }}|"
+        "{{ ['foo', 'Foo'] | unique(true) | list | string }}",
+        json::object(),
+        "['foo', 'bar', 'foobar', 'FooBar']|['foo', 'Foo']"
+    );
+
+    test_template(t, "array|unique with attribute",
+        "{{ items | unique(attribute='id') | list | tojson }}|"
+        "{{ items | unique(case_sensitive=true, attribute='id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "A"}, {"v", 1}}),
+            json({{"id", "a"}, {"v", 2}}),
+            json({{"id", "b"}, {"v", 3}}),
+            json({{"v", 4}}),
+            json({{"v", 5}}),
+        })}},
+        "[{\"id\": \"A\", \"v\": 1}, {\"id\": \"b\", \"v\": 3}, {\"v\": 4}]|"
+        "[{\"id\": \"A\", \"v\": 1}, {\"id\": \"a\", \"v\": 2}, {\"id\": \"b\", \"v\": 3}, {\"v\": 4}]"
+    );
+
+    test_template(t, "array|unique mixed types and empty array",
+        "{{ [1, '1', 1.0, true, 0, false, none, none, (1, 2), (1, 2)] | unique | list | string }}|"
+        "{{ [] | unique | list | string }}",
+        json::object(),
+        "[1, '1', 0, None, (1, 2)]|[]"
+    );
+
+    if (!g_python_mode) {
+        test_template(t, "array|unique with nested arrays",
+            "{{ [[1, 2], [1, 2], [3]] | unique | list | tojson }}",
+            json::object(),
+            "[[1, 2], [3]]"
+        );
+    }
+
+    test_template(t, "tool_calls selectattr defined + map + unique + list pipeline",
+        "{%- set call_ids = message.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}"
+        "{{ call_ids | tojson }}",
+        {{"message", {
+            {"tool_calls", json::array({
+                json({{"id", "call_1"}, {"name", "lookup"}}),
+                json({{"name", "no_id"}}),
+                json({{"id", "call_1"}, {"name", "lookup_dup"}}),
+                json({{"id", "call_2"}, {"name", "search"}}),
+            })},
+        }}},
+        "[\"call_1\", \"call_2\"]"
+    );
+
     test_template(t, "array|tojson",
         "{{ arr|tojson }}",
         {{"arr", json::array({1, 2, 3})}},
@@ -1712,6 +1907,18 @@ static void test_object_methods(testing & t) {
         "{{ none in {'low': 16} }}|{{ none not in {'low': 16} }}", json::object(), "False|True");
     test_template(t, "null membership in array",
         "{{ none in [1, none] }}|{{ none not in [1, 2] }}", json::object(), "True|True");
+    test_template(t, "undefined membership in array and object",
+        "{{ x in ['a', 'b'] }}|{{ x not in ['a', 'b'] }}|"
+        "{{ x in {'a': 1} }}|{{ x not in {'a': 1} }}|"
+        "{%- for r in results if r.tool_call_id not in call_ids -%}{{ r.content }}{%- endfor -%}",
+        {
+            {"call_ids", json::array({"call_1"})},
+            {"results", json::array({
+                json({{"tool_call_id", "call_1"}, {"content", "matched"}}),
+                json({{"content", "unmatched"}}),
+            })},
+        },
+        "False|True|False|True|unmatched");
     test_template(t, "object.get() existing key",
         "{{ obj.get('a') }}",
         {{"obj", {{"a", 1}, {"b", 2}}}},

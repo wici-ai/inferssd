@@ -11,6 +11,7 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <unordered_set>
 
 #define FILENAME "jinja-value"
 
@@ -224,78 +225,113 @@ static value tojson(const func_args & args) {
     return mk_val<value_string>(json_str);
 }
 
-template<bool is_reject>
-static value selectattr(const func_args & args) {
-    args.ensure_count(2, 4);
-    args.ensure_vals<value_array, value_string, value_string, value_string>(true, true, false, false);
+static value get_attribute_part(const value & val, const value & attr, value & default_val) {
+    if (is_val<value_object>(val)) {
+        if (attr->is_immutable() && attr->is_hashable()) {
+            if (val->has_key(attr)) {
+                return val->at(attr, default_val);
+            }
+            if (is_val<value_string>(attr)) {
+                const std::string s = attr->as_string().str();
+                if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    try {
+                        value int_key = mk_val<value_int>(std::stoll(s));
+                        if (val->has_key(int_key)) {
+                            return val->at(int_key, default_val);
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+        return default_val;
+    }
+    if (is_val<value_array>(val)) {
+        if (is_val<value_int>(attr) || is_val<value_bool>(attr)) {
+            return val->at(attr->as_int(), default_val);
+        }
+        if (is_val<value_string>(attr)) {
+            const std::string s = attr->as_string().str();
+            if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                try {
+                    return val->at(std::stoll(s), default_val);
+                } catch (...) {
+                    return default_val;
+                }
+            }
+        }
+        return default_val;
+    }
+    return default_val;
+}
 
-    auto arr = args.get_pos(0)->as_array();
-    auto attribute = args.get_pos(1);
+static value get_attribute(const value & val, const value & attr, value & default_val) {
+    if (is_val<value_string>(attr)) {
+        const std::string s = attr->as_string().str();
+        if (s.find('.') != std::string::npos) {
+            value cur = val;
+            size_t start = 0;
+            while (true) {
+                const size_t dot = s.find('.', start);
+                const std::string part = dot == std::string::npos ? s.substr(start) : s.substr(start, dot - start);
+                cur = get_attribute_part(cur, mk_val<value_string>(part), default_val);
+                if (cur->is_undefined() || dot == std::string::npos) {
+                    return cur;
+                }
+                start = dot + 1;
+            }
+        }
+    }
+    return get_attribute_part(val, attr, default_val);
+}
+
+template<bool is_reject, bool lookup_attr>
+static value select_or_reject(const func_args & args) {
+    constexpr size_t test_pos = lookup_attr ? 2 : 1;
+    args.ensure_count(test_pos);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception(args.func_name + ": first argument must be an array");
+    }
+
+    const auto & arr = args.get_pos(0)->as_array();
+    value attribute = lookup_attr ? args.get_pos(1) : value{};
     auto out = mk_val<value_array>();
     value val_default = mk_val<value_undefined>();
 
-    if (args.count() == 2) {
-        // example: array | selectattr("active")
-        for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
-            bool is_selected = attr_val->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
+    const bool has_test = args.count() > test_pos;
+    func_handler test_fn;
+    if (has_test) {
+        value test_name_val = args.get_pos(test_pos);
+        if (!is_val<value_string>(test_name_val)) {
+            throw raised_exception(args.func_name + ": test name must be a string");
         }
-        return out;
-
-    } else if (args.count() == 3) {
-        // example: array | selectattr("equalto", "text")
-        // translated to: test_is_equalto(item, "text")
-        std::string test_name = args.get_pos(1)->as_string().str();
-        value test_val = args.get_pos(2);
-        auto & builtins = global_builtins();
+        const std::string test_name = test_name_val->as_string().str();
+        const auto & builtins = global_builtins();
         auto it = builtins.find("test_is_" + test_name);
         if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
+            throw raised_exception(args.func_name + ": unknown test '" + test_name + "'");
         }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            func_args test_args(args.ctx);
-            test_args.push_back(item); // current object
-            test_args.push_back(test_val); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
-        }
-        return out;
+        test_fn = it->second;
+    }
 
-    } else if (args.count() == 4) {
-        // example: array | selectattr("status", "equalto", "active")
-        // translated to: test_is_equalto(item.status, "active")
-        std::string test_name = args.get_pos(2)->as_string().str();
-        auto extra_arg = args.get_pos(3);
-        auto & builtins = global_builtins();
-        auto it = builtins.find("test_is_" + test_name);
-        if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
-        }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
+    for (const auto & item : arr) {
+        value target = lookup_attr ? get_attribute(item, attribute, val_default) : item;
+        bool is_selected = false;
+        if (has_test) {
             func_args test_args(args.ctx);
-            test_args.push_back(attr_val); // attribute value
-            test_args.push_back(extra_arg); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
+            test_args.push_back(target);
+            for (size_t i = test_pos + 1; i < args.count(); ++i) {
+                test_args.push_back(args.get_pos(i));
+            }
+            is_selected = test_fn(test_args)->as_bool();
+        } else {
+            is_selected = target->as_bool();
         }
-        return out;
-    } else {
-        throw raised_exception("selectattr: invalid number of arguments");
+        if constexpr (is_reject) {
+            is_selected = !is_selected;
+        }
+        if (is_selected) {
+            out->push_back(item);
+        }
     }
 
     return out;
@@ -505,6 +541,9 @@ const func_builtins & global_builtins() {
                     haystack->as_string().str().find(needle->as_string().str()) != std::string::npos);
             }
             if (is_val<value_object>(haystack)) {
+                if (is_val<value_undefined>(needle)) {
+                    return mk_val<value_bool>(false);
+                }
                 return mk_val<value_bool>(haystack->has_key(needle));
             }
             throw raised_exception("'in' test expects iterable as first argument, got " + haystack->type());
@@ -910,8 +949,38 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+
+    const auto & arr = args.get_pos(0)->as_array();
+    value val_case   = args.get_kwarg_or_pos("case_sensitive", 1);
+    value attribute  = args.get_kwarg_or_pos("attribute",      2);
+    const bool case_sensitive = val_case->as_bool(); // undefined == false
+    const bool has_attribute  = !attribute->is_undefined() && !attribute->is_none();
+
+    auto out = mk_val<value_array>();
+    value default_val = mk_val<value_undefined>();
+    std::unordered_set<value, value_hasher, value_equivalence> seen;
+    seen.reserve(arr.size());
+
+    for (const auto & item : arr) {
+        value key = has_attribute ? get_attribute(item, attribute, default_val) : item;
+        if (!case_sensitive && is_val<value_string>(key)) {
+            key = mk_val<value_string>(key->as_string().lowercase());
+        }
+        if (key->is_hashable() || key->is_undefined()) {
+            if (seen.insert(key).second) {
+                out->push_back(item);
+            }
+        } else {
+            out->push_back(item);
+        }
+    }
+
+    return out;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -976,10 +1045,10 @@ const func_builtins & value_array_t::get_builtins() const {
             auto arr = slice(val->as_array(), start, stop, step);
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"selectattr", selectattr<false>},
-        {"select", selectattr<false>},
-        {"rejectattr", selectattr<true>},
-        {"reject", selectattr<true>},
+        {"selectattr", select_or_reject<false, true>},
+        {"select",     select_or_reject<false, false>},
+        {"rejectattr", select_or_reject<true, true>},
+        {"reject",     select_or_reject<true, false>},
         {"join", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
             if (!is_val<value_array>(args.get_pos(0))) {
@@ -1113,7 +1182,7 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }
@@ -1364,9 +1433,10 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                 throw std::runtime_error("Unsupported comparison operator for bool type");
             }
         }
-        // compare by type
-        if (a->type() != b->type()) {
-            return false;
+        if (op == value_compare_op::eq) {
+            return *a == *b;
+        } else if (op == value_compare_op::ne) {
+            return !(*a == *b);
         }
         return false;
     };
