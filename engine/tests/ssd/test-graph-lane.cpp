@@ -2324,6 +2324,249 @@ void weight_before_ffn_suite(const ssd::gpu::provider_v1 & provider, const ssd::
         label, pre_rel, dec_rel, mdec_rel);
     provider.api->destroy(lane);
 }
+
+void nvfp4_situ_scaled_suite(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
+        ggml_backend_dev_t device, const char * label) {
+    constexpr int width = 256, expanded = 128, all_experts = 4, rows = 36, slots = 2;
+    if (device) {
+        ggml_init_params params{ ggml_tensor_overhead() * 4, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        ggml_tensor * product = ggml_mul_mat(ctx,
+            ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, width, expanded),
+            ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 2));
+        const bool supported = ggml_backend_dev_supports_op(device, product);
+        ggml_free(ctx);
+        if (!supported) {
+            std::printf("GRAPH_LANE_NVFP4_SITU_SKIP label=%s\n", label);
+            return;
+        }
+    }
+
+    const std::array<int32_t, 2> ids = { 3, 1 };
+    const float beta = 1.5f, linear_beta = 2.0f;
+    const std::array<float, all_experts> up_scale   = { 1.0e-5f, 1.3e-5f, 1.0e-5f, 1.6e-5f };
+    const std::array<float, all_experts> gate_scale = { 1.0e-5f, 1.1e-5f, 1.0e-5f, 1.4e-5f };
+    const std::array<float, all_experts> down_scale = { 1.0e-5f, 1.5e-5f, 1.0e-5f, 1.2e-5f };
+
+    // Positive-mean activations with high-scale NVFP4 weights (UE4M3 d near 448): raw unscaled dot products
+    // exceed 65504 (FP16 max) before per-expert scale2 brings pre-activations back into SiTU's active range.
+    auto input = normal(size_t(rows) * width, 9101);
+    for (float & v : input) { v = 1.0f + 0.5f * v; }
+
+    std::vector<int32_t> routes(size_t(rows) * slots, -1);
+    std::vector<float> route_weights(size_t(rows) * slots, 0.0f);
+    for (int t = 0; t < 34; ++t) {
+        routes[size_t(t) * slots + 0] = 0;
+        route_weights[size_t(t) * slots + 0] = 0.35f + 0.05f * float(t % 7);
+    }
+    for (int t : { 0, 1, 2 }) {
+        routes[size_t(t) * slots + 1] = 1;
+        route_weights[size_t(t) * slots + 1] = 0.25f + 0.07f * float(t);
+    }
+    routes[size_t(34) * slots + 0] = 1;
+    route_weights[size_t(34) * slots + 0] = 0.60f;
+
+    const size_t up_bytes     = ggml_row_size(GGML_TYPE_NVFP4, width) * size_t(expanded);
+    const size_t down_bytes   = ggml_row_size(GGML_TYPE_NVFP4, expanded) * size_t(width);
+    const size_t expert_bytes = 2 * up_bytes + down_bytes;
+    memory packed(2 * expert_bytes);
+
+    std::array<std::vector<float>, 2> up, gate, down;
+    std::array<ssd_vram_request, 2> requests = {};
+    std::array<ssd_vram_prefill_transient, 2> transients = {};
+    const auto pack_high_scale = [](int n_rows, int n_cols, unsigned seed, int sign_phase,
+            char * dst, std::vector<float> & decoded) {
+        auto raw = normal(size_t(n_rows) * size_t(n_cols), seed);
+        for (int r = 0; r < n_rows; ++r) {
+            const float bias = ((r + sign_phase) % 2 == 0) ? 900.0f : -900.0f;
+            for (int c = 0; c < n_cols; ++c) {
+                raw[size_t(r) * size_t(n_cols) + size_t(c)] = bias + 400.0f * raw[size_t(r) * size_t(n_cols) + size_t(c)];
+            }
+        }
+        ggml_quantize_chunk(GGML_TYPE_NVFP4, raw.data(), dst, 0, n_rows, n_cols, nullptr);
+        decoded.resize(raw.size());
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_NVFP4, n_cols);
+        for (int r = 0; r < n_rows; ++r) {
+            dequantize_row_nvfp4(
+                reinterpret_cast<const block_nvfp4 *>(dst + size_t(r) * row_bytes),
+                decoded.data() + size_t(r) * size_t(n_cols), n_cols);
+        }
+    };
+
+    for (size_t e = 0; e < 2; ++e) {
+        requests[e].expert = ids[e];
+        char * base = packed.at(e * expert_bytes);
+        pack_high_scale(expanded, width, 9200u + unsigned(e), int(e),     base,                up[e]);
+        pack_high_scale(expanded, width, 9300u + unsigned(e), int(e) + 1, base + up_bytes,     gate[e]);
+        pack_high_scale(width, expanded, 9400u + unsigned(e), int(e),     base + 2 * up_bytes, down[e]);
+        transients[e] = { int32_t(e), SSD_VRAM_PREFILL_TRANSIENT_RAM,
+            { base, base + up_bytes, base + 2 * up_bytes }, nullptr, nullptr };
+    }
+
+    double max_raw_dot = 0.0;
+    const auto eval_expert = [&](size_t e, const float * x, bool quantize_act) {
+        std::vector<float> u, g, d, h(expanded);
+        multiply(GGML_TYPE_NVFP4, up[e].data(),   expanded, width, x, u, quantize_act);
+        multiply(GGML_TYPE_NVFP4, gate[e].data(), expanded, width, x, g, quantize_act);
+        const size_t eid = size_t(ids[e]);
+        for (int i = 0; i < expanded; ++i) {
+            max_raw_dot = std::max(max_raw_dot, std::max(std::fabs(double(u[size_t(i)])), std::fabs(double(g[size_t(i)]))));
+            const float ui = u[size_t(i)] * up_scale[eid];
+            const float gi = g[size_t(i)] * gate_scale[eid];
+            const float sg = beta * std::tanh(gi / beta) / (1.0f + std::exp(-gi));
+            const float su = linear_beta * std::tanh(ui / linear_beta);
+            h[size_t(i)] = sg * su;
+        }
+        multiply(GGML_TYPE_NVFP4, down[e].data(), width, expanded, h.data(), d, quantize_act);
+        for (int i = 0; i < width; ++i) {
+            max_raw_dot = std::max(max_raw_dot, std::fabs(double(d[size_t(i)])));
+            d[size_t(i)] *= down_scale[eid];
+        }
+        return d;
+    };
+
+    const auto check_finite_and_rel = [&](const std::vector<float> & got,
+            const std::vector<float> & ref_f32, const std::vector<float> & ref_q8, const char * what) {
+        for (float v : got) {
+            if (!std::isfinite(v)) {
+                std::fprintf(stderr, "test-graph-lane: %s %s produced non-finite output\n", label, what);
+                fail("NVFP4 high-scale non-finite output");
+            }
+        }
+        const auto rel_to = [&](const std::vector<float> & ref) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double diff = double(got[i]) - ref[i];
+                num += diff * diff;
+                den += double(ref[i]) * ref[i];
+            }
+            if (!(den > 0.0)) { fail("NVFP4 high-scale zero reference norm"); }
+            return std::sqrt(num / den);
+        };
+        const double rf = rel_to(ref_f32), rq = rel_to(ref_q8);
+        if (!(std::min(rf, rq) < 5e-3)) {
+            std::fprintf(stderr, "test-graph-lane: %s %s rel_l2 f32=%.7g q8=%.7g\n", label, what, rf, rq);
+            fail("NVFP4 high-scale SiTU parity");
+        }
+        return std::min(rf, rq);
+    };
+
+    const declared_layout layout(width, expanded, all_experts,
+        { { GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4 } });
+    char error[512] = {};
+    void * lane = provider.settings->create(nullptr, &services, error, sizeof(error));
+    if (!lane) { fail(error); }
+    if (provider.api->declare(lane, &layout.c, error, sizeof(error)) ||
+            provider.elastic->reserve_accumulate(lane, rows, error, sizeof(error))) { fail(error); }
+
+    int plan[2] = { 7, 7 };
+    if (provider.prefill->prepare(lane, requests.data(), 2, plan, error, sizeof(error))) { fail(error); }
+    ssd_vram_prefill_lane lane_info = {};
+    provider.prefill->lane(lane, &lane_info);
+    if (lane_info.engine != SSD_VRAM_PREFILL_ENGINE_BATCHED || !provider.prefill->transient_available(lane)) {
+        fail("NVFP4 high-scale layer was rejected by graph-lane");
+    }
+
+    const ssd_vram_activation act = {
+        SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f,
+        nullptr, nullptr, nullptr, 0,
+        up_scale.data(), gate_scale.data(), down_scale.data(),
+    };
+    const ssd_vram_prefill_launch options = { act, nullptr, 0.0f, 1 };
+    std::vector<float> actual(size_t(rows) * width, 0.0f);
+    ssd_vram_prefill_stats stats = {};
+    if (provider.prefill->launch(lane, input.data(), size_t(width) * sizeof(float),
+            routes.data(), route_weights.data(), slots, rows, transients.data(), 2, &options, error, sizeof(error)) ||
+            provider.prefill->finish(lane, actual.data(), width, &stats, error, sizeof(error))) { fail(error); }
+    if (stats.ssd_transient_experts != 2) { fail("NVFP4 prefill did not compute both experts"); }
+
+    std::vector<float> exp_f32(size_t(rows) * width, 0.0f), exp_q8(size_t(rows) * width, 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        const float * x = input.data() + size_t(t) * width;
+        for (int s = 0; s < slots; ++s) {
+            const int e = routes[size_t(t) * slots + size_t(s)];
+            if (e < 0) { continue; }
+            const float w = route_weights[size_t(t) * slots + size_t(s)];
+            const auto df = eval_expert(size_t(e), x, false);
+            const auto dq = eval_expert(size_t(e), x, true);
+            for (int i = 0; i < width; ++i) {
+                exp_f32[size_t(t) * width + size_t(i)] += df[size_t(i)] * w;
+                exp_q8[size_t(t) * width + size_t(i)]  += dq[size_t(i)] * w;
+            }
+        }
+    }
+    if (!(max_raw_dot > 65504.0)) {
+        fail("NVFP4 high-scale fixture must exceed FP16 range before scale2");
+    }
+    const double pre_rel = check_finite_and_rel(actual, exp_f32, exp_q8, "nvfp4_situ prefill");
+
+    if (provider.elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+
+    double dec_rel = -1.0, mdec_rel = -1.0;
+    if (provider.format) {
+        int sl[2] = { -1, -1 };
+        if (provider.format->prepare(lane, requests.data(), 2, sl, error, sizeof(error)) ||
+                provider.format->launch(lane, input.data(), size_t(width) * sizeof(float), &act, error, sizeof(error))) {
+            fail(error);
+        }
+        if (!provider.host->available(lane)) {
+            if (provider.api->finish(lane, nullptr, width, error, sizeof(error))) { fail(error); }
+        } else {
+            const std::array<float, 2> dec_w = { 0.45f, 0.55f };
+            std::vector<ssd_vram_host_job> jobs = {
+                { 0, dec_w[0], { packed.at(0), packed.at(up_bytes), packed.at(2 * up_bytes) } },
+                { 1, dec_w[1], { packed.at(expert_bytes), packed.at(expert_bytes + up_bytes), packed.at(expert_bytes + 2 * up_bytes) } },
+            };
+            int accepted = 0;
+            std::vector<float> dec_out(2 * size_t(width), 0.0f);
+            if (provider.host->launch(lane, jobs.data(), 2, &accepted, error, sizeof(error)) || !accepted ||
+                    provider.api->finish(lane, dec_out.data(), width, error, sizeof(error))) {
+                fail(error[0] ? error : "NVFP4 1-row decode launch failed");
+            }
+            std::vector<float> dec_f32(2 * size_t(width), 0.0f), dec_q8(2 * size_t(width), 0.0f);
+            for (size_t e = 0; e < 2; ++e) {
+                const auto df = eval_expert(e, input.data(), false);
+                const auto dq = eval_expert(e, input.data(), true);
+                for (int i = 0; i < width; ++i) {
+                    dec_f32[e * width + size_t(i)] = df[size_t(i)] * dec_w[e];
+                    dec_q8[e * width + size_t(i)]  = dq[size_t(i)] * dec_w[e];
+                }
+            }
+            dec_rel = check_finite_and_rel(dec_out, dec_f32, dec_q8, "nvfp4_situ decode 1-row");
+
+            const bool registered = provider.host->register_host(lane, packed.data, packed.bytes, error, sizeof(error)) == 0;
+            error[0] = '\0';
+            const std::array<int32_t, 6> m_req = { 0, 1, 0, 0, 1, 0 };
+            const std::array<int32_t, 6> m_row = { 0, 0, 1, 2, 2, 3 };
+            const std::array<float, 6>   m_w   = { 0.30f, 0.70f, 0.50f, 0.40f, 0.60f, 0.80f };
+            std::vector<float> rows_dec_out(m_req.size() * size_t(width), 0.0f);
+            accepted = 0;
+            if (provider.format->prepare_rows(lane, requests.data(), 2, 4, sl, error, sizeof(error)) ||
+                    provider.format->launch_rows(lane, input.data(), size_t(width) * sizeof(float),
+                        m_req.data(), m_row.data(), m_w.data(), int(m_req.size()), &act, error, sizeof(error)) ||
+                    provider.host->launch(lane, jobs.data(), 2, &accepted, error, sizeof(error)) || !accepted ||
+                    provider.api->finish(lane, rows_dec_out.data(), width, error, sizeof(error))) {
+                fail(error[0] ? error : "NVFP4 multi-row decode launch failed");
+            }
+            std::vector<float> mdec_f32(m_req.size() * size_t(width), 0.0f), mdec_q8(m_req.size() * size_t(width), 0.0f);
+            for (size_t k = 0; k < m_req.size(); ++k) {
+                const float * x = input.data() + size_t(m_row[k]) * width;
+                const auto df = eval_expert(size_t(m_req[k]), x, false);
+                const auto dq = eval_expert(size_t(m_req[k]), x, true);
+                for (int i = 0; i < width; ++i) {
+                    mdec_f32[k * width + size_t(i)] = df[size_t(i)] * m_w[k];
+                    mdec_q8[k * width + size_t(i)]  = dq[size_t(i)] * m_w[k];
+                }
+            }
+            mdec_rel = check_finite_and_rel(rows_dec_out, mdec_f32, mdec_q8, "nvfp4_situ decode 4-row");
+            if (registered && provider.host->unregister_host(lane, packed.data, error, sizeof(error))) { fail(error); }
+        }
+    }
+
+    std::printf("GRAPH_LANE_NVFP4_SITU_PASS label=%s max_raw_dot=%.0f prefill_rel_l2=%.7g decode_rel_l2=%.7g rows_decode_rel_l2=%.7g\n",
+        label, max_raw_dot, pre_rel, dec_rel, mdec_rel);
+    provider.api->destroy(lane);
+}
 } // namespace
 
 int main() {
@@ -2373,6 +2616,7 @@ int main() {
         bias_services.gpu_device = bias_ord;
         biased_swiglu_oai_suite(*synthetic_provider, bias_services, "synthetic");
         weight_before_ffn_suite(*synthetic_provider, bias_services, "synthetic");
+        nvfp4_situ_scaled_suite(*synthetic_provider, bias_services, &bias_dev.device, "synthetic");
     }
     if (!provider) {
         std::printf("GRAPH_LANE_SKIP no device the lane serves\n");
@@ -3093,6 +3337,7 @@ int main() {
         std::printf("SUBALIGN_%s_PASS registered=%d\n", ggml_type_name(wtype), int(registered));
     }
     ungated_relu_sqr_suite(*provider, services, "device");
+    nvfp4_situ_scaled_suite(*provider, services, device, "device");
     std::printf("GRAPH_LANE_PASS\n");
     return 0;
 }

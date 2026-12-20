@@ -1463,6 +1463,7 @@ struct lane {
                 std::memcpy(slot.host_of(pre_w), expert.weights.data(), nrows * sizeof(float));
             }
             ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
+            if (up_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(ups[i], GGML_PREC_F32); }
             ggml_tensor * u_act = pre_w ? ggml_mul_inplace(ctx, ups[i], pre_w) :
                 (expert.up_bias.empty() ? ups[i] :
                 ggml_add_inplace(ctx, ups[i], place_bias(expert.up_bias.data(), hidden)));
@@ -1474,6 +1475,7 @@ struct lane {
                 ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
                 place_weights(gate, expert.role[1], scratch, slot);
                 gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+                if (gate_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(gates[i], GGML_PREC_F32); }
                 g_act = pre_w ? ggml_mul_inplace(ctx, gates[i], pre_w) :
                     (expert.gate_bias.empty() ? gates[i] :
                     ggml_add_inplace(ctx, gates[i], place_bias(expert.gate_bias.data(), hidden)));
@@ -1483,6 +1485,7 @@ struct lane {
             }
             acts[i] = activate(ctx, g_act, u_act, activation);
             mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            if (down_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(mm_downs[i], GGML_PREC_F32); }
             ggml_tensor * d = mm_downs[i];
             if (!expert.down_bias.empty()) {
                 d = ggml_add_inplace(ctx, d, place_bias(expert.down_bias.data(), latent));
@@ -1946,7 +1949,9 @@ struct lane {
                 inputs[i] = inp;
             }
             ups[i] = ggml_mul_mat(ctx, up, inp);
+            if (up_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(ups[i], GGML_PREC_F32); }
             gates[i] = ggml_mul_mat(ctx, gate, inp);
+            if (gate_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(gates[i], GGML_PREC_F32); }
             ggml_tensor * u_act = nullptr;
             ggml_tensor * g_act = nullptr;
             if (weight_before) {
@@ -1976,6 +1981,7 @@ struct lane {
             }
             acts[i] = activate(ctx, g_act, u_act, decode_activation);
             mm_downs[i] = ggml_mul_mat(ctx, down, acts[i]);
+            if (down_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(mm_downs[i], GGML_PREC_F32); }
             ggml_tensor * d_out = mm_downs[i];
             if (has_down_bias) {
                 d_out = ggml_add_inplace(ctx, d_out, place_decode_bias(decode_down_bias, item.job.row, latent));
