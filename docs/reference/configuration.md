@@ -140,15 +140,27 @@ room. When the target layer runs out of slots, the read-ahead can borrow idle
 resident slots from other layers except the one currently computing. It borrows
 empty slots first, then RAM copies of experts the GPU tier also holds. Within
 each group it prefers the smallest slot that fits the target layer's expert,
-leaving unique valid entries in other layers intact. When no non-destructive
-donor slot is available, the read-ahead falls back to a bounded transient
-staging pool (at most 256 MiB, sized by the host ledger and recycled across
-layers). On a host with free headroom, staging uses free room without touching
-the persistent RAM cache; on a full cache with partial reclaim enabled, it may
-reclaim a bounded slice (at most 256 MiB or one-sixteenth of committed cache
-memory) and gives the staging pool back when decode begins or host memory
-pressure rises. A borrowed or staged slot serves one layer's read and is then
-recycled. Reads into the layer's own slots stay cached.
+leaving unique valid entries in other layers intact. When no non-destructive donor slot is available, the read-ahead evaluates
+whether extending the plan into a bounded transient staging pool increases
+total read value over the observed gaps before trimming the plan. Staging
+slots hold whole experts sized to the largest layer and ping-pong across two
+consecutive layers (the current layer consuming landed hits while the next
+layer reads ahead), so the virtual pool is bounded by two layers of experts
+and a 256 MiB ceiling matching the sink's per-region host-import limit and
+Windows working-set headroom. Slots commit lazily on demand: before the first
+gap is observed, initial growth is capped to one full I/O ring wave of whole
+experts; once gaps are measured, the value rule sizes demand directly. On a
+host with free headroom, staging uses free ledger room without touching the
+persistent RAM cache. On a full cache with partial reclaim enabled and at
+least four active cache layers (so a double-buffered pool amortizes over at
+least three layer handovers), staging may reclaim at most one average active
+layer's cache share (never exceeding 256 MiB and strictly enforced by victim
+byte size before discarding each slot) while protecting landed lookahead
+entries, current-layer hits, and next-layer predicted hits. Reclaimed staging
+slots are recycled across subsequent layers and passes, discarded before
+persistent cache under host pressure, and released when decode begins so the
+cache regrows its slots. A borrowed or staged slot serves one layer's read
+and is then recycled. Reads into the layer's own slots stay cached.
 The planner stops issuing reads when the next layer's call starts. A reserved
 slot keeps its original entry unless a read into it was issued. Lookahead
 requires a RAM cache that the prompt pass reads. `0` disables it for A/B timing.

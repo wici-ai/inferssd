@@ -930,5 +930,140 @@ int main() {
         c.slot_cost_bytes = 512ull << 20;
         require(c.regrow_cushion_bytes(1) == c.slot_cost_bytes);
     }
+    {
+        // Exact byte-budget enforcement in shrink_to() and reclaim_for_guard() (uniform stride):
+        // With 40 resident slots of 8 units, 5 units free, and a 20-unit release cap (2.5 slots), a shortage of
+        // >16 units (needing 3 slots = 24 units) must drop only 2 slots (16 units <= 20 units), never 3 (24 units).
+        const uint64_t unit = 64ull << 10; // 64 KiB: page-aligned on both 4 KiB and 16 KiB hosts
+        const uint64_t slot_sz = 8 * unit;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        auto setup_uniform_40 = [&](sink_cache & c) {
+            for (int lid = 0; lid < 4; ++lid) {
+                sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 10); l.count = 10;
+                c.layers.push_back(l);
+            }
+            c.entries.resize(40);
+            lay_out(c, slot_sz, 2 * unit);
+            c.stats.budget_bytes = 40 * slot_sz;
+            require(!c.map_arena());
+            require(c.commit_slots(0, 40));
+            for (size_t i = 0; i < 40; ++i) {
+                auto & e = c.entries[i];
+                e.layer_index = i / 10;
+                e.id = int32_t(i % 10);
+                e.enabled = e.resident = e.valid = true;
+                e.last_touch = i + 1;
+                ssd::host::touch_pages(c.arena + c.offsets[i], size_t(slot_sz), size_t(c.page_size));
+            }
+            c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 40 * slot_sz;
+        };
+        {
+            sink_cache c(opt);
+            setup_uniform_40(c);
+            const uint64_t cap = 20 * unit;
+            require(c.shrink_to(37, true, "lookahead_staging", false, cap) == 38);
+            require(c.stats.released_bytes == 16 * unit && c.stats.released_bytes <= cap);
+            require(c.stats.valid_bytes == 38 * slot_sz);
+            // Remaining 4 units cannot fit another 8-unit victim: 0 more slots discarded.
+            require(c.shrink_to(37, true, "lookahead_staging", false, cap - c.stats.released_bytes) == 38);
+            require(c.stats.released_bytes == 16 * unit);
+            c.release();
+        }
+        {
+            sink_cache c(opt);
+            setup_uniform_40(c);
+            uint64_t surplus = 0;
+            if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
+                    surplus != UINT64_MAX && surplus > 5 * unit) {
+                c.ledger.set_prefill_pages(surplus - 5 * unit);
+                const uint64_t cap = 20 * unit;
+                const uint64_t extra = 24 * unit + c.page_size; // shortage = 19*unit + page_size (> 16*unit)
+                require(!c.reclaim_for_guard(extra, "lookahead_staging", true, cap));
+                require(c.stats.released_bytes == 16 * unit && c.stats.released_bytes <= cap);
+                require(c.enabled_slots() == 38);
+            }
+            c.release();
+        }
+    }
+    {
+        // Exact byte-budget enforcement in shrink_to() and reclaim_for_guard() (mixed per-layer strides):
+        // Victims whose actual slot_bytes exceed the remaining byte budget are skipped while smaller-stride victims
+        // that fit are reclaimed, never exceeding max_release_bytes.
+        const uint64_t unit = 64ull << 10;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        const int32_t ids[] = { 1, 2, 3 };
+        // Layer 1: 8*unit, Layer 2: 6*unit, Layer 3: 4*unit (4 slots each -> 72*unit total).
+        const uint64_t reads[] = {
+            3 * unit, 3 * unit, 2 * unit,
+            2 * unit, 2 * unit, 2 * unit,
+            2 * unit, 1 * unit, 1 * unit,
+        };
+        auto setup_mixed_12 = [&](sink_cache & c) {
+            c.configure(72 * unit, ids, 3, 4, reads, 16, true);
+            require(c.geometry(1) && c.entries.size() == 12 &&
+                    c.layers[0].stride == 8 * unit && c.layers[1].stride == 6 * unit &&
+                    c.layers[2].stride == 4 * unit);
+            require(!c.map_arena());
+            require(c.commit_slots(0, 12));
+            for (size_t i = 0; i < 12; ++i) {
+                auto & e = c.entries[i];
+                e.layer_index = i / 4;
+                e.id = int32_t(i % 4);
+                e.enabled = e.resident = e.valid = true;
+                e.last_touch = i + 1;
+                ssd::host::touch_pages(c.arena + c.offsets[i], size_t(c.slot_bytes(i)), size_t(c.page_size));
+            }
+            c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 72 * unit;
+        };
+        {
+            sink_cache c(opt);
+            setup_mixed_12(c);
+            // Cap = 12*unit, target = 9 (want 3 slots): drops Layer 1 (8*unit), skips Layer 2 (6*unit > 4*unit),
+            // drops Layer 3 (4*unit) -> exact 12*unit, never overshoots.
+            require(c.shrink_to(9, true, "lookahead_staging", false, 12 * unit) == 10);
+            require(c.stats.released_bytes == 12 * unit);
+            auto enabled_in = [&](size_t li) {
+                size_t n = 0;
+                for (size_t i = c.layers[li].begin; i < c.layers[li].begin + c.layers[li].count; ++i) {
+                    n += c.entries[i].enabled ? 1 : 0;
+                }
+                return n;
+            };
+            require(enabled_in(0) == 3 && enabled_in(1) == 4 && enabled_in(2) == 3);
+            // Second shrink with 10*unit cap: uniform_wanted(7) trims Layer 2 (6*unit) and Layer 3 (4*unit)
+            // -> exact 10*unit without overshooting.
+            const uint64_t rel_before = c.stats.released_bytes;
+            require(c.shrink_to(7, true, "lookahead_staging", false, 10 * unit) == 8);
+            require(c.stats.released_bytes - rel_before == 10 * unit);
+            // Third shrink with 9*unit cap: drops Layer 1 (8*unit); remaining 1*unit cannot fit 6*unit or 4*unit.
+            const uint64_t rel_before2 = c.stats.released_bytes;
+            require(c.shrink_to(6, true, "lookahead_staging", false, 9 * unit) == 7);
+            require(c.stats.released_bytes - rel_before2 == 8 * unit &&
+                    c.stats.released_bytes - rel_before2 <= 9 * unit);
+            c.release();
+        }
+        {
+            sink_cache c(opt);
+            setup_mixed_12(c);
+            uint64_t surplus = 0;
+            if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
+                    surplus != UINT64_MAX && surplus > 1 * unit) {
+                c.ledger.set_prefill_pages(surplus - 1 * unit);
+                const uint64_t cap = 12 * unit;
+                const uint64_t extra = 15 * unit; // shortage = 14*unit > 12*unit cap
+                require(!c.reclaim_for_guard(extra, "lookahead_staging", true, cap));
+                // uniform_wanted(10) drops Layer 2 (6*unit) + Layer 3 (4*unit) = 10*unit; remaining 2*unit
+                // cannot fit another slot (min 4*unit), so reclaim stops cleanly within the 12*unit cap.
+                require(c.stats.released_bytes == 10 * unit && c.stats.released_bytes <= cap);
+            }
+            c.release();
+        }
+    }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

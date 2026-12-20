@@ -599,7 +599,8 @@ struct expert_cache {
     size_t enabled_slots() const {
         return size_t(std::count_if(entries.begin(), entries.end(), [](const entry & e) { return e.enabled; }));
     }
-    size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict) {
+    size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict,
+                     uint64_t max_release_bytes = UINT64_MAX) {
         if ((!elastic && !partial_reclaim) || target > entries.size() || !stride || !page_slots()) {
             throw std::runtime_error("invalid CPU sink cache shrink");
         }
@@ -610,10 +611,18 @@ struct expert_cache {
         // Regrowth enables slots before their first touch. Disabling those slots
         // cannot relieve memory pressure and would repeat the full reclaim scan.
         // Phase resizes and full drains still apply to all enabled slots.
-        const bool resident_only = guard_reclaim && !strict && arena && target != 0;
+        const bool resident_only = guard_reclaim && !strict && arena &&
+            (target != 0 || max_release_bytes != UINT64_MAX);
         if (resident_only && !stats.committed_bytes) { return before; }
         const auto idle = [resident_only](const entry & e) {
             return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
+        };
+        const auto fits_budget = [&](size_t index) -> bool {
+            if (max_release_bytes == UINT64_MAX) { return true; }
+            const entry & e = entries[index];
+            const uint64_t bytes = e.resident ? slot_bytes(index) : 0;
+            const uint64_t released_now = stats.released_bytes - released_before;
+            return released_now <= max_release_bytes && bytes <= max_release_bytes - released_now;
         };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
@@ -675,8 +684,10 @@ struct expert_cache {
                 }
                 return colder(a.index, b.index);
             });
-            for (size_t k = 0; k < redundant.size() && left > target; ++k, --left) {
+            for (size_t k = 0; k < redundant.size() && left > target; ++k) {
+                if (!fits_budget(redundant[k].index)) { continue; }
                 give_back(redundant[k].index);
+                --left;
             }
         }
         if (left > target) {
@@ -704,9 +715,14 @@ struct expert_cache {
                     if (ra != rb) { return ra < rb; }
                     return colder(a, b);
                 });
-                const size_t count = std::min(std::min(have - wanted, candidates.size()), left - target);
-                for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
-                left -= count;
+                const size_t want_drop = std::min(have - wanted, left - target);
+                size_t dropped = 0;
+                for (size_t offset = 0; offset < candidates.size() && dropped < want_drop; ++offset) {
+                    if (!fits_budget(candidates[offset])) { continue; }
+                    give_back(candidates[offset]);
+                    ++dropped;
+                }
+                left -= dropped;
             }
         }
         // For room (a guard's reclaim): what a layer could not give, its slots past its share busy (a run's leases, a
@@ -736,7 +752,11 @@ struct expert_cache {
                 if (ra != rb) { return ra < rb; }
                 return colder(a, b);
             });
-            for (size_t k = 0; k < others.size() && left > target; ++k, --left) { give_back(others[k]); }
+            for (size_t k = 0; k < others.size() && left > target; ++k) {
+                if (!fits_budget(others[k])) { continue; }
+                give_back(others[k]);
+                --left;
+            }
         }
         const size_t after = enabled_slots();
         if (strict && after != target) {
@@ -769,19 +789,25 @@ struct expert_cache {
     }
     // Slots given back until the room for `extra` fits; full_boost for the host arbiter's admissions (the context's
     // reclaimer), which measure at the full watermark boost: stopping at MemAvailable as it is would leave them short by
-    // the boost's headroom.
-    bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false) {
+    // the boost's headroom. When max_release_bytes < UINT64_MAX, total resident bytes discarded never exceed it.
+    bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false,
+                           uint64_t max_release_bytes = UINT64_MAX) {
         stats.last_guard_extra_bytes = extra;
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
         uint64_t shortage = 0;
         room_state state = check_room(extra, &shortage, nullptr, full_boost);
         if (state == room_ok) { return true; }
         if (state == room_unreadable || !partial_reclaim || !arena || !stride) { return false; }
+        const uint64_t released_start = stats.released_bytes;
         size_t before = enabled_slots();
         while (state == room_pressure && before) {
+            const uint64_t released = stats.released_bytes - released_start;
+            if (max_release_bytes != UINT64_MAX && released >= max_release_bytes) { break; }
+            const uint64_t budget_left = max_release_bytes == UINT64_MAX
+                ? UINT64_MAX : max_release_bytes - released;
             // at least the shortage in the largest slots: the loop measures again after each shrink
             const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
-            const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false);
+            const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false, budget_left);
             if (after >= before) { break; }
             before = after;
             state = check_room(extra, &shortage, nullptr, full_boost);

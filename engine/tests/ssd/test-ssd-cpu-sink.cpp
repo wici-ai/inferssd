@@ -5200,6 +5200,141 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             std::printf("case=lookahead_fresh_no_room decoded=%d status=PASS\n", int(decoded));
         }
     }
+    {
+        // Non-monotonic prefix before staging: 4 equal-duration reads with estimated use 0.75, ring depth 2,
+        // and 5 observed gaps of {1.5, 1.5, 1.5, 1.5, 8} read durations yield per-read values {0.75, 0.35, -0.05, 0.15}
+        // (cumulative {0.75, 1.10, 1.05, 1.20}). With 3 slots available on the target layer and room to stage 1 more,
+        // the planner must evaluate feasible staging capacity before the final trim and plan all 4 (value 1.20)
+        // rather than trimming the 3-slot prefix to 2 (value 1.10) and skipping staging. Without room to stage,
+        // it must trim cleanly back to 2 (value 1.10) and restore the 3rd slot.
+        auto field = [](const std::string & log, const std::string & at, const char * key) {
+            const size_t line = log.find(at);
+            const size_t end = line == std::string::npos ? line : log.find('\n', line);
+            const size_t found = line == std::string::npos ? line : log.find(std::string(" ") + key + "=", line);
+            require(found != std::string::npos && found < end, at + "names no " + key + ": " + log.substr(0, 800));
+            return uint64_t(std::stoull(log.substr(found + std::strlen(key) + 2)));
+        };
+        fixture dip;
+        dip.type = dip.down_type = GGML_TYPE_Q8_0;
+        dip.latent = 1024; dip.hidden = 1024; dip.experts = 8;
+        dip.layer_ids = { 1, 2, 3, 4, 5, 6, 7 };
+        make_synthetic(dip, 20261222);
+        std::vector<tensors> dmetas;
+        dmetas.reserve(dip.layer_ids.size());
+        for (int lid : dip.layer_ids) { dmetas.emplace_back(dip, lid); }
+        uint64_t expert_read_bytes = 0;
+        for (int role = 0; role < 3; ++role) {
+            const auto * t = dmetas[0].role[role];
+            expert_read_bytes += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+        }
+        const uint64_t dip_stride = cache_slot_bytes(inputs, expert_read_bytes);
+        // Set calibrated drive rate so one expert read equals 50 ms (short gaps in (50 ms, 100 ms) = (1T, 2T),
+        // long gap ~400 ms = 8T), comfortably absorbing layer compute time on any host.
+        constexpr double target_read_us = 50000.0;
+        const double mb_per_expert = double(expert_read_bytes) / 1e6;
+        const double gbps = mb_per_expert * 1e3 / target_read_us;
+        char cost_buf[64];
+        std::snprintf(cost_buf, sizeof(cost_buf), "drive_gbps=%.9f", gbps);
+        scoped_fixture_input dip_drive(inputs, "place_costs", cost_buf);
+        scoped_fixture_input dip_admit(inputs, "cache_prefill_admit", "0");
+        constexpr int dip_tokens = 4, dip_nslots = 1, dip_quota = 3;
+        // Preload fills slots 0..2 with experts {0, 1, 2}; route to disjoint {4, 5, 6, 7} so layers 1..6 hold
+        // unique valid entries (lendable == 0) while layer 7 has 3 unpredicted slots available.
+        const std::vector<int32_t> dip_routes = { 4, 5, 6, 7 };
+        const std::vector<int32_t> cal_hint = { 4, 5, 6, 3 }; // 3 of 4 selected -> q_0 = 0.75 exactly
+        const std::vector<float> dip_weights(dip_tokens, 1.0f);
+        std::vector<float> dip_x(size_t(dip_tokens) * dip.latent, 0.25f);
+        for (size_t i = 0; i < dip_x.size(); ++i) { dip_x[i] = 0.25f * std::sin(float(i) * 0.17f); }
+
+        // Run allow_staging=false first (before any large staging arena has been freed) with ~3.34 MiB experts
+        // and a 512 KiB headroom pin (~2.8 MiB below one staging slot) so cgroup counter batching cannot shift
+        // free headroom across the 1-slot threshold.
+        for (const bool allow_staging : { false, true }) {
+            scoped_fixture_input dip_file(inputs, "cache_reclaimable_file", allow_staging ? nullptr : "1");
+            scoped_fixture_input dip_machine(inputs, "host_machine_room",
+                allow_staging ? nullptr : frozen_machine_room().c_str());
+            scoped_fixture_input dip_elastic(inputs, "cache_elastic", allow_staging ? nullptr : "1");
+            scoped_fixture_input dip_pslots(inputs, "cache_prefill_slots", allow_staging ? nullptr : "21");
+            auto sink = make_sink(inputs, dip, threads, /*ring_experts=*/2);
+            prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(prefill), error);
+            auto run_dip = [&](size_t li, const std::vector<float> & in, std::vector<float> & out) {
+                out.assign(in.size(), 0.0f);
+                ssd_cpu_prefill_stats st = {};
+                require(ssd_cpu_prefill_run_activation(prefill.get(), dmetas[li].layer, in.data(),
+                    dip_routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
+                    sizeof(error)), std::string("lookahead_staging_before_trim: ") + error);
+                return st;
+            };
+            // Warm ring and scratch before cache setup.
+            std::vector<float> warm_out;
+            run_dip(0, dip_x, warm_out);
+
+            // Configure 3 slots/layer across all 7 layers and preload {0, 1, 2} into every layer (no decode calls,
+            // keeping decode drive-rate history empty so place_costs drive_gbps stays exact).
+            configure_cache(sink.get(), uint64_t(dip.layer_ids.size()) * uint64_t(dip_quota) * dip_stride,
+                dip.layer_ids, dip_quota);
+            require(ssd_cpu_sink_vram_reserve(sink.get(), dip_nslots, error, sizeof(error)), error);
+            require(ssd_cpu_sink_preload(sink.get(), error, sizeof(error)), error);
+            require(cache_snapshot(sink.get()).valid_bytes ==
+                    uint64_t(dip.layer_ids.size()) * uint64_t(dip_quota) * dip_stride,
+                    "lookahead_staging_before_trim: preload did not fill all 3 slots per layer");
+
+            // Calibration pass: layer 1 hints layer 2 with 3/4 matching -> q_0 = 0.75.
+            {
+                std::vector<float> o1, o2;
+                ssd_cpu_sink_prefill_hint(sink.get(), 2, cal_hint.data(), dip_tokens, dip_nslots);
+                run_dip(0, dip_x, o1);
+                run_dip(1, o1, o2);
+            }
+
+            if (!allow_staging) {
+                probe_ledger probe;
+                inputs.configure(probe, false);
+                const uint64_t room = probe.measure(0, true).surplus();
+                const uint64_t tiny = std::min<uint64_t>(dip_stride / 4, uint64_t(512) << 10);
+                require(room != UINT64_MAX && room > tiny, "lookahead_staging_before_trim: no finite room");
+                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny, 0, 0),
+                        "lookahead_staging_before_trim: prefill room hold failed");
+            }
+
+            // Measured pass: 5 inter-layer gaps (~1.5T x 4, ~8T x 1) before layer 6 plans layer 7's 4 candidates.
+            const int gaps_ms[5] = { 65, 65, 65, 65, 400 };
+            std::vector<float> cur = dip_x, nxt;
+            stderr_capture capture;
+            for (size_t li = 0; li < 6; ++li) {
+                if (li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(gaps_ms[li - 1])); }
+                if (li == 5) {
+                    ssd_cpu_sink_prefill_hint(sink.get(), 7, dip_routes.data(), dip_tokens, dip_nslots);
+                }
+                run_dip(li, cur, nxt);
+                cur.swap(nxt);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto st7 = run_dip(6, cur, nxt);
+            const std::string log = capture.read();
+            const std::string l6 = "[ssd_cpu_prefill_lookahead] layer=6 ";
+            const uint64_t planned = field(log, l6, "next_planned");
+            const uint64_t staged = field(log, l6, "staged");
+            const uint64_t borrowed = field(log, l6, "borrowed");
+            const uint64_t no_slot = field(log, l6, "no_slot");
+            require(borrowed == 0, "lookahead_staging_before_trim: unexpectedly borrowed unique valid slots");
+            if (allow_staging) {
+                require(planned == 4 && staged == 1 && no_slot == 0 && st7.ram_experts == 4,
+                        "lookahead_staging_before_trim: trimmed prefix before staging 4th read (planned=" +
+                        std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
+                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) + ")");
+            } else {
+                require(planned == 2 && staged == 0 && no_slot == 1 && st7.ram_experts == 2,
+                        "lookahead_staging_before_trim: no-room case did not trim to 2-read run (planned=" +
+                        std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
+                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) + ")");
+            }
+            std::printf("case=lookahead_staging_before_trim allow_staging=%d planned=%llu staged=%llu l7_ram=%llu status=PASS\n",
+                int(allow_staging), (unsigned long long) planned, (unsigned long long) staged,
+                (unsigned long long) st7.ram_experts);
+        }
+    }
     std::printf("CPU_SINK_LOOKAHEAD_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 
@@ -5641,9 +5776,10 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         }
 
         // (c) Constrained full cache (< 1 staging slot of free headroom): bounded transient staging reclaims at most
-        //     1/16 of the committed cache once, recycles those staging slots across layers/passes with zero further
-        //     cache drain, overlaps lookahead reads beyond each layer's full cache without borrowing unique entries,
-        //     and releases staging on decode begin so reclaimed cache slots regrow immediately.
+        //     one average active layer's cache share (exact byte bound, no extra-stride overshoot), recycles those
+        //     staging slots across layers/passes with zero further cache drain, overlaps lookahead reads beyond each
+        //     layer's full cache without borrowing unique entries, and releases staging on decode begin so reclaimed
+        //     cache slots regrow immediately.
         uint64_t constrained_staged = 0, constrained_max_ram = 0;
         {
             scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
@@ -5744,17 +5880,21 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             }
 
             // Pin free host headroom to half a staging slot (< 1 staging slot fits for free), forcing the
-            // bounded <= 1/16 reclaim path for transient staging.
+            // bounded 1/active_layers reclaim path for transient staging.
             probe_ledger probe;
             inputs.configure(probe, false);
-            const uint64_t room = probe.measure(0).surplus();
+            const uint64_t room = probe.measure(0, true).surplus();
             const uint64_t tiny_cushion = max_stride / 2;
             require(room != UINT64_MAX && room > tiny_cushion, "constrained_full_cache: no finite room to measure");
             require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny_cushion, 0, 0),
                     "constrained_full_cache: prefill room hold failed");
+            const uint64_t base_warm_valid = cache_snapshot(sink.get()).valid_bytes;
+            require(base_warm_valid + max_stride >= full_warm_valid,
+                    "constrained_full_cache: prefill_room shrank warm cache unexpectedly (" +
+                    std::to_string(base_warm_valid) + " vs " + std::to_string(full_warm_valid) + ")");
 
-            uint64_t pass1_valid = 0, pass2_valid = 0, pass2_enabled = 0;
-            for (int pass = 1; pass <= 2; ++pass) {
+            uint64_t prev_valid = base_warm_valid, final_valid = 0, final_enabled = 0;
+            for (int pass = 1; pass <= 3; ++pass) {
                 std::vector<std::vector<float>> outs(full.layer_ids.size());
                 uint64_t pass_max_ram = 0;
                 stderr_capture capture;
@@ -5779,19 +5919,20 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                         " did not overlap lookahead via bounded staging (staged=" + std::to_string(staged) +
                         ", max_ram_experts=" + std::to_string(pass_max_ram) + ")");
                 const auto snap = cache_snapshot(sink.get());
-                const uint64_t max_loss = full_warm_valid / 16 + max_stride;
-                require(snap.valid_bytes + max_loss >= full_warm_valid,
-                        "constrained_full_cache: valid_bytes shrank past 1/16 cap (" +
-                        std::to_string(snap.valid_bytes) + " vs warm " + std::to_string(full_warm_valid) + ")");
-                if (pass == 1) {
-                    pass1_valid = snap.valid_bytes;
-                } else {
-                    pass2_valid = snap.valid_bytes;
-                    pass2_enabled = snap.enabled_bytes;
-                    require(pass2_valid == pass1_valid,
-                            "constrained_full_cache: pass 2 lost additional valid_bytes (" +
-                            std::to_string(pass2_valid) + " < " + std::to_string(pass1_valid) + ")");
+                const uint64_t max_loss = std::min<uint64_t>(
+                    uint64_t(256) << 20, base_warm_valid / uint64_t(full.layer_ids.size()));
+                require(snap.valid_bytes + max_loss >= base_warm_valid,
+                        "constrained_full_cache: valid_bytes shrank past exact layer-share cap (" +
+                        std::to_string(snap.valid_bytes) + " vs base " + std::to_string(base_warm_valid) +
+                        ", cap " + std::to_string(max_loss) + ") log=" + log);
+                if (pass == 3) {
+                    require(snap.valid_bytes == prev_valid,
+                            "constrained_full_cache: steady-state pass 3 lost additional valid_bytes (" +
+                            std::to_string(snap.valid_bytes) + " < " + std::to_string(prev_valid) + ")");
                 }
+                prev_valid = snap.valid_bytes;
+                final_valid = snap.valid_bytes;
+                final_enabled = snap.enabled_bytes;
                 constrained_staged += staged;
                 constrained_max_ram = std::max(constrained_max_ram, pass_max_ram);
             }
@@ -5800,11 +5941,11 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             // exact same constrained host room.
             begin_cache(sink.get(), 91, 3, true);
             const auto after_decode = cache_snapshot(sink.get());
-            require(after_decode.valid_bytes == pass2_valid && after_decode.enabled_bytes > pass2_enabled,
+            require(after_decode.valid_bytes == final_valid && after_decode.enabled_bytes > final_enabled,
                     "constrained_full_cache: decode begin did not release staging and regrow cache slots "
-                    "(enabled " + std::to_string(pass2_enabled) + " -> " +
+                    "(enabled " + std::to_string(final_enabled) + " -> " +
                     std::to_string(after_decode.enabled_bytes) + ", valid " +
-                    std::to_string(pass2_valid) + " -> " + std::to_string(after_decode.valid_bytes) + ")");
+                    std::to_string(final_valid) + " -> " + std::to_string(after_decode.valid_bytes) + ")");
         }
 
         std::printf("case=prefill_admit_with_lookahead_preserves_valid_bytes warm_valid=%llu warm_staged=%llu "
