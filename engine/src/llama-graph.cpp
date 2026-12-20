@@ -4852,8 +4852,8 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(kq_mask->type != GGML_TYPE_I32);
 
-    // fork: materialize indexed relative-position bias into the additive post-scale mask
-    // (this tree keeps ggml_flash_attn_ext unchanged without fused indexed-bias arguments)
+    // Non-FlashAttention fallback: materialize indexed relative-position bias into the dense additive mask
+    // when fused FlashAttention is disabled or unavailable.
     if (bias) {
         const int64_t n_head_q = q_cur->ne[1];
         const int64_t n_stream = k->ne[3];
@@ -4865,7 +4865,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
         if (bias_idxs && n_stream == 1 && q_tile < n_tps) {
             // Tile query tokens while keeping all n_head_q heads together so ggml_get_rows uses full
-            // n_head_q-wide rows and FlashAttention preserves full GQA K/V sharing.
+            // n_head_q-wide rows with bounded workspace memory for the materialized 3D bias mask.
             auto concat_tree = [&](std::vector<ggml_tensor *> items, int dim) -> ggml_tensor * {
                 GGML_ASSERT(!items.empty());
                 while (items.size() > 1) {
