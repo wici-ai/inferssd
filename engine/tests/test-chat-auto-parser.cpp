@@ -2687,8 +2687,64 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             check_f1_prefix_pattern("F5 top-level alternation with full-match branch", "(<ctrl4>)|<ctrl3>", true);
             check_f1_prefix_pattern("F5 non-capturing alternation with full-match branch", "(?:(<ctrl4>)|<ctrl3>)", true);
             check_f1_prefix_pattern("F5 nested capture inside empty outer capture lookahead", "^.*?((?=(<ctrl3>))).*$", true);
+            check_f1_prefix_pattern("F5 nested lookahead with consuming tail", "^.*?((?=(<ctrl3>)).*)$", true);
             check_f1_prefix_pattern("F5 later nonselecting capture after lookahead capture", "^(?=.*?(<ctrl3>))(.*)$", true);
             check_f1_prefix_pattern("F5 anchored non-capturing alternation with capture branch", "^(?:<ctrl3>|.*?text (<ctrl3>)).*$", true);
+
+            // F7: preserve ECMAScript traversal order across eligible matches (lazy vs greedy).
+            {
+                const std::string f7_grammar =
+                    "root ::= <[" + std::to_string(ctrl3_id) + "]> \"{\" | \"text \" <[" + std::to_string(ctrl3_id) + "]> \"X\"";
+                const llama_token tok_z = single_tok("z");
+
+                auto check_f7_traversal = [&](const char * label, const char * pattern, llama_token expect_allowed, llama_token expect_rejected) {
+                    const char * pats[] = { pattern };
+                    sampler_ptr smpl_f7(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            vocab, f7_grammar.c_str(), "root",
+                            pats, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (!t.assert_true(std::string(label) + " sampler created", smpl_f7 != nullptr)) {
+                        return;
+                    }
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, "<ctrl3> text ", false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_f7.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (!t.assert_true(std::string(label) + " ordinary '<ctrl3> text ' rolled back without error", ordinary_ok)) {
+                        return;
+                    }
+                    t.assert_true(std::string(label) + " stays awaiting trigger after ordinary '<ctrl3> text '",
+                        sampler_allowed(smpl_f7.get(), eos));
+
+                    bool real_ok = true;
+                    try {
+                        llama_sampler_accept(smpl_f7.get(), ctrl3_id);
+                    } catch (const std::exception &) {
+                        real_ok = false;
+                    }
+                    if (t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok)) {
+                        t.assert_true(std::string(label) + " allows expected branch continuation",
+                            sampler_allowed(smpl_f7.get(), expect_allowed));
+                        t.assert_true(std::string(label) + " rejects alternate branch continuation",
+                            !sampler_allowed(smpl_f7.get(), expect_rejected));
+                        t.assert_true(std::string(label) + " rejects EOS before continuation",
+                            !sampler_allowed(smpl_f7.get(), eos));
+                        t.assert_true(std::string(label) + " rejects 'z' before continuation",
+                            !sampler_allowed(smpl_f7.get(), tok_z));
+                    }
+                };
+
+                // Lazy ^.*? reaches group 2 ("text <ctrl3>") at byte 8 before group 1 at byte 13 -> allows 'X'.
+                check_f7_traversal("F7 lazy traversal selects byte 8", "^.*?(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_X, tok_lbrace);
+                // Greedy ^.* reaches group 1 ("<ctrl3>") at byte 13 first -> allows '{'.
+                check_f7_traversal("F7 greedy traversal selects byte 13", "^.*(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_lbrace, tok_X);
+            }
 
             // Verify prefixed ordinary prose with ^.*?((?=(<ctrl3>))).*$ stays unconstrained
             // (rejecting byte 8 must not cause a spurious full-match replay at byte 0), and a
