@@ -2631,39 +2631,57 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 t.assert_true("F1 anchored trigger rejects 'x' before '{'", !sampler_allowed(smpl.get(), tok_x));
             }
 
-            // F1 (non-greedy prefix): ^.*?(<ctrl3>).*$ keeps its first capture at byte 0 unless
-            // the rejected occurrence is excluded while preserving the full anchored string.
-            const char * nongreedy_patterns[] = { "^.*?(<ctrl3>).*$" };
-            sampler_ptr smpl_ng(
-                llama_sampler_init_grammar_lazy_patterns(
-                    vocab, ctrl3_grammar.c_str(), "root",
-                    nongreedy_patterns, 1, nullptr, 0),
-                llama_sampler_free);
-            if (t.assert_true("F1 non-greedy lazy sampler created", smpl_ng != nullptr)) {
+            // F1 (non-greedy and character-class prefixes): exclude rejected capture positions
+            // while evaluating all prefix/suffix conditions on the exact unmodified bytes.
+            auto check_f1_prefix_pattern = [&](const char * label, const char * pattern, bool expect_triggered) {
+                const char * pats[] = { pattern };
+                sampler_ptr smpl_p(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (!t.assert_true(std::string(label) + " sampler created", smpl_p != nullptr)) {
+                    return;
+                }
                 bool ordinary_ok = true;
                 for (const auto id : common_tokenize(vocab, "<ctrl3> text ", false, false)) {
                     try {
-                        llama_sampler_accept(smpl_ng.get(), id);
+                        llama_sampler_accept(smpl_p.get(), id);
                     } catch (const std::exception &) {
                         ordinary_ok = false;
                         break;
                     }
                 }
-                t.assert_true("F1 non-greedy ordinary '<ctrl3> text ' rolled back without error", ordinary_ok);
-                t.assert_true("F1 non-greedy stays awaiting trigger after ordinary '<ctrl3> text '",
-                    sampler_allowed(smpl_ng.get(), eos));
+                t.assert_true(std::string(label) + " ordinary '<ctrl3> text ' rolled back without error", ordinary_ok);
+                t.assert_true(std::string(label) + " stays awaiting trigger after ordinary '<ctrl3> text '",
+                    sampler_allowed(smpl_p.get(), eos));
 
                 bool real_ok = true;
                 try {
-                    llama_sampler_accept(smpl_ng.get(), ctrl3_id);
+                    llama_sampler_accept(smpl_p.get(), ctrl3_id);
                 } catch (const std::exception &) {
                     real_ok = false;
                 }
-                t.assert_true("F1 non-greedy accepts subsequent real control <ctrl3>", real_ok);
-                t.assert_true("F1 non-greedy allows '{' after real <ctrl3>", sampler_allowed(smpl_ng.get(), tok_lbrace));
-                t.assert_true("F1 non-greedy rejects EOS before '{'", !sampler_allowed(smpl_ng.get(), eos));
-                t.assert_true("F1 non-greedy rejects 'x' before '{'", !sampler_allowed(smpl_ng.get(), tok_x));
-            }
+                t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok);
+                t.assert_true(std::string(label) + " allows '{' after real <ctrl3>",
+                    sampler_allowed(smpl_p.get(), tok_lbrace));
+                if (expect_triggered) {
+                    t.assert_true(std::string(label) + " rejects EOS before '{'", !sampler_allowed(smpl_p.get(), eos));
+                    t.assert_true(std::string(label) + " rejects 'x' before '{'", !sampler_allowed(smpl_p.get(), tok_x));
+                } else {
+                    t.assert_true(std::string(label) + " keeps EOS allowed (prefix did not match)",
+                        sampler_allowed(smpl_p.get(), eos));
+                    t.assert_true(std::string(label) + " keeps 'x' allowed (prefix did not match)",
+                        sampler_allowed(smpl_p.get(), tok_x));
+                }
+            };
+
+            check_f1_prefix_pattern("F1 non-greedy", "^.*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F1 printable-ascii prefix", "^[ -~]*(<ctrl3>)$", true);
+            check_f1_prefix_pattern("F1 negated-lt prefix", "^[^<]*(<ctrl3>)$", false);
+            check_f1_prefix_pattern("F1 non-greedy printable-ascii prefix", "^[ -~]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F1 non-greedy negated-lt prefix", "^[^<]*?(<ctrl3>).*$", false);
+            check_f1_prefix_pattern("F1 non-greedy capture alternation", "^.*?(<ctrl3>|<ctrl4>).*$", true);
         }
 
         // F2: overlapping trigger patterns must preserve configured pattern order rather than

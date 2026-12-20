@@ -427,11 +427,10 @@ static void print_rule(
 // Regex utilities
 //
 
-size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
-    return find_match(input).start;
-}
-
-llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std::string & input) const {
+static llama_grammar_trigger_match llama_grammar_regex_find_match(
+        const std::string & input,
+        const std::regex  & regex,
+        bool                is_full_anchored) {
     auto make_match = [](const std::smatch & match) -> llama_grammar_trigger_match {
         // get from the first matched capturing group to the end of the string
         size_t start = std::string::npos;
@@ -448,7 +447,7 @@ llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std:
         return { start, end };
     };
 
-    if (!pattern.empty() && pattern.front() == '^' && pattern.back() == '$') {
+    if (is_full_anchored) {
         // match against the entire input
         std::smatch match;
         if (std::regex_match(input, match, regex)) {
@@ -463,6 +462,168 @@ llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std:
     }
 
     return {};
+}
+
+static std::string llama_grammar_regex_escape(const std::string & text) {
+    std::string out;
+    out.reserve(text.size() * 2);
+    for (const char c : text) {
+        switch (c) {
+            case '^':
+            case '$':
+            case '\\':
+            case '.':
+            case '*':
+            case '+':
+            case '?':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
+            case '|':
+                out.push_back('\\');
+                out.push_back(c);
+                break;
+            default:
+                out.push_back(c);
+                break;
+        }
+    }
+    return out;
+}
+
+// Build a zero-width ECMAScript negative lookahead that fails at byte offset p in input
+// iff p is in rejected_starts, using the exact unmodified input bytes in O(|input|) size.
+static std::string llama_grammar_build_excluded_starts_lookahead(
+        const std::string      & input,
+        const std::set<size_t> & rejected_starts) {
+    std::vector<size_t> starts;
+    starts.reserve(rejected_starts.size());
+    for (const size_t pos : rejected_starts) {
+        if (pos <= input.size()) {
+            starts.push_back(pos);
+        }
+    }
+    if (starts.empty()) {
+        return "";
+    }
+
+    std::string expr;
+    for (size_t i = 0; i < starts.size(); ++i) {
+        const size_t seg_start = starts[i];
+        const size_t seg_end   = (i + 1 < starts.size()) ? starts[i + 1] : input.size();
+        const std::string seg  = llama_grammar_regex_escape(input.substr(seg_start, seg_end - seg_start));
+        if (i == 0) {
+            expr = seg;
+        } else {
+            expr = "(?:" + expr + ")?" + seg;
+        }
+    }
+    return "(?!" + expr + "$)";
+}
+
+// Inject a zero-width negative lookahead at the start of every capturing group outside
+// character classes and lookarounds (wrapping each group body in (?:...) so alternations
+// inside the group are also guarded). If no capturing groups exist, guard the start of
+// the full pattern.
+static std::string llama_grammar_inject_capture_exclusion(
+        const std::string & pattern,
+        const std::string & exclusion) {
+    if (exclusion.empty()) {
+        return pattern;
+    }
+
+    struct paren_frame {
+        bool is_lookaround;
+        bool close_extra_noncap;
+    };
+
+    std::string out;
+    out.reserve(pattern.size() + exclusion.size() + 16);
+    std::vector<paren_frame> frames;
+    bool escaped              = false;
+    bool in_char_class        = false;
+    int  lookaround_depth     = 0;
+    bool injected_any_capture = false;
+
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (escaped) {
+            out.push_back(c);
+            escaped = false;
+            continue;
+        }
+        if (c == '\\') {
+            out.push_back(c);
+            escaped = true;
+            continue;
+        }
+        if (in_char_class) {
+            out.push_back(c);
+            if (c == ']') {
+                in_char_class = false;
+            }
+            continue;
+        }
+        if (c == '[') {
+            out.push_back(c);
+            in_char_class = true;
+            continue;
+        }
+        if (c == '(') {
+            if (i + 1 < pattern.size() && pattern[i + 1] == '?') {
+                const bool is_lookahead  = i + 2 < pattern.size() && (pattern[i + 2] == '=' || pattern[i + 2] == '!');
+                const bool is_lookbehind = i + 3 < pattern.size() && pattern[i + 2] == '<' && (pattern[i + 3] == '=' || pattern[i + 3] == '!');
+                const bool is_lookaround = is_lookahead || is_lookbehind;
+                frames.push_back({ is_lookaround, false });
+                if (is_lookaround) {
+                    ++lookaround_depth;
+                }
+                out.push_back(c);
+            } else if (lookaround_depth == 0) {
+                frames.push_back({ false, true });
+                out.push_back(c);
+                out += exclusion;
+                out += "(?:";
+                injected_any_capture = true;
+            } else {
+                frames.push_back({ false, false });
+                out.push_back(c);
+            }
+            continue;
+        }
+        if (c == ')') {
+            if (!frames.empty()) {
+                const auto frame = frames.back();
+                frames.pop_back();
+                if (frame.close_extra_noncap) {
+                    out.push_back(')');
+                }
+                if (frame.is_lookaround) {
+                    --lookaround_depth;
+                }
+            }
+            out.push_back(c);
+            continue;
+        }
+        out.push_back(c);
+    }
+
+    if (!injected_any_capture) {
+        return exclusion + "(?:" + pattern + ")";
+    }
+    return out;
+}
+
+size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
+    return find_match(input).start;
+}
+
+llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std::string & input) const {
+    const bool is_full_anchored = !pattern.empty() && pattern.front() == '^' && pattern.back() == '$';
+    return llama_grammar_regex_find_match(input, regex, is_full_anchored);
 }
 
 
@@ -1247,7 +1408,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
-        /* .trigger_rejected_bytes = */   {},
+        /* .trigger_rejected_starts = */  {},
     };
 }
 
@@ -1356,7 +1517,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
-        std::vector<std::unordered_set<size_t>>(n_trigger_patterns),
+        std::vector<std::set<size_t>>(n_trigger_patterns),
     };
 }
 
@@ -1380,7 +1541,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
-        grammar.trigger_rejected_bytes,
+        grammar.trigger_rejected_starts,
     };
 
     // redirect elements in stacks to point to new rules
@@ -1529,7 +1690,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
         auto clear_trigger_state = [&grammar]() {
             grammar.trigger_buffer.clear();
             grammar.trigger_buffer_positions.clear();
-            for (auto & rejected : grammar.trigger_rejected_bytes) {
+            for (auto & rejected : grammar.trigger_rejected_starts) {
                 rejected.clear();
             }
         };
@@ -1545,30 +1706,42 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
 
-            if (grammar.trigger_rejected_bytes.size() != grammar.trigger_patterns.size()) {
-                grammar.trigger_rejected_bytes.resize(grammar.trigger_patterns.size());
+            if (grammar.trigger_rejected_starts.size() != grammar.trigger_patterns.size()) {
+                grammar.trigger_rejected_starts.resize(grammar.trigger_patterns.size());
             }
 
             // Preserve configured trigger_patterns order (first matching pattern wins).
             for (size_t pi = 0; pi < grammar.trigger_patterns.size(); ++pi) {
                 const auto & trigger_pattern = grammar.trigger_patterns[pi];
-                auto & rejected_bytes = grammar.trigger_rejected_bytes[pi];
+                auto & rejected_starts = grammar.trigger_rejected_starts[pi];
+                const bool is_full_anchored =
+                    !trigger_pattern.pattern.empty() &&
+                    trigger_pattern.pattern.front() == '^' &&
+                    trigger_pattern.pattern.back() == '$';
 
+                bool use_fast_path = true;
                 while (true) {
                     llama_grammar_trigger_match match;
-                    if (rejected_bytes.empty()) {
+                    if (use_fast_path) {
                         match = trigger_pattern.find_match(grammar.trigger_buffer);
-                    } else {
-                        std::string masked = grammar.trigger_buffer;
-                        for (const size_t idx : rejected_bytes) {
-                            if (idx < masked.size()) {
-                                masked[idx] = (masked[idx] == '\x01') ? '\x02' : '\x01';
-                            }
+                        if (match.start == std::string::npos) {
+                            break;
                         }
-                        match = trigger_pattern.find_match(masked);
-                    }
-                    if (match.start == std::string::npos) {
-                        break;
+                        if (rejected_starts.count(match.start) != 0) {
+                            use_fast_path = false;
+                            continue;
+                        }
+                    } else {
+                        const std::string exclusion = llama_grammar_build_excluded_starts_lookahead(
+                            grammar.trigger_buffer, rejected_starts);
+                        const std::string excluded_pattern = llama_grammar_inject_capture_exclusion(
+                            trigger_pattern.pattern, exclusion);
+                        const std::regex excluded_regex(excluded_pattern);
+                        match = llama_grammar_regex_find_match(
+                            grammar.trigger_buffer, excluded_regex, is_full_anchored);
+                        if (match.start == std::string::npos || rejected_starts.count(match.start) != 0) {
+                            break;
+                        }
                     }
 
                     const auto saved_stacks       = grammar.stacks;
@@ -1612,13 +1785,14 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     }
 
                     // False trigger (ordinary text spelling of a required CONTROL <[token_id]> marker):
-                    // restore grammar state, mask the rejected marker byte for this pattern without
-                    // trimming trigger_buffer, and continue searching.
+                    // restore grammar state, exclude this capture start while keeping the exact
+                    // original trigger_buffer intact, and continue searching.
                     grammar.stacks       = saved_stacks;
                     grammar.partial_utf8 = saved_partial_utf8;
-                    if (!rejected_bytes.insert(mismatch_byte).second) {
+                    if (!rejected_starts.insert(match.start).second) {
                         break;
                     }
+                    use_fast_path = false;
                 }
             }
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());

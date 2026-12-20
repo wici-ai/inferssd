@@ -4,8 +4,8 @@
 
 #include <map>
 #include <regex>
+#include <set>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 struct llama_vocab;
@@ -154,8 +154,8 @@ struct llama_grammar {
     std::vector<llama_grammar_trigger_pattern>
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
-    std::vector<std::unordered_set<size_t>>
-                             trigger_rejected_bytes;   // Per-pattern byte offsets of rejected ordinary-text control markers in trigger_buffer.
+    std::vector<std::set<size_t>>
+                             trigger_rejected_starts;  // Per-pattern capture start offsets rejected due to false control-marker matches.
 
 };
 
