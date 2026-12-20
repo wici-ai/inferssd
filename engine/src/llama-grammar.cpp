@@ -505,6 +505,7 @@ struct llama_grammar_regex_ast {
         nomatch,
         excluded,
         matched,
+        exhausted,
     };
 
     struct cap_span {
@@ -516,21 +517,29 @@ struct llama_grammar_regex_ast {
     using cap_vec = std::vector<cap_span>;
     using cont_fn = std::function<match_result(size_t, cap_vec &)>;
 
+    struct eval_ctx {
+        const std::string      & input;
+        const std::set<size_t> * rejected_starts;
+        size_t                 & steps;
+        size_t                   max_steps;
+    };
+
     static constexpr int    QUANT_UNBOUNDED = -1;
     static constexpr size_t MAX_EVAL_STEPS  = 1000000;
 
     struct node {
-        node_kind            kind       = NODE_CONCAT;
-        group_kind           gkind      = GROUP_NONCAP;
-        size_t               group_id   = 0; // 1-based for GROUP_CAP
-        int                  qmin       = 0;
-        int                  qmax       = 0; // QUANT_UNBOUNDED for unbounded
-        bool                 qlazy      = false;
-        size_t               backref_id = 0; // 1-based for NODE_BACKREF
-        std::string          text;
+        node_kind             kind               = NODE_CONCAT;
+        group_kind            gkind              = GROUP_NONCAP;
+        size_t                group_id           = 0; // 1-based for GROUP_CAP
+        int                   qmin               = 0;
+        int                   qmax               = 0; // QUANT_UNBOUNDED for unbounded
+        bool                  qlazy              = false;
+        bool                  can_prune_excluded = false; // true for GROUP_CAP outside repeats/enclosing caps/lookaheads
+        size_t                backref_id         = 0; // 1-based for NODE_BACKREF
+        std::string           text;
         std::array<bool, 256> char_mask {};
-        std::vector<size_t>  children;
-        std::vector<size_t>  contained_caps;
+        std::vector<size_t>   children;
+        std::vector<size_t>   contained_caps;
     };
 
     std::vector<node> nodes;
@@ -542,16 +551,6 @@ struct llama_grammar_regex_ast {
         return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F');
     }
 
-    static int hex_val(char c) {
-        if ('0' <= c && c <= '9') {
-            return c - '0';
-        }
-        if ('a' <= c && c <= 'f') {
-            return 10 + (c - 'a');
-        }
-        return 10 + (c - 'A');
-    }
-
     static bool is_ascii_alpha(char c) {
         return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
     }
@@ -560,81 +559,19 @@ struct llama_grammar_regex_ast {
         return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_';
     }
 
-    static bool is_space_byte(unsigned char b) {
-        return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v';
-    }
-
-    static bool is_digit_byte(unsigned char b) {
-        return '0' <= b && b <= '9';
-    }
-
-    static void set_class_shorthand(std::array<bool, 256> & mask, char kind) {
-        for (int b = 0; b < 256; ++b) {
-            const unsigned char ub = (unsigned char) b;
-            bool hit = false;
-            switch (kind) {
-                case 'd': hit = is_digit_byte(ub);  break;
-                case 'D': hit = !is_digit_byte(ub); break;
-                case 'w': hit = is_word_byte(ub);   break;
-                case 'W': hit = !is_word_byte(ub);  break;
-                case 's': hit = is_space_byte(ub);  break;
-                case 'S': hit = !is_space_byte(ub); break;
-                default:  break;
+    static bool compile_regex_byte_mask(const std::string & expr, std::array<bool, 256> & mask) {
+        mask.fill(false);
+        try {
+            const std::regex rx(expr, std::regex::ECMAScript);
+            std::string s(1, '\0');
+            for (int b = 0; b < 256; ++b) {
+                s[0] = (char) (unsigned char) b;
+                mask[(unsigned char) b] = std::regex_match(s, rx);
             }
-            if (hit) {
-                mask[ub] = true;
-            }
-        }
-    }
-
-    // Parse an escape starting at src[pos] == '\\' (advances pos past the escape).
-    // Sets is_shorthand = true with shorthand = d/D/w/W/s/S, or sets byte_val for a single byte.
-    static bool decode_escape(const std::string & src, size_t & pos, bool in_class, bool & is_shorthand, char & shorthand, unsigned char & byte_val) {
-        is_shorthand = false;
-        if (pos + 1 >= src.size()) {
+            return true;
+        } catch (const std::regex_error &) {
             return false;
         }
-        const char next = src[pos + 1];
-        if (next == 'd' || next == 'D' || next == 'w' || next == 'W' || next == 's' || next == 'S') {
-            is_shorthand = true;
-            shorthand    = next;
-            pos += 2;
-            return true;
-        }
-        if (next == 'x' && pos + 3 < src.size() && is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3])) {
-            byte_val = (unsigned char) ((hex_val(src[pos + 2]) << 4) | hex_val(src[pos + 3]));
-            pos += 4;
-            return true;
-        }
-        if (next == 'u' && pos + 5 < src.size() &&
-            is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3]) &&
-            is_hex_digit(src[pos + 4]) && is_hex_digit(src[pos + 5])) {
-            const int cp = (hex_val(src[pos + 2]) << 12) | (hex_val(src[pos + 3]) << 8) |
-                           (hex_val(src[pos + 4]) << 4)  |  hex_val(src[pos + 5]);
-            if (cp > 0xFF) {
-                return false;
-            }
-            byte_val = (unsigned char) cp;
-            pos += 6;
-            return true;
-        }
-        if (next == 'c' && pos + 2 < src.size() && is_ascii_alpha(src[pos + 2])) {
-            byte_val = (unsigned char) (((unsigned char) src[pos + 2]) % 32);
-            pos += 3;
-            return true;
-        }
-        pos += 2;
-        switch (next) {
-            case 'n': byte_val = '\n'; break;
-            case 'r': byte_val = '\r'; break;
-            case 't': byte_val = '\t'; break;
-            case 'f': byte_val = '\f'; break;
-            case 'v': byte_val = '\v'; break;
-            case '0': byte_val = '\0'; break;
-            case 'b': byte_val = in_class ? '\b' : (unsigned char) next; break;
-            default:  byte_val = (unsigned char) next; break;
-        }
-        return true;
     }
 
     static bool compile_atom_mask(const std::string & text, std::array<bool, 256> & mask) {
@@ -642,102 +579,18 @@ struct llama_grammar_regex_ast {
         if (text.empty()) {
             return false;
         }
-        if (text == ".") {
-            mask.fill(true);
-            mask[(unsigned char) '\n'] = false;
-            mask[(unsigned char) '\r'] = false;
-            return true;
-        }
-        if (text[0] == '\\') {
-            size_t p = 0;
-            bool is_shorthand = false;
-            char shorthand    = 0;
-            unsigned char bv  = 0;
-            if (!decode_escape(text, p, /* in_class = */ false, is_shorthand, shorthand, bv) || p != text.size()) {
-                return false;
-            }
-            if (is_shorthand) {
-                set_class_shorthand(mask, shorthand);
-            } else {
-                mask[bv] = true;
-            }
-            return true;
-        }
-        if (text.size() == 1) {
+        if (text.size() == 1 && text[0] != '.') {
             mask[(unsigned char) text[0]] = true;
             return true;
         }
-        return false;
+        return compile_regex_byte_mask(text, mask);
     }
 
     static bool compile_char_class_mask(const std::string & text, std::array<bool, 256> & mask) {
-        mask.fill(false);
         if (text.size() < 2 || text.front() != '[' || text.back() != ']') {
             return false;
         }
-        size_t pos = 1;
-        const size_t end = text.size() - 1;
-        bool negated = false;
-        if (pos < end && text[pos] == '^') {
-            negated = true;
-            ++pos;
-        }
-
-        auto read_item = [&](bool & is_shorthand, char & shorthand, unsigned char & bv) -> bool {
-            if (pos >= end) {
-                return false;
-            }
-            if (text[pos] == '\\') {
-                return decode_escape(text, pos, /* in_class = */ true, is_shorthand, shorthand, bv);
-            }
-            is_shorthand = false;
-            bv = (unsigned char) text[pos++];
-            return true;
-        };
-
-        while (pos < end) {
-            bool is_sh1 = false;
-            char sh1    = 0;
-            unsigned char b1 = 0;
-            if (!read_item(is_sh1, sh1, b1)) {
-                return false;
-            }
-            if (!is_sh1 && pos + 1 < end && text[pos] == '-') {
-                const size_t dash_pos = pos;
-                ++pos;
-                bool is_sh2 = false;
-                char sh2    = 0;
-                unsigned char b2 = 0;
-                if (!read_item(is_sh2, sh2, b2)) {
-                    return false;
-                }
-                if (is_sh2) {
-                    // Range with shorthand endpoint (e.g. a-\d): treat '-' literally.
-                    mask[b1] = true;
-                    mask[(unsigned char) '-'] = true;
-                    set_class_shorthand(mask, sh2);
-                } else {
-                    if (b1 > b2) {
-                        pos = dash_pos;
-                        return false;
-                    }
-                    for (int b = b1; b <= b2; ++b) {
-                        mask[(unsigned char) b] = true;
-                    }
-                }
-            } else if (is_sh1) {
-                set_class_shorthand(mask, sh1);
-            } else {
-                mask[b1] = true;
-            }
-        }
-
-        if (negated) {
-            for (bool & bit : mask) {
-                bit = !bit;
-            }
-        }
-        return true;
+        return compile_regex_byte_mask(text, mask);
     }
 
     size_t add_node(node n) {
@@ -756,6 +609,86 @@ struct llama_grammar_regex_ast {
             collect_contained_caps(c);
             const auto & child_caps = nodes[c].contained_caps;
             n.contained_caps.insert(n.contained_caps.end(), child_caps.begin(), child_caps.end());
+        }
+    }
+
+    void mark_prune_flags(size_t idx, bool in_repeat, bool in_cap, bool in_pos_lookahead) {
+        auto & n = nodes[idx];
+        if (n.kind == NODE_GROUP) {
+            if (n.gkind == GROUP_CAP) {
+                n.can_prune_excluded = !in_repeat && !in_cap && !in_pos_lookahead;
+                mark_prune_flags(n.children[0], in_repeat, /* in_cap = */ true, in_pos_lookahead);
+                return;
+            }
+            if (n.gkind == GROUP_POS_LOOKAHEAD) {
+                mark_prune_flags(n.children[0], in_repeat, in_cap, /* in_pos_lookahead = */ true);
+                return;
+            }
+            if (n.gkind == GROUP_NEG_LOOKAHEAD) {
+                return;
+            }
+            mark_prune_flags(n.children[0], in_repeat, in_cap, in_pos_lookahead);
+            return;
+        }
+        if (n.kind == NODE_QUANT) {
+            const bool child_repeat = in_repeat || (n.qmax == QUANT_UNBOUNDED || n.qmax > 1);
+            mark_prune_flags(n.children[0], child_repeat, in_cap, in_pos_lookahead);
+            return;
+        }
+        for (const size_t c : n.children) {
+            mark_prune_flags(c, in_repeat, in_cap, in_pos_lookahead);
+        }
+    }
+
+    bool always_starts_at_bol(size_t idx) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ANCHOR:
+                return n.text == "^";
+            case NODE_CONCAT:
+                return !n.children.empty() && always_starts_at_bol(n.children.front());
+            case NODE_ALT:
+                if (n.children.empty()) {
+                    return false;
+                }
+                for (const size_t b : n.children) {
+                    if (!always_starts_at_bol(b)) {
+                        return false;
+                    }
+                }
+                return true;
+            case NODE_GROUP:
+                return (n.gkind == GROUP_CAP || n.gkind == GROUP_NONCAP) && always_starts_at_bol(n.children[0]);
+            case NODE_QUANT:
+                return n.qmin >= 1 && always_starts_at_bol(n.children[0]);
+            default:
+                return false;
+        }
+    }
+
+    bool always_ends_at_eol(size_t idx) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ANCHOR:
+                return n.text == "$";
+            case NODE_CONCAT:
+                return !n.children.empty() && always_ends_at_eol(n.children.back());
+            case NODE_ALT:
+                if (n.children.empty()) {
+                    return false;
+                }
+                for (const size_t b : n.children) {
+                    if (!always_ends_at_eol(b)) {
+                        return false;
+                    }
+                }
+                return true;
+            case NODE_GROUP:
+                return (n.gkind == GROUP_CAP || n.gkind == GROUP_NONCAP) && always_ends_at_eol(n.children[0]);
+            case NODE_QUANT:
+                return n.qmin >= 1 && always_ends_at_eol(n.children[0]);
+            default:
+                return false;
         }
     }
 
@@ -788,6 +721,7 @@ struct llama_grammar_regex_ast {
             }
         }
         collect_contained_caps(root);
+        mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false, /* in_pos_lookahead = */ false);
         return true;
     }
 
@@ -930,6 +864,20 @@ struct llama_grammar_regex_ast {
                     escaped = true;
                     continue;
                 }
+                if (ch == '[' && pos < src.size() && (src[pos] == ':' || src[pos] == '=' || src[pos] == '.')) {
+                    // POSIX bracket sub-expression ([:class:], [=equiv=], [.coll.]):
+                    // consume through matching delim + ']' so the inner ']' does not close the outer class.
+                    const char delim = src[pos];
+                    size_t j = pos + 1;
+                    while (j < src.size() && src[j] != ']') {
+                        if (src[j] == delim && j + 1 < src.size() && src[j + 1] == ']') {
+                            pos = j + 2;
+                            break;
+                        }
+                        ++j;
+                    }
+                    continue;
+                }
                 if (ch == ']') {
                     node n;
                     n.kind = NODE_CHAR_CLASS;
@@ -1045,18 +993,16 @@ struct llama_grammar_regex_ast {
     }
 
     match_result eval(
-            size_t              idx,
-            const std::string & input,
-            size_t              pos,
-            cap_vec           & caps,
-            const cont_fn     & cont,
-            size_t            & steps,
-            bool              & aborted) const {
-        if (++steps > MAX_EVAL_STEPS) {
-            aborted = true;
-            return match_result::nomatch;
+            size_t          idx,
+            size_t          pos,
+            cap_vec       & caps,
+            const cont_fn & cont,
+            eval_ctx      & ctx) const {
+        if (++ctx.steps > ctx.max_steps) {
+            return match_result::exhausted;
         }
 
+        const std::string & input = ctx.input;
         const auto & n = nodes[idx];
         switch (n.kind) {
             case NODE_ATOM:
@@ -1106,10 +1052,10 @@ struct llama_grammar_regex_ast {
                     if (ci == n.children.size()) {
                         return cont(cur_pos, cur_caps);
                     }
-                    return eval(n.children[ci], input, cur_pos, cur_caps,
+                    return eval(n.children[ci], cur_pos, cur_caps,
                         [&](size_t next_pos, cap_vec & next_caps) -> match_result {
                             return self(self, ci + 1, next_pos, next_caps);
-                        }, steps, aborted);
+                        }, ctx);
                 };
                 return eval_seq(eval_seq, 0, pos, caps);
             }
@@ -1118,8 +1064,8 @@ struct llama_grammar_regex_ast {
                 bool saw_excluded = false;
                 for (const size_t branch : n.children) {
                     cap_vec branch_caps = caps;
-                    const auto r = eval(branch, input, pos, branch_caps, cont, steps, aborted);
-                    if (r == match_result::matched || aborted) {
+                    const auto r = eval(branch, pos, branch_caps, cont, ctx);
+                    if (r == match_result::matched || r == match_result::exhausted) {
                         return r;
                     }
                     if (r == match_result::excluded) {
@@ -1132,16 +1078,32 @@ struct llama_grammar_regex_ast {
             case NODE_GROUP: {
                 const size_t child = n.children[0];
                 if (n.gkind == GROUP_NONCAP) {
-                    return eval(child, input, pos, caps, cont, steps, aborted);
+                    return eval(child, pos, caps, cont, ctx);
                 }
                 if (n.gkind == GROUP_CAP) {
                     const size_t gid = n.group_id;
-                    return eval(child, input, pos, caps,
+                    return eval(child, pos, caps,
                         [&](size_t end_pos, cap_vec & after_caps) -> match_result {
+                            // Early prune when this group's non-empty match irrevocably fixes an
+                            // already-rejected replay start (no enclosing repeat, enclosing capture,
+                            // or lookahead can override or re-enter it).
+                            if (n.can_prune_excluded && end_pos > pos &&
+                                ctx.rejected_starts != nullptr && ctx.rejected_starts->count(pos) != 0) {
+                                bool earlier_nonempty = false;
+                                for (size_t j = 1; j < gid; ++j) {
+                                    if (after_caps[j].matched && after_caps[j].end > after_caps[j].start) {
+                                        earlier_nonempty = true;
+                                        break;
+                                    }
+                                }
+                                if (!earlier_nonempty) {
+                                    return match_result::excluded;
+                                }
+                            }
                             cap_vec next_caps = after_caps;
                             next_caps[gid] = { pos, end_pos, true };
                             return cont(end_pos, next_caps);
-                        }, steps, aborted);
+                        }, ctx);
                 }
                 if (n.gkind == GROUP_POS_LOOKAHEAD) {
                     // Per ECMA-262 §21.2.2.8, a positive lookahead commits on its first match and
@@ -1151,12 +1113,12 @@ struct llama_grammar_regex_ast {
                     bool saw_excluded    = false;
                     bool la_stop_nomatch = false;
                     cap_vec la_caps      = caps;
-                    const auto res = eval(child, input, pos, la_caps,
+                    const auto res = eval(child, pos, la_caps,
                         [&](size_t /* la_end */, cap_vec & inner_caps) -> match_result {
                             cap_vec outer_caps = inner_caps;
                             const auto r = cont(pos, outer_caps);
-                            if (r == match_result::matched) {
-                                return match_result::matched;
+                            if (r == match_result::matched || r == match_result::exhausted) {
+                                return r;
                             }
                             if (r == match_result::excluded) {
                                 saw_excluded = true;
@@ -1164,7 +1126,10 @@ struct llama_grammar_regex_ast {
                             }
                             la_stop_nomatch = true;
                             return match_result::matched; // unwind lookahead immediately
-                        }, steps, aborted);
+                        }, ctx);
+                    if (res == match_result::exhausted) {
+                        return match_result::exhausted;
+                    }
                     if (la_stop_nomatch) {
                         return saw_excluded ? match_result::excluded : match_result::nomatch;
                     }
@@ -1173,12 +1138,16 @@ struct llama_grammar_regex_ast {
                 // GROUP_NEG_LOOKAHEAD: ignore rejected_starts and discard captures inside (?!...).
                 cap_vec neg_caps   = caps;
                 bool child_matched = false;
-                eval(child, input, pos, neg_caps,
+                eval_ctx neg_ctx   = { ctx.input, nullptr, ctx.steps, ctx.max_steps };
+                const auto nr = eval(child, pos, neg_caps,
                     [&](size_t, cap_vec &) -> match_result {
                         child_matched = true;
                         return match_result::matched;
-                    }, steps, aborted);
-                if (aborted || child_matched) {
+                    }, neg_ctx);
+                if (nr == match_result::exhausted) {
+                    return match_result::exhausted;
+                }
+                if (child_matched) {
                     return match_result::nomatch;
                 }
                 return cont(pos, caps);
@@ -1189,7 +1158,7 @@ struct llama_grammar_regex_ast {
                 const auto & ch    = nodes[child];
 
                 // Iterative O(1)-stack fast path for single-byte atoms and character classes
-                // (.*, .*?, [ -~]*, [^<]*, [\s\S]*?, \s*, etc.).
+                // (.*, .*?, [ -~]*, [^<]*, [[:print:]]*?, [\s\S]*?, \s*, etc.).
                 if ((ch.kind == NODE_ATOM || ch.kind == NODE_CHAR_CLASS) && ch.contained_caps.empty()) {
                     const size_t avail   = input.size() - pos;
                     const size_t max_lim = (n.qmax == QUANT_UNBOUNDED) ? avail : std::min<size_t>((size_t) n.qmax, avail);
@@ -1205,7 +1174,7 @@ struct llama_grammar_regex_ast {
                         for (size_t rep = (size_t) n.qmin; rep <= hi; ++rep) {
                             cap_vec step_caps = caps;
                             const auto r = cont(pos + rep, step_caps);
-                            if (r == match_result::matched || aborted) {
+                            if (r == match_result::matched || r == match_result::exhausted) {
                                 return r;
                             }
                             if (r == match_result::excluded) {
@@ -1216,7 +1185,7 @@ struct llama_grammar_regex_ast {
                         for (size_t rep = hi + 1; rep-- > (size_t) n.qmin; ) {
                             cap_vec step_caps = caps;
                             const auto r = cont(pos + rep, step_caps);
-                            if (r == match_result::matched || aborted) {
+                            if (r == match_result::matched || r == match_result::exhausted) {
                                 return r;
                             }
                             if (r == match_result::excluded) {
@@ -1227,11 +1196,25 @@ struct llama_grammar_regex_ast {
                     return saw_excluded ? match_result::excluded : match_result::nomatch;
                 }
 
+                // For unbounded capture-free quantifiers (e.g. (?:.|\s)*), caps are invariant
+                // across iterations, so once rep >= qmin each input position needs to be explored
+                // at most once (turning O(2^N) ambiguous alternations into O(N)).
+                const bool memoize = ch.contained_caps.empty() && n.qmax == QUANT_UNBOUNDED;
+                std::vector<uint8_t> visited_unbounded;
+                if (memoize) {
+                    visited_unbounded.assign(input.size() + 1, 0);
+                }
+
                 // General ECMA-262 §21.2.2.5.1 quantifier backtracking.
                 auto step = [&](auto & self, int rep, size_t cur_pos, cap_vec & cur_caps) -> match_result {
-                    if (++steps > MAX_EVAL_STEPS) {
-                        aborted = true;
-                        return match_result::nomatch;
+                    if (++ctx.steps > ctx.max_steps) {
+                        return match_result::exhausted;
+                    }
+                    if (memoize && rep >= n.qmin) {
+                        const uint8_t cached = visited_unbounded[cur_pos];
+                        if (cached != 0) {
+                            return cached == 2 ? match_result::excluded : match_result::nomatch;
+                        }
                     }
                     const bool can_stop = (rep >= n.qmin);
                     const bool can_more = (n.qmax == QUANT_UNBOUNDED || rep < n.qmax);
@@ -1244,13 +1227,13 @@ struct llama_grammar_regex_ast {
                         for (const size_t cid : ch.contained_caps) {
                             iter_caps[cid] = {};
                         }
-                        return eval(child, input, cur_pos, iter_caps,
+                        return eval(child, cur_pos, iter_caps,
                             [&](size_t next_pos, cap_vec & after_caps) -> match_result {
                                 if (rep >= n.qmin && next_pos == cur_pos) {
                                     return match_result::nomatch;
                                 }
                                 return self(self, rep + 1, next_pos, after_caps);
-                            }, steps, aborted);
+                            }, ctx);
                     };
 
                     auto try_stop = [&]() -> match_result {
@@ -1263,20 +1246,24 @@ struct llama_grammar_regex_ast {
 
                     bool saw_excluded = false;
                     const auto r1 = n.qlazy ? try_stop() : try_more();
-                    if (r1 == match_result::matched || aborted) {
+                    if (r1 == match_result::matched || r1 == match_result::exhausted) {
                         return r1;
                     }
                     if (r1 == match_result::excluded) {
                         saw_excluded = true;
                     }
                     const auto r2 = n.qlazy ? try_more() : try_stop();
-                    if (r2 == match_result::matched || aborted) {
+                    if (r2 == match_result::matched || r2 == match_result::exhausted) {
                         return r2;
                     }
                     if (r2 == match_result::excluded) {
                         saw_excluded = true;
                     }
-                    return saw_excluded ? match_result::excluded : match_result::nomatch;
+                    const auto res = saw_excluded ? match_result::excluded : match_result::nomatch;
+                    if (memoize && rep >= n.qmin) {
+                        visited_unbounded[cur_pos] = (res == match_result::excluded) ? 2 : 1;
+                    }
+                    return res;
                 };
                 return step(step, 0, pos, caps);
             }
@@ -1287,15 +1274,19 @@ struct llama_grammar_regex_ast {
     llama_grammar_trigger_match search(
             const std::string      & input,
             const std::set<size_t> & rejected_starts,
-            bool                     is_full_anchored) const {
+            bool                     is_full_anchored,
+            size_t                   max_steps = MAX_EVAL_STEPS) const {
         if (!valid) {
             return {};
         }
 
-        auto run_at = [&](size_t start_pos, bool require_full_end, llama_grammar_trigger_match & out_match) -> bool {
+        auto run_at = [&](size_t start_pos, bool require_full_end, llama_grammar_trigger_match & out_match) -> match_result {
+            if (n_captures == 0 && rejected_starts.count(start_pos) != 0) {
+                return match_result::excluded;
+            }
             cap_vec caps(n_captures + 1);
             size_t steps = 0;
-            bool aborted = false;
+            eval_ctx ctx = { input, &rejected_starts, steps, max_steps };
 
             const auto accept = [&](size_t end_pos, cap_vec & final_caps) -> match_result {
                 if (require_full_end && end_pos != input.size()) {
@@ -1313,21 +1304,38 @@ struct llama_grammar_regex_ast {
                 if (rejected_starts.count(replay_start) != 0) {
                     return match_result::excluded;
                 }
-                out_match = { replay_start, end_pos, start_pos, winning_group };
+                out_match = { replay_start, end_pos, start_pos, winning_group, /* exhausted = */ false };
                 return match_result::matched;
             };
 
-            return eval(root, input, start_pos, caps, accept, steps, aborted) == match_result::matched && !aborted;
+            return eval(root, start_pos, caps, accept, ctx);
         };
 
         llama_grammar_trigger_match result;
+        const bool bol_only = always_starts_at_bol(root);
+        const bool eol_only = always_ends_at_eol(root);
+
         if (is_full_anchored) {
-            if (run_at(0, /* require_full_end = */ true, result)) {
+            const auto r = run_at(0, /* require_full_end = */ true, result);
+            if (r == match_result::matched) {
                 return result;
             }
+            if (r == match_result::exhausted) {
+                result.exhausted = true;
+                return result;
+            }
+            if (bol_only && eol_only) {
+                return {};
+            }
         }
-        for (size_t start_pos = 0; start_pos <= input.size(); ++start_pos) {
-            if (run_at(start_pos, /* require_full_end = */ false, result)) {
+        const size_t max_start = bol_only ? 0 : input.size();
+        for (size_t start_pos = 0; start_pos <= max_start; ++start_pos) {
+            const auto r = run_at(start_pos, /* require_full_end = */ false, result);
+            if (r == match_result::matched) {
+                return result;
+            }
+            if (r == match_result::exhausted) {
+                result.exhausted = true;
                 return result;
             }
         }
@@ -2467,6 +2475,12 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     } else {
                         match = llama_grammar_find_match_excluding(
                             trigger_pattern.pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
+                        if (match.exhausted) {
+                            grammar.awaiting_trigger = false;
+                            clear_trigger_state();
+                            grammar.stacks.clear();
+                            throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
+                        }
                         if (match.start == std::string::npos) {
                             break;
                         }

@@ -2681,6 +2681,9 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
             check_f1_prefix_pattern("F1 negated-lt prefix", "^[^<]*(<ctrl3>)$", false);
             check_f1_prefix_pattern("F1 non-greedy printable-ascii prefix", "^[ -~]*?(<ctrl3>).*$", true);
             check_f1_prefix_pattern("F1 non-greedy negated-lt prefix", "^[^<]*?(<ctrl3>).*$", false);
+            check_f1_prefix_pattern("F8 POSIX printable class", "^[[:print:]]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F8 negated POSIX cntrl class", "^[^[:cntrl:]]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F8 POSIX digit class non-match", "^[[:digit:]]*?(<ctrl3>).*$", false);
             check_f1_prefix_pattern("F1 non-greedy capture alternation", "^.*?(<ctrl3>|<ctrl4>).*$", true);
             check_f1_prefix_pattern("F5 empty leading capture group", "^(\\s*).*?(<ctrl3>).*$", true);
             check_f1_prefix_pattern("F5 capture inside positive lookahead", "^.*?(?=(<ctrl3>)).*$", true);
@@ -2744,6 +2747,81 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 check_f7_traversal("F7 lazy traversal selects byte 8", "^.*?(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_X, tok_lbrace);
                 // Greedy ^.* reaches group 1 ("<ctrl3>") at byte 13 first -> allows '{'.
                 check_f7_traversal("F7 greedy traversal selects byte 13", "^.*(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_lbrace, tok_X);
+            }
+
+            // F9: ambiguous suffixes (?:.|\s)*$ on long prose must not blow up the search budget
+            // or drop a later genuine control marker; and true search-budget exhaustion must throw
+            // rather than silently returning no match.
+            {
+                auto check_f9_ambiguous_suffix = [&](const char * label, const char * pattern, size_t n_repeats) {
+                    const char * pats[] = { pattern };
+                    sampler_ptr smpl_f9(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            vocab, ctrl3_grammar.c_str(), "root",
+                            pats, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (!t.assert_true(std::string(label) + " sampler created", smpl_f9 != nullptr)) {
+                        return;
+                    }
+                    std::string prefix = "<ctrl3>";
+                    for (size_t i = 0; i < n_repeats; ++i) {
+                        prefix += " text";
+                    }
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, prefix, false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_f9.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (!t.assert_true(std::string(label) + " ordinary prefix rolled back without error", ordinary_ok)) {
+                        return;
+                    }
+                    t.assert_true(std::string(label) + " stays awaiting trigger after ordinary prefix",
+                        sampler_allowed(smpl_f9.get(), eos));
+
+                    bool real_ok = true;
+                    try {
+                        llama_sampler_accept(smpl_f9.get(), ctrl3_id);
+                    } catch (const std::exception &) {
+                        real_ok = false;
+                    }
+                    if (t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok)) {
+                        t.assert_true(std::string(label) + " allows '{' after real <ctrl3>",
+                            sampler_allowed(smpl_f9.get(), tok_lbrace));
+                        t.assert_true(std::string(label) + " rejects EOS before '{'",
+                            !sampler_allowed(smpl_f9.get(), eos));
+                        t.assert_true(std::string(label) + " rejects 'x' before '{'",
+                            !sampler_allowed(smpl_f9.get(), tok_x));
+                    }
+                };
+
+                check_f9_ambiguous_suffix("F9 20x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 20);
+                check_f9_ambiguous_suffix("F9 40x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 40);
+                check_f9_ambiguous_suffix("F9 40x ambiguous suffix inside lookahead", "^(?=.*?(<ctrl3>)(?:.|\\s)*$).*$", 40);
+
+                // Verify search-budget exhaustion is surfaced as an error (distinct from no match).
+                const char * exhaust_pats[] = { "^(?:(<ctrl3>)(?:(a)|a)*x)*$" };
+                sampler_ptr smpl_ex(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        exhaust_pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F9 exhaustion sampler created", smpl_ex != nullptr)) {
+                    const std::string ex_input = "<ctrl3>" + std::string(22, 'a') + "x";
+                    bool threw_exhausted = false;
+                    for (const auto id : common_tokenize(vocab, ex_input, false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_ex.get(), id);
+                        } catch (const std::runtime_error &) {
+                            threw_exhausted = true;
+                            break;
+                        }
+                    }
+                    t.assert_true("F9 budget exhaustion reports error instead of silently returning no match", threw_exhausted);
+                }
             }
 
             // Verify prefixed ordinary prose with ^.*?((?=(<ctrl3>))).*$ stays unconstrained
