@@ -1,5 +1,6 @@
 #include <string>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <cstdlib>
 
@@ -776,6 +777,12 @@ static void test_filters(testing & t) {
         "foo\n  bar"
     );
 
+    test_template(t, "nonpositive indent preserves leading blank lines",
+        "{{ data|indent(-2) }}|{{ data|indent(0, first=true, blank=true) }}",
+        {{"data", "\ntext\n"}},
+        "\ntext\n|\ntext\n"
+    );
+
     test_template(t, "indent first only",
         "{{ data|indent(width=3,first=true) }}",
         {{ "data", "foo\nbar" }},
@@ -1055,6 +1062,12 @@ static void test_tests(testing & t) {
         "{{ 'yes' if x is divisibleby(2) }}",
         {{"x", 2}},
         "yes"
+    );
+
+    test_template(t, "is divisibleby negative one",
+        "{{ x is divisibleby(-1) }}",
+        {{"x", std::numeric_limits<int64_t>::min()}},
+        "True"
     );
 
     test_template(t, "is eq",
@@ -1614,6 +1627,31 @@ static void test_array_methods(testing & t) {
         })}},
         "0|[{\"v\": [[1]]}]|[{\"v\": [[2]]}]|1|1|True|False|True|False|True"
     );
+
+    test_template(t, "container equality with shared references",
+        "{% set a = [] %}{% set b = [] %}{{ [a, a] is eq([b, b]) }}|"
+        "{% set _ = a.append(a) %}{{ a is eq(a) }}|{{ a is ne(a) }}{% set _ = a.pop() %}",
+        json::object(),
+        "True|True|False"
+    );
+
+    if (!g_python_mode) {
+        t.test("distinct recursive containers raise a comparison error", [](testing & t) {
+            auto a = jinja::mk_val<jinja::value_array>();
+            auto b = jinja::mk_val<jinja::value_array>();
+            a->push_back(a);
+            b->push_back(b);
+            bool raised = false;
+            try {
+                jinja::value_compare(a, b, jinja::value_compare_op::eq);
+            } catch (const jinja::raised_exception &) {
+                raised = true;
+            }
+            a->pop_at(0);
+            b->pop_at(0);
+            t.assert_true("recursive comparison rejected", raised);
+        });
+    }
 
     test_template(t, "array|selectattr and rejectattr with string indices",
         "{{ ['ax', 'by', 'az'] | selectattr(0, 'eq', 'a') | list | string }}|"
@@ -2598,6 +2636,7 @@ static void test_fuzzing(testing & t) {
             "{{ 1 / 0 }}",
             "{{ 1 // 0 }}",
             "{{ 1 % 0 }}",
+            "{{ 1 is divisibleby(0) }}",
             "{{ 999999999999999999 * 999999999999999999 }}",
             "{{ -999999999999999999 - 999999999999999999 }}",
             "{{ 1.0 / 0.0 }}",

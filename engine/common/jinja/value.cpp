@@ -949,9 +949,10 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string indent;
             if (is_val<value_int>(val_width)) {
                 const int64_t width = val_width->as_int();
-                if (width > 0) {
-                    indent.assign(static_cast<size_t>(width), ' ');
+                if (width <= 0) {
+                    return val_input;
                 }
+                indent.assign(static_cast<size_t>(width), ' ');
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
@@ -1438,9 +1439,29 @@ static value from_json(const nlohmann::ordered_json & j, bool mark_input) {
     }
 }
 
-// Deep structural equality for comparison tests (eq/equalto/ne), independent of container hashability and key insertion order.
-static bool value_deep_equal(const value & a, const value & b) {
-    if (is_val<value_array>(a) && is_val<value_array>(b)) {
+struct comparison_path {
+    const value_t * lhs;
+    const value_t * rhs;
+    const comparison_path * parent;
+};
+
+// Structural equality for comparison tests, independent of hashability and key insertion order.
+static bool value_deep_equal(const value & a, const value & b, const comparison_path * parent = nullptr) {
+    const bool arrays = is_val<value_array>(a) && is_val<value_array>(b);
+    if (!arrays && !(is_val<value_object>(a) && is_val<value_object>(b))) {
+        return *a == *b;
+    }
+    // append and member assignment can create cycles. Only pairs on the current path are recursive.
+    if (a == b) {
+        return true;
+    }
+    for (auto p = parent; p; p = p->parent) {
+        if (p->lhs == a.get() && p->rhs == b.get()) {
+            throw raised_exception("recursive container comparison");
+        }
+    }
+    const comparison_path path{a.get(), b.get(), parent};
+    if (arrays) {
         if (typeid(*a) != typeid(*b)) {
             return false;
         }
@@ -1450,27 +1471,24 @@ static bool value_deep_equal(const value & a, const value & b) {
             return false;
         }
         for (size_t i = 0; i < arr_a.size(); ++i) {
-            if (!value_deep_equal(arr_a[i], arr_b[i])) {
+            if (!value_deep_equal(arr_a[i], arr_b[i], &path)) {
                 return false;
             }
         }
         return true;
     }
-    if (is_val<value_object>(a) && is_val<value_object>(b)) {
-        const auto * obj_a = cast_val<value_object>(a);
-        const auto * obj_b = cast_val<value_object>(b);
-        if (obj_a->unordered.size() != obj_b->unordered.size()) {
+    const auto * obj_a = cast_val<value_object>(a);
+    const auto * obj_b = cast_val<value_object>(b);
+    if (obj_a->unordered.size() != obj_b->unordered.size()) {
+        return false;
+    }
+    for (const auto & [k, v] : obj_a->unordered) {
+        auto it = obj_b->unordered.find(k);
+        if (it == obj_b->unordered.end() || !value_deep_equal(v, it->second, &path)) {
             return false;
         }
-        for (const auto & [k, v] : obj_a->unordered) {
-            auto it = obj_b->unordered.find(k);
-            if (it == obj_b->unordered.end() || !value_deep_equal(v, it->second)) {
-                return false;
-            }
-        }
-        return true;
     }
-    return *a == *b;
+    return true;
 }
 
 // compare operator for value_t
