@@ -5228,23 +5228,49 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             expert_read_bytes += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
         }
         const uint64_t dip_stride = cache_slot_bytes(inputs, expert_read_bytes);
-        // Set calibrated drive rate so one expert read equals 50 ms (short gaps in (50 ms, 100 ms) = (1T, 2T),
-        // long gap ~400 ms = 8T), comfortably absorbing layer compute time on any host.
-        constexpr double target_read_us = 50000.0;
+        scoped_fixture_input dip_admit(inputs, "cache_prefill_admit", "0");
+        constexpr int dip_tokens = 4, dip_nslots = 1, dip_quota = 3;
+        // Preload fills slots 0..2 with experts {0, 1, 2}; route to disjoint {4, 5, 6, 7} on calibration/layer 7
+        // so layers 1..6 hold unique valid entries (lendable == 0) while layer 7 has 3 unpredicted slots available.
+        // Gap-measuring layers 1..6 route to cached {0, 0, 0, 0} (0 SSD reads, tiny compute tail) so observed
+        // inter-layer windows track the requested sleep durations tightly across fast and slow CI VMs.
+        const std::vector<int32_t> dip_routes = { 4, 5, 6, 7 };
+        const std::vector<int32_t> hit_routes = { 0, 0, 0, 0 };
+        const std::vector<int32_t> cal_hint = { 4, 5, 6, 3 }; // 3 of 4 selected -> q_0 = 0.75 exactly
+        const std::vector<float> dip_weights(dip_tokens, 1.0f);
+        std::vector<float> dip_x(size_t(dip_tokens) * dip.latent, 0.25f);
+        for (size_t i = 0; i < dip_x.size(); ++i) { dip_x[i] = 0.25f * std::sin(float(i) * 0.17f); }
+
+        // Measure actual layer wall times on this host so target_read_us (T) always keeps short gaps squarely
+        // inside (1.0T, 2.0T) regardless of host CPU/SSD speed.
+        double hit_layer_us = 0.0, miss_layer_us = 0.0;
+        {
+            auto probe_sink = make_sink(inputs, dip, threads, /*ring_experts=*/2);
+            prefill_ptr probe_pf(ssd_cpu_prefill_create(probe_sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(probe_pf), error);
+            std::vector<float> tmp(dip_x.size(), 0.0f);
+            ssd_cpu_prefill_stats st = {};
+            require(ssd_cpu_prefill_run_activation(probe_pf.get(), dmetas[0].layer, dip_x.data(),
+                dip_routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, tmp.data(), &st, error,
+                sizeof(error)), error);
+            require(ssd_cpu_prefill_run_activation(probe_pf.get(), dmetas[0].layer, dip_x.data(),
+                dip_routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, tmp.data(), &st, error,
+                sizeof(error)), error);
+            miss_layer_us = st.stream.total_us;
+            require(ssd_cpu_prefill_run_activation(probe_pf.get(), dmetas[0].layer, dip_x.data(),
+                hit_routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, tmp.data(), &st, error,
+                sizeof(error)), error);
+            hit_layer_us = st.stream.total_us;
+        }
+        const double target_read_us = std::max(80000.0, 4.0 * hit_layer_us);
+        const int short_sleep_ms = int(std::llround(std::max(1.0, (1.45 * target_read_us - 0.5 * hit_layer_us) / 1000.0)));
+        const int long_sleep_ms = int(std::llround((6.0 * target_read_us) / 1000.0));
+        const int handover_sleep_ms = int(std::llround(std::max(150.0, 4.0 * miss_layer_us / 1000.0)));
         const double mb_per_expert = double(expert_read_bytes) / 1e6;
         const double gbps = mb_per_expert * 1e3 / target_read_us;
         char cost_buf[64];
         std::snprintf(cost_buf, sizeof(cost_buf), "drive_gbps=%.9f", gbps);
         scoped_fixture_input dip_drive(inputs, "place_costs", cost_buf);
-        scoped_fixture_input dip_admit(inputs, "cache_prefill_admit", "0");
-        constexpr int dip_tokens = 4, dip_nslots = 1, dip_quota = 3;
-        // Preload fills slots 0..2 with experts {0, 1, 2}; route to disjoint {4, 5, 6, 7} so layers 1..6 hold
-        // unique valid entries (lendable == 0) while layer 7 has 3 unpredicted slots available.
-        const std::vector<int32_t> dip_routes = { 4, 5, 6, 7 };
-        const std::vector<int32_t> cal_hint = { 4, 5, 6, 3 }; // 3 of 4 selected -> q_0 = 0.75 exactly
-        const std::vector<float> dip_weights(dip_tokens, 1.0f);
-        std::vector<float> dip_x(size_t(dip_tokens) * dip.latent, 0.25f);
-        for (size_t i = 0; i < dip_x.size(); ++i) { dip_x[i] = 0.25f * std::sin(float(i) * 0.17f); }
 
         // Run allow_staging=false first (before any large staging arena has been freed) with ~3.34 MiB experts
         // and a 512 KiB headroom pin (~2.8 MiB below one staging slot) so cgroup counter batching cannot shift
@@ -5258,17 +5284,18 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             auto sink = make_sink(inputs, dip, threads, /*ring_experts=*/2);
             prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
             require(bool(prefill), error);
-            auto run_dip = [&](size_t li, const std::vector<float> & in, std::vector<float> & out) {
+            auto run_dip = [&](size_t li, const std::vector<int32_t> & routes, const std::vector<float> & in,
+                    std::vector<float> & out) {
                 out.assign(in.size(), 0.0f);
                 ssd_cpu_prefill_stats st = {};
                 require(ssd_cpu_prefill_run_activation(prefill.get(), dmetas[li].layer, in.data(),
-                    dip_routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
+                    routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
                     sizeof(error)), std::string("lookahead_staging_before_trim: ") + error);
                 return st;
             };
             // Warm ring and scratch before cache setup.
             std::vector<float> warm_out;
-            run_dip(0, dip_x, warm_out);
+            run_dip(0, dip_routes, dip_x, warm_out);
 
             // Configure 3 slots/layer across all 7 layers and preload {0, 1, 2} into every layer (no decode calls,
             // keeping decode drive-rate history empty so place_costs drive_gbps stays exact).
@@ -5284,8 +5311,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             {
                 std::vector<float> o1, o2;
                 ssd_cpu_sink_prefill_hint(sink.get(), 2, cal_hint.data(), dip_tokens, dip_nslots);
-                run_dip(0, dip_x, o1);
-                run_dip(1, o1, o2);
+                run_dip(0, hit_routes, dip_x, o1);
+                run_dip(1, dip_routes, o1, o2);
             }
 
             if (!allow_staging) {
@@ -5298,8 +5325,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                         "lookahead_staging_before_trim: prefill room hold failed");
             }
 
-            // Measured pass: 5 inter-layer gaps (~1.5T x 4, ~8T x 1) before layer 6 plans layer 7's 4 candidates.
-            const int gaps_ms[5] = { 65, 65, 65, 65, 400 };
+            // Measured pass: 5 inter-layer gaps (~1.45T x 4, ~6T x 1) before layer 6 plans layer 7's 4 candidates.
+            const int gaps_ms[5] = { short_sleep_ms, short_sleep_ms, short_sleep_ms, short_sleep_ms, long_sleep_ms };
             std::vector<float> cur = dip_x, nxt;
             stderr_capture capture;
             for (size_t li = 0; li < 6; ++li) {
@@ -5307,11 +5334,11 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                 if (li == 5) {
                     ssd_cpu_sink_prefill_hint(sink.get(), 7, dip_routes.data(), dip_tokens, dip_nslots);
                 }
-                run_dip(li, cur, nxt);
+                run_dip(li, hit_routes, cur, nxt);
                 cur.swap(nxt);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            const auto st7 = run_dip(6, cur, nxt);
+            std::this_thread::sleep_for(std::chrono::milliseconds(handover_sleep_ms));
+            const auto st7 = run_dip(6, dip_routes, cur, nxt);
             const std::string log = capture.read();
             const std::string l6 = "[ssd_cpu_prefill_lookahead] layer=6 ";
             const uint64_t planned = field(log, l6, "next_planned");
@@ -5323,12 +5350,14 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                 require(planned == 4 && staged == 1 && no_slot == 0 && st7.ram_experts == 4,
                         "lookahead_staging_before_trim: trimmed prefix before staging 4th read (planned=" +
                         std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
-                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) + ")");
+                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) +
+                        ", T_us=" + std::to_string(int(target_read_us)) + ") log=" + log.substr(0, 1200));
             } else {
                 require(planned == 2 && staged == 0 && no_slot == 1 && st7.ram_experts == 2,
                         "lookahead_staging_before_trim: no-room case did not trim to 2-read run (planned=" +
                         std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
-                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) + ")");
+                        std::to_string(no_slot) + ", l7_ram=" + std::to_string(st7.ram_experts) +
+                        ", T_us=" + std::to_string(int(target_read_us)) + ") log=" + log.substr(0, 1200));
             }
             std::printf("case=lookahead_staging_before_trim allow_staging=%d planned=%llu staged=%llu l7_ram=%llu status=PASS\n",
                 int(allow_staging), (unsigned long long) planned, (unsigned long long) staged,
