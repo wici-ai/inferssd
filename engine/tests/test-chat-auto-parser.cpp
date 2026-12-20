@@ -2,11 +2,16 @@
 #include "chat-auto-parser.h"
 #include "chat-peg-parser.h"
 #include "chat.h"
+#include "common.h"
+#include "gguf.h"
+#include "llama.h"
 #include "peg-parser.h"
 #include "testing.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -94,6 +99,8 @@ int main(int argc, char * argv[]) {
         t.set_filter(argv[1]);
     }
 
+    llama_backend_init();
+
     t.test("diff_split", test_calculate_diff_split);
     t.test("common_prefix", test_until_common_prefix);
     t.test("common_suffix", test_after_common_suffix);
@@ -108,7 +115,9 @@ int main(int argc, char * argv[]) {
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
     t.test("ctrl_token_tool_calls", test_ctrl_token_tool_calls_analysis);
 
-    return t.summary();
+    const int rc = t.summary();
+    llama_backend_free();
+    return rc;
 }
 
 static void test_marker_separation(testing & t) {
@@ -2153,5 +2162,241 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
         turn2_params.prompt.find("<ctrl5>val_A<ctrl6>") != std::string::npos);
     t.assert_true("turn 2 prompt should contain unmatched tool result (missing tool_call_id)",
         turn2_params.prompt.find("<ctrl5>val_B_no_id<ctrl6>") != std::string::npos);
+
+    // Build an in-memory byte-level GPT-2 BPE vocabulary with the template's control tokens
+    // so we can validate generated GBNF grammars through the real llama_sampler API on all platforms.
+    auto append_utf8 = [](std::string & out, uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gmeta(gguf_init_empty(), gguf_free);
+    if (!t.assert_true("gguf_init_empty should succeed", gmeta != nullptr)) {
+        return;
+    }
+    gguf_set_val_str(gmeta.get(), "general.architecture", "llama");
+    gguf_set_val_u32(gmeta.get(), "llama.context_length", 4096);
+    gguf_set_val_u32(gmeta.get(), "llama.embedding_length", 32);
+    gguf_set_val_u32(gmeta.get(), "llama.block_count", 1);
+    gguf_set_val_u32(gmeta.get(), "llama.feed_forward_length", 32);
+    gguf_set_val_u32(gmeta.get(), "llama.attention.head_count", 1);
+    gguf_set_val_f32(gmeta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(gmeta.get(), "tokenizer.ggml.model", "gpt2");
+    gguf_set_val_str(gmeta.get(), "tokenizer.ggml.pre", "default");
+
+    std::vector<std::string> words;
+    words.reserve(264);
+    uint32_t shifted = 0;
+    for (uint32_t b = 0; b < 256; ++b) {
+        const bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        std::string word;
+        append_utf8(word, printable ? b : 256 + shifted++);
+        words.push_back(std::move(word));
+    }
+    const std::vector<std::string> controls = {
+        "<|assistant|>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<|end|>", "[BOS]"
+    };
+    words.insert(words.end(), controls.begin(), controls.end());
+
+    std::vector<const char *> token_ptrs;
+    token_ptrs.reserve(words.size());
+    for (const auto & w : words) {
+        token_ptrs.push_back(w.c_str());
+    }
+    std::vector<int32_t> token_types(words.size(), LLAMA_TOKEN_TYPE_NORMAL);
+    std::fill(token_types.begin() + 256, token_types.end(), LLAMA_TOKEN_TYPE_CONTROL);
+    gguf_set_arr_str(gmeta.get(), "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(gmeta.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(gmeta.get(), "tokenizer.ggml.merges", token_ptrs.data(), 0);
+    gguf_set_val_u32(gmeta.get(), "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(words.size() - 2));
+    gguf_set_val_u32(gmeta.get(), "tokenizer.ggml.bos_token_id", static_cast<uint32_t>(words.size() - 1));
+    gguf_set_val_bool(gmeta.get(), "tokenizer.ggml.add_bos_token", false);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    mparams.n_gpu_layers = 0;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> vmodel(
+        llama_model_init_from_user(gmeta.get(), nullptr, nullptr, mparams), llama_model_free);
+    if (!t.assert_true("synthetic vocab model should initialize", vmodel != nullptr)) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(vmodel.get());
+    const llama_token eos = llama_vocab_eos(vocab);
+
+    using sampler_ptr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+    auto sampler_allowed = [](llama_sampler * smpl, llama_token id) -> bool {
+        llama_token_data tok = { id, 0.0f, 0.0f };
+        llama_token_data_array arr = { &tok, 1, -1, false };
+        llama_sampler_apply(smpl, &arr);
+        return std::isfinite(tok.logit);
+    };
+
+    auto sampler_feed = [&](llama_sampler * smpl, const std::string & text) -> bool {
+        const auto toks = common_tokenize(vocab, text, /* add_special= */ false, /* parse_special= */ true);
+        for (const auto id : toks) {
+            if (!sampler_allowed(smpl, id)) {
+                return false;
+            }
+            try {
+                llama_sampler_accept(smpl, id);
+            } catch (const std::exception &) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto grammar_accepts_required = [&](const common_chat_params & chat_params, const std::string & output) -> bool {
+        sampler_ptr smpl(llama_sampler_init_grammar(vocab, chat_params.grammar.c_str(), "root"), llama_sampler_free);
+        if (!smpl) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), chat_params.generation_prompt)) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), output)) {
+            return false;
+        }
+        return sampler_allowed(smpl.get(), eos);
+    };
+
+    auto grammar_accepts_lazy = [&](const common_chat_params & chat_params, const std::string & output) -> bool {
+        std::vector<std::string> patterns;
+        for (const auto & trig : chat_params.grammar_triggers) {
+            if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                patterns.push_back(regex_escape(trig.value));
+            } else if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN) {
+                patterns.push_back(trig.value);
+            }
+        }
+        std::vector<const char *> pattern_ptrs;
+        pattern_ptrs.reserve(patterns.size());
+        for (const auto & pat : patterns) {
+            pattern_ptrs.push_back(pat.c_str());
+        }
+        sampler_ptr smpl(
+            llama_sampler_init_grammar_lazy_patterns(
+                vocab, chat_params.grammar.c_str(), "root",
+                pattern_ptrs.data(), pattern_ptrs.size(), nullptr, 0),
+            llama_sampler_free);
+        if (!smpl) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), output)) {
+            return false;
+        }
+        return sampler_allowed(smpl.get(), eos);
+    };
+
+    const std::string call_a = R"(<ctrl3>{"name":"lookup","arguments":{"key":"A"}}<ctrl4>)";
+    const std::string call_b = R"(<ctrl3>{"name":"lookup","arguments":{"key":"B"}}<ctrl4>)";
+    const std::string comma_in_one_wrapper =
+        R"(<ctrl3>{"name":"lookup","arguments":{"key":"A"}},{"name":"lookup","arguments":{"key":"B"}}<ctrl4>)";
+
+    // Grammar enforcement for tool_choice=REQUIRED, parallel_tool_calls=false
+    t.test("required parallel_tool_calls=false grammar", [&](testing & t) {
+        t.assert_true("rejects immediate EOS before any call", !grammar_accepts_required(params, ""));
+        t.assert_true("accepts single <ctrl3>...<ctrl4> call", grammar_accepts_required(params, call_a));
+        t.assert_true("accepts single call with trailing newline", grammar_accepts_required(params, call_a + "\n"));
+        t.assert_true("rejects two adjacent <ctrl3>...<ctrl4> calls", !grammar_accepts_required(params, call_a + call_b));
+        t.assert_true("rejects two newline-separated calls", !grammar_accepts_required(params, call_a + "\n" + call_b));
+        t.assert_true("rejects comma-separated objects in one wrapper",
+            !grammar_accepts_required(params, comma_in_one_wrapper));
+    });
+
+    // Grammar enforcement and parsing for tool_choice=REQUIRED, parallel_tool_calls=true
+    t.test("required parallel_tool_calls=true grammar", [&](testing & t) {
+        common_chat_templates_inputs parallel_inputs = inputs;
+        parallel_inputs.parallel_tool_calls = true;
+        const auto parallel_params = common_chat_templates_apply(tmpls.get(), parallel_inputs);
+
+        t.assert_true("rejects immediate EOS before any call", !grammar_accepts_required(parallel_params, ""));
+        t.assert_true("accepts single call", grammar_accepts_required(parallel_params, call_a));
+        t.assert_true("accepts two adjacent calls", grammar_accepts_required(parallel_params, call_a + call_b));
+        t.assert_true("accepts two newline-separated calls",
+            grammar_accepts_required(parallel_params, call_a + "\n" + call_b + "\n"));
+        t.assert_true("rejects comma-separated objects inside a single wrapper",
+            !grammar_accepts_required(parallel_params, comma_in_one_wrapper));
+
+        common_chat_parser_params parallel_parse_params(parallel_params);
+        parallel_parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        parallel_parse_params.parser.load(parallel_params.parser);
+        const auto parsed_two = common_chat_parse(call_a + call_b, /* is_partial= */ false, parallel_parse_params);
+        t.assert_equal("parsed parallel tool_calls count", 2u, parsed_two.tool_calls.size());
+        if (parsed_two.tool_calls.size() == 2) {
+            t.assert_equal("first tool name", "lookup", parsed_two.tool_calls[0].name);
+            t.assert_equal("second tool name", "lookup", parsed_two.tool_calls[1].name);
+            t.assert_equal("first tool arg key", "A", json::parse(parsed_two.tool_calls[0].arguments).value("key", ""));
+            t.assert_equal("second tool arg key", "B", json::parse(parsed_two.tool_calls[1].arguments).value("key", ""));
+        }
+    });
+
+    // Grammar structure and lazy enforcement for tool_choice=AUTO (both parallel=false and parallel=true)
+    t.test("auto non-nullable single trigger rule", [&](testing & t) {
+        for (const bool parallel : { false, true }) {
+            common_chat_templates_inputs cur_inputs = auto_inputs;
+            cur_inputs.parallel_tool_calls = parallel;
+            const auto cur_params = common_chat_templates_apply(tmpls.get(), cur_inputs);
+
+            t.assert_true("auto grammar is lazy", cur_params.grammar_lazy);
+            t.assert_equal("auto grammar has single trigger", 1u, cur_params.grammar_triggers.size());
+            if (!cur_params.grammar_triggers.empty()) {
+                t.assert_equal("auto trigger value is <ctrl3>", "<ctrl3>", cur_params.grammar_triggers[0].value);
+            }
+
+            // Root rule must reference a single non-duplicated trigger rule (no nested tool-call | tool-calls).
+            bool found_single_root = false;
+            bool found_tool_calls_rule = false;
+            for (const auto & line : string_split(cur_params.grammar, "\n")) {
+                if (line == "root ::= tool-call") {
+                    found_single_root = true;
+                }
+                if (line.rfind("tool-calls ::=", 0) == 0) {
+                    found_tool_calls_rule = true;
+                }
+            }
+            t.assert_true("lazy root should be 'root ::= tool-call'", found_single_root);
+            t.assert_true("should not emit duplicate tool-calls trigger rule", !found_tool_calls_rule);
+
+            // Eager check at root: the trigger rule itself must NOT be nullable (EOS at empty input rejected).
+            sampler_ptr eager_root(llama_sampler_init_grammar(vocab, cur_params.grammar.c_str(), "root"), llama_sampler_free);
+            t.assert_true("lazy grammar should compile", eager_root != nullptr);
+            if (eager_root) {
+                t.assert_true("trigger rule root must not accept empty string (non-nullable)",
+                    !sampler_allowed(eager_root.get(), eos));
+            }
+
+            // Lazy sampler behavior: plain text never triggers; tool call triggers and obeys parallel_tool_calls.
+            t.assert_true("lazy accepts plain text without tool calls",
+                grammar_accepts_lazy(cur_params, "plan<ctrl2>The answer is 42."));
+            t.assert_true("lazy accepts reasoning + single tool call",
+                grammar_accepts_lazy(cur_params, "plan<ctrl2>" + call_a));
+            t.assert_equal("lazy two consecutive calls matches parallel_tool_calls",
+                parallel, grammar_accepts_lazy(cur_params, "plan<ctrl2>" + call_a + call_b));
+            t.assert_true("lazy rejects comma-separated objects in one wrapper",
+                !grammar_accepts_lazy(cur_params, "plan<ctrl2>" + comma_in_one_wrapper));
+
+            common_chat_parser_params cur_parse_params(cur_params);
+            cur_parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+            cur_parse_params.parser.load(cur_params.parser);
+
+            const auto parsed_plain_cur = common_chat_parse(
+                "plan<ctrl2>The answer is 42.", /* is_partial= */ false, cur_parse_params);
+            t.assert_equal("auto plain reasoning", "plan", parsed_plain_cur.reasoning_content);
+            t.assert_equal("auto plain content", "The answer is 42.", parsed_plain_cur.content);
+            t.assert_equal("auto plain tool_calls count", 0u, parsed_plain_cur.tool_calls.size());
+
+            if (parallel) {
+                const auto parsed_two_cur = common_chat_parse(
+                    "plan<ctrl2>" + call_a + "\n" + call_b, /* is_partial= */ false, cur_parse_params);
+                t.assert_equal("auto parallel reasoning", "plan", parsed_two_cur.reasoning_content);
+                t.assert_equal("auto parallel tool_calls count", 2u, parsed_two_cur.tool_calls.size());
+            }
+        }
+    });
 }
 
