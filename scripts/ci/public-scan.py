@@ -21,9 +21,13 @@ COMPANY = re.compile(
     r"\bwici\b(?! AI|-ai/|-infer(?![\w-]|\.\w)|\.ai(?![\w-]|\.\w))",
     re.IGNORECASE,
 )
-TRAILER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:\s+\S")
+TRAILER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S")
+# Require nonempty dot-separated email components. Domain labels allow internal hyphens.
+EMAIL_ATOM = r"[\w!#$%&'*+/=?^`{|}~-]+"
+DOMAIN_LABEL = r"[^\W_]+(?:-+[^\W_]+)*"
 CO_AUTHOR = re.compile(
-    r"^Co-authored-by:\s+[^\s<>][^<>\r\n]*?\s+<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>\s*$",
+    r"^Co-authored-by:[ \t]+[^\s<>][^<>\r\n]*?[ \t]+"
+    rf"<{EMAIL_ATOM}(?:\.{EMAIL_ATOM})*@{DOMAIN_LABEL}(?:\.{DOMAIN_LABEL})+>[ \t]*$",
     re.IGNORECASE,
 )
 TASK = re.compile(r"\btask[ -]?#?[0-9]+\b", re.IGNORECASE)
@@ -81,12 +85,13 @@ def added_line_text(filename, text):
 
 def without_coauthor_trailers(text):
     """Drop trailing Git Co-authored-by identity lines from company-name prose checks."""
-    lines = text.splitlines()
+    # Git delimits lines with LF. Unicode separators inside prose cannot start a trailer block.
+    lines = text.replace("\r\n", "\n").split("\n")
     end = len(lines)
-    while end > 0 and not lines[end - 1].strip():
+    while end > 0 and not lines[end - 1].strip(" \t"):
         end -= 1
     start = end
-    while start > 0 and lines[start - 1].strip():
+    while start > 0 and lines[start - 1].strip(" \t"):
         start -= 1
     # A Git trailer block follows at least a subject line and a blank separator line.
     if start == 0 or not any(line.strip() for line in lines[:start]):

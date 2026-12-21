@@ -177,6 +177,7 @@ class CoAuthorTrailerTests(unittest.TestCase):
         for trailer in (
             f"Co-authored-by: {handle} <123456+{handle}@users.noreply.github.com>",
             f"Co-authored-by: {handle} <dev@mail.wici.ai>",
+            f"Co-authored-by: {handle} <dev.name+tag@sub-domain.example.org>",
             f"Signed-off-by: Alice <alice@example.com>\n"
             f"Co-authored-by: {handle} <123456+{handle}@users.noreply.github.com>",
         ):
@@ -196,12 +197,17 @@ class CoAuthorTrailerTests(unittest.TestCase):
         for text in (
             trailer,
             f"\n\n{trailer}\n",
+            f"scripts: fix\u2028\u2028{trailer}\n",
+            f"scripts: fix\n\u00a0\n{trailer}\n",
             f"scripts: fix\n\n{trailer}\n\nTrailing prose.\n",
             f"scripts: fix\n\nProse line\n{trailer}\n",
             ("scripts: fix\n\nMentions WI" + f"CI-InferSSD.\n\n{trailer}\n"),
             f"scripts: fix\n\nCo-authored-by: {handle}\n",
             f"scripts: fix\n\nCo-authored-by: <123456+{handle}@users.noreply.github.com>\n",
             f"scripts: fix\n\nCo-authored-by: {handle} <a@b.com> extra\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev@example..com>\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev@example.com,>\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev..name@example.com>\n",
             f"scripts: fix\n\nSigned-off-by: {handle} <dev@example.com>\n",
         ):
             with self.subTest(text=text):
