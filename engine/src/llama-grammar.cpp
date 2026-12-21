@@ -478,10 +478,9 @@ static llama_grammar_trigger_match llama_grammar_regex_find_match_from(
     return {};
 }
 
-// Direct 3-state ECMA-262 backtracking evaluator for lazy grammar trigger patterns.
-// Runs ONLY when an unmodified std::regex match returned an excluded replay start,
-// evaluating the exact unmodified trigger_buffer bytes in exact ECMAScript traversal
-// order while backtracking past excluded replay starts (per make_match rules).
+// Evaluate the original trigger buffer after a replay start has been excluded or
+// std::regex throws. Preserve ECMAScript traversal order while backtracking past
+// rejected starts, and report search exhaustion separately from a missing match.
 struct llama_grammar_regex_ast {
     enum node_kind {
         NODE_ALT,
@@ -2552,11 +2551,9 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     trigger_pattern.pattern.front() == '^' &&
                     trigger_pattern.pattern.back() == '$';
 
-                bool use_fast_path = rejected_starts.empty();
                 while (true) {
                     llama_grammar_trigger_match match;
-                    if (use_fast_path) {
-                        bool regex_failed = false;
+                    if (rejected_starts.empty()) {
                         try {
                             match = trigger_pattern.find_match(grammar.trigger_buffer);
                         } catch (const std::regex_error &) {
@@ -2569,33 +2566,19 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                             if (!ast_ok) {
                                 throw;
                             }
-                            regex_failed = true;
-                        }
-                        if (match.exhausted) {
-                            grammar.awaiting_trigger = false;
-                            clear_trigger_state();
-                            grammar.stacks.clear();
-                            throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
-                        }
-                        if (match.start == std::string::npos) {
-                            break;
-                        }
-                        if (!regex_failed && rejected_starts.count(match.start) != 0) {
-                            use_fast_path = false;
-                            continue;
                         }
                     } else {
                         match = llama_grammar_find_match_with_ast(
                             trigger_pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
-                        if (match.exhausted) {
-                            grammar.awaiting_trigger = false;
-                            clear_trigger_state();
-                            grammar.stacks.clear();
-                            throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
-                        }
-                        if (match.start == std::string::npos) {
-                            break;
-                        }
+                    }
+                    if (match.exhausted) {
+                        grammar.awaiting_trigger = false;
+                        clear_trigger_state();
+                        grammar.stacks.clear();
+                        throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
+                    }
+                    if (match.start == std::string::npos) {
+                        break;
                     }
 
                     const auto saved_stacks       = grammar.stacks;
@@ -2646,7 +2629,6 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     if (!rejected_starts.insert(match.start).second) {
                         break;
                     }
-                    use_fast_path = false;
                 }
             }
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
