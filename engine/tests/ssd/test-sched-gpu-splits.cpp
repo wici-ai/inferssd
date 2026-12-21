@@ -219,6 +219,7 @@ void init_mock_gpu(mock_gpu_state & st, ggml_backend_t cpu, bool uma, ggml_op re
         /* .event_wait              = */ nullptr,
         /* .graph_optimize          = */ nullptr,
         /* .graph_reserve           = */ nullptr,
+        /* .graph_reserve_last_failure = */ nullptr,
     };
 
     st.reg.api_version = GGML_BACKEND_API_VERSION;

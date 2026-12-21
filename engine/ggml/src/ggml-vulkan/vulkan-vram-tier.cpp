@@ -258,6 +258,7 @@ struct vk_tier {
     size_t prefill_transient_bytes = 0, prefill_transient_slots = 0;
     size_t prefill_transient_banks = 0, prefill_transient_bank_slots = 0;
     int    prefill_reserved_rows = 0, prefill_x_rows = 0, prefill_acc_rows = 0, prefill_wanted_rows = 0;
+    ssd_reserve_failure last_pass_fail = {};
     std::vector<uint8_t> prefill_graph_mem;
     std::vector<uint8_t> prefill_host_in;
     std::vector<uint8_t> prefill_host_idx;
@@ -1481,6 +1482,19 @@ struct vk_tier {
         prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
         if (!prefill_work_buf || !prefill_out_buf) {
             free_prefill_buffers();
+            const bool exceeds_max = buft_max_size > 0 && (work_need > buft_max_size || out_need > buft_max_size);
+            size_t free_after = 0, total_after = 0;
+            mem_info(&free_after, &total_after);
+            const size_t mand_need = work_need + out_need + (need_cpu_in ? in_need : 0);
+            const size_t safety = elastic_active ? (watermark_low_mib << 20) : 0;
+            const size_t target = mand_need > SIZE_MAX - safety ? SIZE_MAX : mand_need + safety;
+            if (exceeds_max) {
+                last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            } else if (total_after > 0 && target > free_after) {
+                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(target - free_after), false };
+            } else {
+                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+            }
             throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
         }
         prefill_work_bytes = work_need;
@@ -1510,6 +1524,19 @@ struct vk_tier {
             prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
             if (!prefill_in_buf) {
                 free_prefill_buffers();
+                const bool exceeds_max = buft_max_size > 0 && in_need > buft_max_size;
+                size_t free_after = 0, total_after = 0;
+                mem_info(&free_after, &total_after);
+                const size_t mand_need = work_need + out_need + in_need;
+                const size_t safety = elastic_active ? (watermark_low_mib << 20) : 0;
+                const size_t target = mand_need > SIZE_MAX - safety ? SIZE_MAX : mand_need + safety;
+                if (exceeds_max) {
+                    last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+                } else if (total_after > 0 && target > free_after) {
+                    last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(target - free_after), false };
+                } else {
+                    last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+                }
                 throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill input buffer");
             }
             prefill_in_bytes = in_need;
@@ -3438,6 +3465,7 @@ struct vk_tier {
     }
 
     void reserve_prefill_pass(int ntokens) {
+        last_pass_fail = {};
         if (ntokens < 0) { throw std::runtime_error("invalid Vulkan grouped prefill pass reserve"); }
         if (ntokens == 0) {
             prefill_wanted_rows = 0;
@@ -4478,7 +4506,16 @@ int elastic_preload(void * p, const ssd_vram_request * r, const void * up, const
 int elastic_reserve_pass(void * p, int tokens, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
     try { t->reserve_prefill_pass(tokens); return 0; }
-    catch (const std::exception & x) { return fail_tier(t, e, n, x); }
+    catch (const std::exception & x) {
+        if (t && t->last_pass_fail.cause == SSD_RESERVE_FAIL_NONE) {
+            t->last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+        }
+        return fail_tier(t, e, n, x);
+    }
+}
+void elastic_last_pass_failure(void * p, ssd_reserve_failure * out) {
+    if (!out) { return; }
+    *out = p ? static_cast<const vk_tier *>(p)->last_pass_fail : ssd_reserve_failure{};
 }
 
 int deferred_admit(void * p, const ssd_vram_request * r, const void * up, const void * gate, const void * down,
@@ -4675,9 +4712,9 @@ const ssd_vram_prefill_api prefill_table = {
     prefill_seed_routes, prefill_seed_host, prefill_seed_wait,
 };
 const ssd_vram_elastic_api elastic_table = {
-    8, sizeof(ssd_vram_elastic_api),
+    9, sizeof(ssd_vram_elastic_api),
     elastic_phase_complete, elastic_reserve_accumulate, elastic_reserve,
-    elastic_preload_slots, elastic_preload, elastic_reserve_pass,
+    elastic_preload_slots, elastic_preload, elastic_reserve_pass, elastic_last_pass_failure,
 };
 const ssd_vram_deferred_api deferred_table = {
     3, sizeof(ssd_vram_deferred_api),

@@ -54,8 +54,14 @@ int main() {
     changed.vram_release_pass = nullptr;
     if (ssd::cpu::valid(&changed)) { return 14; }
     changed = *api;
-    changed.version = 14;
+    changed.prefill_last_reserve_failure = nullptr;
     if (ssd::cpu::valid(&changed)) { return 15; }
+    changed = *api;
+    changed.vram_last_pass_failure = nullptr;
+    if (ssd::cpu::valid(&changed)) { return 16; }
+    changed = *api;
+    changed.version = 15;
+    if (ssd::cpu::valid(&changed)) { return 17; }
     std::puts("CPU_EXECUTOR_REGISTRY_ABI_PASS");
     return 0;
 }

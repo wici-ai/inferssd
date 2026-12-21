@@ -754,6 +754,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
+    /* .graph_reserve_last_failure = */ NULL,
 };
 
 ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {

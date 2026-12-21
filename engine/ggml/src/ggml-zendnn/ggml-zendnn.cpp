@@ -420,6 +420,7 @@ static struct ggml_backend_i ggml_backend_zendnn_i = {
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
+    /* .graph_reserve_last_failure = */ NULL,
 };
 
 static ggml_guid_t ggml_backend_zendnn_guid(void) {

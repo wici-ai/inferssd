@@ -867,8 +867,7 @@ struct ggml_backend_sched {
     bool prepared_needs_realloc[GGML_SCHED_MAX_BACKENDS];
     // the first pre-allocated tensor the last split could not place: no backend of its buffer runs its op
     const struct ggml_tensor * unplaceable;
-    enum ggml_backend_sched_reserve_failure last_reserve_failure;
-    int last_reserve_failed_backend_id;
+    struct ggml_backend_sched_reserve_failure_info last_reserve_failure_info;
 
     int n_backends;
 
@@ -6245,8 +6244,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
-    sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
-    sched->last_reserve_failed_backend_id = -1;
+    sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_NONE, -1, false, false, 0 };
     sched->op_offload = op_offload;
     sched->kv_stream = new ggml_backend_sched_kv_state();
     if (const char * kv_slots_env = getenv("GGML_SCHED_KV_STREAM_SLOTS")) {
@@ -6328,10 +6326,19 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_backend_sched_kv_adjust_sizes(sched, sizes);
 }
 
-static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sched, int * failed_backend_id) {
+struct ggml_backend_sched_scratch_failure {
+    int    backend_id         = -1;
+    bool   is_memory_pressure = false;
+    bool   has_required_bytes = false;
+    size_t required_bytes     = 0;
+};
+
+static bool ggml_backend_sched_reserve_backend_scratch(
+        ggml_backend_sched_t sched,
+        struct ggml_backend_sched_scratch_failure * failure) {
     // each backend sizes its scratch memory for its splits now, rather than while the graph runs
-    if (failed_backend_id) {
-        *failed_backend_id = -1;
+    if (failure) {
+        *failure = {};
     }
     std::vector<struct ggml_cgraph *> graphs;
     for (int b = 0; b < sched->n_backends; b++) {
@@ -6346,8 +6353,21 @@ static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sche
             }
         }
         if (!backend->iface.graph_reserve(backend, graphs.data(), (int) graphs.size())) {
-            if (failed_backend_id) {
-                *failed_backend_id = b;
+            if (failure) {
+                failure->backend_id = b;
+                bool is_mem = true;
+                bool has_bytes = false;
+                size_t req_bytes = 0;
+                if (backend->iface.graph_reserve_last_failure != NULL &&
+                        backend->iface.graph_reserve_last_failure(backend, &is_mem, &has_bytes, &req_bytes)) {
+                    failure->is_memory_pressure = is_mem;
+                    failure->has_required_bytes = has_bytes;
+                    failure->required_bytes     = has_bytes ? req_bytes : 0;
+                } else {
+                    failure->is_memory_pressure = true;
+                    failure->has_required_bytes = false;
+                    failure->required_bytes     = 0;
+                }
             }
             return false;
         }
@@ -6356,15 +6376,42 @@ static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sche
     return true;
 }
 
+static void ggml_backend_sched_record_reserve_failure(
+        ggml_backend_sched_t sched,
+        bool galloc_ok,
+        const struct ggml_backend_sched_scratch_failure & scratch_fail) {
+    if (!galloc_ok) {
+        const int failed_buf = ggml_gallocr_get_last_failed_buffer(sched->galloc);
+        if (failed_buf >= 0 && failed_buf < sched->n_backends) {
+            const size_t failed_size = ggml_gallocr_get_last_failed_buffer_size(sched->galloc);
+            const bool is_mem = ggml_gallocr_get_last_failed_buffer_is_memory(sched->galloc);
+            sched->last_reserve_failure_info = {
+                GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER,
+                failed_buf,
+                is_mem,
+                failed_size > 0,
+                failed_size,
+            };
+        }
+    } else if (scratch_fail.backend_id >= 0 && scratch_fail.backend_id < sched->n_backends) {
+        sched->last_reserve_failure_info = {
+            GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH,
+            scratch_fail.backend_id,
+            scratch_fail.is_memory_pressure,
+            scratch_fail.has_required_bytes,
+            scratch_fail.required_bytes,
+        };
+    }
+}
+
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT(measure_graph);
-    sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
-    sched->last_reserve_failed_backend_id = -1;
+    sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_NONE, -1, false, false, 0 };
     ggml_backend_sched_synchronize(sched);
     ggml_backend_sched_split_graph_impl(sched, measure_graph);
     if (!ggml_backend_sched_placed(sched)) {
-        sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT;
+        sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT, -1, false, false, 0 };
         return false;
     }
     ggml_backend_sched_kv_alloc_and_bind(sched);
@@ -6374,20 +6421,11 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
         galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph,
             sched->node_backend_ids, sched->leaf_backend_ids);
     }
-    int failed_scratch = -1;
-    const bool scratch_ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched, &failed_scratch);
+    struct ggml_backend_sched_scratch_failure scratch_fail;
+    const bool scratch_ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched, &scratch_fail);
     const bool ok = galloc_ok && scratch_ok;
     if (!ok) {
-        if (!galloc_ok) {
-            const int failed_buf = ggml_gallocr_get_last_failed_buffer(sched->galloc);
-            if (failed_buf >= 0 && failed_buf < sched->n_backends) {
-                sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER;
-                sched->last_reserve_failed_backend_id = failed_buf;
-            }
-        } else if (failed_scratch >= 0 && failed_scratch < sched->n_backends) {
-            sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH;
-            sched->last_reserve_failed_backend_id = failed_scratch;
-        }
+        ggml_backend_sched_record_reserve_failure(sched, galloc_ok, scratch_fail);
         // Release dedicated KV stream rings on failed reserve so a ring allocated before
         // backend scratch reservation cannot stay pinned across caller recovery retries,
         // without silently downgrading to unpipelined mmap copies before KV spill runs.
@@ -6399,8 +6437,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
 bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes) {
     GGML_ASSERT(sched && graph && sizes);
-    sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
-    sched->last_reserve_failed_backend_id = -1;
+    sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_NONE, -1, false, false, 0 };
     // Explicit assignments mark is_reset=false without creating any copies.
     // They must survive; only an actual previous split prevents preparation.
     if (sched->is_alloc || sched->is_split || sched->prepared_graph) {
@@ -6415,7 +6452,7 @@ bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cg
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
     ggml_backend_sched_split_graph_impl(sched, graph);
     if (!ggml_backend_sched_placed(sched)) {
-        sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT;
+        sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT, -1, false, false, 0 };
         return false;
     }
     memset(sched->prepared_needs_realloc, 0, sizeof(sched->prepared_needs_realloc));
@@ -6443,8 +6480,7 @@ static bool ggml_backend_sched_is_prepared(ggml_backend_sched_t sched, struct gg
 
 bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
-    sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
-    sched->last_reserve_failed_backend_id = -1;
+    sched->last_reserve_failure_info = { GGML_BACKEND_SCHED_RESERVE_FAIL_NONE, -1, false, false, 0 };
     if (!ggml_backend_sched_is_prepared(sched, graph) || sched->prepared_reserved) {
         if (sched->prepared_graph) { ggml_backend_sched_reset(sched); }
         return false;
@@ -6464,19 +6500,10 @@ bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml
         ggml_backend_sched_synchronize(sched);
         galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
     }
-    int failed_scratch = -1;
-    const bool scratch_ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched, &failed_scratch);
+    struct ggml_backend_sched_scratch_failure scratch_fail;
+    const bool scratch_ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched, &scratch_fail);
     if (!galloc_ok || !scratch_ok) {
-        if (!galloc_ok) {
-            const int failed_buf = ggml_gallocr_get_last_failed_buffer(sched->galloc);
-            if (failed_buf >= 0 && failed_buf < sched->n_backends) {
-                sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER;
-                sched->last_reserve_failed_backend_id = failed_buf;
-            }
-        } else if (failed_scratch >= 0 && failed_scratch < sched->n_backends) {
-            sched->last_reserve_failure = GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH;
-            sched->last_reserve_failed_backend_id = failed_scratch;
-        }
+        ggml_backend_sched_record_reserve_failure(sched, galloc_ok, scratch_fail);
         (void) ggml_backend_sched_kv_unbind_and_free_rings(sched);
         ggml_backend_sched_reset(sched);
         return false;
@@ -6489,9 +6516,20 @@ enum ggml_backend_sched_reserve_failure ggml_backend_sched_get_reserve_failure(
         ggml_backend_sched_t sched,
         int * failed_backend_id) {
     if (failed_backend_id) {
-        *failed_backend_id = sched ? sched->last_reserve_failed_backend_id : -1;
+        *failed_backend_id = sched ? sched->last_reserve_failure_info.failed_backend_id : -1;
     }
-    return sched ? sched->last_reserve_failure : GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
+    return sched ? sched->last_reserve_failure_info.kind : GGML_BACKEND_SCHED_RESERVE_FAIL_NONE;
+}
+
+struct ggml_backend_sched_reserve_failure_info ggml_backend_sched_get_reserve_failure_info(
+        ggml_backend_sched_t sched) {
+    if (!sched) {
+        struct ggml_backend_sched_reserve_failure_info empty = {
+            GGML_BACKEND_SCHED_RESERVE_FAIL_NONE, -1, false, false, 0
+        };
+        return empty;
+    }
+    return sched->last_reserve_failure_info;
 }
 
 bool ggml_backend_sched_alloc_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

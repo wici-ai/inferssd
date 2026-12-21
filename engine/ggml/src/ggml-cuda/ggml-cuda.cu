@@ -498,7 +498,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
     }
 
-    bool reserve(size_t size, bool hold) override {
+    bool reserve(size_t size, bool hold, size_t * failed_bytes = nullptr, bool * is_oom = nullptr) override {
+        if (failed_bytes) { *failed_bytes = 0; }
+        if (is_oom) { *is_oom = false; }
         size = ggml_cuda_pool_alloc_size(size);
         if (arena_used != 0) {
             return arena_size - arena_used >= size; // the reservation is in use and cannot move
@@ -521,6 +523,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             arena = nullptr;
+            if (err == cudaErrorMemoryAllocation) {
+                if (is_oom) { *is_oom = true; }
+                if (failed_bytes) { *failed_bytes = size; }
+            }
             GGML_LOG_WARN("%s: device %d cannot reserve %.2f MiB for its memory pool\n", __func__, device, size/1024.0/1024.0);
             return false;
         }
@@ -765,7 +771,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         }
     }
 
-    bool reserve(size_t size, bool hold) override {
+    bool reserve(size_t size, bool hold, size_t * failed_bytes = nullptr, bool * is_oom = nullptr) override {
+        if (failed_bytes) { *failed_bytes = 0; }
+        if (is_oom) { *is_oom = false; }
         reserved = true;
         // release what is not needed (held, nothing), then map what is missing: a mapping larger than the need goes as
         // a whole
@@ -781,6 +789,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         }
         const CUresult rc = grow(bytes);
         if (rc == CUDA_ERROR_OUT_OF_MEMORY) {
+            if (is_oom) { *is_oom = true; }
+            if (failed_bytes) { *failed_bytes = bytes; }
             GGML_LOG_WARN("%s: device %d cannot reserve %.2f MiB more for its memory pool (%.2f MiB)\n",
                 __func__, device, bytes/1024.0/1024.0, pool_size/1024.0/1024.0);
             return false;
@@ -6589,6 +6599,9 @@ static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tenso
 // if that is not enough, the failure is reported to the scheduler.
 static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->last_reserve_fail_is_memory = false;
+    cuda_ctx->last_reserve_fail_has_bytes = false;
+    cuda_ctx->last_reserve_fail_bytes     = 0;
     ggml_cuda_set_device(cuda_ctx->device);
 
     // the ops release what they take from the pool when they return, while the bounded Q8_1
@@ -6630,7 +6643,12 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
     if (!pool_ready) {
         ggml_backend_cuda_synchronize(backend);
     }
-    if (!pool.reserve(size, cuda_ctx->pool_hold)) {
+    size_t failed_bytes = 0;
+    bool is_oom = false;
+    if (!pool.reserve(size, cuda_ctx->pool_hold, &failed_bytes, &is_oom)) {
+        cuda_ctx->last_reserve_fail_is_memory = is_oom;
+        cuda_ctx->last_reserve_fail_has_bytes = is_oom && failed_bytes > 0;
+        cuda_ctx->last_reserve_fail_bytes     = failed_bytes;
         return false;
     }
     if (held != SIZE_MAX && pool.capacity() < held) {
@@ -6657,11 +6675,29 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
         const auto status = cuda_ctx->ensure_cublas_handle(cuda_ctx->device);
         if (status != CUBLAS_STATUS_SUCCESS) {
             (void) cudaGetLastError();
+            cuda_ctx->last_reserve_fail_is_memory = (status == CUBLAS_STATUS_ALLOC_FAILED);
+            cuda_ctx->last_reserve_fail_has_bytes = false;
+            cuda_ctx->last_reserve_fail_bytes     = 0;
             GGML_LOG_ERROR("%s: cuBLAS handle reserve failed: %s\n", __func__, cublas_get_error_str(status));
             return false;
         }
         GGML_LOG_INFO("%s: device %d prepared cuBLAS handle for prefill\n", __func__, cuda_ctx->device);
     }
+    return true;
+}
+
+static bool ggml_backend_cuda_graph_reserve_last_failure(
+        ggml_backend_t backend,
+        bool * is_memory_pressure,
+        bool * has_required_bytes,
+        size_t * required_bytes) {
+    const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (!cuda_ctx) {
+        return false;
+    }
+    if (is_memory_pressure) { *is_memory_pressure = cuda_ctx->last_reserve_fail_is_memory; }
+    if (has_required_bytes) { *has_required_bytes = cuda_ctx->last_reserve_fail_has_bytes; }
+    if (required_bytes)     { *required_bytes     = cuda_ctx->last_reserve_fail_bytes; }
     return true;
 }
 
@@ -6683,6 +6719,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
     /* .graph_reserve           = */ ggml_backend_cuda_graph_reserve,
+    /* .graph_reserve_last_failure = */ ggml_backend_cuda_graph_reserve_last_failure,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

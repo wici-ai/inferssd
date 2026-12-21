@@ -3010,8 +3010,11 @@ int elastic_reserve_pass(void * context, int tokens, char *, size_t) {
     self(context)->reserve_pass(tokens, /*shrink=*/true);
     return 0;
 }
-const ssd_vram_elastic_api elastic_table = { 8, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
-    elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass };
+void elastic_last_pass_failure(void *, ssd_reserve_failure * out) {
+    if (out) { *out = {}; }
+}
+const ssd_vram_elastic_api elastic_table = { 9, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
+    elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass, elastic_last_pass_failure };
 
 int host_available(void * context) {
     const auto & l = *self(context);

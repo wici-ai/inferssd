@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-ssd/gpu/source.h"
+#include "ggml-ssd/gpu/vram-tier-api.h"
 #include "ggml-ssd/host/cache-stats.h"
 #include "ggml-ssd/store/expert-layout.h"
 
@@ -102,6 +103,9 @@ GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_accumulator(
 // Zero releases idle host imports for a heap recheck while keeping the current pass reserved.
 GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_pass(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size);
+// Structured cause and full deficit of the most recent ssd_cpu_sink_vram_reserve_pass() call.
+GGML_BACKEND_API void ssd_cpu_sink_vram_last_pass_failure(
+        struct ssd_cpu_sink * sink, struct ssd_reserve_failure * out);
 // Roll back a refused graph's pass, including its GPU working memory and idle imports.
 GGML_BACKEND_API bool ssd_cpu_sink_vram_release_pass(
         struct ssd_cpu_sink * sink, char * error, size_t error_size);

@@ -50,6 +50,10 @@ GGML_BACKEND_API bool ssd_cpu_prefill_reserve(
         struct ssd_cpu_prefill * prefill, int ntokens, int nslots, bool swiglu, bool post_exp_norm,
         uint64_t * held_bytes, char * error, size_t error_size);
 
+// Structured cause and full deficit of the most recent ssd_cpu_prefill_reserve() call.
+GGML_BACKEND_API void ssd_cpu_prefill_last_reserve_failure(
+        struct ssd_cpu_prefill * prefill, struct ssd_reserve_failure * out);
+
 // Release every workspace buffer held by `prefill` back to the OS immediately (for example between prefill_refit
 // probes, after a refused graph reserve, or when leaving the prefill phase for decode). Safe on null or empty.
 GGML_BACKEND_API void ssd_cpu_prefill_release(struct ssd_cpu_prefill * prefill);

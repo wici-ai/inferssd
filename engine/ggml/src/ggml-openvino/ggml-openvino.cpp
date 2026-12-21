@@ -646,6 +646,7 @@ static const ggml_backend_i ggml_backend_openvino_interface = {
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
+    /* .graph_reserve_last_failure = */ NULL,
 };
 
 int ggml_backend_openvino_get_device_count() {

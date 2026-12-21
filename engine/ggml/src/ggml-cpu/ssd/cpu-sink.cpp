@@ -644,6 +644,7 @@ struct ssd_cpu_sink {
     std::vector<uint8_t> prefill_admit_copied;
     sink_cache cache;
     sink_vram vram;
+    ssd_reserve_failure last_pass_fail = {};
     uint64_t ledger_refusals = 0; // make_room answers that were no
     bool margin_boundary = false; // the last token boundary the margin saw was a decode token
     uint64_t margin_epoch = 0, margin_token = 0;
@@ -5089,7 +5090,26 @@ void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const st
     if (!bytes) { grow(); return; }
     auto ticket = sink->cache.ledger.client->take(sink->cache.allocation_cost(bytes), 0,
         pass ? ssd::host::requester::pass : ssd::host::requester::outside, false, ssd::host::allocation_class::tracked);
-    if (!ticket) { throw std::runtime_error(ticket.error); }
+    if (!ticket) {
+        ssd_reserve_failure fail = {};
+        fail.host_pool = true;
+        if (ticket.code == ssd::status::resource) {
+            fail.cause = SSD_RESERVE_FAIL_RESOURCE;
+            const auto & obs = ticket.value.observation();
+            const uint64_t deficit = pass
+                ? std::max(obs.limits_shortage, obs.cgroup_shortage)
+                : obs.limits_shortage;
+            const bool has_pressure = obs.limits == ssd::host::room_pressure ||
+                (pass && obs.cgroup == ssd::host::room_pressure);
+            if (has_pressure && deficit > 0) {
+                fail.has_deficit   = true;
+                fail.deficit_bytes = deficit;
+            }
+        } else {
+            fail.cause = SSD_RESERVE_FAIL_OTHER;
+        }
+        throw ssd_host_grow_error(ticket.error, fail);
+    }
     grow();
     ticket.value.commit();
 }
@@ -5862,6 +5882,7 @@ extern "C" bool ssd_cpu_sink_vram_reserve_pass(
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
+    sink->last_pass_fail = {};
     try {
         // tokens <= 0 is an explicit shrinking-refit / device-working-set release signal from
         // prefill_refit() or reserve_compute_graph(): release idle RAM-cache host imports without
@@ -5877,7 +5898,23 @@ extern "C" bool ssd_cpu_sink_vram_reserve_pass(
         sink->vram.reserve_pass(tokens);
         return true;
     }
-    catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
+    catch (const std::exception & e) {
+        sink->vram.last_pass_failure(&sink->last_pass_fail);
+        if (sink->last_pass_fail.cause == SSD_RESERVE_FAIL_NONE) {
+            sink->last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+        }
+        sink_error(error, error_size, e.what());
+        return false;
+    }
+}
+
+extern "C" void ssd_cpu_sink_vram_last_pass_failure(
+        struct ssd_cpu_sink * sink, struct ssd_reserve_failure * out) {
+    if (!out) { return; }
+    *out = {};
+    if (!sink) { return; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    *out = sink->last_pass_fail;
 }
 
 extern "C" bool ssd_cpu_sink_vram_release_pass(struct ssd_cpu_sink * sink, char * error, size_t error_size) {

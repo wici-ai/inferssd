@@ -2152,6 +2152,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .event_wait              = */ nullptr,
     /* .graph_optimize          = */ nullptr,
     /* .graph_reserve           = */ nullptr,
+    /* .graph_reserve_last_failure = */ nullptr,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

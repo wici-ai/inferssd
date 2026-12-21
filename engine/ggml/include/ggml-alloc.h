@@ -90,6 +90,8 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t   ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 GGML_API int      ggml_gallocr_get_last_failed_buffer(ggml_gallocr_t galloc);
+GGML_API size_t   ggml_gallocr_get_last_failed_buffer_size(ggml_gallocr_t galloc);
+GGML_API bool     ggml_gallocr_get_last_failed_buffer_is_memory(ggml_gallocr_t galloc);
 GGML_API uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc);
 GGML_API bool     ggml_gallocr_buffers_stateless(ggml_gallocr_t galloc);
 

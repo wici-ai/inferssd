@@ -173,9 +173,10 @@ struct sink_vram {
         }
         if (configuration.gpu.elastic) {
             elastic = configuration.gpu.elastic;
-            if (!elastic || elastic->version != 8 || elastic->size != sizeof(*elastic) ||
+            if (!elastic || elastic->version != 9 || elastic->size != sizeof(*elastic) ||
                     !elastic->phase_complete || !elastic->reserve_accumulate || !elastic->reserve ||
-                    !elastic->preload_slots || !elastic->preload || !elastic->reserve_pass) {
+                    !elastic->preload_slots || !elastic->preload || !elastic->reserve_pass ||
+                    !elastic->last_pass_failure) {
                 throw std::runtime_error("GPU tier elastic lifecycle ABI mismatch");
             }
         }
@@ -325,6 +326,13 @@ struct sink_vram {
         if (!context || !elastic || !prefill_enabled) { return; }
         char error[512] = {};
         check(elastic->reserve_pass(context, tokens, error, sizeof(error)), error);
+    }
+    void last_pass_failure(ssd_reserve_failure * out) const {
+        if (!out) { return; }
+        *out = {};
+        if (context && elastic && elastic->last_pass_failure) {
+            elastic->last_pass_failure(context, out);
+        }
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {

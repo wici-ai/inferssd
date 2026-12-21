@@ -545,7 +545,8 @@ private:
     struct reserve_failure_info {
         reserve_failure_kind kind                    = reserve_failure_kind::none;
         bool                 host_constrained        = false;
-        bool                 kv_compression_feasible = true;
+        bool                 has_shortfall           = false;
+        bool                 kv_compression_feasible = false;
         ggml_backend_dev_t   limiting_dev            = nullptr;
         uint64_t             shortfall_bytes         = 0;
     };

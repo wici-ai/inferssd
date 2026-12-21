@@ -381,6 +381,7 @@ ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
         /* .event_wait         = */ nullptr,
         /* .graph_optimize     = */ nullptr,
         /* .graph_reserve      = */ nullptr,
+        /* .graph_reserve_last_failure = */ nullptr,
     };
     static ggml_guid guid = { 0x47, 0x4c, 0x55, 0x4d, 0x41, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x01 };
     return new ggml_backend{ &guid, iface, dev, ctx };

@@ -351,6 +351,14 @@ extern "C" {
         GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH   = 3,
     };
 
+    struct ggml_backend_sched_reserve_failure_info {
+        enum ggml_backend_sched_reserve_failure kind;
+        int    failed_backend_id;
+        bool   is_memory_pressure; // true for confirmed allocation OOM; false for placement, buffer cap, or driver error
+        bool   has_required_bytes; // true iff required_bytes is the exact failed allocation size against current free memory
+        size_t required_bytes;     // exact failed allocation size when has_required_bytes is true
+    };
+
     GGML_API bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);
     GGML_API bool ggml_backend_sched_prepared_needs_realloc(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
@@ -360,6 +368,8 @@ extern "C" {
     GGML_API enum ggml_backend_sched_reserve_failure ggml_backend_sched_get_reserve_failure(
         ggml_backend_sched_t sched,
         int * failed_backend_id);
+    GGML_API struct ggml_backend_sched_reserve_failure_info ggml_backend_sched_get_reserve_failure_info(
+        ggml_backend_sched_t sched);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);

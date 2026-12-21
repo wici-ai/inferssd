@@ -233,6 +233,7 @@ struct ssd_cpu_prefill {
     bool bf16_up = false, bf16_gate = false, bf16_down = false;
     bool group_trace = false;
     ssd_cpu_prefill_stats current = {};
+    ssd_reserve_failure last_reserve_fail = {};
 
     explicit ssd_cpu_prefill(ssd_cpu_sink * shared_sink) : sink(shared_sink) {
         group_trace = ssd_cpu_sink_debug(sink).trace;
@@ -719,11 +720,13 @@ extern "C" bool ssd_cpu_prefill_reserve(struct ssd_cpu_prefill * prefill, int nt
     prefill_error(error, error_size, "");
     if (held_bytes) { *held_bytes = 0; }
     if (!prefill) { prefill_error(error, error_size, "null CPU prefill"); return false; }
+    std::lock_guard<std::mutex> serial(prefill->mutex);
+    prefill->last_reserve_fail = {};
     if (ntokens < 1 || nslots < 0 || nslots > 16) {
+        prefill->last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, true };
         prefill_error(error, error_size, "CPU prefill reserve requires a positive token count and 0..16 slots");
         return false;
     }
-    std::lock_guard<std::mutex> serial(prefill->mutex);
     try {
         prefill->reserve(ntokens, nslots, swiglu, post_exp_norm);
         if (held_bytes) {
@@ -732,10 +735,28 @@ extern "C" bool ssd_cpu_prefill_reserve(struct ssd_cpu_prefill * prefill, int nt
                 prefill->quant_hidden.capacity() + prefill->quant_input.capacity();
         }
         return true;
+    } catch (const ssd_host_grow_error & e) {
+        prefill->last_reserve_fail = e.failure;
+        prefill_error(error, error_size, e.what());
+        return false;
+    } catch (const std::bad_alloc & e) {
+        prefill->last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, true };
+        prefill_error(error, error_size, e.what());
+        return false;
     } catch (const std::exception & e) {
+        prefill->last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, true };
         prefill_error(error, error_size, e.what());
         return false;
     }
+}
+
+extern "C" void ssd_cpu_prefill_last_reserve_failure(
+        struct ssd_cpu_prefill * prefill, struct ssd_reserve_failure * out) {
+    if (!out) { return; }
+    *out = {};
+    if (!prefill) { return; }
+    std::lock_guard<std::mutex> serial(prefill->mutex);
+    *out = prefill->last_reserve_fail;
 }
 
 extern "C" void ssd_cpu_prefill_release(struct ssd_cpu_prefill * prefill) {

@@ -4372,6 +4372,7 @@ static ggml_backend_i ggml_backend_opencl_i = {
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
+    /* .graph_reserve_last_failure = */ NULL,
 };
 
 ggml_backend_t ggml_backend_opencl_init(void) {
