@@ -196,9 +196,9 @@ int arena_populate_select_threads(int max_threads, double (*measure)(int, void *
         return max_threads;
     }
 
-    // 5% exceeds normal ~2-3% per-window macOS page-fault timing jitter on 64 MiB slices;
+    // 2% exceeds normal per-window jitter on 256+ MiB slices (~3.5+ ms on M5 Max);
     // an 8% drop signals descending past the contention-free throughput band.
-    constexpr double scale_margin = 1.05;
+    constexpr double scale_margin = 1.02;
     constexpr double drop_ratio   = 0.92;
 
     struct sample {
@@ -216,7 +216,7 @@ int arena_populate_select_threads(int max_threads, double (*measure)(int, void *
             best_bw = bw;
             best_w = cur;
         }
-        // Fast-exit when full concurrency beats half concurrency by >5% (no VM contention).
+        // Fast-exit when full concurrency beats half concurrency by >2% (no VM contention).
         if (samples.size() == 2 && samples[0].bw > bw * scale_margin) {
             return max_threads;
         }
@@ -298,15 +298,20 @@ struct populate_pool {
     size_t n_chunk = 0;
     size_t chunk_bytes = 0;
     size_t active_workers = 0;
-    size_t ready = 0;
-    size_t remaining = 0;
+    std::atomic<size_t> remaining{0};
     uint64_t generation = 0;
     bool stop = false;
+    bool stop_after_work = false;
     std::atomic<bool> touched{false};
 
     explicit populate_pool(size_t page_bytes) : page(page_bytes) {}
 
     ~populate_pool() {
+        shutdown();
+    }
+
+    void shutdown() {
+        if (threads.empty()) { return; }
         {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
@@ -315,6 +320,7 @@ struct populate_pool {
         for (auto & t : threads) {
             if (t.joinable()) { t.join(); }
         }
+        threads.clear();
     }
 
     size_t grow(size_t target_workers) {
@@ -327,49 +333,51 @@ struct populate_pool {
                     const size_t id = threads.size() + 1;
                     threads.emplace_back([this, id, initial_gen]() {
                         uint64_t seen = initial_gen;
-                        {
-                            std::lock_guard<std::mutex> lock(mutex);
-                            ++ready;
-                            cv_done.notify_one();
-                        }
                         for (;;) {
                             size_t active = 0;
                             const arena_span * spans = nullptr;
                             size_t n_spans = 0;
                             size_t total_bytes = 0;
+                            bool exit_after = false;
                             {
                                 std::unique_lock<std::mutex> lock(mutex);
                                 cv_work.wait(lock, [&] {
-                                    return stop || (generation != seen && id < active_workers);
+                                    return stop || (generation != seen && (id < active_workers || stop_after_work));
                                 });
                                 if (stop) { return; }
                                 seen = generation;
+                                exit_after = stop_after_work;
+                                if (id >= active_workers) {
+                                    if (exit_after) { return; }
+                                    continue;
+                                }
                                 active = active_workers;
                                 spans = chunk;
                                 n_spans = n_chunk;
                                 total_bytes = chunk_bytes;
                             }
                             populate_slice(spans, n_spans, total_bytes, page, id, active, touched);
-                            {
+                            if (exit_after) {
+                                return;
+                            }
+                            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                                 std::lock_guard<std::mutex> lock(mutex);
-                                if (--remaining == 0) {
-                                    cv_done.notify_one();
-                                }
+                                cv_done.notify_one();
                             }
                         }
                     });
                 }
             } catch (...) {}
-            std::unique_lock<std::mutex> lock(mutex);
-            cv_done.wait(lock, [&] { return ready == threads.size(); });
         }
         return std::min(target_workers, threads.size() + 1);
     }
 
-    size_t run(const arena_span * spans, size_t n_spans, size_t total_bytes, size_t requested_workers) {
+    size_t run(const arena_span * spans, size_t n_spans, size_t total_bytes, size_t requested_workers,
+               bool final_pass = false) {
         const size_t workers = std::max<size_t>(1, grow(requested_workers));
         if (workers == 1) {
             populate_slice(spans, n_spans, total_bytes, page, 0, 1, touched);
+            if (final_pass) { shutdown(); }
             return 1;
         }
         {
@@ -378,14 +386,22 @@ struct populate_pool {
             n_chunk = n_spans;
             chunk_bytes = total_bytes;
             active_workers = workers;
-            remaining = workers - 1;
+            stop_after_work = final_pass;
+            if (!final_pass) {
+                remaining.store(workers - 1, std::memory_order_relaxed);
+            }
             ++generation;
         }
         cv_work.notify_all();
         populate_slice(spans, n_spans, total_bytes, page, 0, workers, touched);
-        {
+        if (final_pass) {
+            for (auto & t : threads) {
+                if (t.joinable()) { t.join(); }
+            }
+            threads.clear();
+        } else {
             std::unique_lock<std::mutex> lock(mutex);
-            cv_done.wait(lock, [&] { return remaining == 0; });
+            cv_done.wait(lock, [&] { return remaining.load(std::memory_order_acquire) == 0; });
         }
         return workers;
     }
@@ -438,23 +454,29 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
     const size_t max_workers = std::min<size_t>(size_t(std::max(1, max_threads)), std::max<size_t>(1, total_pages));
 
 #if defined(__APPLE__)
-    // Amortization crossover:
-    // - 16 MiB warmup (1,024 macOS 16 KiB pages) runs at full concurrency after a single pool spawn.
-    // - Each 64 MiB probe (4,096 pages) lasts ~0.8-1.2 ms at 50-80 GiB/s, >40x the ~20 us barrier cost.
-    // - On non-contended Macs fast-exit touches only one 64 MiB half-width window (~0.2-0.4 ms delta);
-    //   at >= 8 GiB (~107 ms on M5 Max) that is <0.4% overhead, while a 5-probe descent (320 MiB = 3.9%)
-    //   repays itself whenever contention exceeds ~10%. Smaller arenas bypass probing with zero overhead.
-    constexpr size_t probe_min_arena = size_t(8) << 30;
+    // Amortization & per-slot Mach VM object geometry:
+    // - On macOS each cache slot is a separate mmap VMA (~14-16 MiB in production MoE caches).
+    //   Sizing each probe window to at least 16 MiB per worker (256-288 MiB) ensures workers fault
+    //   distinct Mach VM objects just as they do during the multi-GiB bulk pass, preventing false
+    //   per-object lock contention that occurs with smaller windows.
+    // - 16 MiB warmup pipelines helper-thread startup (no separate ready barrier) and primes VM state.
+    // - At >= 16 GiB, fast-exit touches one half-width window (~1.8% of 16 GiB, ~0.3 ms delta out of
+    //   >210 ms), while the bulk pass joins workers directly on exit with no extra teardown wakeup.
+    //   Smaller arenas (< 16 GiB) run directly in one pass with zero probe or pool overhead.
+    constexpr size_t probe_min_arena = size_t(16) << 30;
     constexpr size_t warmup_bytes    = size_t(16) << 20;
-    constexpr size_t probe_bytes     = size_t(64) << 20;
     if (max_workers > 4 && total_bytes >= probe_min_arena) {
         populate_pool pool(page);
         const size_t pool_workers = std::max<size_t>(1, pool.grow(max_workers));
+        const size_t target_probe = std::min<size_t>(
+            size_t(288) << 20,
+            std::max<size_t>(size_t(256) << 20, pool_workers * (size_t(16) << 20)));
+        const size_t probe_bytes = std::max(page, std::min(target_probe, (total_bytes / 16) & ~(page - 1)));
         span_cursor cursor{ spans, n_spans };
         std::vector<arena_span> slice;
         slice.reserve(n_spans);
 
-        // Warm up Mach VM object / page-table state at full concurrency before timing probes.
+        // Warm up Mach VM object / page-table state and pipeline worker boot at full concurrency.
         const size_t warm = cursor.take(warmup_bytes, slice);
         if (warm > 0) { pool.run(slice.data(), slice.size(), warm, pool_workers); }
 
@@ -479,7 +501,7 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
         const size_t rest = cursor.take(total_bytes, slice);
         size_t used = best_workers;
         if (rest > 0) {
-            used = pool.run(slice.data(), slice.size(), rest, best_workers);
+            used = pool.run(slice.data(), slice.size(), rest, best_workers, /*final_pass=*/true);
         }
         if (out_threads) { *out_threads = used; }
         return !pool.touched.load(std::memory_order_relaxed);

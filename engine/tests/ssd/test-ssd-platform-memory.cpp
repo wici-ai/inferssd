@@ -235,9 +235,9 @@ static void test_arena_populate_parallel() {
         require(c.probed == std::vector<int>({18, 9}), "scaling curve fast-exits after two probes");
     }
 
-    // Shallow scaling curve: checks 4 when 18 vs 9 is within 5%, then keeps 18 without midpoint probes.
+    // Shallow scaling curve: checks 4 when 18 vs 9 is within 2%, then keeps 18 without midpoint probes.
     {
-        curve_ctx c{ { {4, 62.0}, {9, 76.0}, {18, 78.0} }, {} };
+        curve_ctx c{ { {4, 62.0}, {9, 77.0}, {18, 78.0} }, {} };
         require(arena_populate_select_threads(18, eval_curve, &c) == 18, "shallow scaling curve keeps all 18 threads");
         require(c.probed == std::vector<int>({18, 9, 4}), "shallow scaling curve checks 4 then keeps 18");
     }

@@ -66,7 +66,7 @@ struct arena_span {
 };
 
 // Populates every committed span in spans using up to max_threads threads.
-// On macOS, when max_threads > 4 and the spans total at least 8 GiB, measures
+// On macOS, when max_threads > 4 and the spans total at least 16 GiB, measures
 // first-touch scaling on the opening slices of the spans themselves and runs
 // the rest at the fastest measured concurrency. Smaller arenas and non-Apple
 // platforms run directly in one pass without probe or pool overhead. Writes
