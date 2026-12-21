@@ -36,6 +36,7 @@ from inferssd.launch.types import (
     Threads,
 )
 from inferssd.machine.identity import TIER_BACKENDS
+from inferssd.platform.resources import systemd_memory_scope_command
 from inferssd.strategy.inputs import (
     ModelFacts,
     combine_paired_facts,
@@ -1028,19 +1029,7 @@ def _resolve(
         cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
     command = server(value, threads, planned, settings, telemetry)
     if platform == "linux" and not contained:
-        s.scope = (
-            ["systemd-run"]
-            + (["--user"] if uid != 0 else [])
-            + [
-                "--scope",
-                "--quiet",
-                "--unit=inferssd-pending.scope",
-                "-p",
-                "MemoryMax=" + str(memory),
-                "-p",
-                "MemorySwapMax=0",
-            ]
-        )
+        s.scope = systemd_memory_scope_command(memory, uid=cast(int, uid))
     # Elsewhere Flash Attention keeps the server's auto choice, on for each layer
     # whose device runs it (every CPU layer), and the settings' host.budget_mib,
     # passed as given, bounds the process in place of a scope.

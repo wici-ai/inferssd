@@ -1,4 +1,4 @@
-"""The inferssd command: serve, cli and profile."""
+"""The inferssd command: serve, cli, profile and diffusion."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from typing import Optional
 
 from inferssd.app.command import add_commands as add_app_commands
 from inferssd.app.command import run as run_app
+from inferssd.diffusion.command import add_diffusion_command
+from inferssd.diffusion.command import run as run_diffusion
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
 from inferssd.version import line, report
@@ -32,7 +34,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         value = report()
         print(json.dumps(value) if "--json" in arguments else line(value))
         return 0
-    parser = argparse.ArgumentParser(description="Run large GGUF models from SSD")
+    parser = argparse.ArgumentParser(description="Run large models from SSD")
     parser.add_argument(
         "--version",
         action="store_true",
@@ -42,10 +44,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     add_app_commands(commands)
     add_profile_command(commands)
+    add_diffusion_command(commands)
     args = parser.parse_args(argv)
     if args.command == "profile":
         try:
             return run_profile(args)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(str(error))
+    if args.command == "diffusion":
+        try:
+            return run_diffusion(args)
         except (OSError, ValueError, RuntimeError) as error:
             parser.error(str(error))
     try:

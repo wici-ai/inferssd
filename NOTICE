@@ -236,6 +236,14 @@ there are licensed under Apache-2.0.
    adapted from revision f5262a7d978e392f50db947af8769dd1ac7e10c1.
    Copyright 2026 Zellige. Licensed under Apache-2.0 (see LICENSE).
 
+8. ssdiffuse
+   https://github.com/samuelyeung03/ssdiffuse
+   Source revision 6bfbec06 (Apache-2.0). The diffusion weight direct-I/O
+   prefetch engine in framework/src/inferssd/diffusion/ and its tests under
+   framework/tests/test_diffusion_*.py are adapted from ssdiffuse.
+   Copyright 2026 Samuel Man Hin Yeung.
+   Licensed under the Apache License, Version 2.0 (see LICENSE).
+
 Historical note: reference float math
 -------------------------------------
 

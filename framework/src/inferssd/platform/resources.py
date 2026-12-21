@@ -11,7 +11,7 @@ import re
 import socket
 import struct
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
@@ -58,6 +58,114 @@ def scope_pids(root: Path) -> set[int]:
     return found
 
 
+def systemd_memory_scope_command(
+    memory_budget_bytes: int,
+    *,
+    uid: int,
+    unit: str = "inferssd-pending.scope",
+) -> list[str]:
+    """Build the systemd-run command for a zero-swap, hard-limited Linux cgroup v2 scope."""
+    return (
+        ["systemd-run"]
+        + (["--user"] if uid != 0 else [])
+        + [
+            "--scope",
+            "--quiet",
+            f"--unit={unit}",
+            "-p",
+            f"MemoryMax={memory_budget_bytes}",
+            "-p",
+            "MemorySwapMax=0",
+        ]
+    )
+
+
+def inspect_linux_cgroup_scope(
+    memory_budget_bytes: int,
+    *,
+    mount: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    expected_scope: Optional[Path] = None,
+    baseline: Optional[Mapping[str, Any]] = None,
+    allow_oom_change: bool = False,
+) -> dict[str, Any]:
+    """Verify this process runs inside a Linux cgroup v2 hard memory limit with zero swap.
+
+    Enforces leaf memory.max, memory.swap.max == 0, memory.peak availability, ancestor
+    memory.max / memory.swap.max bounds, and ancestor + leaf memory.events oom/oom_kill
+    counters. When BASELINE is provided, verifies ancestor stability and (unless
+    ALLOW_OOM_CHANGE is true) fails if any ancestor or leaf OOM counter changed.
+    """
+    raw = proc_cgroup_path.read_text()
+    paths = [x[3:] for x in raw.splitlines() if x.startswith("0::")]
+    if len(paths) != 1 or ".." in Path(paths[0]).parts:
+        raise ValueError("one visible cgroup v2 scope is required")
+    scope = mount / paths[0].lstrip("/")
+    if expected_scope is not None and scope != expected_scope:
+        raise RuntimeError("worker resource scope changed")
+    current, ancestors = scope, []
+    while True:
+        row: dict[str, Any] = {"path": str(current)}
+        for name in (
+            "memory.max",
+            "memory.swap.max",
+            "memory.current",
+            "memory.peak",
+            "memory.events",
+        ):
+            path = current / name
+            if path.exists():
+                row[name] = path.read_text().strip()
+        ancestors.append(row)
+        if current == mount:
+            break
+        current = current.parent
+    limits = [int(r["memory.max"]) for r in ancestors if r.get("memory.max", "max") != "max"]
+    swap = [
+        int(r["memory.swap.max"]) for r in ancestors if r.get("memory.swap.max", "max") != "max"
+    ]
+    if not limits or min(limits) != memory_budget_bytes or not swap or min(swap) != 0:
+        raise RuntimeError("actual ancestor memory budget or zero-swap contract differs")
+    if (
+        ancestors[0].get("memory.max") != str(memory_budget_bytes)
+        or ancestors[0].get("memory.swap.max") != "0"
+        or "memory.peak" not in ancestors[0]
+    ):
+        raise RuntimeError("actual worker scope must carry the hard memory budget and zero swap")
+    for row in ancestors:
+        if "memory.max" not in row:
+            continue
+        counters = dict(line.split() for line in row.get("memory.events", "").splitlines())
+        if not {"oom", "oom_kill"} <= counters.keys():
+            raise RuntimeError("ancestor OOM counters unavailable")
+    oom_deltas: dict[str, dict[str, int]] = {}
+    if baseline is not None:
+        before = baseline["ancestors"]
+        if len(before) != len(ancestors):
+            raise RuntimeError("resource ancestors changed")
+        for left, right in zip(before, ancestors):
+            a = dict(line.split() for line in left.get("memory.events", "").splitlines())
+            b = dict(line.split() for line in right.get("memory.events", "").splitlines())
+            if left["path"] != right["path"]:
+                raise RuntimeError("resource OOM counters changed")
+            delta = {
+                k: int(b.get(k, "0")) - int(a.get(k, "0"))
+                for k in ("oom", "oom_kill", "oom_group_kill")
+                if a.get(k, "0") != b.get(k, "0")
+            }
+            if delta:
+                oom_deltas[right["path"]] = delta
+                if not allow_oom_change:
+                    raise RuntimeError("resource OOM counters changed")
+    return {
+        "enforcement": "cgroup-v2 hard limit; zero swap",
+        "scope": str(scope),
+        "raw_cgroup": raw,
+        "ancestors": ancestors,
+        "oom_deltas": oom_deltas,
+    }
+
+
 class Resources:
     def __init__(self, policy: Policy) -> None:
         self.policy = policy
@@ -94,68 +202,15 @@ class Resources:
         return value
 
     def linux(self, pid: Optional[int]) -> dict[str, Any]:
-        mount = Path("/sys/fs/cgroup")
-        raw = Path("/proc/self/cgroup").read_text()
-        paths = [x[3:] for x in raw.splitlines() if x.startswith("0::")]
-        if len(paths) != 1 or ".." in Path(paths[0]).parts:
-            raise ValueError("one visible cgroup v2 scope is required")
-        scope = mount / paths[0].lstrip("/")
-        if self.scope is not None and scope != self.scope:
-            raise RuntimeError("worker resource scope changed")
+        inspected = inspect_linux_cgroup_scope(
+            self.policy.memory_budget_bytes,
+            expected_scope=self.scope,
+            baseline=self.baseline,
+        )
+        scope = Path(inspected["scope"])
         self.scope = scope
-        current, ancestors = scope, []
-        while True:
-            row: dict[str, Any] = {"path": str(current)}
-            for name in (
-                "memory.max",
-                "memory.swap.max",
-                "memory.current",
-                "memory.peak",
-                "memory.events",
-            ):
-                path = current / name
-                if path.exists():
-                    row[name] = path.read_text().strip()
-            ancestors.append(row)
-            if current == mount:
-                break
-            current = current.parent
-        limits = [int(r["memory.max"]) for r in ancestors if r.get("memory.max", "max") != "max"]
-        swap = [
-            int(r["memory.swap.max"]) for r in ancestors if r.get("memory.swap.max", "max") != "max"
-        ]
-        if (
-            not limits
-            or min(limits) != self.policy.memory_budget_bytes
-            or not swap
-            or min(swap) != 0
-        ):
-            raise RuntimeError("actual ancestor memory budget or zero-swap contract differs")
-        if (
-            ancestors[0].get("memory.max") != str(self.policy.memory_budget_bytes)
-            or ancestors[0].get("memory.swap.max") != "0"
-            or "memory.peak" not in ancestors[0]
-        ):
-            raise RuntimeError(
-                "actual worker scope must carry the hard memory budget and zero swap"
-            )
-        for row in ancestors:
-            if "memory.max" not in row:
-                continue
-            counters = dict(line.split() for line in row.get("memory.events", "").splitlines())
-            if not {"oom", "oom_kill"} <= counters.keys():
-                raise RuntimeError("ancestor OOM counters unavailable")
-        if self.baseline is not None:
-            before = self.baseline["ancestors"]
-            if len(before) != len(ancestors):
-                raise RuntimeError("resource ancestors changed")
-            for left, right in zip(before, ancestors):
-                a = dict(line.split() for line in left.get("memory.events", "").splitlines())
-                b = dict(line.split() for line in right.get("memory.events", "").splitlines())
-                if left["path"] != right["path"] or any(
-                    a.get(k, "0") != b.get(k, "0") for k in ("oom", "oom_kill", "oom_group_kill")
-                ):
-                    raise RuntimeError("resource OOM counters changed")
+        raw = inspected["raw_cgroup"]
+        ancestors = inspected["ancestors"]
         if pid is not None:
             if Path(f"/proc/{pid}/cgroup").read_text() != raw:
                 raise RuntimeError("server escaped its owned resource scope")
@@ -175,7 +230,7 @@ class Resources:
             if len(line.split()) >= 2
         )
         return {
-            "enforcement": "cgroup-v2 hard limit; zero swap",
+            "enforcement": inspected["enforcement"],
             "scope": str(scope),
             "ancestors": ancestors,
             "available_bytes": memory["MemAvailable:"] * 1024,

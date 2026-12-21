@@ -30,6 +30,7 @@
 ## Architecture & internals
 
 - [How it works](architecture/overview.md): expert sources, caches, GPU VRAM tier / GPU lane, batching, and module boundaries.
+- [Diffusion SSD prefetch](architecture/diffusion-prefetch.md): direct NVMe block streaming for Diffusion Transformers, coalesced `ReadSpan`s, native `libinferssd_io` read-ring bridge, profile-grounded I/O policy, and `inferssd diffusion` CLI.
 - [Native observations](architecture/native-observations.md): per-layer routes, costs, and prefill summaries in native events.
 - [Typed reader configuration](architecture/ssd-reader-configuration.md): reader settings, ownership, and test fixtures.
 - Architecture decisions: [owned runtime](architecture/adr/0001-owned-runtime.md), [I/O boundaries](architecture/adr/0002-io-boundaries.md) (superseded by [one read ring per OS](architecture/adr/0005-one-read-ring.md)), [resource admission](architecture/adr/0003-resource-admission.md), and [configuration and evidence](architecture/adr/0004-configuration-and-evidence.md).
