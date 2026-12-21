@@ -23,3 +23,9 @@ inferssd diffusion isolated-read /path/to/model.safetensors --profile /path/to/m
 ## Shared Linux cgroup v2 scope contract
 
 `inferssd.platform.resources` exposes `systemd_memory_scope_command` and `inspect_linux_cgroup_scope` (reused by `inferssd.launch.typed` and `Resources.linux`) to construct zero-swap hard-limited `systemd-run` scopes and verify leaf `memory.max`, `memory.swap.max == 0`, `memory.peak` availability, and ancestor `memory.max` / `memory.events` (`oom`, `oom_kill`) counters.
+
+## Matched DiT block-offload benchmark harness
+
+The matched block-offload harness in [`scripts/bench/diffusion/`](../../scripts/bench/diffusion/README.md) compares `inferssd.diffusion.Courier` (`ssd_direct_native` over `libinferssd_io` and explicit Python reference `ssd_direct_ours`) against third-party offload baselines on the same BF16 DiT block stack inside a verified zero-swap Linux cgroup v2 scope built with `inferssd.platform.resources.systemd_memory_scope_command` and verified with `inspect_linux_cgroup_scope`.
+
+For checkpoint-free validation, pass `--geometry medium --synthetic-blocks N` to generate a deterministic BF16 safetensors checkpoint on disk, and `--profile /path/to/machine.json` to ground chunk size and ring depth. Aggregate results with `python3 -m scripts.bench.diffusion.summarize_stage1 <results-dir>`.
