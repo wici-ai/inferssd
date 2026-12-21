@@ -57,4 +57,25 @@ class reserve_budget {
     std::atomic<size_t> held_{0}, reachable_{0};
 };
 
+// Compute live admission headroom (bytes allocatable above the effective reserve, or overage
+// below it) matching ggml_cuda_reserve_memory on both discrete and unified-memory CUDA devices.
+inline void cuda_admission_headroom(
+        bool                   unified,
+        const reserve_budget & budget,
+        size_t                 raw_free,
+        size_t                 dynamic_reserve,
+        size_t                 context_reserve,
+        size_t *               out_free,
+        size_t *               out_overage) noexcept {
+    const size_t reserve   = std::max(dynamic_reserve, context_reserve);
+    const size_t available = unified ? raw_free : budget.free_bytes(raw_free, context_reserve);
+    if (available >= reserve) {
+        *out_free    = available - reserve;
+        *out_overage = 0;
+    } else {
+        *out_free    = 0;
+        *out_overage = reserve - available;
+    }
+}
+
 }} // namespace ssd::gpu

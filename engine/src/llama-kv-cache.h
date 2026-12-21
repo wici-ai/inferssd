@@ -673,6 +673,8 @@ private:
     size_t rot_store_backing_bytes(ggml_backend_buffer_type_t buft, int64_t nrot_k, int64_t nrot_v) const;
     size_t rot_backing_bytes_for_pool(ggml_backend_dev_t dev, bool include_host_shared) const;
     size_t pending_attn_rot_bytes_for_pool(ggml_backend_dev_t dev, bool include_host_shared) const;
+    size_t layer_shared_staging_bytes(const kv_layer & layer) const;
+    bool   layer_can_convert_resident(const kv_layer & layer, size_t adm_free, size_t adm_overage, size_t saved, size_t pending_rot) const;
     size_t layer_releasable_f16_device_bytes(const kv_layer & layer) const;
     void ensure_attn_rot(bool want_k, bool want_v);
     void release_attn_rot();

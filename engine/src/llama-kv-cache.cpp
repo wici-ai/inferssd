@@ -403,6 +403,21 @@ static size_t llama_kv_commit_granularity(ggml_backend_buffer_t buf, bool reallo
     return 0;
 }
 
+static size_t llama_kv_host_page_bytes() {
+    static const size_t page = []() -> size_t {
+        if (ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            if (ggml_backend_buffer_type_t grow_buft = llama_kv_growable_buft(cpu_dev)) {
+                const size_t g = llama_kv_buft_alloc_granularity(grow_buft);
+                if (g > 0) {
+                    return g;
+                }
+            }
+        }
+        return size_t(4096);
+    }();
+    return page;
+}
+
 static size_t llama_kv_rounded_commit_bytes(size_t bytes, size_t gran) {
     if (bytes == 0 || gran <= 1) {
         return bytes;
@@ -1337,11 +1352,25 @@ void llama_kv_cache::set_sync(const sync_cb & cb) {
 }
 
 bool llama_kv_cache::layer_is_shared(const kv_layer & layer) const {
-    if (layer.home_is_host || !layer.home_dev || !spill_budget) {
+    if (layer.home_is_host || !layer.home_dev) {
         return false;
     }
-    const auto it = spill_budget->device_shared.find(layer.home_dev);
-    return it != spill_budget->device_shared.end() && it->second;
+    if (spill_budget) {
+        const auto it = spill_budget->device_shared.find(layer.home_dev);
+        if (it != spill_budget->device_shared.end()) {
+            return it->second;
+        }
+    }
+    if (ggml_backend_dev_type(layer.home_dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return true;
+    }
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(layer.home_dev)) {
+        if (auto * fn = reinterpret_cast<bool (*)(ggml_backend_dev_t)>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"))) {
+            return fn(layer.home_dev);
+        }
+    }
+    return false;
 }
 
 bool llama_kv_cache::layer_is_discrete(const kv_layer & layer) const {
@@ -4264,6 +4293,37 @@ size_t llama_kv_cache::pending_attn_rot_bytes_for_pool(ggml_backend_dev_t dev, b
     return next_rot > cur_rot ? next_rot - cur_rot : 0;
 }
 
+size_t llama_kv_cache::layer_shared_staging_bytes(const kv_layer & l) const {
+    if (!layer_is_shared(l) || l.n_committed == 0) {
+        return 0;
+    }
+    const size_t page = llama_kv_host_page_bytes();
+    const size_t k_raw = ggml_row_size(GGML_TYPE_Q8_0, l.k_store.ne0) * size_t(l.n_committed);
+    const size_t v_raw = ggml_row_size(GGML_TYPE_Q8_0, l.v_store.ne0) * size_t(l.n_committed);
+    const size_t k_stage = llama_kv_rounded_commit_bytes(k_raw, page);
+    const size_t v_stage = llama_kv_rounded_commit_bytes(v_raw, page);
+    return v_stage > SIZE_MAX - k_stage ? SIZE_MAX : k_stage + v_stage;
+}
+
+bool llama_kv_cache::layer_can_convert_resident(
+        const kv_layer & l,
+        size_t           adm_free,
+        size_t           adm_overage,
+        size_t           saved,
+        size_t           pending_rot) const {
+    // Both replacement Q8_0 stores (next_k and next_v) are committed AFTER freeing the F16 pair
+    // while host_k_q8 + host_v_q8 remain live. On shared-DRAM devices (unified CUDA, Metal/Vulkan UMA),
+    // those staging vectors come out of the same admission pool, so peak headroom after committing both
+    // replacements is (adm_free - adm_overage) + saved - staging >= 0. Once staging is freed, the first
+    // conversion also allocates attention rotation storage (pending_rot), requiring
+    // (adm_free - adm_overage) + saved - pending_rot >= 0 so rotation stays resident too.
+    const size_t staging = layer_shared_staging_bytes(l);
+    const size_t peak    = std::max(staging, pending_rot);
+    const size_t need    = peak  > SIZE_MAX - adm_overage ? SIZE_MAX : adm_overage + peak;
+    const size_t cap     = saved > SIZE_MAX - adm_free    ? SIZE_MAX : adm_free + saved;
+    return cap >= need;
+}
+
 size_t llama_kv_cache::layer_releasable_f16_device_bytes(const kv_layer & l) const {
     if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
         return 0;
@@ -4307,33 +4367,79 @@ size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) cons
         if (!llama_kv_dev_admission_headroom(d, &adm_free, &adm_overage)) {
             continue;
         }
-        size_t dev_saved       = 0;
-        size_t max_layer_saved = 0;
-        bool   dev_is_shared   = false;
-        for (const auto & l : layers) {
+        struct cand {
+            size_t idx;
+            size_t saved;
+            bool   used;
+        };
+        std::vector<cand> cands;
+        bool dev_is_shared = false;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const kv_layer & l = layers[i];
             if (l.home_dev != d) {
                 continue;
             }
             const size_t saved = layer_releasable_f16_device_bytes(l);
             if (saved > 0) {
-                dev_saved       = saved > SIZE_MAX - dev_saved ? SIZE_MAX : dev_saved + saved;
-                max_layer_saved = std::max(max_layer_saved, saved);
-                dev_is_shared   = dev_is_shared || layer_is_shared(l);
+                cands.push_back({ i, saved, false });
+                dev_is_shared = dev_is_shared || layer_is_shared(l);
+            }
+        }
+        if (cands.empty()) {
+            continue;
+        }
+        // Simulate layer-by-layer resident conversion feasibility against live admission headroom
+        // and shared-DRAM staging buffers so we never promise savings from layers that cannot safely
+        // start or finish resident replacement.
+        size_t cur_free    = adm_free;
+        size_t cur_overage = adm_overage;
+        const size_t pending_rot = pending_attn_rot_bytes_for_pool(d, dev_is_shared);
+        bool rot_charged   = false;
+        size_t dev_saved   = 0;
+        for (;;) {
+            size_t pick = SIZE_MAX;
+            for (size_t c = 0; c < cands.size(); ++c) {
+                if (cands[c].used) {
+                    continue;
+                }
+                const kv_layer & l = layers[cands[c].idx];
+                if (!layer_can_convert_resident(l, cur_free, cur_overage, cands[c].saved, rot_charged ? 0 : pending_rot)) {
+                    continue;
+                }
+                if (pick == SIZE_MAX ||
+                    l.reuse_count < layers[cands[pick].idx].reuse_count ||
+                    (l.reuse_count == layers[cands[pick].idx].reuse_count && cands[c].idx > cands[pick].idx)) {
+                    pick = c;
+                }
+            }
+            if (pick == SIZE_MAX) {
+                break;
+            }
+            cands[pick].used = true;
+            const size_t saved = cands[pick].saved;
+            dev_saved = saved > SIZE_MAX - dev_saved ? SIZE_MAX : dev_saved + saved;
+            if (cur_overage >= saved) {
+                cur_overage -= saved;
+            } else {
+                const size_t gain = saved - cur_overage;
+                cur_overage = 0;
+                cur_free = gain > SIZE_MAX - cur_free ? SIZE_MAX : cur_free + gain;
+            }
+            if (!rot_charged && pending_rot > 0) {
+                rot_charged = true;
+                if (cur_free >= pending_rot) {
+                    cur_free -= pending_rot;
+                } else {
+                    const size_t rem = pending_rot - cur_free;
+                    cur_free = 0;
+                    cur_overage = rem > SIZE_MAX - cur_overage ? SIZE_MAX : cur_overage + rem;
+                }
             }
         }
         if (dev_saved == 0) {
             continue;
         }
-        // Strict admission requires the first converted layer's Q8_0 replacement to stay resident
-        // after freeing its F16 pair: adm_free + layer_saved >= adm_overage.
-        if (adm_overage > 0) {
-            const size_t cap = max_layer_saved > SIZE_MAX - adm_free ? SIZE_MAX : adm_free + max_layer_saved;
-            if (cap < adm_overage) {
-                continue;
-            }
-        }
-        const size_t pending_rot = pending_attn_rot_bytes_for_pool(d, dev_is_shared);
-        const size_t dev_net     = dev_saved > pending_rot ? dev_saved - pending_rot : 0;
+        const size_t dev_net = dev_saved > pending_rot ? dev_saved - pending_rot : 0;
         total_net = dev_net > SIZE_MAX - total_net ? SIZE_MAX : total_net + dev_net;
     }
     return total_net;
@@ -4367,16 +4473,13 @@ bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev, int64
             if (!llama_kv_dev_admission_headroom(l.home_dev, &adm_free, &adm_overage)) {
                 continue;
             }
-            if (adm_overage > 0) {
-                const size_t cap = saved > SIZE_MAX - adm_free ? SIZE_MAX : adm_free + saved;
-                if (cap < adm_overage) {
-                    continue;
-                }
+            const size_t pending_rot = pending_attn_rot_bytes_for_pool(l.home_dev, layer_is_shared(l));
+            if (!layer_can_convert_resident(l, adm_free, adm_overage, saved, pending_rot)) {
+                continue;
             }
             if (reclaimable_device_f16_bytes(l.home_dev) == 0) {
                 continue;
             }
-            const size_t pending_rot = pending_attn_rot_bytes_for_pool(l.home_dev, layer_is_shared(l));
             if (saved > pending_rot &&
                     (best_positive_after_rot == SIZE_MAX ||
                      l.reuse_count < layers[best_positive_after_rot].reuse_count ||

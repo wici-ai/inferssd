@@ -105,9 +105,38 @@ static void two_reserve_admission_deficit() {
     require(registry.remove(&ctx2) == ssd::status::ok);
 }
 
+// Unified-memory CUDA enforces max(dynamic_reserve, context_reserve) against live free memory
+// (MemAvailable), matching ggml_cuda_reserve_memory on VMM commits and regular allocations.
+static void unified_and_discrete_admission_headroom() {
+    constexpr size_t mib = size_t{1} << 20;
+    ssd::gpu::reserve_budget budget;
+    budget.anchor(2048 * mib);
+
+    size_t free_h = 0, overage_h = 0;
+
+    // Unified memory below 1024 MiB effective reserve (960 MiB free -> 0 allocatable, 64 MiB overage).
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 960 * mib, 0, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 64 * mib);
+
+    // Unified memory with dynamic reserve > context reserve.
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 960 * mib, 1280 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 320 * mib);
+
+    // Unified memory 1 MiB above 1024 MiB reserve (1025 MiB free -> 1 MiB allocatable, 0 overage).
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 1025 * mib, 1024 * mib, 512 * mib, &free_h, &overage_h);
+    require(free_h == 1 * mib && overage_h == 0);
+
+    // Discrete GPU uses budget.free_bytes against context reserve while still respecting larger dynamic reserve.
+    ssd::gpu::cuda_admission_headroom(/*unified=*/false, budget, 960 * mib, 1024 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 960 * mib && overage_h == 0);
+    ssd::gpu::cuda_admission_headroom(/*unified=*/false, budget, 960 * mib, 2048 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 64 * mib);
+}
+
 int main() {
     reserve_is_kept_against_what_this_process_holds();
     two_reserve_admission_deficit();
+    unified_and_discrete_admission_headroom();
     ssd::gpu::reserve_registry<2> registry;
     const int first = 1, second = 2, other = 3, zero = 4;
     constexpr size_t mib = size_t{1} << 20;

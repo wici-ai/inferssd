@@ -7884,21 +7884,16 @@ static bool ggml_backend_cuda_dev_get_admission_headroom(
     if (ggml_cuda_memory_info(device, &free_bytes, &total_bytes) != cudaSuccess) {
         return false;
     }
-    if (ggml_cuda_memory_is_unified(device)) {
-        *out_free_bytes    = free_bytes;
-        *out_overage_bytes = 0;
-        return true;
-    }
-    const size_t reserve = std::max(g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed),
-                                    g_cuda_context_reserves.maximum(device));
-    const size_t available = ggml_cuda_free_under_reserve(device, free_bytes);
-    if (available >= reserve) {
-        *out_free_bytes    = available - reserve;
-        *out_overage_bytes = 0;
-    } else {
-        *out_free_bytes    = 0;
-        *out_overage_bytes = reserve - available;
-    }
+    const size_t dynamic_reserve = g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed);
+    const size_t context_reserve = g_cuda_context_reserves.maximum(device);
+    ssd::gpu::cuda_admission_headroom(
+        ggml_cuda_memory_is_unified(device),
+        g_cuda_reserve_budgets[device],
+        free_bytes,
+        dynamic_reserve,
+        context_reserve,
+        out_free_bytes,
+        out_overage_bytes);
     return true;
 }
 

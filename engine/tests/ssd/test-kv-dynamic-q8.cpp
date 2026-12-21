@@ -32,6 +32,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "ggml-cpu/ssd/api.h"
+#include "ggml-cuda/ssd/reserve-budget.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-vulkan/vulkan-admission.h"
 #include "gguf.h"
@@ -381,12 +382,18 @@ struct fake_fit_gpu {
     size_t alloc_granularity_bytes   = 0;
     size_t buft_alignment_bytes      = 0;
     int64_t quantized_row_padding    = 0;
-    bool   enable_growable_buft      = true;
-    bool   strict_heap_admission     = false;
-    bool   strict_kv_admission       = false;
-    size_t strict_heap_min_alloc     = 0;
-    int    strict_alloc_refusals     = 0;
-    bool   report_commit_granularity = true;
+    bool   enable_growable_buft        = true;
+    bool   strict_heap_admission       = false;
+    bool   strict_kv_admission         = false;
+    bool   enforce_reserve_on_commit   = false;
+    bool   charge_shared_kv_staging    = false;
+    bool   shares_host_memory_override = false;
+    size_t strict_heap_min_alloc       = 0;
+    size_t fail_alloc_min_size         = 0;
+    size_t shared_staging_held         = 0;
+    int    pending_shared_q8_sets      = 0;
+    int    strict_alloc_refusals       = 0;
+    bool   report_commit_granularity   = true;
     bool   report_admission_headroom = true;
     bool   has_last_buft_alloc_fail  = false;
     ggml_backend_alloc_failure_info last_buft_alloc_fail = {};
@@ -735,6 +742,8 @@ struct fake_fit_gpu {
     std::unordered_map<ggml_backend_buffer_t, uint8_t *> aligned_raw_allocs;
     std::unordered_map<ggml_backend_buffer_t, size_t> growable_committed;
     std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t)> orig_free_fn;
+    std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t)> orig_get_tensor_fn;
+    std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t)> orig_set_tensor_fn;
     ggml_backend_buffer_t (*orig_buft_alloc)(ggml_backend_buffer_type_t, size_t)     = nullptr;
     ggml_backend_buffer_t (*orig_growable_alloc)(ggml_backend_buffer_type_t, size_t) = nullptr;
 
@@ -854,7 +863,9 @@ struct fake_fit_gpu {
             const size_t target = charged > SIZE_MAX - self->admission_reserve_bytes
                 ? SIZE_MAX
                 : charged + self->admission_reserve_bytes;
-            if (self->fail_alloc_over_free && target > self->free_vram) {
+            if ((self->fail_alloc_over_free || self->enforce_reserve_on_commit) &&
+                    size >= self->fail_alloc_min_size && target > self->free_vram) {
+                ++self->strict_alloc_refusals;
                 self->has_last_buft_alloc_fail = true;
                 if (self->buft_fail_non_memory) {
                     self->last_buft_alloc_fail = { false, false, false, 0 };
@@ -920,6 +931,55 @@ struct fake_fit_gpu {
         return size;
     }
 
+    static void growable_get_tensor(ggml_backend_buffer_t buf, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_get)(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->orig_get_tensor_fn.find(buf); it != self->orig_get_tensor_fn.end()) {
+                orig_get = it->second;
+            }
+        }
+        if (orig_get) {
+            orig_get(buf, tensor, data, offset, size);
+        }
+        if (self && tensor && tensor->type == GGML_TYPE_F16 && offset == 0 && size > 0) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (self->charge_shared_kv_staging) {
+                const size_t f16_row = ggml_row_size(GGML_TYPE_F16, tensor->ne[0]);
+                const size_t n_rows  = f16_row > 0 ? size / f16_row : 0;
+                const size_t q8_stage = ggml_row_size(GGML_TYPE_Q8_0, tensor->ne[0]) * n_rows;
+                self->adjust_free_locked(0, q8_stage);
+                self->shared_staging_held += q8_stage;
+                ++self->pending_shared_q8_sets;
+            }
+        }
+    }
+
+    static void growable_set_tensor(ggml_backend_buffer_t buf, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_set)(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->orig_set_tensor_fn.find(buf); it != self->orig_set_tensor_fn.end()) {
+                orig_set = it->second;
+            }
+        }
+        if (orig_set) {
+            orig_set(buf, tensor, data, offset, size);
+        }
+        if (self && tensor && tensor->type == GGML_TYPE_Q8_0 && offset == 0 && size > 0) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (self->charge_shared_kv_staging && self->pending_shared_q8_sets > 0) {
+                --self->pending_shared_q8_sets;
+                if (self->pending_shared_q8_sets == 0 && self->shared_staging_held > 0) {
+                    self->adjust_free_locked(self->shared_staging_held, 0);
+                    self->shared_staging_held = 0;
+                }
+            }
+        }
+    }
+
     static void growable_free_buffer(ggml_backend_buffer_t buf) {
         auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
         void (*orig_free)(ggml_backend_buffer_t) = nullptr;
@@ -935,6 +995,8 @@ struct fake_fit_gpu {
                 orig_free = it->second;
                 self->orig_free_fn.erase(it);
             }
+            self->orig_get_tensor_fn.erase(buf);
+            self->orig_set_tensor_fn.erase(buf);
         }
         if (orig_free) {
             orig_free(buf);
@@ -952,6 +1014,12 @@ struct fake_fit_gpu {
             self->orig_free_fn[buf]       = buf->iface.free_buffer;
             self->growable_committed[buf] = 0;
             buf->iface.free_buffer        = growable_free_buffer;
+            if (self->charge_shared_kv_staging) {
+                self->orig_get_tensor_fn[buf] = buf->iface.get_tensor;
+                self->orig_set_tensor_fn[buf] = buf->iface.set_tensor;
+                buf->iface.get_tensor         = growable_get_tensor;
+                buf->iface.set_tensor         = growable_set_tensor;
+            }
         }
         return buf;
     }
@@ -1140,6 +1208,11 @@ struct fake_fit_gpu {
                         self->pass_vk_heap_budget, self->pass_vk_heap_usage, want_delta) > 0) {
                 return false;
             }
+            if (self->enforce_reserve_on_commit && want_delta > 0 &&
+                    ssd::gpu::reserve_admission_deficit(
+                        want_delta, self->free_vram, self->admission_reserve_bytes) > 0) {
+                return false;
+            }
             if (self->fail_alloc_over_free && want_delta > self->free_vram) {
                 return false;
             }
@@ -1221,14 +1294,15 @@ struct fake_fit_gpu {
             }
             return true;
         }
-        if (self->free_vram >= self->admission_reserve_bytes) {
-            *out_free    = self->free_vram - self->admission_reserve_bytes;
-            *out_overage = 0;
-        } else {
-            *out_free    = 0;
-            *out_overage = self->admission_reserve_bytes - self->free_vram;
-        }
+        const bool is_unified = (self->type == GGML_BACKEND_DEVICE_TYPE_IGPU || self->shares_host_memory_override);
+        ssd::gpu::reserve_budget dummy_budget;
+        ssd::gpu::cuda_admission_headroom(
+            is_unified, dummy_budget, self->free_vram, self->admission_reserve_bytes, 0, out_free, out_overage);
         return true;
+    }
+    static bool dev_shares_host_memory(ggml_backend_dev_t dev) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        return self && (self->type == GGML_BACKEND_DEVICE_TYPE_IGPU || self->shares_host_memory_override);
     }
     static void * reg_get_proc_address(ggml_backend_reg_t reg, const char * proc) {
         if (std::strcmp(proc, "ggml_backend_dev_buffer_type_growable") == 0) {
@@ -1241,6 +1315,10 @@ struct fake_fit_gpu {
             return reinterpret_cast<void *>(&get_committed);
         }
         auto * self = reg ? from_reg(reg) : nullptr;
+        if (self && self->shares_host_memory_override &&
+                std::strcmp(proc, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
+            return reinterpret_cast<void *>(&dev_shares_host_memory);
+        }
         if (self && self->report_commit_granularity &&
                 std::strcmp(proc, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
             return reinterpret_cast<void *>(&get_commit_granularity);
@@ -5361,6 +5439,203 @@ bool test_vulkan_admission_and_vmm_rounding(
         // 10m-3: Unestablished admission headroom (report_headroom=false) -> reclaimable=0, 0 conversions!
         ok = run_f12_subcase("10m-3", 64 * MiB, 66 * MiB, 5 * MiB, /*report=*/false,
                              /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+
+        // 10n-unit (F12 unified CUDA + shared-DRAM staging):
+        //   Exact unified-memory boundary: 1,024 MiB effective reserve, 2 MiB VMM pages, 16,384 cells,
+        //   8 KV heads x 128 head_dim (1024 width). Each layer holds 64 MiB F16 -> two 18 MiB Q8_0 stores
+        //   (28 MiB store saving) while staging two live 17 MiB host Q8 copies (34 MiB) on the SAME pool.
+        //   - 960 MiB free (64 MiB below reserve): refuses conversion, both F16 layers stay intact.
+        //   - 1025 MiB free (1 MiB above reserve, but 1 + 28 = 29 MiB < 34 MiB live staging -> V would fail
+        //     5 MiB short and throw): refuses BEFORE releasing either F16 store!
+        //   - 1030 MiB free (6 MiB above reserve -> 6 + 28 == 34 MiB exact boundary): commits both K and V
+        //     cleanly while all 34 MiB staging is charged to the same pool and 1024 MiB reserve is enforced!
+        {
+            fake_fit_gpu ugpu("FakeUnifiedCudaF12", GGML_BACKEND_DEVICE_TYPE_GPU, 2048 * MiB, 4096 * MiB);
+            ugpu.track_allocations           = true;
+            ugpu.shares_host_memory_override = true;
+            ugpu.commit_granularity_bytes    = 2 * MiB;
+            ugpu.enforce_reserve_on_commit   = true;
+            ugpu.charge_shared_kv_staging    = true;
+
+            auto model = make_model(/*layers=*/2, /*n_head_kv=*/8, /*head_dim_k=*/128, /*head_dim_v=*/128);
+            model->hparams.n_ctx_train = 32768;
+
+            auto kv = std::make_unique<llama_kv_cache>(
+                *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/1, /*n_pad=*/1,
+                /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                "", /*n_grow=*/16384, &ugpu.device);
+            auto budget = std::make_shared<llama_kv_spill_budget>();
+            budget->dynamic_q8 = true;
+            budget->host_buft  = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            budget->device_limit[&ugpu.device]  = 4096 * MiB;
+            budget->device_shared[&ugpu.device] = true;
+            budget->host_limit                  = 4096 * MiB;
+
+            ok = require(kv->set_kv_spill(budget) && kv->get_size() == 16384 && kv->get_n_layers_quantized() == 0,
+                         "10n-unit: prepared 2-layer 16384-cell width-1024 unified-CUDA F16 KV") && ok;
+
+            // Case 1: 960 MiB free vs 1024 MiB reserve (overage = 64 MiB).
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram               = 960 * MiB;
+                ugpu.admission_reserve_bytes = 1024 * MiB;
+            }
+            int64_t freed = 999;
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 0 &&
+                         !kv->compress_one_device_f16_layer(&ugpu.device, &freed) &&
+                         freed == 0 && kv->get_n_layers_quantized() == 0 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2,
+                         "10n-unit: unified CUDA 960 MiB free vs 1024 MiB reserve refuses conversion intact") && ok;
+
+            // Case 2: 1025 MiB free vs 1024 MiB reserve (1 MiB above reserve, 34 MiB shared staging > 29 MiB).
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram = 1025 * MiB;
+            }
+            freed = 999;
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 0 &&
+                         !kv->compress_one_device_f16_layer(&ugpu.device, &freed) &&
+                         freed == 0 && kv->get_n_layers_quantized() == 0 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         ugpu.shared_staging_held == 0,
+                         "10n-unit: unified CUDA 1025 MiB free refuses before releasing F16 when 34 MiB staging would fail V") && ok;
+
+            // Case 3: 1030 MiB free vs 1024 MiB reserve (6 MiB above reserve -> exact 34 MiB staging boundary).
+            //         Rotation for head_dim 128: nrot_k=128 (64 KiB) + nrot_v=64 (16 KiB) = 80 KiB.
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram = 1030 * MiB;
+            }
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 2 * 28 * MiB - 80 * KiB,
+                         "10n-unit: 1030 MiB free qualifies both layers with exact net savings (56 MiB - 80 KiB rot)") && ok;
+            size_t free_before = 0, total = 0;
+            ggml_backend_dev_memory(&ugpu.device, &free_before, &total);
+            freed = 0;
+            const bool conv_ok = kv->compress_one_device_f16_layer(&ugpu.device, &freed);
+            size_t free_after = 0;
+            ggml_backend_dev_memory(&ugpu.device, &free_after, &total);
+            ok = require(conv_ok && freed == int64_t(28 * MiB - 80 * KiB) &&
+                         freed == int64_t(free_after) - int64_t(free_before) &&
+                         kv->get_n_layers_quantized() == 1 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         ugpu.shared_staging_held == 0,
+                         "10n-unit: 1030 MiB free commits both K & V above reserve while 34 MiB staging is live") && ok;
+        }
+
+        // 10n-e2e-1..10n-e2e-3: End-to-end prefill refit on unified-CUDA shared pool (8 attention layers,
+        //   24,576 cells x width 128, 2 MiB VMM pages, 128 MiB effective reserve):
+        //   each layer holds 12 MiB F16 -> 8 MiB Q8_0 (4 MiB saving) with 6.375 MiB live shared staging
+        //   (needs >= 2.375 MiB above the 128 MiB reserve for both K and V to commit cleanly!).
+        auto run_unified_f12_subcase = [&](const char * tag,
+                                           size_t init_free_vram,
+                                           size_t expected_reclaimable,
+                                           uint32_t expected_ubatch,
+                                           uint32_t expected_q8_min,
+                                           uint32_t expected_q8_max) -> bool {
+            fake_fit_gpu ugpu(std::string("FakeUnifiedCudaE2E_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 256 * MiB, 512 * MiB);
+            ugpu.track_allocations           = true;
+            ugpu.shares_host_memory_override = true;
+            ugpu.commit_granularity_bytes    = 2 * MiB;
+            ugpu.enforce_reserve_on_commit   = true;
+            ugpu.charge_shared_kv_staging    = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &ugpu.device, nullptr };
+            mp.devices       = devs;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe16_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 16-layer MoE on unified CUDA GPU").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts16.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 16-layer MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 24576, 24576) &&
+                         kv->get_size() >= 24576 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                         kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 8 resident 24576-cell F16 KV layers").c_str())) {
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram               = init_free_vram;
+                ugpu.admission_reserve_bytes = 128 * MiB;
+                ugpu.fail_alloc_over_free    = true;
+                ugpu.fail_alloc_min_size     = 0;
+                ugpu.strict_alloc_refusals   = 0;
+            }
+
+            bool sub_ok = true;
+            sub_ok = require(ctx->get_memory()->reclaimable_device_f16_bytes(&ugpu.device) == expected_reclaimable,
+                             (std::string(tag) + ": reclaimable respects unified reserve and shared staging").c_str()) && sub_ok;
+
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            if (expected_q8_max == 0) {
+                const bool ok_1024 = ctx->reserve_graph_ubatch(1024, 24576);
+                sub_ok = require(!ok_1024 && ugpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 ugpu.shared_staging_held == 0,
+                                 (std::string(tag) + ": 1024 refusal kept all 8 F16 layers intact without throw").c_str()) && sub_ok;
+                {
+                    std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                    ugpu.fail_alloc_min_size   = 4 * MiB;
+                    ugpu.strict_alloc_refusals = 0;
+                }
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 ugpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8,
+                                 (std::string(tag) + ": refit completed cleanly with 0 conversions and intact F16").c_str()) && sub_ok;
+            } else {
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                const uint32_t q8_n = kv->get_n_layers_quantized();
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 ugpu.strict_alloc_refusals > 0 &&
+                                 q8_n >= expected_q8_min && q8_n <= expected_q8_max &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 ugpu.shared_staging_held == 0,
+                                 (std::string(tag) + ": unified recovery committed above reserve with live staging and preserved 1024").c_str()) && sub_ok;
+            }
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.fail_alloc_over_free      = false;
+                ugpu.enforce_reserve_on_commit = false;
+                ugpu.charge_shared_kv_staging  = false;
+                ugpu.admission_reserve_bytes   = 0;
+            }
+            return sub_ok;
+        };
+
+        // 10n-e2e-1: Over-reserve (120 MiB free < 128 MiB reserve) -> 0 conversions, refits cleanly.
+        ok = run_unified_f12_subcase("10n-e2e-1", 120 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+        // 10n-e2e-2: Above reserve (129 MiB free = +1 MiB) but < 2.375 MiB needed for 6.375 MiB live staging -> 0 conversions.
+        ok = run_unified_f12_subcase("10n-e2e-2", 129 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+        // 10n-e2e-3: Recoverable (131 MiB free = +3 MiB >= 2.375 MiB staging margin; 6.21 MiB compute buffer needs 3.21 MiB
+        //            more -> 1 layer frees 4 MiB - 16 KiB while staging is charged against the same pool) -> preserves 1024!
+        ok = run_unified_f12_subcase("10n-e2e-3", 131 * MiB, /*reclaimable=*/32 * MiB - 16 * KiB, /*ubatch=*/1024, 1, 8) && ok;
     }
 
     return ok;
