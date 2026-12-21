@@ -5866,7 +5866,7 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
     //     decode begin (0 unique valid entries borrowed), while bounded transient staging still lands lookahead hits.
     // (b) Cold cache (valid_bytes == 0): lookahead still borrows empty rank-0 slots and lands hits > quota.
     // (c) Constrained full cache (< 1 staging slot of free headroom): lookahead borrows 0 unique valid entries,
-    //     uses bounded transient staging (reclaiming <= 1/16 of cache once, 0 progressive drain on repeat passes)
+    //     uses bounded transient staging (at most one average layer's share, no further drain after warmup)
     //     to keep overlapping lookahead reads > quota, and releases staging on decode begin so cache slots regrow.
     {
         scoped_fixture_input lookahead_on(inputs, "prefill_lookahead", "1");
@@ -6158,8 +6158,15 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     "constrained_full_cache: prefill_room shrank warm cache unexpectedly (" +
                     std::to_string(base_warm_valid) + " vs " + std::to_string(full_warm_valid) + ")");
 
+            // Reclaim funds at most one ring wave per handover. At depth one, two passes can still leave
+            // room for another slot. Allow enough waves to fill the layer share before testing reuse.
+            const uint64_t max_loss = std::min<uint64_t>(
+                uint64_t(256) << 20, base_warm_valid / uint64_t(full.layer_ids.size()));
+            const uint64_t staging_slots = (max_loss + tiny_cushion) / max_stride;
+            const uint64_t slots_per_pass = (full.layer_ids.size() - 1) * uint64_t(std::max(depth, 1));
+            const int warmup_passes = std::max(2, int((staging_slots + slots_per_pass - 1) / slots_per_pass));
             uint64_t prev_valid = base_warm_valid, final_valid = 0, final_enabled = 0;
-            for (int pass = 1; pass <= 3; ++pass) {
+            for (int pass = 1; pass <= warmup_passes + 1; ++pass) {
                 std::vector<std::vector<float>> outs(full.layer_ids.size());
                 uint64_t pass_max_ram = 0;
                 stderr_capture capture;
@@ -6184,15 +6191,13 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                         " did not overlap lookahead via bounded staging (staged=" + std::to_string(staged) +
                         ", max_ram_experts=" + std::to_string(pass_max_ram) + ")");
                 const auto snap = cache_snapshot(sink.get());
-                const uint64_t max_loss = std::min<uint64_t>(
-                    uint64_t(256) << 20, base_warm_valid / uint64_t(full.layer_ids.size()));
                 require(snap.valid_bytes + max_loss >= base_warm_valid,
                         "constrained_full_cache: valid_bytes shrank past exact layer-share cap (" +
                         std::to_string(snap.valid_bytes) + " vs base " + std::to_string(base_warm_valid) +
                         ", cap " + std::to_string(max_loss) + ") log=" + log);
-                if (pass == 3) {
+                if (pass > warmup_passes) {
                     require(snap.valid_bytes == prev_valid,
-                            "constrained_full_cache: steady-state pass 3 lost additional valid_bytes (" +
+                            "constrained_full_cache: steady-state pass lost additional valid_bytes (" +
                             std::to_string(snap.valid_bytes) + " < " + std::to_string(prev_valid) + ")");
                 }
                 prev_valid = snap.valid_bytes;
@@ -6214,13 +6219,13 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 require(ssd_cpu_prefill_run_activation(prefill.get(), full_metas[0].layer, full_x.data(),
                     cached_ids.data(), full_w.data(), full_nslots, full_tokens, &swiglu, idle_out.data(),
                     &idle_st, error, sizeof(error)), std::string("constrained_full_cache idle flush: ") + error);
-                const uint64_t room_p3 = probe.measure(0, true).surplus();
-                require(room_p3 != UINT64_MAX, "constrained_full_cache: no finite room before pressure shed");
-                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room_p3 + max_stride / 2, 0, 0),
+                const uint64_t room_before_shed = probe.measure(0, true).surplus();
+                require(room_before_shed != UINT64_MAX, "constrained_full_cache: no finite room before pressure shed");
+                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room_before_shed + max_stride / 2, 0, 0),
                         "constrained_full_cache: pressure prefill room hold failed");
                 begin_cache(sink.get(), 91, 2, false);
                 const uint64_t room_after_shed = probe.measure(0, true).surplus();
-                const uint64_t shed_bytes = room_after_shed > room_p3 ? room_after_shed - room_p3 : 0;
+                const uint64_t shed_bytes = room_after_shed > room_before_shed ? room_after_shed - room_before_shed : 0;
                 const auto after_shed = cache_snapshot(sink.get());
                 require(after_shed.valid_bytes == prev_valid,
                         "constrained_full_cache: small pressure spike shrank persistent cache instead of tail staging (" +
@@ -6229,7 +6234,7 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                         "constrained_full_cache: pressure shed discarded too many idle staging slots (shed=" +
                         std::to_string(shed_bytes) + ", max_stride=" + std::to_string(max_stride) + ")");
                 std::vector<std::vector<float>> outs(full.layer_ids.size());
-                uint64_t pass4_max_ram = 0;
+                uint64_t reused_max_ram = 0;
                 stderr_capture capture;
                 for (size_t li = 0; li < full.layer_ids.size(); ++li) {
                     if (li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
@@ -6238,16 +6243,16 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     }
                     const std::vector<float> & in = li == 0 ? full_x : outs[li - 1];
                     const auto st = run_full_layer(full_metas[li], in, outs[li]);
-                    require(same_bits(outs[li], full_ref[li]), "constrained_full_cache: pass 4 output mismatch");
-                    pass4_max_ram = std::max(pass4_max_ram, st.ram_experts);
+                    require(same_bits(outs[li], full_ref[li]), "constrained_full_cache: post-shed output mismatch");
+                    reused_max_ram = std::max(reused_max_ram, st.ram_experts);
                 }
                 const std::string log = capture.read();
                 const uint64_t staged = sum_lookahead_field(log, "staged");
-                const auto snap4 = cache_snapshot(sink.get());
-                require(staged > 0 && pass4_max_ram > uint64_t(full_quota) && snap4.valid_bytes == prev_valid,
-                        "constrained_full_cache: pass 4 after incremental shed failed (staged=" +
-                        std::to_string(staged) + ", max_ram=" + std::to_string(pass4_max_ram) +
-                        ", valid=" + std::to_string(snap4.valid_bytes) + " vs " + std::to_string(prev_valid) + ")");
+                const auto reused = cache_snapshot(sink.get());
+                require(staged > 0 && reused_max_ram > uint64_t(full_quota) && reused.valid_bytes == prev_valid,
+                        "constrained_full_cache: reuse after incremental shed failed (staged=" +
+                        std::to_string(staged) + ", max_ram=" + std::to_string(reused_max_ram) +
+                        ", valid=" + std::to_string(reused.valid_bytes) + " vs " + std::to_string(prev_valid) + ")");
                 // Restore original constrained prefill room before decode regrow check.
                 require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny_cushion, 0, 0),
                         "constrained_full_cache: restore prefill room failed");
