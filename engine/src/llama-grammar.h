@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <map>
+#include <memory>
 #include <regex>
 #include <set>
 #include <string>
@@ -117,6 +118,8 @@ struct llama_grammar_parser {
     void print(FILE * file);
 };
 
+struct llama_grammar_regex_ast;
+
 struct llama_grammar_trigger_match {
     size_t start          = std::string::npos;
     size_t end            = std::string::npos;
@@ -128,6 +131,8 @@ struct llama_grammar_trigger_match {
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    mutable std::shared_ptr<const llama_grammar_regex_ast> ast;
+    mutable bool ast_parsed = false;
 
     size_t find(const std::string & input) const;
     llama_grammar_trigger_match find_match(const std::string & input) const;

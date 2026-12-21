@@ -538,6 +538,7 @@ struct llama_grammar_regex_ast {
         int                   qmin               = 0;
         int                   qmax               = 0; // QUANT_UNBOUNDED for unbounded
         bool                  qlazy              = false;
+        bool                  is_single_byte     = false; // true for capture-free single-byte matchers (atom/class/noncap/alt)
         bool                  can_prune_excluded = false; // true for GROUP_CAP outside repeats/enclosing caps/lookaheads
         size_t                backref_id         = 0; // 1-based for NODE_BACKREF
         std::string           text;
@@ -713,14 +714,17 @@ struct llama_grammar_regex_ast {
                     valid = false;
                     return false;
                 }
+                n.is_single_byte = true;
             } else if (n.kind == NODE_CHAR_CLASS) {
                 if (!compile_char_class_mask(n.text, n.char_mask)) {
                     valid = false;
                     return false;
                 }
+                n.is_single_byte = true;
             }
         }
         collect_contained_caps(root);
+        compute_single_byte_masks(root);
         // Only disable early exclusion pruning when a capturing positive lookahead exists;
         // capture-free positive lookaheads commit on first success and never distinguish
         // nomatch from excluded on retries.
@@ -736,6 +740,36 @@ struct llama_grammar_regex_ast {
             mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false);
         }
         return true;
+    }
+
+    void compute_single_byte_masks(size_t idx) {
+        auto & n = nodes[idx];
+        for (const size_t c : n.children) {
+            compute_single_byte_masks(c);
+        }
+        if (n.kind == NODE_GROUP && n.gkind == GROUP_NONCAP && nodes[n.children[0]].is_single_byte) {
+            n.char_mask      = nodes[n.children[0]].char_mask;
+            n.is_single_byte = true;
+        } else if (n.kind == NODE_ALT && !n.children.empty()) {
+            bool all_single = true;
+            for (const size_t b : n.children) {
+                if (!nodes[b].is_single_byte) {
+                    all_single = false;
+                    break;
+                }
+            }
+            if (all_single) {
+                n.char_mask.fill(false);
+                for (const size_t b : n.children) {
+                    for (int i = 0; i < 256; ++i) {
+                        if (nodes[b].char_mask[i]) {
+                            n.char_mask[i] = true;
+                        }
+                    }
+                }
+                n.is_single_byte = true;
+            }
+        }
     }
 
     size_t parse_alt(const std::string & src, size_t & pos) {
@@ -1017,6 +1051,12 @@ struct llama_grammar_regex_ast {
 
         const std::string & input = ctx.input;
         const auto & n = nodes[idx];
+        if (n.is_single_byte) {
+            if (pos < input.size() && n.char_mask[(unsigned char) input[pos]]) {
+                return cont(pos + 1, caps);
+            }
+            return match_result::nomatch;
+        }
         switch (n.kind) {
             case NODE_ATOM:
             case NODE_CHAR_CLASS:
@@ -1042,10 +1082,10 @@ struct llama_grammar_regex_ast {
 
             case NODE_CONCAT: {
                 auto eval_seq = [&](auto & self, size_t ci, size_t cur_pos, cap_vec & cur_caps) -> match_result {
-                    // Advance iteratively over non-branching single-byte atoms, char classes, and anchors.
+                    // Advance iteratively over non-branching single-byte matchers and anchors.
                     while (ci < n.children.size()) {
                         const auto & ch = nodes[n.children[ci]];
-                        if (ch.kind == NODE_ATOM || ch.kind == NODE_CHAR_CLASS) {
+                        if (ch.is_single_byte) {
                             if (cur_pos >= input.size() || !ch.char_mask[(unsigned char) input[cur_pos]]) {
                                 return match_result::nomatch;
                             }
@@ -1202,9 +1242,9 @@ struct llama_grammar_regex_ast {
                 const size_t child = n.children[0];
                 const auto & ch    = nodes[child];
 
-                // Iterative O(1)-stack fast path for single-byte atoms and character classes
-                // (.*, .*?, [ -~]*, [^<]*, [[:print:]]*?, [\s\S]*?, \s*, etc.).
-                if ((ch.kind == NODE_ATOM || ch.kind == NODE_CHAR_CLASS) && ch.contained_caps.empty()) {
+                // Iterative O(1)-stack fast path for capture-free single-byte matchers
+                // (.*, .*?, [ -~]*, [^<]*, [[:print:]]*?, [\s\S]*?, (?:.|\s)*, \s*, etc.).
+                if (ch.is_single_byte) {
                     const size_t avail   = input.size() - pos;
                     const size_t max_lim = (n.qmax == QUANT_UNBOUNDED) ? avail : std::min<size_t>((size_t) n.qmax, avail);
                     size_t hi = 0;
@@ -1388,19 +1428,26 @@ struct llama_grammar_regex_ast {
     }
 };
 
-static llama_grammar_trigger_match llama_grammar_find_match_excluding(
-        const std::string      & pattern,
-        const std::string      & input,
-        const std::set<size_t> & rejected_starts,
-        bool                     is_full_anchored) {
-    if (rejected_starts.empty()) {
+static llama_grammar_trigger_match llama_grammar_find_match_with_ast(
+        const llama_grammar_trigger_pattern & trigger_pattern,
+        const std::string                   & input,
+        const std::set<size_t>              & rejected_starts,
+        bool                                  is_full_anchored,
+        bool                                * ast_ok = nullptr) {
+    if (!trigger_pattern.ast_parsed) {
+        auto parsed = std::make_shared<llama_grammar_regex_ast>();
+        if (parsed->parse(trigger_pattern.pattern)) {
+            trigger_pattern.ast = std::move(parsed);
+        }
+        trigger_pattern.ast_parsed = true;
+    }
+    if (ast_ok != nullptr) {
+        *ast_ok = (trigger_pattern.ast != nullptr);
+    }
+    if (!trigger_pattern.ast) {
         return {};
     }
-    llama_grammar_regex_ast ast;
-    if (!ast.parse(pattern)) {
-        return {};
-    }
-    return ast.search(input, rejected_starts, is_full_anchored);
+    return trigger_pattern.ast->search(input, rejected_starts, is_full_anchored);
 }
 
 size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
@@ -2505,21 +2552,41 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     trigger_pattern.pattern.front() == '^' &&
                     trigger_pattern.pattern.back() == '$';
 
-                bool use_fast_path = true;
+                bool use_fast_path = rejected_starts.empty();
                 while (true) {
                     llama_grammar_trigger_match match;
                     if (use_fast_path) {
-                        match = trigger_pattern.find_match(grammar.trigger_buffer);
+                        bool regex_failed = false;
+                        try {
+                            match = trigger_pattern.find_match(grammar.trigger_buffer);
+                        } catch (const std::regex_error &) {
+                            // Some std::regex implementations (e.g. MSVC STL) throw error_stack
+                            // on long buffers for patterns like (?:.|\s)*$; fall back to our AST
+                            // evaluator on the unmodified trigger_buffer.
+                            bool ast_ok = false;
+                            match = llama_grammar_find_match_with_ast(
+                                trigger_pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored, &ast_ok);
+                            if (!ast_ok) {
+                                throw;
+                            }
+                            regex_failed = true;
+                        }
+                        if (match.exhausted) {
+                            grammar.awaiting_trigger = false;
+                            clear_trigger_state();
+                            grammar.stacks.clear();
+                            throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
+                        }
                         if (match.start == std::string::npos) {
                             break;
                         }
-                        if (rejected_starts.count(match.start) != 0) {
+                        if (!regex_failed && rejected_starts.count(match.start) != 0) {
                             use_fast_path = false;
                             continue;
                         }
                     } else {
-                        match = llama_grammar_find_match_excluding(
-                            trigger_pattern.pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
+                        match = llama_grammar_find_match_with_ast(
+                            trigger_pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
                         if (match.exhausted) {
                             grammar.awaiting_trigger = false;
                             clear_trigger_state();
