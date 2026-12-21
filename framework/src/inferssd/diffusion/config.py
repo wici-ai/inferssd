@@ -23,12 +23,12 @@ from inferssd.strategy.inputs import model_drive_key
 ALIGNMENT = 4096
 MIB = 1 << 20
 
-# Conservative fallback request size and queue depth used only when no measured Storage
-# profile is supplied. 4 MiB is the middle request size measured by inferssd-ssdprobe and
-# matches typical NVMe MDTS / Linux max_sectors_kb direct-I/O transfers. Queue depth 4 keeps
-# four concurrent direct reads in flight to hide NVMe submission latency while bounding worker
-# thread creation on macOS pool_ring (pool_ring::max_readers = 32; pool_ring spawns
-# min(depth, 32) persistent reader threads) and avoiding oversubscribing entry-level SSDs.
+# Measured fallback request size and queue depth used only when no per-drive Storage
+# profile is supplied. Across InferSSD's frozen machine profiles (linux-x86-rtx5090,
+# linux-arm-gb10, macos-m5, windows-x64-igpu), inferssd-ssdprobe's middle 4 MiB request
+# size reaches its throughput knee at qd=4 on Linux x86/ARM and macOS (and qd=8 on
+# Windows), while keeping macOS pool_ring thread creation (min(depth, max_readers=32))
+# bounded to 4 reader threads. Pass a measured Storage profile for drive-specific knees.
 DEFAULT_REQUEST_BYTES = 4 * MIB
 DEFAULT_RING_DEPTH = 4
 
@@ -114,6 +114,7 @@ class CourierConfig:
     memory_budget_bytes: Optional[int] = None
     host_reserve_bytes: int = 0
     device_reserve_bytes: int = 0
+    unified_memory: Optional[bool] = None
     enforce_memory_budget: bool = True
 
     def __post_init__(self) -> None:
@@ -307,6 +308,7 @@ def derive_courier_config(
     memory_budget_bytes: Optional[int] = None,
     host_reserve_bytes: int = 0,
     device_reserve_bytes: int = 0,
+    unified_memory: Optional[bool] = None,
     enforce_memory_budget: bool = True,
 ) -> CourierConfig:
     """Derive a complete CourierConfig from slot geometry and an optional Storage profile."""
@@ -330,6 +332,7 @@ def derive_courier_config(
         memory_budget_bytes=memory_budget_bytes,
         host_reserve_bytes=host_reserve_bytes,
         device_reserve_bytes=device_reserve_bytes,
+        unified_memory=unified_memory,
         enforce_memory_budget=enforce_memory_budget,
     )
 
@@ -342,6 +345,7 @@ class StagingBudget:
     device_staging_bytes: int
     host_budget_bytes: Optional[int]
     device_budget_bytes: Optional[int]
+    unified_memory: bool = False
 
 
 @dataclass(frozen=True)

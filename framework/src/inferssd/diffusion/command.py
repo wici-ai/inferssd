@@ -21,7 +21,6 @@ from typing import Any, Optional, Union
 from inferssd.configuration.settings import host_platform
 
 from .config import (
-    ALIGNMENT,
     MIB,
     DirectIOConfig,
     ReadStats,
@@ -38,7 +37,7 @@ def isolated_read(
     *,
     offset: int = 0,
     nbytes: Optional[int] = None,
-    window_bytes: int = 64 * MIB,
+    window_bytes: Optional[int] = None,
 ) -> dict[str, Union[str, bool, int, float, None]]:
     """Scan a file range into one bounded, reusable aligned buffer."""
     size = path.stat().st_size
@@ -46,8 +45,12 @@ def isolated_read(
         nbytes = size - offset
     if offset < 0 or nbytes <= 0 or offset + nbytes > size:
         raise ValueError("select a nonempty range within the file")
-    if window_bytes <= 0 or window_bytes % ALIGNMENT:
-        raise ValueError("window_bytes must be a positive multiple of 4096")
+    if window_bytes is None:
+        chunk = config.chunk_bytes
+        assert chunk is not None
+        window_bytes = chunk * config.effective_ring_depth
+    if window_bytes <= 0 or window_bytes % config.alignment_bytes:
+        raise ValueError(f"window_bytes must be a positive multiple of {config.alignment_bytes}")
 
     capacity = FileRange(path, offset, min(nbytes, window_bytes)).span
     counts = ReadStats()

@@ -167,7 +167,7 @@ def test_direct_io_config_backend_validation_and_missing_native(
     missing = str(tmp_path / "does_not_exist.so")
     assert discover_native_io_library(missing) is None
     with pytest.raises(FileNotFoundError):
-        NativeIOBackend(missing)
+        NativeIOBackend(missing, ring_depth=4)
     with pytest.raises(FileNotFoundError):
         DirectReader(DirectIOConfig(io_backend="native", native_lib_path=missing))
 
@@ -226,7 +226,7 @@ def test_native_io_abi_version_mismatch_rejected(
 
     monkeypatch.setattr(ctypes, "CDLL", FakeCDLL)
     with pytest.raises(RuntimeError, match="incompatible inferssd_io ABI version"):
-        NativeIOBackend(str(fake_lib))
+        NativeIOBackend(str(fake_lib), ring_depth=4)
 
 
 def test_native_io_live_ring_and_reader_parity(tmp_path: Path) -> None:

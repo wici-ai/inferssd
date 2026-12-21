@@ -18,6 +18,7 @@ from time import perf_counter
 from types import MappingProxyType
 from typing import Any, Optional, Protocol, Union
 
+from inferssd.machine.characteristics import Characteristics
 from inferssd.strategy.inputs import RuntimeFacts, read_runtime
 
 from .config import ALIGNMENT, CourierConfig, ReadStats, StagingBudget, TelemetrySummary
@@ -178,6 +179,10 @@ class _TorchBackend:
 
     def device_index(self) -> Optional[int]:
         return int(self._device.index)
+
+    def is_unified_memory(self) -> bool:
+        props = self._torch.cuda.get_device_properties(self._device)
+        return bool(getattr(props, "is_integrated", False))
 
     @contextmanager
     def copy_scope(self) -> Iterator[None]:
@@ -346,7 +351,9 @@ class LayerTransfer:
         self._result()
         slot = self._slot
         assert slot is not None
-        if courier.config.preallocate_gpu_slots and self._acquired:
+        if self._acquired:
+            # Record compute completion for both preallocated and on-demand destinations
+            # so slot reuse waits until record_stream storage is actually reusable.
             slot.compute_done = courier._backend.record(self._stream)
         self._detach()
 
@@ -437,19 +444,64 @@ def _resolve_cuda_free_bytes(
     return target.free_bytes, None
 
 
+def _resolve_unified_memory(
+    config: CourierConfig,
+    backend: Optional[CourierBackend],
+    cuda_index: Optional[int],
+    facts: Optional[RuntimeFacts],
+    characteristics: Optional[Characteristics],
+) -> bool:
+    """Determine whether the selected CUDA device shares the host memory pool (ADR 0003)."""
+    if cuda_index is None:
+        return False
+    if config.unified_memory is not None:
+        return config.unified_memory
+    if characteristics is not None:
+        if characteristics["memory"]["unified"]:
+            return True
+        target_uuid: Optional[str] = None
+        if facts is not None and facts.cuda_uuids is not None:
+            if 0 <= cuda_index < len(facts.cuda_uuids):
+                target_uuid = facts.cuda_uuids[cuda_index]
+        elif facts is not None and facts.gpus is not None:
+            cuda_gpus = [gpu for gpu in facts.gpus if gpu.backend == "CUDA"]
+            if len(cuda_gpus) == 1 and cuda_index == 0:
+                target_uuid = cuda_gpus[0].uuid
+        for gpu_row in characteristics["gpus"]:
+            if target_uuid is not None and gpu_row["uuid"] == target_uuid:
+                return bool(gpu_row["integrated"])
+            if target_uuid is None and gpu_row["index"] == cuda_index:
+                return bool(gpu_row["integrated"])
+    if backend is not None:
+        unified_fn = getattr(backend, "is_unified_memory", None)
+        if callable(unified_fn):
+            return bool(unified_fn())
+    try:
+        torch: Any = importlib.import_module("torch")
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(cuda_index)
+            return bool(getattr(props, "is_integrated", False))
+    except (ModuleNotFoundError, RuntimeError):
+        pass
+    return False
+
+
 def check_staging_budget(
     config: CourierConfig,
     *,
     backend: Optional[CourierBackend] = None,
     runtime_facts: Optional[RuntimeFacts] = None,
+    characteristics: Optional[Characteristics] = None,
 ) -> StagingBudget:
     """Account for all concurrently live Courier staging allocations (ADR 0003).
 
     Charges the full active + lookahead set (``config.num_slots``) in the actual memory
     pool holding each buffer:
     - CPU backend: host staging ring PLUS destination bytearrays in host RAM.
-    - CUDA backend (preallocated or on-demand): host pinned staging ring in host RAM and
-      all ``num_slots`` concurrently live layer tensors in the resolved CUDA device's VRAM.
+    - Discrete CUDA backend (preallocated or on-demand): host pinned staging ring in host RAM
+      and all ``num_slots`` concurrently live layer tensors in the resolved CUDA device's VRAM.
+    - Unified/integrated CUDA backend (e.g. GB10): combined host staging ring PLUS CUDA
+      destinations charged against host RAM room, while also respecting any device VRAM limit.
 
     Uses ``inferssd.strategy.inputs.read_runtime(native_cuda=...)`` and ``cuda_uuids``
     mapping. When ``config.enforce_memory_budget`` is true, unavailable host or device
@@ -479,6 +531,9 @@ def check_staging_budget(
             facts_error = str(error)
             facts = None
 
+    unified = _resolve_unified_memory(config, backend, cuda_index, facts, characteristics)
+    effective_host_staging = host_staging + device_staging if unified else host_staging
+
     host_candidates = [
         value
         for value in (
@@ -503,18 +558,20 @@ def check_staging_budget(
                 device_budget = max(0, free_vram - config.device_reserve_bytes)
 
     budget = StagingBudget(
-        host_staging_bytes=host_staging,
+        host_staging_bytes=effective_host_staging,
         device_staging_bytes=device_staging,
         host_budget_bytes=host_budget,
         device_budget_bytes=device_budget,
+        unified_memory=unified,
     )
     if config.enforce_memory_budget:
         if host_budget is None:
             detail = f": {facts_error}" if facts_error else ""
             raise RuntimeError(f"cannot establish diffusion host memory budget{detail}")
-        if host_staging > host_budget:
+        if effective_host_staging > host_budget:
+            pool_note = " (unified host+CUDA pool)" if unified else ""
             raise MemoryError(
-                f"diffusion host staging needs {host_staging} bytes "
+                f"diffusion host staging needs {effective_host_staging} bytes{pool_note} "
                 f"({config.num_slots} concurrently live slots), "
                 f"exceeding usable host budget {host_budget} bytes"
             )
@@ -542,11 +599,15 @@ class Courier:
         *,
         backend: Optional[CourierBackend] = None,
         runtime_facts: Optional[RuntimeFacts] = None,
+        characteristics: Optional[Characteristics] = None,
     ) -> None:
         self.config = config
         self._backend = backend if backend is not None else _select_backend(config.device)
         self._staging_budget = check_staging_budget(
-            config, backend=self._backend, runtime_facts=runtime_facts
+            config,
+            backend=self._backend,
+            runtime_facts=runtime_facts,
+            characteristics=characteristics,
         )
         self._slots: list[_Slot] = []
         self._next = 0
@@ -758,6 +819,14 @@ class Courier:
                 sync_start = perf_counter()
                 slot.copy_done.synchronize()
                 sync_time = perf_counter() - sync_start
+            if slot.gpu is None and slot.compute_done is not None:
+                # On-demand destinations handed off with record_stream remain unavailable to
+                # the allocator until the consumer stream finishes; synchronize before
+                # allocating replacement storage so live destinations stay bounded to num_slots.
+                sync_start = perf_counter()
+                slot.compute_done.synchronize()
+                slot.compute_done = None
+                sync_time += perf_counter() - sync_start
             with self._backend.copy_scope():
                 if spans is not None:
                     staged = self._ship_coalesced(

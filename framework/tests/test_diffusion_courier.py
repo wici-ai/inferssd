@@ -921,3 +921,162 @@ def test_shared_linux_cgroup_scope_contract(tmp_path: Path) -> None:
         allow_oom_change=True,
     )
     assert observed["oom_deltas"][str(parent)]["oom_kill"] == 1
+
+
+def test_ondemand_delayed_consumer_bounds_live_destinations_to_num_slots(
+    checkpoint: tuple[Path, int, int, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: On-demand record_stream destinations stay charged until consumer compute completes."""
+    from inferssd.strategy.inputs import GPUState, RuntimeFacts
+
+    path, _, _, _ = checkpoint
+    mock_direct_descriptors(monkeypatch, path)
+    weights = parse_safetensors(path)
+    slot_bytes = required_slot_bytes(weights, coalesce=True)
+
+    # Simulate a CUDA allocator where handed-off tensors stay live until their compute_done
+    # event is synchronized on the host (matching PyTorch record_stream lifetime semantics).
+    live_bytes = 0
+    peak_live_bytes = 0
+    pending_by_event: dict[int, list[int]] = {}
+    handed_off_sizes: list[int] = []
+
+    class _DelayedEvent:
+        def __init__(self, tracked_sizes: list[int]) -> None:
+            self._sizes = tracked_sizes
+            self._synced = False
+
+        def synchronize(self) -> None:
+            nonlocal live_bytes
+            if not self._synced:
+                self._synced = True
+                live_bytes -= sum(self._sizes)
+                self._sizes.clear()
+
+        def query(self) -> bool:
+            return self._synced
+
+        def elapsed_time(self, end: Any) -> float:
+            return 0.0
+
+    class _DelayedOnDemandCUDABackend(CPUBackend):
+        def device_index(self) -> int:
+            return 0
+
+        def is_unified_memory(self) -> bool:
+            return False
+
+        def allocate_device(self, size: int) -> memoryview:
+            nonlocal live_bytes, peak_live_bytes
+            live_bytes += size
+            peak_live_bytes = max(peak_live_bytes, live_bytes)
+            handed_off_sizes.append(size)
+            return super().allocate_device(size)
+
+        def record(self, stream: Any = None, *, timing: bool = False) -> Any:
+            if stream is not None:
+                # Attach all currently un-fenced allocations to this consumer compute fence.
+                owned = list(handed_off_sizes)
+                handed_off_sizes.clear()
+                ev = _DelayedEvent(owned)
+                pending_by_event[id(ev)] = owned
+                return ev
+            return super().record(stream, timing=timing)
+
+    facts = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=(GPUState("GPU-0", free_bytes=2 * slot_bytes, processes=0, backend="CUDA"),),
+        available_bytes=64 * MIB,
+        memory_budget_bytes=64 * MIB,
+        cuda_uuids=("GPU-0",),
+    )
+    cfg = CourierConfig(
+        slot_bytes=slot_bytes,
+        num_slots=2,
+        preallocate_gpu_slots=False,
+        device="cuda:0",
+        background_thread=False,
+        direct_io=DirectIOConfig(io_backend="python"),
+    )
+    backend = _DelayedOnDemandCUDABackend()
+    with Courier(cfg, backend=backend, runtime_facts=facts) as courier:
+        t0 = courier.prefetch("layer0", weights)
+        t1 = courier.prefetch("layer1", weights)
+        t0.wait(stream="consumer-stream")
+        t0.release()
+        # Cycling layer2 into slot 0 must synchronize layer0's compute_done before allocating
+        # layer2's destination so peak live destinations never exceed 2 * slot_bytes.
+        t2 = courier.prefetch("layer2", weights)
+        t1.wait(stream="consumer-stream")
+        t1.release()
+        t2.wait(stream="consumer-stream")
+        t2.release()
+
+    assert peak_live_bytes <= 2 * slot_bytes
+
+
+def test_unified_vs_discrete_cuda_admission_against_same_host_budget() -> None:
+    """F4: Unified CUDA (e.g. GB10) charges host + CUDA destinations against host memory."""
+    import json
+
+    from inferssd.diffusion import check_staging_budget
+    from inferssd.machine.characteristics import validate as validate_characteristics
+    from inferssd.strategy.inputs import GPUState, RuntimeFacts
+
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "machine"
+    gb10 = validate_characteristics(json.loads((fixtures / "linux-arm-gb10.json").read_text()))
+    rtx5090 = validate_characteristics(
+        json.loads((fixtures / "linux-x86-rtx5090.json").read_text())
+    )
+
+    gb10_uuid = gb10["gpus"][0]["uuid"]
+    rtx_uuid = rtx5090["gpus"][0]["uuid"]
+    cfg = CourierConfig(
+        slot_bytes=1 * MIB,
+        num_slots=2,
+        preallocate_gpu_slots=True,
+        device="cuda:0",
+        direct_io=DirectIOConfig(io_backend="python"),
+    )
+
+    # Tight 3 MiB host budget + 4 MiB VRAM:
+    # 2 preallocated 1 MiB slots need ~2.01 MiB host + 2.0 MiB device (~4.01 MiB combined).
+    unified_facts = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=(GPUState(gb10_uuid, free_bytes=4 * MIB, processes=0, backend="CUDA"),),
+        available_bytes=3 * MIB,
+        memory_budget_bytes=3 * MIB,
+        cuda_uuids=(gb10_uuid,),
+    )
+    with pytest.raises(MemoryError, match="unified host\\+CUDA pool"):
+        check_staging_budget(cfg, runtime_facts=unified_facts, characteristics=gb10)
+
+    discrete_facts = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=(GPUState(rtx_uuid, free_bytes=4 * MIB, processes=0, backend="CUDA"),),
+        available_bytes=3 * MIB,
+        memory_budget_bytes=3 * MIB,
+        cuda_uuids=(rtx_uuid,),
+    )
+    budget = check_staging_budget(cfg, runtime_facts=discrete_facts, characteristics=rtx5090)
+    assert budget.unified_memory is False
+    assert budget.host_staging_bytes <= 3 * MIB
+    assert budget.device_staging_bytes == 2 * MIB
+
+
+def test_direct_isolated_read_window_and_explicit_native_ring_depth(
+    checkpoint: tuple[Path, int, int, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: Direct isolated_read derives a 1-wave window and NativeIOBackend requires ring_depth."""
+    from inferssd.diffusion import DEFAULT_REQUEST_BYTES, DEFAULT_RING_DEPTH, NativeIOBackend
+    from inferssd.diffusion.command import isolated_read
+
+    path, _, _, _ = checkpoint
+    mock_direct_descriptors(monkeypatch, path)
+    result = isolated_read(path, DirectIOConfig(io_backend="python"))
+    assert result["window_bytes"] == DEFAULT_REQUEST_BYTES * DEFAULT_RING_DEPTH
+
+    with pytest.raises(TypeError):
+        NativeIOBackend("/nonexistent.so")  # type: ignore[call-arg]

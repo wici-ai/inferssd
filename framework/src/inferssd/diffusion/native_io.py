@@ -192,7 +192,7 @@ def _bind_abi(lib: Any) -> None:
 class NativeIOBackend:
     """Thin ctypes owner for libinferssd_io handles and an OS read ring."""
 
-    def __init__(self, library_path: str, *, ring_depth: int = 64) -> None:
+    def __init__(self, library_path: str, *, ring_depth: int) -> None:
         if type(ring_depth) is not int or ring_depth < 1:
             raise ValueError("ring_depth must be a positive integer")
         resolved = os.path.abspath(library_path)
