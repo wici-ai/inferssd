@@ -211,15 +211,21 @@ def test_checkpoint_reads_original_bf16_ranges_without_loading_payload(tmp_path)
         Checkpoint(tmp_path, TINY)
 
 
-def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path):
+@pytest.mark.parametrize("shards,alignment", [(2, None), (1, 8192)])
+def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path, shards, alignment):
     torch = pytest.importorskip("torch")
     from scripts.bench.diffusion.backends import CourierLoader, map_model
     from scripts.bench.diffusion.dit import Stack, inputs
 
     geom = TINY.with_blocks(3)
-    checkpoint = write_synthetic_checkpoint(tmp_path / "syn", geom, seed=42, shards=2)
+    checkpoint = write_synthetic_checkpoint(tmp_path / "syn", geom, seed=42, shards=shards)
     assert checkpoint.payload_bytes == geom.blocks * geom.block_bytes
-    assert len(checkpoint.shards) == 2
+    assert len(checkpoint.shards) == shards
+    storage = None
+    if alignment is not None:
+        fixture = Path(__file__).parent / "fixtures" / "machine" / "linux-x86-rtx5090.json"
+        storage = json.loads(fixture.read_text(encoding="utf-8"))["storage"][0]
+        storage["alignment_bytes"] = alignment
 
     args = inputs(geom, "cpu", seed=7)
     with torch.inference_mode():
@@ -237,6 +243,7 @@ def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path):
                 checkpoint,
                 workers=1,
                 resources=resources,
+                storage=storage,
                 prefetch_depth=1,
                 io_backend="python",
                 device="cpu",
@@ -260,6 +267,7 @@ def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path):
                 checkpoint,
                 workers=1,
                 resources=resources,
+                storage=storage,
                 prefetch_depth=1,
                 io_backend="python",
                 device="cpu",
@@ -721,7 +729,8 @@ def test_setup_backend_passes_checkpoint_shards_for_profile_drive_matching(tmp_p
     import inferssd.diffusion.config as diff_config
 
     fixtures = Path(__file__).resolve().parent / "fixtures" / "machine"
-    raw_profile = json.loads((fixtures / "linux-x86-rtx5090.json").read_text())
+    single_drive = fixtures / "linux-x86-rtx5090.json"
+    raw_profile = json.loads(single_drive.read_text(encoding="utf-8"))
     drive_a = copy.deepcopy(raw_profile["storage"][0])
     drive_b = copy.deepcopy(raw_profile["storage"][0])
     drive_b["drive_key"] = "nvme:secondary-drive"
@@ -744,7 +753,7 @@ def test_setup_backend_passes_checkpoint_shards_for_profile_drive_matching(tmp_p
         native_lib=None,
         prefetch_depth=1,
         workers=1,
-        profile=profile_path,
+        profile=single_drive,
         memory_limit_gib=11,
     )
 
@@ -781,6 +790,7 @@ def test_setup_backend_passes_checkpoint_shards_for_profile_drive_matching(tmp_p
         driver.setup_backend(args, {}, lambda: None, resources, None, fake_checkpoint, (), TINY)
     assert seen_model_paths == [[str(shard_a), str(shard_b)]]
 
+    args.profile = profile_path
     monkeypatch.setattr(diff_config, "model_drive_key", lambda paths: "nvme:secondary-drive")
     with ExitStack() as resources:
         driver.setup_backend(args, {}, lambda: None, resources, None, fake_checkpoint, (), TINY)

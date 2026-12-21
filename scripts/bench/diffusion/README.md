@@ -48,7 +48,7 @@ python -m scripts.bench.diffusion.cgroup_telemetry --output-dir results/custom -
 
 | Backend | Weight path |
 | --- | --- |
-| `ssd_direct_ours` | `inferssd.diffusion.Courier` with coalesced `ReadSpan` direct I/O, pinned host ring slots, preallocated GPU weight slots, and dual CUDA event fencing. Uses `--io-backend native|python` and optional `--native-lib`. |
+| `ssd_direct_ours` | `inferssd.diffusion.Courier` with coalesced `ReadSpan` direct I/O, pinned host ring slots, preallocated GPU weight slots, and dual CUDA event fencing. Uses `--io-backend native` by default with optional `--native-lib`. Pass `--io-backend python` for the Python reference. |
 | `ssd_direct_native` | Same `inferssd.diffusion.Courier` pipeline with `io_backend="native"` forced, using `libinferssd_io` (`io_uring` on Linux, `IoRing` on Windows, thread-pool ring on macOS). |
 | `ssd_direct_staged` | Original standalone `StagedLoader` with aligned `os.preadv` `O_DIRECT` spans and event-ordered async H2D. |
 | `pagecache_mmap` | Raw file-backed mmap into pinned slots with a CUDA transfer stream. |
@@ -68,4 +68,4 @@ python -m scripts.bench.diffusion.cgroup_telemetry --output-dir results/custom -
 
 Use `--synthetic-blocks N` with `--geometry tiny|medium|h3` to generate a deterministic, numerically finite BF16 safetensors checkpoint under `<output-dir>/synthetic_checkpoint` and run real CUDA DiT benchmarks without external weights.
 
-See [docs/architecture/diffusion-prefetch.md](../../docs/architecture/diffusion-prefetch.md) for the full architecture and roofline methodology.
+See [Diffusion SSD Weight Prefetch](../../../docs/architecture/diffusion-prefetch.md) for the architecture and cgroup requirements.

@@ -20,9 +20,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 import torch
 
+from inferssd.diffusion import ALIGNMENT
 from scripts.bench.diffusion.workload import Checkpoint, TensorSlice
 
-ALIGNMENT = 4096
 READ_CHUNK_BYTES = 32 * 2**20
 
 _T1 = TypeVar("_T1")
@@ -215,9 +215,13 @@ class CourierLoader:
             }
             for entries in checkpoint.blocks
         ]
+        alignment = storage["alignment_bytes"] if storage is not None else ALIGNMENT
         slot_bytes = max(
             required_slot_bytes(
-                specs, coalesce=coalesce_reads, max_span_bytes=coalesce_max_bytes
+                specs,
+                coalesce=coalesce_reads,
+                max_span_bytes=coalesce_max_bytes,
+                alignment=alignment,
             )
             for specs in self.block_specs
         )
