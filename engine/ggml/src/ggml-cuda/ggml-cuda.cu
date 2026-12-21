@@ -5114,7 +5114,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             hc_post->type != GGML_TYPE_F32 ||
             !hc_post->src[0] || hc_post->src[0]->type != GGML_TYPE_F32 ||
             !hc_post->src[1] || hc_post->src[1]->type != GGML_TYPE_F32 ||
-            (hc_post->src[3] && hc_post->src[3]->type != GGML_TYPE_F32)) {
+            (hc_post->src[3] && hc_post->src[3]->type != GGML_TYPE_F32) ||
+            raw->ne[1] != hc_post->ne[2] ||
+            (hc_post->src[3] && hc_post->src[3]->ne[2] != hc_post->ne[2])) {
             return false;
         }
         if (unary->src[0] != scale1 || ggml_get_unary_op(unary) != GGML_UNARY_OP_SIGMOID ||
@@ -7576,12 +7578,24 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_PRE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->type == GGML_TYPE_F32;
+            {
+                const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+                const auto wt_ok = [](const ggml_tensor * t) {
+                    return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+                };
+                return op->src[0]->type == GGML_TYPE_F32 &&
+                    (gated ? op->src[1]->type == GGML_TYPE_F32 : wt_ok(op->src[1])) &&
+                    op->type == GGML_TYPE_F32;
+            }
         case GGML_OP_DSV4_HC_POST:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
-                op->type == GGML_TYPE_F32;
+            {
+                const auto wt_ok = [](const ggml_tensor * t) {
+                    return t == nullptr || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+                };
+                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                    wt_ok(op->src[2]) && wt_ok(op->src[3]) &&
+                    op->type == GGML_TYPE_F32;
+            }
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_I32;
         case GGML_OP_LIGHTNING_INDEXER_SELECT:

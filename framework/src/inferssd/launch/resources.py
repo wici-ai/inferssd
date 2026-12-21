@@ -104,6 +104,7 @@ class EngineResources:
     build: Optional[int] = None
     date: Optional[str] = None
     branch: Optional[str] = None
+    libraries: tuple[tuple[str, str], ...] = ()
 
     def template(self, profile: str) -> str:
         try:
@@ -122,6 +123,7 @@ def read_resources(path: Path) -> EngineResources:
         "binary",
         "templates",
         "probes",
+        "libraries",
         "capabilities",
         "revision",
         "version",
@@ -183,11 +185,21 @@ def read_resources(path: Path) -> EngineResources:
         build,
         data.get("date"),
         data.get("branch"),
+        paths("libraries", False),
     )
 
 
 def executable(platform: str, name: str) -> str:
     return name + ".exe" if platform == "windows" else name
+
+
+def shared_library(platform: str, name: str) -> str:
+    """Platform shared library filename for a native library stem."""
+    if platform == "windows":
+        return name + ".dll"
+    if platform == "darwin":
+        return "lib" + name + ".dylib"
+    return "lib" + name + ".so"
 
 
 def server_binary(
@@ -237,3 +249,31 @@ def probe_paths(
         if path is not None:
             found[name] = path
     return found
+
+
+def io_library_path(
+    platform: str,
+    binary: Optional[str],
+    resources: Optional[EngineResources],
+    repo: str,
+    is_file: Callable[[str], bool],
+) -> Optional[str]:
+    """Locate the native direct-I/O shared library (libinferssd_io).
+
+    Search order: descriptor libraries["io"], sibling of BINARY, sibling of
+    resources.binary, then known REPO build directories.
+    """
+    join = ntpath.join if platform == "windows" else posixpath.join
+    dirname = ntpath.dirname if platform == "windows" else posixpath.dirname
+    filename = shared_library(platform, "inferssd_io")
+    named = dict(resources.libraries) if resources else {}
+    candidates: list[str] = []
+    if "io" in named:
+        candidates.append(named["io"])
+    if binary:
+        candidates.append(join(dirname(binary), filename))
+    if resources and resources.binary:
+        candidates.append(join(dirname(resources.binary), filename))
+    if repo:
+        candidates.extend(join(repo, build, "bin", filename) for build in BUILDS[platform])
+    return next((candidate for candidate in candidates if is_file(candidate)), None)

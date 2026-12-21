@@ -44,7 +44,8 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const fattn_rel_bias_args rb) {
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(GGML_HIP_ROCWMMA_FATTN) && defined(GGML_USE_WMMA_FATTN))
     // Skip unused kernel variants for faster compilation:
     if (use_logit_softcap && !(D == 128 || D == 256)) {
@@ -99,6 +100,10 @@ static __global__ void flash_attn_ext_f16(
 
     const int stride_Q  = nb01 / sizeof(float);
     const int stride_KV = nb11 / sizeof(half);
+
+    const float   * rel_bias_s = rb.rel_bias ? (rb.rel_bias + int64_t(sequence)*rb.rb_s3 + int64_t(head)*rb.rb_s1) : nullptr;
+    const int32_t * kv_pos_s   = rb.rel_bias ? (rb.kv_pos   + int64_t(sequence)*rb.kv_pos_s3) : nullptr;
+    const int32_t * q_pos_s    = rb.rel_bias ? (rb.q_pos    + int64_t(sequence)*rb.q_pos_s3)  : nullptr;
 
     const float slopef = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
     const half  slopeh = __float2half(slopef);
@@ -291,6 +296,12 @@ static __global__ void flash_attn_ext_f16(
                             KQ_f_tmp[k0/warp_size] += __half2float(slopeh*maskh[j*(nb31/sizeof(half)) + k_VKQ_0 + k]);
                         }
                     }
+                    if (rel_bias_s != nullptr && ic0 + j < int(ne01.z)) {
+                        const uint32_t d = uint32_t(q_pos_s[ic0 + j]) - uint32_t(kv_pos_s[k_VKQ_0 + k]);
+                        if (d < uint32_t(rb.n_extent)) {
+                            KQ_f_tmp[k0/warp_size] += rel_bias_s[int64_t(ic0 + j)*rb.rb_s2 + d];
+                        }
+                    }
                     KQ_max_new = max(KQ_max_new, KQ_f_tmp[k0/warp_size] + FATTN_KQ_MAX_OFFSET);
                 }
                 KQ_max_new = warp_reduce_max<warp_size>(KQ_max_new);
@@ -352,6 +363,15 @@ static __global__ void flash_attn_ext_f16(
                         } else {
                             KQ2_tmp[k0/warp_size] += slope2*mask2[(j*ne11 + k_VKQ_0)/2 + k];
                         }
+                    }
+                    if (rel_bias_s != nullptr && ic0 + j < int(ne01.z)) {
+                        const uint32_t qp_u = uint32_t(q_pos_s[ic0 + j]);
+                        const float * rb_row = rel_bias_s + int64_t(ic0 + j)*rb.rb_s2;
+                        const uint32_t d0 = qp_u - uint32_t(kv_pos_s[k_VKQ_0 + 2*k + 0]);
+                        const uint32_t d1 = qp_u - uint32_t(kv_pos_s[k_VKQ_0 + 2*k + 1]);
+                        const float b0 = d0 < uint32_t(rb.n_extent) ? rb_row[d0] : 0.0f;
+                        const float b1 = d1 < uint32_t(rb.n_extent) ? rb_row[d1] : 0.0f;
+                        KQ2_tmp[k0/warp_size] += make_half2(b0, b1);
                     }
                     KQ_max_new = ggml_cuda_hmax2(KQ_max_new, KQ2_tmp[k0/warp_size]);
                 }
@@ -465,12 +485,13 @@ static __global__ void flash_attn_ext_f16(
 
     // Apply attention sinks
     if (sinksf && blockIdx.y == 0) {
-        const float sinkf = sinksf[head];
-        const half  sinkh = __float2half(sinkf);
+        const float * sinks_s = sinksf + head + int64_t(sequence)*rb.sinks_s2;
 
 #pragma unroll
         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
+            const float sinkf = (ic0 + j < int(ne01.z)) ? sinks_s[int64_t(ic0 + j)*rb.sinks_s1] : -FLT_MAX/2.0f;
+            const half  sinkh = __float2half(sinkf);
 
             if (std::is_same<KQ_acc_t, float>::value) {
                 float kqmax_new = fmaxf(KQ_max_f[j0/nwarps], sinkf);
@@ -561,7 +582,7 @@ static __global__ void flash_attn_ext_f16(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, rb);
     NO_DEVICE_CODE;
 #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(GGML_HIP_ROCWMMA_FATTN) && defined(GGML_USE_WMMA_FATTN))
 }

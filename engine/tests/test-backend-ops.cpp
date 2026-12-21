@@ -6519,8 +6519,9 @@ struct test_dsv4_hc : public test_case {
     }
 
     // slice reads an input through a view that skips the first element of each row
-    ggml_tensor * input(ggml_context * ctx, const char * name, int64_t ne0, int64_t ne1, int64_t ne2, bool slice) {
-        ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0 + (slice ? 1 : 0), ne1, ne2);
+    ggml_tensor * input(ggml_context * ctx, const char * name, int64_t ne0, int64_t ne1, int64_t ne2, bool slice,
+            ggml_type type = GGML_TYPE_F32) {
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0 + (slice ? 1 : 0), ne1, ne2);
         ggml_set_name(t, name);
         if (slice) {
             t = ggml_view_3d(ctx, t, ne0, ne1, ne2, t->nb[1], t->nb[2], t->nb[0]);
@@ -6543,21 +6544,37 @@ struct test_dsv4_hc : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            float lo;
-            float hi;
+            float lo = 0.0f;
+            float hi = 0.0f;
             if (!tensor_range(ggml_get_name(t), lo, hi)) {
                 init_tensor_uniform(t);
                 continue;
             }
 
-            GGML_ASSERT(t->type == GGML_TYPE_F32);
             std::mt19937 rng(tensor_seed(t));
             std::uniform_real_distribution<float> dist(lo, hi);
-            std::vector<float> data(ggml_nelements(t));
-            for (float & v : data) {
-                v = dist(rng);
+            const size_t n = ggml_nelements(t);
+            if (t->type == GGML_TYPE_F32) {
+                std::vector<float> data(n);
+                for (float & v : data) {
+                    v = dist(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> data(n);
+                for (ggml_fp16_t & v : data) {
+                    v = ggml_fp32_to_fp16(dist(rng));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (t->type == GGML_TYPE_BF16) {
+                std::vector<ggml_bf16_t> data(n);
+                for (ggml_bf16_t & v : data) {
+                    v = ggml_fp32_to_bf16(dist(rng));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_bf16_t));
+            } else {
+                GGML_ABORT("unsupported test_dsv4_hc tensor type");
             }
-            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
         }
     }
 };
@@ -6592,11 +6609,13 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
 };
 
 struct test_dsv4_hc_pre : public test_dsv4_hc {
-    const int64_t n_embd;
-    const int64_t hc_mult;
-    const int64_t n_tokens;
-    const bool    gated;
-    const bool    slice;
+    const int64_t   n_embd;
+    const int64_t   hc_mult;
+    const int64_t   n_tokens;
+    const bool      gated;
+    const bool      slice;
+    const bool      broadcast;
+    const ggml_type w_type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6604,11 +6623,20 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, hc_mult, n_tokens, gated, slice);
+        std::string s = VARS_TO_STR5(n_embd, hc_mult, n_tokens, gated, slice);
+        if (broadcast) {
+            s += ",broadcast=1";
+        }
+        if (w_type != GGML_TYPE_F32) {
+            s += std::string(",w_type=") + ggml_type_name(w_type);
+        }
+        return s;
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t hc_mult = 4, int64_t n_tokens = 17, bool gated = false, bool slice = false)
-        : n_embd(n_embd), hc_mult(hc_mult), n_tokens(n_tokens), gated(gated), slice(slice) {}
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t hc_mult = 4, int64_t n_tokens = 17, bool gated = false,
+            bool slice = false, bool broadcast = false, ggml_type w_type = GGML_TYPE_F32)
+        : n_embd(n_embd), hc_mult(hc_mult), n_tokens(n_tokens), gated(gated), slice(slice),
+          broadcast(broadcast), w_type(w_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = input(ctx, "x", n_embd, hc_mult, n_tokens, slice);
@@ -6618,7 +6646,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
             ggml_tensor * gate = input(ctx, "gate", n_embd, hc_mult, n_tokens, slice);
             out = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/hc_mult);
         } else {
-            ggml_tensor * weights = input(ctx, "weights", hc_mult, n_tokens, 1, slice);
+            ggml_tensor * weights = input(ctx, "weights", hc_mult, broadcast ? 1 : n_tokens, 1, slice, w_type);
             out = ggml_dsv4_hc_pre(ctx, x, weights);
         }
         ggml_set_name(out, "out");
@@ -6627,10 +6655,15 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
 };
 
 struct test_dsv4_hc_post : public test_dsv4_hc {
-    const int64_t n_embd;
-    const int64_t n_tokens;
-    const bool    identity;
-    const bool    slice;
+    const int64_t   n_embd;
+    const int64_t   n_tokens;
+    const bool      identity;
+    const bool      slice;
+    const int64_t   hc_mult;
+    const bool      broadcast;
+    const bool      transpose_comb;
+    const ggml_type p_type;
+    const ggml_type c_type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6638,20 +6671,43 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, slice);
+        std::string s = VARS_TO_STR4(n_embd, n_tokens, identity, slice);
+        if (hc_mult != hc) {
+            s += ",hc_mult=" + std::to_string(hc_mult);
+        }
+        if (broadcast) {
+            s += ",broadcast=1";
+        }
+        if (transpose_comb) {
+            s += ",transpose_comb=1";
+        }
+        if (p_type != GGML_TYPE_F32) {
+            s += std::string(",p_type=") + ggml_type_name(p_type);
+        }
+        if (c_type != GGML_TYPE_F32) {
+            s += std::string(",c_type=") + ggml_type_name(c_type);
+        }
+        return s;
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool slice = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), slice(slice) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool slice = false,
+            int64_t hc_mult = hc, bool broadcast = false, bool transpose_comb = false,
+            ggml_type p_type = GGML_TYPE_F32, ggml_type c_type = GGML_TYPE_F32)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), slice(slice),
+          hc_mult(hc_mult), broadcast(broadcast), transpose_comb(transpose_comb),
+          p_type(p_type), c_type(c_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x        = input(ctx, "x", n_embd, n_tokens, 1, slice);
-        ggml_tensor * residual = input(ctx, "residual", n_embd, hc, n_tokens, slice);
-        ggml_tensor * post     = input(ctx, "post", hc, n_tokens, 1, slice);
+        ggml_tensor * residual = input(ctx, "residual", n_embd, hc_mult, n_tokens, slice);
+        ggml_tensor * post     = input(ctx, "post", hc_mult, broadcast ? 1 : n_tokens, 1, slice, p_type);
 
         ggml_tensor * comb = nullptr;
         if (!identity) {
-            comb = input(ctx, "comb", hc, hc, n_tokens, slice);
+            comb = input(ctx, "comb", hc_mult, hc_mult, broadcast ? 1 : n_tokens, slice, c_type);
+            if (transpose_comb) {
+                comb = ggml_transpose(ctx, comb);
+            }
         }
 
         ggml_tensor * out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
@@ -7832,6 +7888,8 @@ struct test_flash_attn_ext : public test_case {
     const int32_t range_mask; // 0 = dense F16, 1 = range I32 [2, nb, 1, nr3], 2 = range I32 broadcast [2, nb, 1, 1]
     const int32_t sparse_idx;    // 0 = off, >0 = sparse_idx I32 [sparse_idx, nb, 1, nr3], <0 = broadcast [-sparse_idx, nb, 1, 1]
     const int32_t sparse_prefix; // 0 = off, >0 = prefix_max with I32 [1, nb, 1, nr3], <0 = broadcast [-sparse_prefix, nb, 1, 1]
+    const int32_t rel_pos_extent; // 0 = off, >0 = monotonic kv_pos, <0 = wrapped + empty sentinel kv_pos (extent = abs)
+    const int32_t sinks_mode;     // 0 = 1D [H], 1 = 3D [H, nb, nr3], 2 = 2D broadcast stream [H, nb, 1], 3 = 3D broadcast query [H, 1, nr3]
 
     std::string vars() override {
         std::string s = VARS_TO_STR13(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV, permute);
@@ -7846,6 +7904,12 @@ struct test_flash_attn_ext : public test_case {
         }
         if (sparse_prefix != 0) {
             s += ",sparse_prefix=" + std::to_string(sparse_prefix);
+        }
+        if (rel_pos_extent != 0) {
+            s += ",rel_pos_extent=" + std::to_string(rel_pos_extent);
+        }
+        if (sinks_mode != 0) {
+            s += ",sinks_mode=" + std::to_string(sinks_mode);
         }
         return s;
     }
@@ -7864,8 +7928,8 @@ struct test_flash_attn_ext : public test_case {
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0, int32_t range_mask = 0,
-                        int32_t sparse_idx = 0, int32_t sparse_prefix = 0)
-        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask), sparse_idx(sparse_idx), sparse_prefix(sparse_prefix) {}
+                        int32_t sparse_idx = 0, int32_t sparse_prefix = 0, int32_t rel_pos_extent = 0, int32_t sinks_mode = 0)
+        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask), sparse_idx(sparse_idx), sparse_prefix(sparse_prefix), rel_pos_extent(rel_pos_extent), sinks_mode(sinks_mode) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
@@ -7928,7 +7992,15 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * s = nullptr;
         if (sinks) {
-            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, q->ne[2]);
+            if (sinks_mode == 1) {
+                s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[2], nb, nr23[1]);
+            } else if (sinks_mode == 2) {
+                s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[2], nb, 1);
+            } else if (sinks_mode == 3) {
+                s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[2], 1, nr23[1]);
+            } else {
+                s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, q->ne[2]);
+            }
             ggml_set_name(s, "s");
         }
 
@@ -7939,9 +8011,25 @@ struct test_flash_attn_ext : public test_case {
             ggml_set_name(p, "p");
         }
 
+        ggml_tensor * rb = nullptr;
+        ggml_tensor * kp = nullptr;
+        ggml_tensor * qp = nullptr;
+        if (rel_pos_extent != 0) {
+            const int64_t n_ext = std::abs(rel_pos_extent);
+            rb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_ext, q->ne[2], nb, nr23[1]);
+            kp = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, kv, 1, 1, nr23[1]);
+            qp = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, nb, 1, 1, nr23[1]);
+            ggml_set_name(rb, "rb");
+            ggml_set_name(kp, "kp");
+            ggml_set_name(qp, "qp");
+        }
+
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
         ggml_flash_attn_ext_add_sinks(out, s);
         ggml_flash_attn_ext_set_prec (out, prec);
+        if (rb != nullptr) {
+            ggml_flash_attn_ext_set_rel_pos_bias(out, rb, kp, qp);
+        }
         if (sparse_idx != 0) {
             ggml_flash_attn_ext_set_mask_mode(out, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
             if (p != nullptr) {
@@ -7963,6 +8051,44 @@ struct test_flash_attn_ext : public test_case {
             if (strcmp(t->name, "s") == 0) {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (strcmp(t->name, "rb") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "kp") == 0) {
+                const int64_t n_streams = t->ne[3];
+                const bool wrapped = rel_pos_extent < 0;
+                std::vector<int32_t> buf(ggml_nelements(t), 0);
+                for (int64_t s = 0; s < n_streams; ++s) {
+                    for (int64_t k_idx = 0; k_idx < kv; ++k_idx) {
+                        int32_t pos;
+                        if (wrapped) {
+                            if (k_idx > 0 && (k_idx % 17) == 0) {
+                                pos = INT32_MIN / 2;
+                            } else {
+                                pos = (int32_t) (((k_idx + kv / 3 + s * 11) % kv) + kv / 2);
+                            }
+                        } else {
+                            pos = (int32_t) (k_idx + s * 7);
+                        }
+                        buf[(size_t) (s * kv + k_idx)] = pos;
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "qp") == 0) {
+                const int64_t n_streams = t->ne[3];
+                const bool wrapped = rel_pos_extent < 0;
+                std::vector<int32_t> buf(ggml_nelements(t), 0);
+                for (int64_t s = 0; s < n_streams; ++s) {
+                    for (int64_t q_idx = 0; q_idx < nb; ++q_idx) {
+                        int32_t pos;
+                        if (wrapped) {
+                            pos = (int32_t) (kv + kv / 2 - nb + q_idx);
+                        } else {
+                            pos = (int32_t) (std::max<int64_t>(0, kv - nb) + q_idx + s * 7);
+                        }
+                        buf[(size_t) (s * nb + q_idx)] = pos;
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "p") == 0) {
                 const int32_t pfx_max   = std::abs(sparse_prefix);
                 const int64_t n_rows    = t->ne[1];
@@ -10590,6 +10716,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    // 3-stream static/broadcast weights (NemoChonk) and 16-bit weight storage
+    test_cases.emplace_back(new test_dsv4_hc_pre(64, 3, 17, false, false, true, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_dsv4_hc_pre(64, 3, 17, false, false, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(64, 3, 17, false, false, true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(31, 3, 17, false, true,  true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(31, 3, 17, false, true,  true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(4096, 3, 1, false, false, true, GGML_TYPE_F32));
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
@@ -10607,6 +10740,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
+    // 3-stream static/broadcast + transposed comb + mixed F32/F16/BF16 weights (NemoChonk)
+    test_cases.emplace_back(new test_dsv4_hc_post(64, 17, false, false, 3, false, false, GGML_TYPE_F32, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_dsv4_hc_post(64, 17, false, false, 3, true,  true,  GGML_TYPE_F32, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true,  3, true,  true,  GGML_TYPE_F32, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(4096, 1, false, false, 3, true,  true,  GGML_TYPE_F32, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, false, false, 3, true, true,  GGML_TYPE_F32, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(64, 17, false, false, 3, true,  false, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true,  3, true,  true,  GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_dsv4_hc_post(64, 17, true,  false, 3, true,  false, GGML_TYPE_BF16, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_dsv4_hc_post(64, 17, false, false, 3, true,  true,  GGML_TYPE_BF16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_dsv4_hc_post_fused(64, 1, false, 0.5f, 2.0f));
     test_cases.emplace_back(new test_dsv4_hc_post_fused(64, 4, true, -0.75f, 1.5f));
     test_cases.emplace_back(new test_dsv4_hc_post_fused(31, 4, false, 1.25f, 2.0f));
@@ -10691,6 +10834,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {64, 16, 2, 3}, 3));
     test_cases.emplace_back(new test_pad());
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {33, 17, 2, 1}, 4, 3, true)); // circular
+    test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {4, 2, 2, 40000}, 4, 0, false)); // ne2*ne3 > 65535 gridDim.z limit
     test_cases.emplace_back(new test_pad_ext());
     test_cases.emplace_back(new test_pad_reflect_1d());
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 384, 4, 1}));
@@ -10924,6 +11068,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   48,   96));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   48,  128));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  24, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   48,  128));
+
+    // Fused position-indexed relative-position bias (src[6..8]) and 2D/3D per-query sinks (src[4]):
+    // covers gqa_ratio=3 (Inkling2 H=24/H_kv=8), KV > n_extent (far-key skip + near mix), KV <= n_extent,
+    // wrapped/non-contiguous + empty-sentinel kv_pos, RANGE and 2D dense F16 masks, unmasked, decode (N=1)
+    // and prefill (N=4..512), D=64/72/128/256 (including TILE/MMA/VEC paths), multi-stream, and F16/Q8_0/F32 KV.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  512,   1, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  512,   1, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  512,   4, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  512,  64, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  512, 130, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   96, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},   64, 128, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,    0,    0,  128, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {  3, 1},  300,  64, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,    0,    0,  -64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 72,  72, 4, {  3, 1},  256,  16, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 72,  72, 4, {  3, 1},  256,   1, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,    0,    0,  -64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  3, 2},  320,  24, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  1, 2},  200,   8, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F32,  {0, 1, 2, 3},    0, 0,    0,    0,  -48, 2));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  2, 2},  256,   1, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 1,    0,    0,   64, 3));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  2, 1},  512, 512, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,  128, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  256,  32, false, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,    0,    0,   64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  3, 1},  256,  16, true,  true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 1,    0,    0,   64, 1));
 
 #if 0
     // > 2^31-element mask (4.3 GB), about 12 GB peak memory. Too large to be enabled by default.

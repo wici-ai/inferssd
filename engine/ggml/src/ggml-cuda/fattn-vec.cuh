@@ -39,7 +39,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const fattn_rel_bias_args rb) {
 #ifdef FLASH_ATTN_AVAILABLE
 
     // Skip unused kernel variants for faster compilation:
@@ -52,7 +53,7 @@ static __global__ void flash_attn_ext_vec(
                   nb11, nb12, nb13,
                   nb21, nb22, nb23,
                   ne31, ne32, ne33,
-                  nb31, nb32, nb33);
+                  nb31, nb32, nb33, rb);
         NO_DEVICE_CODE;
         return;
     }
@@ -269,6 +270,23 @@ static __global__ void flash_attn_ext_vec(
             k_VKQ_max = 0;
         }
     }
+    const float   * rel_bias_s = rb.rel_bias ? (rb.rel_bias + int64_t(sequence)*rb.rb_s3 + int64_t(head)*rb.rb_s1) : nullptr;
+    const int32_t * kv_pos_s   = rb.rel_bias ? (rb.kv_pos   + int64_t(sequence)*rb.kv_pos_s3) : nullptr;
+    int32_t q_pos_reg[ncols];
+    int32_t min_q_pos = INT32_MAX;
+    if (rel_bias_s != nullptr) {
+        const int32_t * q_pos_s = rb.q_pos + int64_t(sequence)*rb.q_pos_s3;
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                q_pos_reg[j] = q_pos_s[ic0 + j];
+                min_q_pos = min(min_q_pos, q_pos_reg[j]);
+            } else {
+                q_pos_reg[j] = 0;
+            }
+        }
+    }
+
     K     += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads) * nb11;
     V     += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads) * nb21;
     maskh += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads);
@@ -283,6 +301,16 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             KQ_max_new[j] = KQ_max[j];
+        }
+
+        bool far_tile = true;
+        if (rel_bias_s != nullptr) {
+            int32_t warp_k_pos_max = kv_pos_s[k_VKQ_0 + threadIdx.y*WARP_SIZE + threadIdx.x];
+#pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                warp_k_pos_max = max(warp_k_pos_max, __shfl_xor_sync(0xFFFFFFFF, warp_k_pos_max, offset, WARP_SIZE));
+            }
+            far_tile = (min_q_pos >= rb.n_extent) && (warp_k_pos_max <= min_q_pos - rb.n_extent);
         }
 
 #pragma unroll
@@ -306,6 +334,13 @@ static __global__ void flash_attn_ext_vec(
                         }
                     } else {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    }
+                }
+
+                if (rel_bias_s != nullptr && !far_tile && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    const uint32_t d = uint32_t(q_pos_reg[j]) - uint32_t(kv_pos_s[k_VKQ_0 + i_KQ]);
+                    if (d < uint32_t(rb.n_extent)) {
+                        sum += rel_bias_s[int64_t(ic0 + j)*rb.rb_s2 + d];
                     }
                 }
 
@@ -407,7 +442,7 @@ static __global__ void flash_attn_ext_vec(
     }
 
     if (sinks && blockIdx.y == 0) {
-        const float sink = ((const float *) sinks)[head];
+        const float * sinks_s = (const float *) sinks + head + int64_t(sequence)*rb.sinks_s2;
 
 #pragma unroll
         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
@@ -416,6 +451,8 @@ static __global__ void flash_attn_ext_vec(
             if (j0 + nwarps > ncols && j >= ncols) {
                 break;
             }
+
+            const float sink = (ncols == 1 || ic0 + j < int(ne01.z)) ? sinks_s[int64_t(ic0 + j)*rb.sinks_s1] : -FLT_MAX/2.0f;
 
             const float kqmax_new_j = fmaxf(sink, KQ_max[j]);
             const float KQ_max_scale = expf(KQ_max[j] - kqmax_new_j);
@@ -550,7 +587,7 @@ static __global__ void flash_attn_ext_vec(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, rb);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

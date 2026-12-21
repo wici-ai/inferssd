@@ -3,7 +3,9 @@
 #include "llama.h"
 
 #include <map>
+#include <memory>
 #include <regex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -116,11 +118,24 @@ struct llama_grammar_parser {
     void print(FILE * file);
 };
 
+struct llama_grammar_regex_ast;
+
+struct llama_grammar_trigger_match {
+    size_t start          = std::string::npos;
+    size_t end            = std::string::npos;
+    size_t full_match_pos = std::string::npos;
+    size_t winning_group  = 0;
+    bool   exhausted      = false;
+};
+
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    mutable std::shared_ptr<const llama_grammar_regex_ast> ast;
+    mutable bool ast_parsed = false;
 
     size_t find(const std::string & input) const;
+    llama_grammar_trigger_match find_match(const std::string & input) const;
 };
 
 struct llama_grammar {
@@ -147,6 +162,8 @@ struct llama_grammar {
     std::vector<llama_grammar_trigger_pattern>
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
+    std::vector<std::set<size_t>>
+                             trigger_rejected_starts;  // Per-pattern capture start offsets rejected due to false control-marker matches.
 
 };
 

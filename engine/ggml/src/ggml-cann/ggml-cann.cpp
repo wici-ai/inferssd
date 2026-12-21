@@ -2673,7 +2673,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                     return false;
                 }
                 // TODO: support attention sinks [TAG_ATTN_SINKS]
-                if (op->src[4]) {
+                if (op->src[4] || op->src[6]) {
                     return false;
                 }
                 if (op->src[1]->ne[0] != op->src[2]->ne[0]) {

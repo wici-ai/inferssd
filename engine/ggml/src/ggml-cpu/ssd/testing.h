@@ -24,6 +24,7 @@ struct execution_policy {
     // read-ahead completion fails.
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
+    std::vector<double> lookahead_windows_us; // explicit test windows fed to the lookahead planner (empty: measured clock)
     std::string cache_policy = "window", cache_allocation = "priority";
     bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
@@ -46,6 +47,12 @@ struct execution_policy {
     int ring_experts, const execution_policy & policy,
     const runtime_services * services, const ssd_expert_layout * layout,
     char * error, size_t error_size) noexcept;
+
+// Waits up to `timeout_ms` for the background I/O worker to finish issuing and
+// completing the active prefill lookahead plan without disturbing handover or
+// open host-ledger reservations. Returns true once idle, false on timeout.
+[[nodiscard]] GGML_BACKEND_API bool wait_lookahead_idle(
+    ssd_cpu_sink * sink, int timeout_ms) noexcept;
 }  // namespace testing
 }  // namespace cpu
 }  // namespace ssd

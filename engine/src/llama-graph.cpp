@@ -94,8 +94,7 @@ static bool want_range_kq_mask(
     // T5 passes kq_b != nullptr to build_attn_mha (disabling flash attention);
     // Kimi-K3.1 and NemoChonk still need a dense attention mask for their indexer fallback.
     if (arch == LLM_ARCH_T5 || arch == LLM_ARCH_T5ENCODER || arch == LLM_ARCH_KIMI_K31 ||
-        arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_MINIMAX_M3 ||
-        arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_MINIMAX_M3) {
         return false;
     }
     if (!sched_supports_range_kq_mask(sched)) {
@@ -1366,6 +1365,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    if (self_kv_pos && self_kv_pos->buffer) {
+        attn_ctx->get_base()->set_input_kv_pos(self_kv_pos, ubatch);
+    }
+
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
@@ -1375,6 +1378,14 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    if (self_kv_pos_swa && self_kv_pos_swa->buffer) {
+        attn_ctx->get_swa()->set_input_kv_pos(self_kv_pos_swa, ubatch);
+    }
+
+    if (self_q_pos && self_q_pos->buffer) {
+        attn_ctx->get_base()->set_input_q_pos(self_q_pos, ubatch);
     }
 
     if (inp_attn->self_k_rot && inp_attn->self_k_rot->buffer) {
@@ -1410,9 +1421,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     this->mctx = mctx;
 
-    bool res = true;
+    bool res = (params.cparams.flash_attn == cparams.flash_attn);
 
     const auto * attn_ctx = mctx->get_attn();
+    const auto   n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+    const auto   n_tps    = params.ubatch.n_tokens / n_stream;
 
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -1420,8 +1433,15 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
         res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, attn_ctx->get_base(), params.ubatch, params.cparams, params.arch, params.sched);
     }
 
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    if (self_rel_pos) {
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    }
+
+    if (self_kv_pos) {
+        res &= self_kv_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_kv_pos->ne[3] == n_stream;
+    }
 
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
@@ -1429,8 +1449,20 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
         res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, inp_attn->self_n_kv_swa, attn_ctx->get_swa(), params.ubatch, params.cparams, params.arch, params.sched);
     }
 
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    if (self_rel_pos_swa) {
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+        res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    }
+
+    if (self_kv_pos_swa) {
+        res &= self_kv_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+        res &= self_kv_pos_swa->ne[3] == n_stream;
+    }
+
+    if (self_q_pos) {
+        res &= self_q_pos->ne[0] == n_tps;
+        res &= self_q_pos->ne[3] == n_stream;
+    }
 
     res &= inp_rs->s_copy->ne[0]       == mctx->get_recr()->get_n_rs();
     res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
@@ -3432,7 +3464,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * sparse_prefix_vis,
              int64_t   sparse_prefix_offset,
              int64_t   sparse_prefix_max,
-         const llama_kv_cache_context * row_cache) const {
+         const llama_kv_cache_context * row_cache,
+         ggml_tensor * rel_bias,
+         ggml_tensor * kv_pos,
+         ggml_tensor * q_pos) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const bool is_spilled_fa = use_flash_attn &&
@@ -3517,6 +3552,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
+        if (rel_bias) {
+            GGML_ASSERT(kv_pos != nullptr && q_pos != nullptr);
+            ggml_flash_attn_ext_set_rel_pos_bias(cur, rel_bias, kv_pos, q_pos);
+        }
         if (n_kv_max > 0) {
             if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
                 ggml_flash_attn_ext_set_mask_mode(cur, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
@@ -3574,6 +3613,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
     } else {
         GGML_ASSERT(!kq_mask || kq_mask->type != GGML_TYPE_I32);
+        GGML_ASSERT(rel_bias == nullptr && "relative position bias requires FlashAttention");
 
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
@@ -4696,13 +4736,30 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos);
-    ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+    if (cparams.flash_attn) {
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const auto n_tps    = ubatch.n_tokens / n_stream;
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos_swa);
-    ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+        inp->self_kv_pos = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), 1, 1, n_stream);
+        ggml_set_input(inp->self_kv_pos);
+        ggml_set_name(inp->self_kv_pos, "attn_inp_kv_pos");
+
+        inp->self_kv_pos_swa = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), 1, 1, n_stream);
+        ggml_set_input(inp->self_kv_pos_swa);
+        ggml_set_name(inp->self_kv_pos_swa, "attn_inp_kv_pos_swa");
+
+        inp->self_q_pos = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_tps, 1, 1, n_stream);
+        ggml_set_input(inp->self_q_pos);
+        ggml_set_name(inp->self_q_pos, "attn_inp_q_pos");
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos_swa);
+        ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+    }
 
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
@@ -4756,13 +4813,47 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kq_mask   = is_swa ? inp_attn->get_kq_mask_swa() : inp_attn->get_kq_mask();
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * kv_pos    = is_swa ? inp->self_kv_pos_swa  : inp->self_kv_pos;
+    ggml_tensor * q_pos     = inp->self_q_pos;
     ggml_tensor * k         = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v         = mctx_cur->get_v(ctx0, il);
 
+    if (cparams.flash_attn && bias && kv_pos && q_pos) {
+        const int64_t n_stream = k->ne[3];
+        const int64_t n_tps    = q_cur->ne[2] / n_stream;
+        ggml_tensor * rel_bias = bias;
+        if (n_stream > 1) {
+            rel_bias = ggml_reshape_4d(ctx0, rel_bias, rel_bias->ne[0], rel_bias->ne[1], n_tps, n_stream);
+            if (sinks && sinks->ne[1] == q_cur->ne[2] && sinks->ne[2] == 1) {
+                sinks = ggml_reshape_3d(ctx0, sinks, sinks->ne[0], n_tps, n_stream);
+            }
+        }
+
+        ggml_tensor * cur = build_attn_mha(
+                q_cur, k, v, nullptr, kq_mask, sinks, nullptr,
+                /*n_kv_max =*/ 0, kq_scale, il,
+                /*sparse_prefix_vis =*/ nullptr, 0, 0, nullptr,
+                rel_bias, kv_pos, q_pos);
+        cb(cur, "kqv_out", il);
+
+        if (v_rot) {
+            cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
+        }
+
+        if (wo) {
+            cur = build_lora_mm(wo, cur);
+        }
+        if (wo_b) {
+            cur = ggml_add(ctx0, cur, wo_b);
+        }
+
+        return cur;
+    }
+
     GGML_ASSERT(kq_mask->type != GGML_TYPE_I32);
 
-    // fork: materialize indexed relative-position bias into the additive post-scale mask
-    // (this tree keeps ggml_flash_attn_ext unchanged without fused indexed-bias arguments)
+    // Non-FlashAttention fallback: materialize indexed relative-position bias into the dense additive mask
+    // when fused FlashAttention is disabled or unavailable.
     if (bias) {
         const int64_t n_head_q = q_cur->ne[1];
         const int64_t n_stream = k->ne[3];
@@ -4774,7 +4865,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
         if (bias_idxs && n_stream == 1 && q_tile < n_tps) {
             // Tile query tokens while keeping all n_head_q heads together so ggml_get_rows uses full
-            // n_head_q-wide rows and FlashAttention preserves full GQA K/V sharing.
+            // n_head_q-wide rows with bounded workspace memory for the materialized 3D bias mask.
             auto concat_tree = [&](std::vector<ggml_tensor *> items, int dim) -> ggml_tensor * {
                 GGML_ASSERT(!items.empty());
                 while (items.size() > 1) {

@@ -8,6 +8,7 @@ struct expert_request {
     float weight;
     int32_t id = -1;
     int cache_hit = -1;
+    int staging_hit = -1;
     int cache_admit = -1;
     int vram_slot = -1;
     bool vram_transient = false;

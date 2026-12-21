@@ -73,7 +73,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
                 auto schema = inputs.json_schema;
                 builder.resolve_refs(schema);
             }
-            parser.build_grammar(builder, data.grammar_lazy);
+            parser.build_grammar(builder, data.grammar_lazy, inputs.control_tokens);
         });
 
         // Set grammar triggers based on tool section markers (fall back to per-call markers)
@@ -208,15 +208,26 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
 
     auto tools_parser = p.eps();
     if (format.section_start.empty() && !format.per_call_start.empty()) {
-        auto single_tool_parser = p.standard_json_tools(
-            format.per_call_start, format.per_call_end, inputs.tools, inputs.parallel_tool_calls,
-            inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
-            format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order);
-        tools_parser = p.trigger_rule("tool-calls", p.one_or_more(single_tool_parser + p.space()));
+        if (inputs.tools.is_array() && !inputs.tools.empty()) {
+            auto single_call_body = p.standard_json_tool_choices(
+                inputs.tools, name_field, args_field, format.fun_name_is_key,
+                format.id_field, format.gen_id_field, format.parameter_order);
+            if (format.tools_array_wrapped) {
+                single_call_body = p.literal("[") + p.space() + single_call_body + p.space() + p.literal("]");
+            }
+            auto wrapped_call = p.literal(format.per_call_start) + p.space() + single_call_body +
+                                (format.per_call_end.empty() ? p.eps() : p.space() + p.literal(format.per_call_end));
+            tools_parser = p.trigger_rule(
+                "tool-call",
+                inputs.parallel_tool_calls ? p.one_or_more(wrapped_call + p.space()) : wrapped_call + p.space());
+            if (!force_tools) {
+                tools_parser = p.optional(tools_parser);
+            }
+        }
     } else {
         tools_parser = p.standard_json_tools(
             format.section_start, format.section_end, inputs.tools, inputs.parallel_tool_calls,
-            inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
+            force_tools, name_field, args_field, format.tools_array_wrapped,
             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order);
     }
 

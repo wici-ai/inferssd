@@ -58,14 +58,50 @@ ggml_tensor * llm_build_nemochonk::build_trunk(llm_graph_input_mem_hybrid * inp)
     }
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    ggml_tensor * streams = ggml_repeat_4d(
-            ctx0, ggml_reshape_2d(ctx0, inpL, 1, n_embd * n_tokens), n_stream, n_embd * n_tokens, 1, 1);
+    auto hc_weight_supported = [&](ggml_tensor * t) {
+        if (!t) {
+            return true;
+        }
+        // The fused ops read the base weights directly. Keep build_lora_mm for adapted weights.
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(t)) {
+                return false;
+            }
+        }
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16;
+    };
+    bool use_hc_fused = cparams.ssd_hc_fused && hc_weight_supported(model.hc_head_read);
+    for (int il = 0; il < n_layer && use_hc_fused; ++il) {
+        const auto & l = model.layers[il];
+        use_hc_fused =
+                hc_weight_supported(l.hc_attn_read)  &&
+                hc_weight_supported(l.hc_moe_read)   &&
+                hc_weight_supported(l.hc_attn_mix)   &&
+                hc_weight_supported(l.hc_attn_write) &&
+                hc_weight_supported(l.hc_ffn_read)   &&
+                hc_weight_supported(l.hc_ffn_mix)    &&
+                hc_weight_supported(l.hc_ffn_write);
+    }
+
+    ggml_tensor * streams = use_hc_fused
+            ? ggml_repeat_4d(
+                    ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1)
+            : ggml_repeat_4d(
+                    ctx0, ggml_reshape_2d(ctx0, inpL, 1, n_embd * n_tokens), n_stream, n_embd * n_tokens, 1, 1);
 
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        ggml_tensor * sum = build_lora_mm(weights, streams, nullptr, GGML_PREC_F32);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * sum = use_hc_fused
+                ? ggml_dsv4_hc_pre(ctx0, streams, weights)
+                : ggml_reshape_2d(ctx0, build_lora_mm(weights, streams, nullptr, GGML_PREC_F32), n_embd, n_tokens);
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        if (use_hc_fused) {
+            // mix is stored as [src_stream, dst_stream] for mul_mat(mix, streams);
+            // ggml_dsv4_hc_post indexes comb as [dst_stream, src_stream, tok].
+            streams = ggml_dsv4_hc_post(ctx0, update, streams, weights, ggml_transpose(ctx0, mix));
+            return;
+        }
         ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         ggml_tensor * u = ggml_reshape_2d(ctx0, update, 1, n_embd * n_tokens);
         streams = ggml_add(ctx0,

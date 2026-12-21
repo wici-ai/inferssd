@@ -6,7 +6,12 @@ from dataclasses import replace
 import pytest
 from test_typed_launch import resolve, setup
 
-from inferssd.launch.resources import read_resources
+from inferssd.launch.resources import (
+    EngineResources,
+    io_library_path,
+    read_resources,
+    shared_library,
+)
 
 
 def descriptor(tmp_path, spec, profile="muse"):
@@ -193,6 +198,67 @@ def test_descriptor_carries_the_build_it_was_made_from(tmp_path):
         {"version": ""},
         {"tag": 5},
     ):
+        path.write_text(json.dumps({**base, **bad}))
+        with pytest.raises(ValueError):
+            read_resources(path)
+
+
+def test_descriptor_optional_libraries_and_io_library_path(tmp_path):
+    base = {
+        "schema": "inferssd-engine 1",
+        "binary": "bin/inferssd-server",
+        "templates": {"muse": "templates/muse.jinja"},
+        "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+        "revision": "fixture",
+    }
+    path = tmp_path / "engine.json"
+    path.write_text(json.dumps(base))
+    assert read_resources(path).libraries == ()
+
+    lib_file = tmp_path / "bin" / "libinferssd_io.so"
+    lib_file.parent.mkdir(parents=True, exist_ok=True)
+    lib_file.write_bytes(b"")
+    path.write_text(json.dumps({**base, "libraries": {"io": "bin/libinferssd_io.so"}}))
+    resources = read_resources(path)
+    assert dict(resources.libraries)["io"] == str(lib_file.resolve())
+
+    assert shared_library("linux", "inferssd_io") == "libinferssd_io.so"
+    assert shared_library("darwin", "inferssd_io") == "libinferssd_io.dylib"
+    assert shared_library("windows", "inferssd_io") == "inferssd_io.dll"
+
+    # Precedence: descriptor libraries.io > binary sibling > resources.binary sibling > repo
+    adjacent = "/opt/bin/libinferssd_io.so"
+    assert io_library_path(
+        "linux",
+        "/opt/bin/inferssd-server",
+        resources,
+        "/repo",
+        lambda p: p in {adjacent, str(lib_file.resolve())},
+    ) == str(lib_file.resolve())
+    assert (
+        io_library_path(
+            "linux",
+            "/opt/bin/inferssd-server",
+            None,
+            "/repo",
+            lambda p: p == adjacent,
+        )
+        == adjacent
+    )
+    repo_lib = "/repo/build-linux-cpu/bin/libinferssd_io.so"
+    assert (
+        io_library_path(
+            "linux",
+            None,
+            EngineResources("/missing", ()),
+            "/repo",
+            lambda p: p == repo_lib,
+        )
+        == repo_lib
+    )
+    assert io_library_path("linux", None, None, "", lambda _: False) is None
+
+    for bad in ({"libraries": ["io"]}, {"libraries": {"": "bin/a.so"}}, {"libraries": {"io": ""}}):
         path.write_text(json.dumps({**base, **bad}))
         with pytest.raises(ValueError):
             read_resources(path)

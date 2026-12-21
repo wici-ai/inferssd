@@ -217,7 +217,8 @@ These paths under engine/ hold InferSSD source:
   ggml/src/ggml-cpu/ssd/      src/ssd/
   ggml/src/ggml-cuda/ssd/     tests/ssd/
   ggml/src/ggml-ssd/          tools/expert-pack/
-  include/llama-ssd.h         tools/inferssd-probe/
+  include/llama-ssd.h         tools/inferssd-io/
+                              tools/inferssd-probe/
                               tools/server/inferssd/
 
 Files in these paths are licensed under Apache-2.0, except for code adapted from

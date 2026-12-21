@@ -2935,6 +2935,15 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
         llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
     if (!require(bool(opts), "SSD options with expert source created")) { return false; }
+#if defined(__APPLE__)
+    // The fake GPUs set the admission boundaries. Keep the host ledger on the same 8 GiB
+    // fixture envelope as Linux CI so unrelated machine pressure cannot shrink the context
+    // before the test sets device pressure. The native ledger still charges this process.
+    llama_ssd_context fixture(*opts);
+    ssd::host::client_config host_config;
+    host_config.machine_room_bytes = 8ull << 30;
+    if (!require(bool(fixture.host->configure(host_config)), "configure the shared host fixture")) { return false; }
+#endif
     const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
     const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
     const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());

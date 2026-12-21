@@ -1251,11 +1251,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[2]->nb[0] == ggml_type_size(op->src[2]->type) &&
                 op->src[3]->nb[0] == ggml_type_size(op->src[3]->type);
         case GGML_OP_DSV4_HC_COMB:
-        case GGML_OP_DSV4_HC_PRE:
-        case GGML_OP_DSV4_HC_POST:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_F32);
+        case GGML_OP_DSV4_HC_PRE: {
+            const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+            const enum ggml_type wt = op->src[1]->type;
+            const bool w_ok = gated
+                ? (wt == GGML_TYPE_F32)
+                : (wt == GGML_TYPE_F32 || wt == GGML_TYPE_F16 || wt == GGML_TYPE_BF16);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && w_ok;
+        }
+        case GGML_OP_DSV4_HC_POST: {
+            const enum ggml_type pt = op->src[2]->type;
+            const bool p_ok = pt == GGML_TYPE_F32 || pt == GGML_TYPE_F16 || pt == GGML_TYPE_BF16;
+            const bool c_ok = op->src[3] == NULL ||
+                op->src[3]->type == GGML_TYPE_F32 ||
+                op->src[3]->type == GGML_TYPE_F16 ||
+                op->src[3]->type == GGML_TYPE_BF16;
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->type == GGML_TYPE_F32 && p_ok && c_ok;
+        }
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
@@ -1312,6 +1328,41 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
             if (op->src[5] && (!op->src[3] || ggml_flash_attn_ext_get_mask_mode(op) != GGML_FLASH_ATTN_MASK_SPARSE_IDX)) {
                 return false;
+            }
+            if (op->src[4]) {
+                if (op->src[4]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[4]) ||
+                        op->src[4]->ne[0] != op->src[0]->ne[2] ||
+                        (op->src[4]->ne[1] != 1 && op->src[4]->ne[1] != op->src[0]->ne[1]) ||
+                        (op->src[4]->ne[2] != 1 && op->src[4]->ne[2] != op->src[0]->ne[3]) ||
+                        op->src[4]->ne[3] != 1) {
+                    return false;
+                }
+                if ((op->src[4]->ne[1] > 1 || op->src[4]->ne[2] > 1) &&
+                        ((op->src[3] && ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_SPARSE_IDX) ||
+                         ggml_get_op_params_i32(op, 4) > 0)) {
+                    return false;
+                }
+            }
+            if (op->src[6] || op->src[7] || op->src[8]) {
+                const struct ggml_tensor * rel_bias = op->src[6];
+                const struct ggml_tensor * kv_pos   = op->src[7];
+                const struct ggml_tensor * q_pos    = op->src[8];
+                float max_bias = 0.0f;
+                memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(max_bias));
+                if (!rel_bias || !kv_pos || !q_pos || max_bias != 0.0f || ggml_get_op_params_i32(op, 4) > 0 ||
+                        (op->src[3] && ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_SPARSE_IDX)) {
+                    return false;
+                }
+                if (rel_bias->type != GGML_TYPE_F32 || kv_pos->type != GGML_TYPE_I32 || q_pos->type != GGML_TYPE_I32 ||
+                        !ggml_is_contiguous(rel_bias) || !ggml_is_contiguous(kv_pos) || !ggml_is_contiguous(q_pos)) {
+                    return false;
+                }
+                if (rel_bias->ne[0] <= 0 || rel_bias->ne[0] > INT32_MAX ||
+                        rel_bias->ne[1] != op->src[0]->ne[2] || rel_bias->ne[2] != op->src[0]->ne[1] || rel_bias->ne[3] != op->src[0]->ne[3] ||
+                        kv_pos->ne[0] != op->src[1]->ne[1] || kv_pos->ne[1] != 1 || kv_pos->ne[2] != 1 || kv_pos->ne[3] != op->src[0]->ne[3] ||
+                        q_pos->ne[0] != op->src[0]->ne[1] || q_pos->ne[1] != 1 || q_pos->ne[2] != 1 || q_pos->ne[3] != op->src[0]->ne[3]) {
+                    return false;
+                }
             }
             if (op->src[3]) {
                 const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(op);

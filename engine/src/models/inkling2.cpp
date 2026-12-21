@@ -220,26 +220,48 @@ ggml_tensor * llm_build_inkling2::build_layer(int il, int ip, ggml_tensor * cur,
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head_l, n_tokens);
+        ggml_tensor * bias  = nullptr;
+        ggml_tensor * sinks = nullptr;
 
-        // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
-        ggml_build_forward_expand(gf, Rcur);
-        ggml_build_forward_expand(gf, sinks);
+        if (cparams.flash_attn) {
+            // Fused FlashAttention applies position-indexed relative bias and per-query sinks directly.
+            // Keep the baseline padded [n_relative, n_extent + 1] projection so CUDA cuBLAS preserves
+            // baseline FP32 precision without altering shared backend precision policies, then compact
+            // the valid n_extent rows for contiguous FlashAttention input.
+            sinks = ggml_reshape_2d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), n_head_l, n_tokens);
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            const int64_t n_extent = layer.attn_rel_bias->ne[1];
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            bias = ggml_cont_3d(ctx0,
+                    ggml_view_3d(ctx0, bias, n_extent, n_head_l, n_tokens, bias->nb[1], bias->nb[2], 0),
+                    n_extent, n_head_l, n_tokens);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, sinks);
+            // before the KV stores, so the attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, bias);
+        } else {
+            sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head_l, n_tokens);
 
-        // before the KV stores, so the attention stays with its KV cache under partial offload
-        ggml_build_forward_expand(gf, bias);
+            // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head_l];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head_l), 0.0f);
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, sinks);
+
+            // before the KV stores, so the attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, bias);
+
+            // one zero tensor per head count for the whole graph
+            ggml_tensor *& zero = zero_sinks[n_head_l];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head_l), 0.0f);
+            }
+            sinks = zero;
         }
-        sinks = zero;
 
         cur = build_attn(inp,
                 nullptr, nullptr,

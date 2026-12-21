@@ -839,8 +839,14 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the query token to the KV cell, clamped to extent for empty, future, or out-of-range cells
+    // (allocated only when FlashAttention is disabled; fused FA uses the compact 1D position vectors below)
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+
+    // compact per-cell KV positions and per-query positions for fused FlashAttention relative-position bias
+    ggml_tensor * self_kv_pos      = nullptr; // I32 [n_kv,     1, 1, n_stream]
+    ggml_tensor * self_kv_pos_swa  = nullptr; // I32 [n_kv_swa, 1, 1, n_stream]
+    ggml_tensor * self_q_pos       = nullptr; // I32 [n_tps,    1, 1, n_stream]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1417,7 +1423,7 @@ struct llm_graph_context {
             ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans == false)
             ggml_tensor * kq_b,
             ggml_tensor * kq_mask,
-            ggml_tensor * sinks,   // [n_head_q]
+            ggml_tensor * sinks,   // [n_head_q] or [n_head_q, n_tps, n_stream]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
@@ -1425,7 +1431,10 @@ struct llm_graph_context {
             ggml_tensor * sparse_prefix_vis = nullptr,
                 int64_t   sparse_prefix_offset = 0,
                 int64_t   sparse_prefix_max = 0,
-            const llama_kv_cache_context * row_cache = nullptr) const;
+            const llama_kv_cache_context * row_cache = nullptr,
+            ggml_tensor * rel_bias = nullptr,
+            ggml_tensor * kv_pos = nullptr,
+            ggml_tensor * q_pos = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

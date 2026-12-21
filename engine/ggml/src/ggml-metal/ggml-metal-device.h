@@ -206,6 +206,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool    has_sparse,
         bool    is_range_mask,
         bool    is_sparse_idx,
+        bool    has_rel_bias,
+        bool    has_sinks_2d,
         int32_t nsg);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
@@ -219,6 +221,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool    has_sparse,
         bool    is_range_mask,
         bool    is_sparse_idx,
+        bool    has_rel_bias,
+        bool    has_sinks_2d,
         int32_t nsg,
         int32_t nwg);
 

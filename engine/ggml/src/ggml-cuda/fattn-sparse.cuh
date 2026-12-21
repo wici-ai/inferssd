@@ -446,6 +446,7 @@ void launch_fattn_sparse_mma(
     const int32_t sp_mask_nb31 = sp_stride * (int32_t) sizeof(half);
     const int64_t sp_mask_nb33 = (int64_t) Q->ne[1] * sp_mask_nb31;
 
+    const fattn_rel_bias_args rb = {};
     GGML_ASSERT(block_dim.x % warp_size == 0);
     fattn_kernel<<<blocks_num, block_dim, nbytes_shared, main_stream>>>(
         (const char *) Q->data,
@@ -460,7 +461,8 @@ void launch_fattn_sparse_mma(
         K->ne[0], n_kv_max, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         Q->ne[1], 1, mask->ne[3],
-        sp_mask_nb31, sp_mask_nb33, sp_mask_nb33
+        sp_mask_nb31, sp_mask_nb33, sp_mask_nb33,
+        rb
     );
     CUDA_CHECK(cudaGetLastError());
 

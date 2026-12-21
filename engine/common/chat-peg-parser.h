@@ -101,6 +101,15 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     // Return a parser that parses the prefix of a string, up to a given delimiter.
     common_peg_parser prefix(const std::string & s, const std::string & delimiter = {});
 
+    // Build a parser matching a single JSON tool call object (choosing among all tools)
+    common_peg_parser standard_json_tool_choices(const nlohmann::ordered_json &   tools,
+                                                 const std::string &              name_key = "",
+                                                 const std::string &              args_key = "",
+                                                 bool                             function_is_key = false,
+                                                 const std::string &              call_id_key = "",
+                                                 const std::string &              gen_call_id_key = "",
+                                                 const std::vector<std::string> & parameters_order = {});
+
     // Legacy-compatible helper for building standard JSON tool calls
     // Used by tests and manual parsers
     // name_key/args_key: JSON key names for function name and arguments

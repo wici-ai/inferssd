@@ -3917,7 +3917,9 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                               (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 ||
                                src1->type == GGML_TYPE_Q4_0 || src1->type == GGML_TYPE_Q8_0) &&
                               src2->type == src1->type && op->type == GGML_TYPE_F32 &&
-                              (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F16);
+                              (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F16) &&
+                              op->src[6] == nullptr &&
+                              (op->src[4] == nullptr || (op->src[4]->ne[1] == 1 && op->src[4]->ne[2] == 1));
                 if (!supports_op) {
                     break;
                 }

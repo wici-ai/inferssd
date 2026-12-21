@@ -599,7 +599,8 @@ struct expert_cache {
     size_t enabled_slots() const {
         return size_t(std::count_if(entries.begin(), entries.end(), [](const entry & e) { return e.enabled; }));
     }
-    size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict) {
+    size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict,
+                     uint64_t max_release_bytes = UINT64_MAX) {
         if ((!elastic && !partial_reclaim) || target > entries.size() || !stride || !page_slots()) {
             throw std::runtime_error("invalid CPU sink cache shrink");
         }
@@ -610,10 +611,18 @@ struct expert_cache {
         // Regrowth enables slots before their first touch. Disabling those slots
         // cannot relieve memory pressure and would repeat the full reclaim scan.
         // Phase resizes and full drains still apply to all enabled slots.
-        const bool resident_only = guard_reclaim && !strict && arena && target != 0;
+        const bool resident_only = guard_reclaim && !strict && arena &&
+            (target != 0 || max_release_bytes != UINT64_MAX);
         if (resident_only && !stats.committed_bytes) { return before; }
         const auto idle = [resident_only](const entry & e) {
-            return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+            return e.enabled && (!resident_only || e.resident) && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
+        };
+        const auto fits_budget = [&](size_t index) -> bool {
+            if (max_release_bytes == UINT64_MAX) { return true; }
+            const entry & e = entries[index];
+            const uint64_t bytes = e.resident ? slot_bytes(index) : 0;
+            const uint64_t released_now = stats.released_bytes - released_before;
+            return released_now <= max_release_bytes && bytes <= max_release_bytes - released_now;
         };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
@@ -675,8 +684,10 @@ struct expert_cache {
                 }
                 return colder(a.index, b.index);
             });
-            for (size_t k = 0; k < redundant.size() && left > target; ++k, --left) {
+            for (size_t k = 0; k < redundant.size() && left > target; ++k) {
+                if (!fits_budget(redundant[k].index)) { continue; }
                 give_back(redundant[k].index);
+                --left;
             }
         }
         if (left > target) {
@@ -704,9 +715,14 @@ struct expert_cache {
                     if (ra != rb) { return ra < rb; }
                     return colder(a, b);
                 });
-                const size_t count = std::min(std::min(have - wanted, candidates.size()), left - target);
-                for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
-                left -= count;
+                const size_t want_drop = std::min(have - wanted, left - target);
+                size_t dropped = 0;
+                for (size_t offset = 0; offset < candidates.size() && dropped < want_drop; ++offset) {
+                    if (!fits_budget(candidates[offset])) { continue; }
+                    give_back(candidates[offset]);
+                    ++dropped;
+                }
+                left -= dropped;
             }
         }
         // For room (a guard's reclaim): what a layer could not give, its slots past its share busy (a run's leases, a
@@ -736,7 +752,11 @@ struct expert_cache {
                 if (ra != rb) { return ra < rb; }
                 return colder(a, b);
             });
-            for (size_t k = 0; k < others.size() && left > target; ++k, --left) { give_back(others[k]); }
+            for (size_t k = 0; k < others.size() && left > target; ++k) {
+                if (!fits_budget(others[k])) { continue; }
+                give_back(others[k]);
+                --left;
+            }
         }
         const size_t after = enabled_slots();
         if (strict && after != target) {
@@ -769,19 +789,25 @@ struct expert_cache {
     }
     // Slots given back until the room for `extra` fits; full_boost for the host arbiter's admissions (the context's
     // reclaimer), which measure at the full watermark boost: stopping at MemAvailable as it is would leave them short by
-    // the boost's headroom.
-    bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false) {
+    // the boost's headroom. When max_release_bytes < UINT64_MAX, total resident bytes discarded never exceed it.
+    bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false,
+                           uint64_t max_release_bytes = UINT64_MAX) {
         stats.last_guard_extra_bytes = extra;
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
         uint64_t shortage = 0;
         room_state state = check_room(extra, &shortage, nullptr, full_boost);
         if (state == room_ok) { return true; }
         if (state == room_unreadable || !partial_reclaim || !arena || !stride) { return false; }
+        const uint64_t released_start = stats.released_bytes;
         size_t before = enabled_slots();
         while (state == room_pressure && before) {
+            const uint64_t released = stats.released_bytes - released_start;
+            if (max_release_bytes != UINT64_MAX && released >= max_release_bytes) { break; }
+            const uint64_t budget_left = max_release_bytes == UINT64_MAX
+                ? UINT64_MAX : max_release_bytes - released;
             // at least the shortage in the largest slots: the loop measures again after each shrink
             const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
-            const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false);
+            const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false, budget_left);
             if (after >= before) { break; }
             before = after;
             state = check_room(extra, &shortage, nullptr, full_boost);
@@ -945,7 +971,7 @@ struct expert_cache {
             return;
         }
         const auto idle = [](const entry & e) {
-            return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight;
+            return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
         };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
@@ -2111,23 +2137,21 @@ struct expert_cache {
         return e.enabled && e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
     }
     // The slots a prefill read-ahead for `layer_id`, planned in the call for `calling`, may borrow once the layer has
-    // no slot of its own left (prefetch_reserve), in the order its plan takes them (prefetch_borrow): idle slots of any
-    // layer but these two, the calling one's entries being what its call is about to read. A borrowed slot serves the
-    // borrower's prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so that
-    // a pass's read-ahead cycles one pool of slots, as large at the pass's first layers as at its last. The order costs
-    // the pass the least first: empty slots, then backups, then the coldest entries of the layers this pass finished
-    // (ones a later pass or decode may read), then the coldest of the layers it has yet to reach (ones this pass may
-    // read). The first `costless` hold nothing the pass reads again; the rest may each cost the pass a hit. Ranked once
-    // a plan: while a plan is made nothing else takes a slot, and its own layer's are not here.
+    // no slot of its own left (prefetch_reserve), in the order its plan takes them (prefetch_borrow): idle empty or
+    // redundant VRAM-backup slots of any other layer with compatible stride. A borrowed slot serves the borrower's
+    // prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so unique valid
+    // RAM entries of other layers are never lent or destroyed. Ranked once a plan: empty slots first, then VRAM
+    // backups; within each rank, smallest compatible donor stride first (when allocation != global) so smaller-stride
+    // borrowers preserve larger-stride empty slots for larger-stride layers.
     struct lendable_slots {
         std::vector<size_t> order;
-        size_t costless = 0;
     };
     lendable_slots lendable(int32_t layer_id, int32_t calling) {
         lendable_slots slots;
         if (!prefill_read || paused || !stats.budget_bytes || !arena || !stride) { return slots; }
         struct candidate {
             int rank;
+            uint64_t donor_stride; // smallest compatible stride first when allocation != global
             std::pair<uint64_t, double> score; // as colder() compares two entries
             uint64_t touch;
             size_t index;
@@ -2139,42 +2163,25 @@ struct expert_cache {
             // a slot of another layer holds the borrower's expert only when it is as large as the borrower's own
             if (l.id == calling || l.id == layer_id || (allocation != global && l.stride < borrower->stride)) { continue; }
             find_backups(l, size_t(&l - layers.data()));
+            const uint64_t donor_stride = allocation != global ? l.stride : 0;
             for (size_t i = l.begin; i < l.begin + l.count; ++i) {
                 const auto & e = entries[i];
                 if (!lendable_now(e)) { continue; }
-                const int rank = !e.valid ? 0 : backup_slots[i - l.begin] ? 1 : l.id < calling ? 2 : 3;
+                if (e.valid && !backup_slots[i - l.begin]) { continue; }
+                const int rank = !e.valid ? 0 : 1;
                 const auto cold = rank && policy != lru ? score(e.layer_index, e.id) : std::pair<uint64_t, double>{};
-                candidates.push_back({ rank, cold, rank ? e.last_touch : 0, i });
+                candidates.push_back({ rank, donor_stride, cold, rank ? e.last_touch : 0, i });
             }
         }
         std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
-            return std::tie(a.rank, a.score, a.touch, a.index) < std::tie(b.rank, b.score, b.touch, b.index);
+            return std::tie(a.rank, a.donor_stride, a.score, a.touch, a.index) <
+                   std::tie(b.rank, b.donor_stride, b.score, b.touch, b.index);
         });
         slots.order.reserve(candidates.size());
         for (const auto & c : candidates) {
             slots.order.push_back(c.index);
-            slots.costless += c.rank < 3;
         }
         return slots;
-    }
-    // A grouped prefill's call for `layer_id`, its requests known: of the layer's entries its prefill read could serve
-    // (prefill_holds), leaving out `landed` (what the read-ahead read for it), how many there are and how many hold an
-    // expert `requested` names (indexed by expert id).
-    std::pair<uint64_t, uint64_t> retained_use(int32_t layer_id, const std::vector<uint8_t> & requested,
-            const std::vector<int> & landed) const {
-        std::pair<uint64_t, uint64_t> use{ 0, 0 };
-        if (!prefill_read || !arena || !stride) { return use; }
-        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end()) { return use; }
-        const size_t layer_index = size_t(found - layers.begin());
-        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
-            const auto & e = entries[i];
-            if (!e.enabled || !e.valid || !e.resident || e.layer_index != layer_index || e.id < 0) { continue; }
-            if (std::find(landed.begin(), landed.end(), int(i)) != landed.end()) { continue; }
-            ++use.first;
-            use.second += size_t(e.id) < requested.size() && requested[size_t(e.id)];
-        }
-        return use;
     }
     // Slot `index`, one lendable named, lent to a prefill read-ahead for `layer_id`; -1 when it is not idle any more.
     int prefetch_borrow(size_t index, int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
@@ -2304,7 +2311,7 @@ struct expert_cache {
             const bool want_gpu = (pass == 1);
             for (size_t ri = 0; ri < requests.size(); ++ri) {
                 const auto & r = requests[ri];
-                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
+                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.staging_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
                 if (r.vram_ssd_transient != want_gpu) { continue; }
                 bool fits_roles = true;
                 for (int role = 0; role < 3; ++role) {

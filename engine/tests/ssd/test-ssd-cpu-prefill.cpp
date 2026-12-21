@@ -1638,6 +1638,236 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
             (unsigned long long) mock.prefill_ram_role_checks,
             (unsigned long long) mock.prefill_ssd_role_checks);
     }
+    // Sub-test H: lookahead transient staging host-registration policy across backend contracts.
+    // - SSD_VRAM_IN_PLACE_BOUNDED (e.g. Vulkan UMA): ring is locked, but transient staging slots must NOT call
+    //   per-slot register_host (bounded in-place backends manage host imports via slot_import_pass).
+    // - Discrete DMA (in_place == 0, ring_locked == 1): prefill RAM cache hits stay pageable while host_lock runs
+    //   on decode, so transient staging slots must stay pageable too (no synchronous register_host on prefill).
+    // - SSD_VRAM_IN_PLACE_PERSISTENT (e.g. Metal): staging slots register once and release on decode / teardown.
+    {
+        struct staging_lock_case {
+            const char * name;
+            int in_place;
+            int in_place_only;
+            bool expect_staging_regs;
+        };
+        const staging_lock_case cases[] = {
+            { "bounded_in_place",    1, SSD_VRAM_IN_PLACE_BOUNDED,    false },
+            { "discrete_dma",        0, 0,                            false },
+            { "persistent_in_place", 1, SSD_VRAM_IN_PLACE_PERSISTENT, true  },
+        };
+        struct staging_lock_mock {
+            struct range { const char * base; size_t bytes; };
+            std::mutex mu;
+            std::vector<range> active;
+            uint64_t total_regs = 0;
+            uint64_t total_unregs = 0;
+            int in_place = 0;
+            int in_place_only = 0;
+        };
+        static staging_lock_mock * active_slm = nullptr;
+        static const ssd_vram_prefill_api slm_prefill_api = { 12, sizeof(ssd_vram_prefill_api),
+            [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
+                std::fill(slots, slots + count, -1); return 0; },
+            [](void *) { return 1; },
+            [](void *, const void *, size_t, const int32_t *, const float *, int, int,
+               const ssd_vram_prefill_transient * transient, int count, const ssd_vram_prefill_launch *,
+               char *, size_t) {
+                for (int i = 0; i < count; ++i) {
+                    const auto & t = transient[i];
+                    if (t.stage) {
+                        if (t.stage(t.stage_context, t.request_index, 0)) {
+                            t.stage(t.stage_context, t.request_index, 1);
+                        }
+                    }
+                }
+                return 0;
+            },
+            [](void *, float *, size_t, ssd_vram_prefill_stats * st, char *, size_t) {
+                if (st) { *st = {}; }
+                return 0;
+            },
+            [](void *, char *, size_t) { return 0; },
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * a, char *, size_t) {
+                if (a) { *a = 0; } return 0; },
+            [](void *, ssd_vram_prefill_lane * out) {
+                *out = {};
+                out->engine = SSD_VRAM_PREFILL_ENGINE_BATCHED;
+                out->vector_tokens = 1;
+                out->in_place = active_slm ? active_slm->in_place : 0;
+                out->post_norm = 1;
+            },
+            [](void *, const int32_t *, int, char *, size_t) { return 0; },
+            [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
+            [](void *, int32_t, char *, size_t) { return 0; } };
+        static const ssd_vram_host_api slm_host_api = { 3, sizeof(ssd_vram_host_api),
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },
+            [](void *, double * r, double * h) { *r = 0.0; *h = 1e6; },
+            [](void *, const void * p, size_t bytes, char *, size_t) {
+                std::lock_guard<std::mutex> lock(active_slm->mu);
+                const char * b = static_cast<const char *>(p);
+                for (const auto & rg : active_slm->active) {
+                    if (b < rg.base + rg.bytes && rg.base < b + bytes) { return 1; }
+                }
+                active_slm->active.push_back({ b, bytes });
+                ++active_slm->total_regs;
+                return 0;
+            },
+            [](void *, const void * p, char *, size_t) {
+                std::lock_guard<std::mutex> lock(active_slm->mu);
+                const char * b = static_cast<const char *>(p);
+                for (size_t i = 0; i < active_slm->active.size(); ++i) {
+                    if (active_slm->active[i].base == b) {
+                        active_slm->active.erase(active_slm->active.begin() + std::ptrdiff_t(i));
+                        ++active_slm->total_unregs;
+                        return 0;
+                    }
+                }
+                return 1;
+            },
+            [](void *, ssd_vram_host_costs * c) {
+                *c = {};
+                c->vector_tokens = 1;
+                c->in_place = active_slm ? active_slm->in_place : 0;
+                c->in_place_only = active_slm ? active_slm->in_place_only : 0;
+                c->host_call_us = 1e6;
+                c->host_expert_us = 1e6;
+            } };
+        static const ssd_vram_elastic_api slm_elastic_api = { 9, sizeof(ssd_vram_elastic_api),
+            [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; },
+            [](void *, int * s, char *, size_t) { *s = 0; return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
+                *c = 0; return 0; },
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, ssd_reserve_failure * out) { if (out) { *out = {}; } } };
+        static const ssd::gpu::provider_v1 slm_provider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, nullptr,
+            &slm_prefill_api, &slm_elastic_api, nullptr, &slm_host_api, nullptr, &settings_api, &testing_api, nullptr,
+            [](int) { return true; }, [](ggml_backend_t) { return 0; },
+            [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+            [](ggml_backend_t) -> void * { return nullptr; } };
+
+        ssd::host::context_client * slm_host = host_client;
+        std::shared_ptr<ssd::host::process_arbiter> fallback_arbiter;
+        std::unique_ptr<ssd::host::context_client> fallback_client;
+        if (!slm_host) {
+            fallback_arbiter = std::make_shared<ssd::host::process_arbiter>();
+            auto made = fallback_arbiter->make_client();
+            require(bool(made), "lookahead staging host lock arbiter client: " + made.error);
+            fallback_client = std::move(made.value);
+            slm_host = fallback_client.get();
+        }
+        for (const auto & tc : cases) {
+            staging_lock_mock slm;
+            slm.in_place = tc.in_place;
+            slm.in_place_only = tc.in_place_only;
+            active_slm = &slm;
+            fixture_inputs slocal = inputs;
+            slocal.set("ready_first", "1");
+            slocal.set("cache_policy", "count_decay2");
+            slocal.set("cache_allocation", "uniform");
+            slocal.set("cache_keep", "1");
+            slocal.set("cache_prefill_read", "1");
+            slocal.set("vram_budget", "1");
+            slocal.set("vram_prefill", "1");
+            slocal.set("prefill_lookahead", "1");
+            slocal.set("place_costs", "drive_gbps=1.0,cpu_fixed_us=1,cpu_route_us=1,gpu_fixed_us=1e6,gpu_route_us=1e6,gpu_host_fixed_us=1e6,gpu_host_route_us=1e6");
+            slocal.set("lookahead_windows_us", "50000");
+            ssd::runtime_services sservices;
+            sservices.host = slm_host;
+            sservices.gpu = &slm_provider;
+            sservices.gpu_device = 0;
+            slocal.set_runtime_services(sservices);
+            {
+                executor se(slocal, f, threads, depth);
+                char error[512] = {};
+                const std::vector<int32_t> layers = { 1, 2 };
+                // 4 slots total = 2 per layer. Fill both layers with unique valid entries {1, 2} so neither layer
+                // has empty/backup slots and layer 2 has no non-keep slot when {5, 6, 1, 2} are hinted.
+                require(ssd_cpu_sink_cache_configure(se.sink.get(), 4 * unit, layers.data(), int(layers.size()), 2,
+                        error, sizeof(error)), std::string(tc.name) + " cache configure: " + error);
+                begin_decode(se, 20, 1);
+                decode_cache_case(slocal, std::string("slm_seed_l1_") + tc.name, f, se, 1,
+                    one_token(f, { 1, 2 }, { 0.5f, 0.5f }), 0, 2);
+                decode_cache_case(slocal, std::string("slm_seed_l2_") + tc.name, f, se, 2,
+                    one_token(f, { 1, 2 }, { 0.5f, 0.5f }), 0, 2);
+                const auto seeded = cache_snapshot(se.sink.get());
+                require(seeded.valid_bytes == 4 * unit, std::string(tc.name) + ": seed did not fill 4 slots");
+
+                tensors meta1(f, 1), meta2(f, 2);
+                auto make_batch = [&](const std::vector<int32_t> & exps) {
+                    auto b = synthetic_batch(f, 4, int(exps.size()));
+                    for (int t = 0; t < b.tokens; ++t) {
+                        for (size_t s = 0; s < exps.size(); ++s) {
+                            b.ids[size_t(t) * exps.size() + s] = exps[s];
+                            b.weights[size_t(t) * exps.size() + s] = 1.0f / float(exps.size());
+                        }
+                    }
+                    return b;
+                };
+                auto b12 = make_batch({ 1, 2 });
+                auto b1212 = make_batch({ 1, 2, 1, 2 });
+                auto b5612 = make_batch({ 5, 6, 1, 2 });
+                std::vector<float> out(size_t(b12.tokens) * f.latent, 0.0f);
+                ssd_cpu_prefill_stats pst = {};
+                require(ssd_cpu_sink_vram_reserve_pass(se.sink.get(), 4, error, sizeof(error)), error);
+                // Pass 1: calibrate all 4 prediction ranks on already-cached {1, 2} and lock the ring once.
+                ssd_cpu_sink_prefill_hint(se.sink.get(), 2, b1212.ids.data(), b1212.tokens, b1212.slots);
+                require(ssd_cpu_prefill_run(se.prefill.get(), meta1.layer, b12.x.data(), b12.ids.data(),
+                        b12.weights.data(), b12.slots, b12.tokens, 2, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string(tc.name) + " cal layer 1: " + error);
+                require(ssd_cpu_prefill_run(se.prefill.get(), meta2.layer, b12.x.data(), b12.ids.data(),
+                        b12.weights.data(), b12.slots, b12.tokens, 2, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string(tc.name) + " cal layer 2: " + error);
+                auto slm_regs = [&]() { std::lock_guard<std::mutex> lock(slm.mu); return slm.total_regs; };
+                auto slm_unregs = [&]() { std::lock_guard<std::mutex> lock(slm.mu); return slm.total_unregs; };
+                require(slm_regs() > 0, std::string(tc.name) + ": ring_lock did not register ring buffers");
+
+                const uint64_t regs_before = slm_regs();
+                const auto hits_before = cache_snapshot(se.sink.get());
+                // Pass 2: layer 1 hints {5, 6, 1, 2} for layer 2 -> {1, 2} are kept in layer 2's cache and layer 1
+                // has only unique valid entries, forcing lookahead to grow 2 transient staging slots for {5, 6}.
+                ssd_cpu_sink_prefill_hint(se.sink.get(), 2, b5612.ids.data(), b5612.tokens, b5612.slots);
+                require(ssd_cpu_prefill_run(se.prefill.get(), meta1.layer, b12.x.data(), b12.ids.data(),
+                        b12.weights.data(), b12.slots, b12.tokens, 2, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string(tc.name) + " stage layer 1: " + error);
+                const uint64_t staging_regs = slm_regs() - regs_before;
+                // Wait for the I/O thread to land the 2 staged reads before layer 2 handover.
+                require(ssd::cpu::testing::wait_lookahead_idle(se.sink.get(), 5000),
+                        std::string(tc.name) + ": timed out waiting for lookahead worker");
+                require(ssd_cpu_prefill_run(se.prefill.get(), meta2.layer, b5612.x.data(), b5612.ids.data(),
+                        b5612.weights.data(), b5612.slots, b5612.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                        std::string(tc.name) + " stage layer 2: " + error);
+                const auto after = cache_snapshot(se.sink.get());
+                const uint64_t staging_hits = (after.prefill_hits - hits_before.prefill_hits) -
+                    (after.prefill_leases - hits_before.prefill_leases);
+                require(staging_hits >= 1,
+                        std::string(tc.name) + ": lookahead staging did not land hits for layer 2");
+                require(after.valid_bytes == seeded.valid_bytes,
+                        std::string(tc.name) + ": staging perturbed persistent RAM cache valid_bytes");
+                const uint64_t unregs_before_decode = slm_unregs();
+                // Decode transition releases transient staging slots (and only their host registrations);
+                // ring buffers, discrete host_lock slots, and persistent cache imports stay live until teardown.
+                begin_decode(se, 21, 1);
+                const uint64_t staging_unregs_on_decode = slm_unregs() - unregs_before_decode;
+                if (tc.expect_staging_regs) {
+                    require(staging_unregs_on_decode >= 2,
+                            std::string(tc.name) + ": expected >= 2 staging host registrations released on decode (got " +
+                            std::to_string(staging_unregs_on_decode) + ", staging_regs=" + std::to_string(staging_regs) + ")");
+                } else {
+                    require(staging_unregs_on_decode == 0 && (tc.in_place == 0 || staging_regs == 0),
+                            std::string(tc.name) + ": backend unexpectedly registered/unregistered transient staging slots (" +
+                            std::to_string(staging_regs) + " / " + std::to_string(staging_unregs_on_decode) + ")");
+                }
+            }
+            require(slm.total_regs == slm.total_unregs && slm.active.empty(),
+                    std::string(tc.name) + ": teardown leaked a host registration");
+            active_slm = nullptr;
+        }
+        std::printf("LOOKAHEAD_STAGING_HOST_LOCK_OK\n");
+    }
     std::printf("BOUNDED_DECODE_HOT_IMPORT_SUITE_OK\n");
 }
 

@@ -6507,8 +6507,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors() * n_pass);
     }
     if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
-        // matches upstream graph_nodes_per_tensor() == 32, plus tiled relative-bias attention nodes
+        // matches upstream graph_nodes_per_tensor() == 32; fused FlashAttention avoids dense bias tiling
         uint64_t total = std::max<uint64_t>(1024u, 32ull * model.n_tensors());
+        if (cparams.flash_attn && !cparams.auto_fa) {
+            return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
+        }
         uint64_t n_kv_full = sched_reserve_n_ctx ? uint64_t(sched_reserve_n_ctx) : uint64_t(cparams.n_ctx);
         uint64_t n_kv_swa  = n_kv_full;
         if (const auto * mem_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {

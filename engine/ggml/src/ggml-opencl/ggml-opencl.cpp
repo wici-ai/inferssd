@@ -4332,6 +4332,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return false;
                 }
 
+                if (op->src[6] != nullptr || (op->src[4] && (op->src[4]->ne[1] > 1 || op->src[4]->ne[2] > 1))) {
+                    return false;
+                }
+
                 const bool is_f32_f32 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
                                         v->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
                 const bool is_f16_f16 = q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16 &&

@@ -72,6 +72,8 @@ shared int32_t rng_lo[Br];
 shared int32_t rng_hi[Br];
 shared uint32_t sp_idx_sh[Bc];
 shared float16_t sp_mask_sh[Bc];
+shared int32_t qp_sh[Br];
+shared int32_t kp_sh[Bc];
 
 uvec2 pack_f16v4(const f16vec4 v) {
     return uvec2(pack32(float16BitsToUint16(v.xy)), pack32(float16BitsToUint16(v.zw)));
@@ -242,6 +244,26 @@ void main() {
             }
         } else {
             start_j = end_j;
+        }
+    }
+
+    const uint32_t n_rel_extent = REL_POS_BIAS ? p.m0 : 0u;
+    int32_t min_q_pos = 0x7FFFFFFF;
+    if (REL_POS_BIAS) {
+        const uint32_t qp_seq_base = iq3 * p.ne2;
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
+            int32_t qp = 0;
+            const bool r_valid = (p.gqa_ratio > 1u) ? (r < N) : (i * Br + r < N);
+            if (r_valid) {
+                const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + r);
+                qp = data_qp[qp_seq_base + q_row];
+            }
+            qp_sh[r] = qp;
+        }
+        barrier();
+        const uint32_t nvalid = (p.gqa_ratio > 1u) ? min(Br, N) : min(Br, N - min(N, i * Br));
+        for (uint32_t r = 0u; r < nvalid; ++r) {
+            min_q_pos = min(min_q_pos, qp_sh[r]);
         }
     }
 
@@ -529,6 +551,43 @@ void main() {
                 }
             }
             barrier();
+        }
+
+        if (REL_POS_BIAS) {
+            [[unroll]] for (uint32_t idx = tid; idx < Bc; idx += gl_WorkGroupSize.x) {
+                kp_sh[idx] = (j * Bc + idx < KV) ? data_kp[iq3 * KV + j * Bc + idx] : int32_t(0x80000000u);
+            }
+            barrier();
+            int32_t tile_k_pos_max = int32_t(0x80000000u);
+            for (uint32_t idx = 0u; idx < Bc; ++idx) {
+                tile_k_pos_max = max(tile_k_pos_max, kp_sh[idx]);
+            }
+            const bool far_tile = (min_q_pos >= int32_t(n_rel_extent)) && (tile_k_pos_max <= min_q_pos - int32_t(n_rel_extent));
+            if (!far_tile) {
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                    uint32_t c = (idx + tid) / (Br / 4);
+                    uint32_t r = (idx + tid) % (Br / 4);
+                    if ((idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) && j * Bc + c < KV) {
+                        const uint32_t kp = uint32_t(kp_sh[c]);
+                        ACC_TYPEV4 sf = load_sfsh(c, r);
+                        [[unroll]] for (uint32_t k = 0u; k < 4u; ++k) {
+                            const uint32_t tr = r * 4u + k;
+                            const bool r_valid = (p.gqa_ratio > 1u) ? (tr < N) : (i * Br + tr < N);
+                            if (r_valid) {
+                                const uint32_t d = uint32_t(qp_sh[tr]) - kp;
+                                if (d < n_rel_extent) {
+                                    const uint32_t h = (p.gqa_ratio > 1u) ? (iq2 + tr) : iq2;
+                                    const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + tr);
+                                    const uint32_t rb_idx = (((iq3 * p.ne2 + q_row) * p.ne1 + h) * n_rel_extent) + d;
+                                    sf[k] += ACC_TYPE(data_rb[rb_idx]);
+                                }
+                            }
+                        }
+                        store_sfsh(c, r, sf);
+                    }
+                }
+                barrier();
+            }
         }
 
         float eMf[rows_per_thread];

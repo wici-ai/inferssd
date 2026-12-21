@@ -2,11 +2,16 @@
 #include "chat-auto-parser.h"
 #include "chat-peg-parser.h"
 #include "chat.h"
+#include "common.h"
+#include "gguf.h"
+#include "llama.h"
 #include "peg-parser.h"
 #include "testing.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -94,6 +99,8 @@ int main(int argc, char * argv[]) {
         t.set_filter(argv[1]);
     }
 
+    llama_backend_init();
+
     t.test("diff_split", test_calculate_diff_split);
     t.test("common_prefix", test_until_common_prefix);
     t.test("common_suffix", test_after_common_suffix);
@@ -108,7 +115,9 @@ int main(int argc, char * argv[]) {
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
     t.test("ctrl_token_tool_calls", test_ctrl_token_tool_calls_analysis);
 
-    return t.summary();
+    const int rc = t.summary();
+    llama_backend_free();
+    return rc;
 }
 
 static void test_marker_separation(testing & t) {
@@ -2153,5 +2162,909 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
         turn2_params.prompt.find("<ctrl5>val_A<ctrl6>") != std::string::npos);
     t.assert_true("turn 2 prompt should contain unmatched tool result (missing tool_call_id)",
         turn2_params.prompt.find("<ctrl5>val_B_no_id<ctrl6>") != std::string::npos);
+
+    // Build an in-memory byte-level GPT-2 BPE vocabulary with the template's control tokens
+    // so we can validate generated GBNF grammars through the real llama_sampler API on all platforms.
+    auto append_utf8 = [](std::string & out, uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gmeta(gguf_init_empty(), gguf_free);
+    if (!t.assert_true("gguf_init_empty should succeed", gmeta != nullptr)) {
+        return;
+    }
+    gguf_set_val_str(gmeta.get(), "general.architecture", "llama");
+    gguf_set_val_u32(gmeta.get(), "llama.context_length", 4096);
+    gguf_set_val_u32(gmeta.get(), "llama.embedding_length", 32);
+    gguf_set_val_u32(gmeta.get(), "llama.block_count", 1);
+    gguf_set_val_u32(gmeta.get(), "llama.feed_forward_length", 32);
+    gguf_set_val_u32(gmeta.get(), "llama.attention.head_count", 1);
+    gguf_set_val_f32(gmeta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(gmeta.get(), "tokenizer.ggml.model", "gpt2");
+    gguf_set_val_str(gmeta.get(), "tokenizer.ggml.pre", "default");
+
+    std::vector<std::string> words;
+    words.reserve(264);
+    uint32_t shifted = 0;
+    for (uint32_t b = 0; b < 256; ++b) {
+        const bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        std::string word;
+        append_utf8(word, printable ? b : 256 + shifted++);
+        words.push_back(std::move(word));
+    }
+    const std::vector<std::string> controls = {
+        "<|assistant|>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<|end|>", "[BOS]"
+    };
+    words.insert(words.end(), controls.begin(), controls.end());
+
+    std::vector<const char *> token_ptrs;
+    token_ptrs.reserve(words.size());
+    for (const auto & w : words) {
+        token_ptrs.push_back(w.c_str());
+    }
+    std::vector<int32_t> token_types(words.size(), LLAMA_TOKEN_TYPE_NORMAL);
+    std::fill(token_types.begin() + 256, token_types.end(), LLAMA_TOKEN_TYPE_CONTROL);
+    gguf_set_arr_str(gmeta.get(), "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(gmeta.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(gmeta.get(), "tokenizer.ggml.merges", token_ptrs.data(), 0);
+    gguf_set_val_u32(gmeta.get(), "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(words.size() - 2));
+    gguf_set_val_u32(gmeta.get(), "tokenizer.ggml.bos_token_id", static_cast<uint32_t>(words.size() - 1));
+    gguf_set_val_bool(gmeta.get(), "tokenizer.ggml.add_bos_token", false);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    mparams.n_gpu_layers = 0;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> vmodel(
+        llama_model_init_from_user(gmeta.get(), nullptr, nullptr, mparams), llama_model_free);
+    if (!t.assert_true("synthetic vocab model should initialize", vmodel != nullptr)) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(vmodel.get());
+    const llama_token eos = llama_vocab_eos(vocab);
+
+    using sampler_ptr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+    auto sampler_allowed = [](llama_sampler * smpl, llama_token id) -> bool {
+        llama_token_data tok = { id, 0.0f, 0.0f };
+        llama_token_data_array arr = { &tok, 1, -1, false };
+        llama_sampler_apply(smpl, &arr);
+        return std::isfinite(tok.logit);
+    };
+
+    auto sampler_feed = [&](llama_sampler * smpl, const std::string & text) -> bool {
+        const auto toks = common_tokenize(vocab, text, /* add_special= */ false, /* parse_special= */ true);
+        for (const auto id : toks) {
+            if (!sampler_allowed(smpl, id)) {
+                return false;
+            }
+            try {
+                llama_sampler_accept(smpl, id);
+            } catch (const std::exception &) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto grammar_accepts_required = [&](const common_chat_params & chat_params, const std::string & output) -> bool {
+        sampler_ptr smpl(llama_sampler_init_grammar(vocab, chat_params.grammar.c_str(), "root"), llama_sampler_free);
+        if (!smpl) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), chat_params.generation_prompt)) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), output)) {
+            return false;
+        }
+        return sampler_allowed(smpl.get(), eos);
+    };
+
+    auto grammar_accepts_lazy = [&](const common_chat_params & chat_params, const std::string & output) -> bool {
+        std::vector<std::string> patterns;
+        for (const auto & trig : chat_params.grammar_triggers) {
+            if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                patterns.push_back(regex_escape(trig.value));
+            } else if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN) {
+                patterns.push_back(trig.value);
+            }
+        }
+        std::vector<const char *> pattern_ptrs;
+        pattern_ptrs.reserve(patterns.size());
+        for (const auto & pat : patterns) {
+            pattern_ptrs.push_back(pat.c_str());
+        }
+        sampler_ptr smpl(
+            llama_sampler_init_grammar_lazy_patterns(
+                vocab, chat_params.grammar.c_str(), "root",
+                pattern_ptrs.data(), pattern_ptrs.size(), nullptr, 0),
+            llama_sampler_free);
+        if (!smpl) {
+            return false;
+        }
+        if (!sampler_feed(smpl.get(), output)) {
+            return false;
+        }
+        return sampler_allowed(smpl.get(), eos);
+    };
+
+    const std::string call_a = R"(<ctrl3>{"name":"lookup","arguments":{"key":"A"}}<ctrl4>)";
+    const std::string call_b = R"(<ctrl3>{"name":"lookup","arguments":{"key":"B"}}<ctrl4>)";
+    const std::string comma_in_one_wrapper =
+        R"(<ctrl3>{"name":"lookup","arguments":{"key":"A"}},{"name":"lookup","arguments":{"key":"B"}}<ctrl4>)";
+
+    // Grammar enforcement for tool_choice=REQUIRED, parallel_tool_calls=false
+    t.test("required parallel_tool_calls=false grammar", [&](testing & t) {
+        t.assert_true("rejects immediate EOS before any call", !grammar_accepts_required(params, ""));
+        t.assert_true("accepts single <ctrl3>...<ctrl4> call", grammar_accepts_required(params, call_a));
+        t.assert_true("accepts single call with trailing newline", grammar_accepts_required(params, call_a + "\n"));
+        t.assert_true("rejects two adjacent <ctrl3>...<ctrl4> calls", !grammar_accepts_required(params, call_a + call_b));
+        t.assert_true("rejects two newline-separated calls", !grammar_accepts_required(params, call_a + "\n" + call_b));
+        t.assert_true("rejects comma-separated objects in one wrapper",
+            !grammar_accepts_required(params, comma_in_one_wrapper));
+    });
+
+    // Grammar enforcement and parsing for tool_choice=REQUIRED, parallel_tool_calls=true
+    t.test("required parallel_tool_calls=true grammar", [&](testing & t) {
+        common_chat_templates_inputs parallel_inputs = inputs;
+        parallel_inputs.parallel_tool_calls = true;
+        const auto parallel_params = common_chat_templates_apply(tmpls.get(), parallel_inputs);
+
+        t.assert_true("rejects immediate EOS before any call", !grammar_accepts_required(parallel_params, ""));
+        t.assert_true("accepts single call", grammar_accepts_required(parallel_params, call_a));
+        t.assert_true("accepts two adjacent calls", grammar_accepts_required(parallel_params, call_a + call_b));
+        t.assert_true("accepts two newline-separated calls",
+            grammar_accepts_required(parallel_params, call_a + "\n" + call_b + "\n"));
+        t.assert_true("rejects comma-separated objects inside a single wrapper",
+            !grammar_accepts_required(parallel_params, comma_in_one_wrapper));
+
+        common_chat_parser_params parallel_parse_params(parallel_params);
+        parallel_parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        parallel_parse_params.parser.load(parallel_params.parser);
+        const auto parsed_two = common_chat_parse(call_a + call_b, /* is_partial= */ false, parallel_parse_params);
+        t.assert_equal("parsed parallel tool_calls count", 2u, parsed_two.tool_calls.size());
+        if (parsed_two.tool_calls.size() == 2) {
+            t.assert_equal("first tool name", "lookup", parsed_two.tool_calls[0].name);
+            t.assert_equal("second tool name", "lookup", parsed_two.tool_calls[1].name);
+            t.assert_equal("first tool arg key", "A", json::parse(parsed_two.tool_calls[0].arguments).value("key", ""));
+            t.assert_equal("second tool arg key", "B", json::parse(parsed_two.tool_calls[1].arguments).value("key", ""));
+        }
+    });
+
+    // Grammar structure and lazy enforcement for tool_choice=AUTO (both parallel=false and parallel=true)
+    t.test("auto non-nullable single trigger rule", [&](testing & t) {
+        for (const bool parallel : { false, true }) {
+            common_chat_templates_inputs cur_inputs = auto_inputs;
+            cur_inputs.parallel_tool_calls = parallel;
+            const auto cur_params = common_chat_templates_apply(tmpls.get(), cur_inputs);
+
+            t.assert_true("auto grammar is lazy", cur_params.grammar_lazy);
+            t.assert_equal("auto grammar has single trigger", 1u, cur_params.grammar_triggers.size());
+            if (!cur_params.grammar_triggers.empty()) {
+                t.assert_equal("auto trigger value is <ctrl3>", "<ctrl3>", cur_params.grammar_triggers[0].value);
+            }
+
+            // Root rule must reference a single non-duplicated trigger rule (no nested tool-call | tool-calls).
+            bool found_single_root = false;
+            bool found_tool_calls_rule = false;
+            for (const auto & line : string_split(cur_params.grammar, "\n")) {
+                if (line == "root ::= tool-call") {
+                    found_single_root = true;
+                }
+                if (line.rfind("tool-calls ::=", 0) == 0) {
+                    found_tool_calls_rule = true;
+                }
+            }
+            t.assert_true("lazy root should be 'root ::= tool-call'", found_single_root);
+            t.assert_true("should not emit duplicate tool-calls trigger rule", !found_tool_calls_rule);
+
+            // Eager check at root: the trigger rule itself must NOT be nullable (EOS at empty input rejected).
+            sampler_ptr eager_root(llama_sampler_init_grammar(vocab, cur_params.grammar.c_str(), "root"), llama_sampler_free);
+            t.assert_true("lazy grammar should compile", eager_root != nullptr);
+            if (eager_root) {
+                t.assert_true("trigger rule root must not accept empty string (non-nullable)",
+                    !sampler_allowed(eager_root.get(), eos));
+            }
+
+            // Lazy sampler behavior: plain text never triggers; tool call triggers and obeys parallel_tool_calls.
+            t.assert_true("lazy accepts plain text without tool calls",
+                grammar_accepts_lazy(cur_params, "plan<ctrl2>The answer is 42."));
+            t.assert_true("lazy accepts reasoning + single tool call",
+                grammar_accepts_lazy(cur_params, "plan<ctrl2>" + call_a));
+            t.assert_equal("lazy two consecutive calls matches parallel_tool_calls",
+                parallel, grammar_accepts_lazy(cur_params, "plan<ctrl2>" + call_a + call_b));
+            t.assert_true("lazy rejects comma-separated objects in one wrapper",
+                !grammar_accepts_lazy(cur_params, "plan<ctrl2>" + comma_in_one_wrapper));
+
+            common_chat_parser_params cur_parse_params(cur_params);
+            cur_parse_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+            cur_parse_params.parser.load(cur_params.parser);
+
+            const auto parsed_plain_cur = common_chat_parse(
+                "plan<ctrl2>The answer is 42.", /* is_partial= */ false, cur_parse_params);
+            t.assert_equal("auto plain reasoning", "plan", parsed_plain_cur.reasoning_content);
+            t.assert_equal("auto plain content", "The answer is 42.", parsed_plain_cur.content);
+            t.assert_equal("auto plain tool_calls count", 0u, parsed_plain_cur.tool_calls.size());
+
+            if (parallel) {
+                const auto parsed_two_cur = common_chat_parse(
+                    "plan<ctrl2>" + call_a + "\n" + call_b, /* is_partial= */ false, cur_parse_params);
+                t.assert_equal("auto parallel reasoning", "plan", parsed_two_cur.reasoning_content);
+                t.assert_equal("auto parallel tool_calls count", 2u, parsed_two_cur.tool_calls.size());
+            }
+        }
+    });
+
+    // When initialized with a model vocabulary, control-token protocol markers must be
+    // constrained to their exact CONTROL token IDs in GBNF so the grammar cannot emit
+    // ordinary text spellings ("<", "ctrl", "4", ">") that common_chat_source_allows_literal rejects.
+    t.test("control token grammar enforcement and streaming diff", [&](testing & t) {
+        const auto ctrl3_ids = common_tokenize(vocab, "<ctrl3>", /* add_special= */ false, /* parse_special= */ true);
+        const auto ctrl4_ids = common_tokenize(vocab, "<ctrl4>", /* add_special= */ false, /* parse_special= */ true);
+        if (!t.assert_equal("ctrl3 single control token", 1u, ctrl3_ids.size()) ||
+            !t.assert_equal("ctrl4 single control token", 1u, ctrl4_ids.size())) {
+            return;
+        }
+        const std::string ctrl3_rule = "<[" + std::to_string(ctrl3_ids[0]) + "]>";
+        const std::string ctrl4_rule = "<[" + std::to_string(ctrl4_ids[0]) + "]>";
+
+        auto model_tmpls = common_chat_templates_init(vmodel.get(), tmpl_src);
+        const auto model_params = common_chat_templates_apply(model_tmpls.get(), inputs);
+
+        t.assert_true("model grammar constrains <ctrl3> by token id",
+            model_params.grammar.find(ctrl3_rule) != std::string::npos);
+        t.assert_true("model grammar constrains <ctrl4> by token id",
+            model_params.grammar.find(ctrl4_rule) != std::string::npos);
+        t.assert_true("model grammar does not allow ordinary text <ctrl3>",
+            model_params.grammar.find("\"<ctrl3>\"") == std::string::npos);
+        t.assert_true("model grammar does not allow ordinary text <ctrl4>",
+            model_params.grammar.find("\"<ctrl4>\"") == std::string::npos);
+
+        using segment = std::pair<std::string, bool>;  // (text, parse_special)
+        auto feed_segments = [&](llama_sampler * smpl, const std::vector<segment> & segs) -> bool {
+            for (const auto & [text, parse_special] : segs) {
+                const auto toks = common_tokenize(vocab, text, /* add_special= */ false, parse_special);
+                for (const auto id : toks) {
+                    if (!sampler_allowed(smpl, id)) {
+                        return false;
+                    }
+                    try {
+                        llama_sampler_accept(smpl, id);
+                    } catch (const std::exception &) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto required_accepts_segments = [&](const std::vector<segment> & segs) -> bool {
+            sampler_ptr smpl(llama_sampler_init_grammar(vocab, model_params.grammar.c_str(), "root"), llama_sampler_free);
+            if (!smpl) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), {{ model_params.generation_prompt, true }})) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), segs)) {
+                return false;
+            }
+            return sampler_allowed(smpl.get(), eos);
+        };
+
+        const std::string call_json_nl = R"({"name":"lookup","arguments":{"key":"A"}})" "\n\n";
+
+        t.assert_true("rejects ordinary-text <ctrl3> opener",
+            !required_accepts_segments({{ "<ctrl3>", false }, { call_json_nl, false }, { "<ctrl4>", true }}));
+        t.assert_true("rejects ordinary-text <ctrl4> closer after newlines",
+            !required_accepts_segments({{ "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", false }, { "\n  ", false }}));
+        t.assert_true("accepts real control <ctrl3> and <ctrl4> with inner and trailing whitespace",
+            required_accepts_segments({{ "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false }}));
+        t.assert_true("still rejects second real control <ctrl3> when parallel_tool_calls=false",
+            !required_accepts_segments({
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }
+            }));
+
+        // Incremental token-by-token streaming parse with control-token provenance and diff checks.
+        common_chat_parser_params stream_pp(model_params);
+        stream_pp.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        stream_pp.parser.load(model_params.parser);
+        stream_pp.set_vocab(vocab);
+
+        const std::vector<segment> stream_segs = {
+            { "<ctrl3>", true },
+            { call_json_nl, false },
+            { "<ctrl4>", true },
+            { "\n  ", false },
+        };
+        std::string accumulated;
+        common_chat_output_source source;
+        source.valid = true;
+        common_chat_msg prev_msg;
+        prev_msg.role = "assistant";
+        bool diff_ok = true;
+        for (const auto & [text, parse_special] : stream_segs) {
+            for (const auto id : common_tokenize(vocab, text, /* add_special= */ false, parse_special)) {
+                const std::string piece = common_token_to_piece(vocab, id, /* special= */ true);
+                if (llama_vocab_is_control(vocab, id)) {
+                    source.controls.push_back({ accumulated.size(), accumulated.size() + piece.size(), id });
+                }
+                accumulated += piece;
+                try {
+                    const auto cur_msg = common_chat_parse(accumulated, /* is_partial= */ true, stream_pp, &source);
+                    if (!cur_msg.empty()) {
+                        (void) common_chat_msg_diff::compute_diffs(prev_msg, cur_msg);
+                        prev_msg = cur_msg;
+                    }
+                } catch (const std::exception &) {
+                    diff_ok = false;
+                    break;
+                }
+            }
+            if (!diff_ok) {
+                break;
+            }
+        }
+        t.assert_true("incremental partial streaming diffs succeed without error", diff_ok);
+
+        common_chat_msg final_msg;
+        bool final_ok = true;
+        try {
+            final_msg = common_chat_parse(accumulated, /* is_partial= */ false, stream_pp, &source);
+            (void) common_chat_msg_diff::compute_diffs(prev_msg, final_msg);
+        } catch (const std::exception &) {
+            final_ok = false;
+        }
+        t.assert_true("final non-partial parse and diff succeed", final_ok);
+        t.assert_equal("final streamed tool_calls count", 1u, final_msg.tool_calls.size());
+        if (!final_msg.tool_calls.empty()) {
+            t.assert_equal("final streamed tool name", "lookup", final_msg.tool_calls[0].name);
+            t.assert_equal("final streamed tool key", "A", json::parse(final_msg.tool_calls[0].arguments).value("key", ""));
+        }
+
+        // Lazy grammar (tool_choice=AUTO): ordinary text "<ctrl3>" in prose must not crash or
+        // falsely trigger; a subsequent real control <ctrl3> must trigger and enforce real <ctrl4>.
+        common_chat_templates_inputs model_auto_inputs = auto_inputs;
+        model_auto_inputs.parallel_tool_calls = false;
+        const auto model_auto_params = common_chat_templates_apply(model_tmpls.get(), model_auto_inputs);
+
+        auto lazy_accepts_segments = [&](const std::vector<segment> & segs) -> bool {
+            std::vector<std::string> patterns;
+            for (const auto & trig : model_auto_params.grammar_triggers) {
+                if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                    patterns.push_back(regex_escape(trig.value));
+                }
+            }
+            std::vector<const char *> pattern_ptrs;
+            for (const auto & pat : patterns) {
+                pattern_ptrs.push_back(pat.c_str());
+            }
+            sampler_ptr smpl(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, model_auto_params.grammar.c_str(), "root",
+                    pattern_ptrs.data(), pattern_ptrs.size(), nullptr, 0),
+                llama_sampler_free);
+            if (!smpl) {
+                return false;
+            }
+            if (!feed_segments(smpl.get(), segs)) {
+                return false;
+            }
+            return sampler_allowed(smpl.get(), eos);
+        };
+
+        t.assert_true("lazy grammar ignores ordinary-text <ctrl3> in prose",
+            lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Mentioning <ctrl3> as literal prose.", false }
+            }));
+        t.assert_true("lazy grammar triggers on real <ctrl3> after literal <ctrl3> and rejects ordinary <ctrl4>",
+            !lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Example <ctrl3>: ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", false }, { "\n  ", false }
+            }));
+        t.assert_true("lazy grammar triggers on real <ctrl3> after literal <ctrl3> and accepts real <ctrl4>",
+            lazy_accepts_segments({
+                { "plan", false }, { "<ctrl2>", true },
+                { "Example <ctrl3>: ", false },
+                { "<ctrl3>", true }, { call_json_nl, false }, { "<ctrl4>", true }, { "\n  ", false }
+            }));
+    });
+
+    t.test("lazy grammar trigger replay edge cases", [&](testing & t) {
+        const auto ctrl3_ids = common_tokenize(vocab, "<ctrl3>", /* add_special= */ false, /* parse_special= */ true);
+        if (!t.assert_equal("ctrl3 single control token", 1u, ctrl3_ids.size())) {
+            return;
+        }
+        const llama_token ctrl3_id = ctrl3_ids[0];
+        const std::string ctrl3_grammar = "root ::= <[" + std::to_string(ctrl3_id) + "]> \"{\"";
+
+        auto single_tok = [&](const std::string & s) -> llama_token {
+            const auto ids = common_tokenize(vocab, s, /* add_special= */ false, /* parse_special= */ false);
+            return ids.size() == 1 ? ids[0] : LLAMA_TOKEN_NULL;
+        };
+
+        const llama_token tok_lbrace = single_tok("{");
+        const llama_token tok_x      = single_tok("x");
+        const llama_token tok_A      = single_tok("A");
+        const llama_token tok_B      = single_tok("B");
+        const llama_token tok_X      = single_tok("X");
+        const llama_token tok_Y      = single_tok("Y");
+
+        // F1: anchored pattern ^.*(<ctrl3>)$ must still trigger on a later real control token
+        // after an earlier ordinary-text "<ctrl3>" was rejected as a token-provenance mismatch.
+        {
+            const char * patterns[] = { "^.*(<ctrl3>)$" };
+            sampler_ptr smpl(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F1 lazy sampler created", smpl != nullptr)) {
+                bool ordinary_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3>", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true("F1 ordinary <ctrl3> rolled back without error", ordinary_ok);
+                t.assert_true("F1 stays awaiting trigger after ordinary <ctrl3>", sampler_allowed(smpl.get(), eos));
+
+                bool real_ok = true;
+                try {
+                    llama_sampler_accept(smpl.get(), ctrl3_id);
+                } catch (const std::exception &) {
+                    real_ok = false;
+                }
+                t.assert_true("F1 accepts subsequent real control <ctrl3>", real_ok);
+                t.assert_true("F1 anchored trigger allows '{' after real <ctrl3>", sampler_allowed(smpl.get(), tok_lbrace));
+                t.assert_true("F1 anchored trigger rejects EOS before '{'", !sampler_allowed(smpl.get(), eos));
+                t.assert_true("F1 anchored trigger rejects 'x' before '{'", !sampler_allowed(smpl.get(), tok_x));
+            }
+
+            // F1 (non-greedy and character-class prefixes): exclude rejected capture positions
+            // while evaluating all prefix/suffix conditions on the exact unmodified bytes.
+            auto check_f1_prefix_pattern = [&](const char * label, const char * pattern, bool expect_triggered) {
+                const char * pats[] = { pattern };
+                sampler_ptr smpl_p(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (!t.assert_true(std::string(label) + " sampler created", smpl_p != nullptr)) {
+                    return;
+                }
+                bool ordinary_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3> text ", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl_p.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true(std::string(label) + " ordinary '<ctrl3> text ' rolled back without error", ordinary_ok);
+                t.assert_true(std::string(label) + " stays awaiting trigger after ordinary '<ctrl3> text '",
+                    sampler_allowed(smpl_p.get(), eos));
+
+                bool real_ok = true;
+                try {
+                    llama_sampler_accept(smpl_p.get(), ctrl3_id);
+                } catch (const std::exception &) {
+                    real_ok = false;
+                }
+                t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok);
+                t.assert_true(std::string(label) + " allows '{' after real <ctrl3>",
+                    sampler_allowed(smpl_p.get(), tok_lbrace));
+                if (expect_triggered) {
+                    t.assert_true(std::string(label) + " rejects EOS before '{'", !sampler_allowed(smpl_p.get(), eos));
+                    t.assert_true(std::string(label) + " rejects 'x' before '{'", !sampler_allowed(smpl_p.get(), tok_x));
+                } else {
+                    t.assert_true(std::string(label) + " keeps EOS allowed (prefix did not match)",
+                        sampler_allowed(smpl_p.get(), eos));
+                    t.assert_true(std::string(label) + " keeps 'x' allowed (prefix did not match)",
+                        sampler_allowed(smpl_p.get(), tok_x));
+                }
+            };
+
+            check_f1_prefix_pattern("F1 non-greedy", "^.*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F1 printable-ascii prefix", "^[ -~]*(<ctrl3>)$", true);
+            check_f1_prefix_pattern("F1 negated-lt prefix", "^[^<]*(<ctrl3>)$", false);
+            check_f1_prefix_pattern("F1 non-greedy printable-ascii prefix", "^[ -~]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F1 non-greedy negated-lt prefix", "^[^<]*?(<ctrl3>).*$", false);
+            check_f1_prefix_pattern("F8 POSIX printable class", "^[[:print:]]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F8 negated POSIX cntrl class", "^[^[:cntrl:]]*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F8 POSIX digit class non-match", "^[[:digit:]]*?(<ctrl3>).*$", false);
+            check_f1_prefix_pattern("F1 non-greedy capture alternation", "^.*?(<ctrl3>|<ctrl4>).*$", true);
+            check_f1_prefix_pattern("F5 empty leading capture group", "^(\\s*).*?(<ctrl3>).*$", true);
+            check_f1_prefix_pattern("F5 capture inside positive lookahead", "^.*?(?=(<ctrl3>)).*$", true);
+            check_f1_prefix_pattern("F5 top-level alternation with full-match branch", "(<ctrl4>)|<ctrl3>", true);
+            check_f1_prefix_pattern("F5 non-capturing alternation with full-match branch", "(?:(<ctrl4>)|<ctrl3>)", true);
+            check_f1_prefix_pattern("F5 nested capture inside empty outer capture lookahead", "^.*?((?=(<ctrl3>))).*$", true);
+            check_f1_prefix_pattern("F5 nested lookahead with consuming tail", "^.*?((?=(<ctrl3>)).*)$", true);
+            check_f1_prefix_pattern("F5 later nonselecting capture after lookahead capture", "^(?=.*?(<ctrl3>))(.*)$", true);
+            check_f1_prefix_pattern("F5 anchored non-capturing alternation with capture branch", "^(?:<ctrl3>|.*?text (<ctrl3>)).*$", true);
+            check_f1_prefix_pattern("F10 failed backreference after lookahead", R"(^(?:(?=.*(<ctrl3>|$))(<ctrl3>) text \1|(<ctrl3>).*)$)", false);
+
+            // F7: preserve ECMAScript traversal order across eligible matches (lazy vs greedy).
+            {
+                const std::string f7_grammar =
+                    "root ::= <[" + std::to_string(ctrl3_id) + "]> \"{\" | \"text \" <[" + std::to_string(ctrl3_id) + "]> \"X\"";
+                const llama_token tok_z = single_tok("z");
+
+                auto check_f7_traversal = [&](const char * label, const char * pattern, llama_token expect_allowed, llama_token expect_rejected) {
+                    const char * pats[] = { pattern };
+                    sampler_ptr smpl_f7(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            vocab, f7_grammar.c_str(), "root",
+                            pats, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (!t.assert_true(std::string(label) + " sampler created", smpl_f7 != nullptr)) {
+                        return;
+                    }
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, "<ctrl3> text ", false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_f7.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (!t.assert_true(std::string(label) + " ordinary '<ctrl3> text ' rolled back without error", ordinary_ok)) {
+                        return;
+                    }
+                    t.assert_true(std::string(label) + " stays awaiting trigger after ordinary '<ctrl3> text '",
+                        sampler_allowed(smpl_f7.get(), eos));
+
+                    bool real_ok = true;
+                    try {
+                        llama_sampler_accept(smpl_f7.get(), ctrl3_id);
+                    } catch (const std::exception &) {
+                        real_ok = false;
+                    }
+                    if (t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok)) {
+                        t.assert_true(std::string(label) + " allows expected branch continuation",
+                            sampler_allowed(smpl_f7.get(), expect_allowed));
+                        t.assert_true(std::string(label) + " rejects alternate branch continuation",
+                            !sampler_allowed(smpl_f7.get(), expect_rejected));
+                        t.assert_true(std::string(label) + " rejects EOS before continuation",
+                            !sampler_allowed(smpl_f7.get(), eos));
+                        t.assert_true(std::string(label) + " rejects 'z' before continuation",
+                            !sampler_allowed(smpl_f7.get(), tok_z));
+                    }
+                };
+
+                // Lazy ^.*? reaches group 2 ("text <ctrl3>") at byte 8 before group 1 at byte 13 -> allows 'X'.
+                check_f7_traversal("F7 lazy traversal selects byte 8", "^.*?(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_X, tok_lbrace);
+                // Greedy ^.* reaches group 1 ("<ctrl3>") at byte 13 first -> allows '{'.
+                check_f7_traversal("F7 greedy traversal selects byte 13", "^.*(?:(<ctrl3>)|(text <ctrl3>)).*$", tok_lbrace, tok_X);
+            }
+
+            // F9: ambiguous suffixes (?:.|\s)*$ on long prose must not blow up the search budget
+            // or drop a later genuine control marker; and true search-budget exhaustion must throw
+            // rather than silently returning no match.
+            {
+                auto check_f9_ambiguous_suffix = [&](const char * label, const char * pattern, size_t n_repeats) {
+                    const char * pats[] = { pattern };
+                    sampler_ptr smpl_f9(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            vocab, ctrl3_grammar.c_str(), "root",
+                            pats, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (!t.assert_true(std::string(label) + " sampler created", smpl_f9 != nullptr)) {
+                        return;
+                    }
+                    std::string prefix = "<ctrl3>";
+                    for (size_t i = 0; i < n_repeats; ++i) {
+                        prefix += " text";
+                    }
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, prefix, false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_f9.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (!t.assert_true(std::string(label) + " ordinary prefix rolled back without error", ordinary_ok)) {
+                        return;
+                    }
+                    t.assert_true(std::string(label) + " stays awaiting trigger after ordinary prefix",
+                        sampler_allowed(smpl_f9.get(), eos));
+
+                    bool real_ok = true;
+                    try {
+                        llama_sampler_accept(smpl_f9.get(), ctrl3_id);
+                    } catch (const std::exception &) {
+                        real_ok = false;
+                    }
+                    if (t.assert_true(std::string(label) + " accepts subsequent real control <ctrl3>", real_ok)) {
+                        t.assert_true(std::string(label) + " allows '{' after real <ctrl3>",
+                            sampler_allowed(smpl_f9.get(), tok_lbrace));
+                        t.assert_true(std::string(label) + " rejects EOS before '{'",
+                            !sampler_allowed(smpl_f9.get(), eos));
+                        t.assert_true(std::string(label) + " rejects 'x' before '{'",
+                            !sampler_allowed(smpl_f9.get(), tok_x));
+                    }
+                };
+
+                check_f9_ambiguous_suffix("F9 20x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 20);
+                check_f9_ambiguous_suffix("F9 40x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 40);
+                check_f9_ambiguous_suffix("F9 40x ambiguous suffix inside lookahead", "^(?=.*?(<ctrl3>)(?:.|\\s)*$).*$", 40);
+                check_f9_ambiguous_suffix("F9 20x ambiguous suffix after preceding lookahead", "^.*?(?=.*)(<ctrl3>)(?:.|\\s)*$", 20);
+                check_f9_ambiguous_suffix("F11 100x after preceding lookahead", R"(^.*?(?=.*)(<ctrl3>)(?:.|\s)*$)", 100);
+                check_f9_ambiguous_suffix("F11 100x after capturing lookahead", R"(^.*?(?=.*($))(<ctrl3>)(?:.|\s)*$)", 100);
+                // Each endpoint of .* in the lookahead exports the same marker. Repeating the
+                // suffix search for all 751 endpoints would exhaust the budget on the ($) group.
+                check_f9_ambiguous_suffix("F11 repeated marker capture", R"(^.*?(?=(<ctrl3>).*)(?:.|\s)*($))", 150);
+
+                // Verify search-budget exhaustion is surfaced as an error (distinct from no match).
+                // Guard intermediate prefixes with (?=.*x$) so fast-path std::regex never fails
+                // before the final 'x' token arrives, and check the specific budget diagnostic.
+                const char * exhaust_pats[] = { "^(?=.*x$)(?:(<ctrl3>)(?:(a)|a)*x)*$" };
+                sampler_ptr smpl_ex(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        exhaust_pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F9 exhaustion sampler created", smpl_ex != nullptr)) {
+                    const std::string ex_prefix = "<ctrl3>" + std::string(22, 'a');
+                    bool prefix_ok = true;
+                    for (const auto id : common_tokenize(vocab, ex_prefix, false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_ex.get(), id);
+                        } catch (const std::exception &) {
+                            prefix_ok = false;
+                            break;
+                        }
+                    }
+                    t.assert_true("F9 exhaustion prefix tokens before 'x' succeed without error", prefix_ok);
+
+                    bool threw_budget_msg = false;
+                    try {
+                        llama_sampler_accept(smpl_ex.get(), tok_x);
+                    } catch (const std::runtime_error & e) {
+                        threw_budget_msg = std::string(e.what()).find("search budget exhausted") != std::string::npos;
+                    }
+                    t.assert_true("F9 budget exhaustion reports specific budget error on final token", threw_budget_msg);
+                }
+            }
+
+            // Verify prefixed ordinary prose with ^.*?((?=(<ctrl3>))).*$ stays unconstrained
+            // (rejecting byte 8 must not cause a spurious full-match replay at byte 0), and a
+            // subsequent real control ID enforces '{' while rejecting EOS and 'x'.
+            {
+                const char * nested_la_pats[] = { "^.*?((?=(<ctrl3>))).*$" };
+                sampler_ptr smpl_la(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        vocab, ctrl3_grammar.c_str(), "root",
+                        nested_la_pats, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F5 prefixed prose nested-lookahead sampler created", smpl_la != nullptr)) {
+                    bool ordinary_ok = true;
+                    for (const auto id : common_tokenize(vocab, "Mention <ctrl3>", false, false)) {
+                        try {
+                            llama_sampler_accept(smpl_la.get(), id);
+                        } catch (const std::exception &) {
+                            ordinary_ok = false;
+                            break;
+                        }
+                    }
+                    if (t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' stays unconstrained without error", ordinary_ok)) {
+                        t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' keeps EOS allowed",
+                            sampler_allowed(smpl_la.get(), eos));
+                        t.assert_true("F5 prefixed ordinary 'Mention <ctrl3>' keeps 'x' allowed",
+                            sampler_allowed(smpl_la.get(), tok_x));
+
+                        bool real_ok = true;
+                        try {
+                            llama_sampler_accept(smpl_la.get(), ctrl3_id);
+                        } catch (const std::exception &) {
+                            real_ok = false;
+                        }
+                        if (t.assert_true("F5 prefixed prose accepts subsequent real control <ctrl3>", real_ok)) {
+                            t.assert_true("F5 prefixed prose allows '{' after real <ctrl3>",
+                                sampler_allowed(smpl_la.get(), tok_lbrace));
+                            t.assert_true("F5 prefixed prose rejects EOS before '{'",
+                                !sampler_allowed(smpl_la.get(), eos));
+                            t.assert_true("F5 prefixed prose rejects 'x' before '{'",
+                                !sampler_allowed(smpl_la.get(), tok_x));
+                        }
+                    }
+                }
+            }
+        }
+
+        // F2: overlapping trigger patterns must preserve configured pattern order rather than
+        // choosing the smallest capture offset.
+        {
+            const char * overlap_grammar = "root ::= \"ABX\" | \"BY\"";
+            const char * patterns_b_first[] = { "^A(B)$", "^(AB)$" };
+            sampler_ptr smpl_b(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, overlap_grammar, "root",
+                    patterns_b_first, 2, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F2 first-order sampler created", smpl_b != nullptr)) {
+                llama_sampler_accept(smpl_b.get(), tok_A);
+                llama_sampler_accept(smpl_b.get(), tok_B);
+                t.assert_true("F2 ^A(B)$ first allows 'Y'", sampler_allowed(smpl_b.get(), tok_Y));
+                t.assert_true("F2 ^A(B)$ first rejects 'X'", !sampler_allowed(smpl_b.get(), tok_X));
+            }
+
+            const char * patterns_ab_first[] = { "^(AB)$", "^A(B)$" };
+            sampler_ptr smpl_ab(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, overlap_grammar, "root",
+                    patterns_ab_first, 2, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F2 second-order sampler created", smpl_ab != nullptr)) {
+                llama_sampler_accept(smpl_ab.get(), tok_A);
+                llama_sampler_accept(smpl_ab.get(), tok_B);
+                t.assert_true("F2 ^(AB)$ first allows 'X'", sampler_allowed(smpl_ab.get(), tok_X));
+                t.assert_true("F2 ^(AB)$ first rejects 'Y'", !sampler_allowed(smpl_ab.get(), tok_Y));
+            }
+        }
+
+        // F3: a genuine control-token trigger followed by an invalid payload must remain an
+        // observable replay error (not silently drop the constraint), whereas an ordinary-text
+        // false marker before 'x' rolls back cleanly.
+        {
+            const char * patterns[] = { "(<ctrl3>)." };
+            sampler_ptr smpl_real(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F3 real-trigger sampler created", smpl_real != nullptr)) {
+                llama_sampler_accept(smpl_real.get(), ctrl3_id);
+                bool threw = false;
+                try {
+                    llama_sampler_accept(smpl_real.get(), tok_x);
+                } catch (const std::runtime_error &) {
+                    threw = true;
+                }
+                t.assert_true("F3 genuine trigger + invalid 'x' reports replay error", threw);
+            }
+
+            sampler_ptr smpl_false(
+                llama_sampler_init_grammar_lazy_patterns(
+                    vocab, ctrl3_grammar.c_str(), "root",
+                    patterns, 1, nullptr, 0),
+                llama_sampler_free);
+            if (t.assert_true("F3 false-marker sampler created", smpl_false != nullptr)) {
+                bool ordinary_x_ok = true;
+                for (const auto id : common_tokenize(vocab, "<ctrl3>x", false, false)) {
+                    try {
+                        llama_sampler_accept(smpl_false.get(), id);
+                    } catch (const std::exception &) {
+                        ordinary_x_ok = false;
+                        break;
+                    }
+                }
+                t.assert_true("F3 ordinary <ctrl3> + 'x' rolls back without error", ordinary_x_ok);
+                t.assert_true("F3 stays awaiting trigger after ordinary <ctrl3> + 'x'", sampler_allowed(smpl_false.get(), eos));
+
+                // Subsequent genuine <ctrl3> + '{' still triggers and accepts EOS.
+                bool real_brace_ok = true;
+                try {
+                    llama_sampler_accept(smpl_false.get(), ctrl3_id);
+                    llama_sampler_accept(smpl_false.get(), tok_lbrace);
+                } catch (const std::exception &) {
+                    real_brace_ok = false;
+                }
+                t.assert_true("F3 triggers on subsequent real <ctrl3> + '{'", real_brace_ok);
+                t.assert_true("F3 allows EOS after real <ctrl3> + '{'", sampler_allowed(smpl_false.get(), eos));
+            }
+        }
+
+        // F3 (ordinary payload token ID) and F4 (multi-char token spanning prefix + control marker)
+        // using the real Qwen2 vocabulary.
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> qmodel(
+            llama_model_load_from_file("models/ggml-vocab-qwen2.gguf", mparams), llama_model_free);
+        if (t.assert_true("qwen2 vocab model loads", qmodel != nullptr)) {
+            const llama_vocab * qvocab = llama_model_get_vocab(qmodel.get());
+            const llama_token   qeos   = llama_vocab_eos(qvocab);
+            constexpr llama_token im_start_id = 151644; // "<|im_start|>" (CONTROL)
+            constexpr llama_token ok_tok_id   = 3925;   // "OK" (NORMAL)
+            constexpr llama_token o_tok_id    = 46;     // "O" (NORMAL)
+            constexpr llama_token k_tok_id    = 42;     // "K" (NORMAL)
+
+            t.assert_true("qwen2 <|im_start|> is control token", llama_vocab_is_control(qvocab, im_start_id));
+            t.assert_true("qwen2 'OK' token is ordinary non-control token", !llama_vocab_is_control(qvocab, ok_tok_id));
+            t.assert_equal("qwen2 'OK' piece", "OK", common_token_to_piece(qvocab, ok_tok_id, true));
+
+            // F3: genuine control opener followed by an ordinary token-ID mismatch ('O' + 'K'
+            // where grammar requires single normal token <[3925]> "OK") must still throw.
+            {
+                const char * qgrammar  = "root ::= <[151644]> <[3925]>";
+                const char * qpatterns[] = { "(<\\|im_start\\|>).." };
+                sampler_ptr smpl_ok(
+                    llama_sampler_init_grammar_lazy_patterns(
+                        qvocab, qgrammar, "root",
+                        qpatterns, 1, nullptr, 0),
+                    llama_sampler_free);
+                if (t.assert_true("F3 qwen2 ordinary token-id sampler created", smpl_ok != nullptr)) {
+                    llama_sampler_accept(smpl_ok.get(), im_start_id);
+                    llama_sampler_accept(smpl_ok.get(), o_tok_id);
+                    bool threw = false;
+                    try {
+                        llama_sampler_accept(smpl_ok.get(), k_tok_id);
+                    } catch (const std::runtime_error &) {
+                        threw = true;
+                    }
+                    t.assert_true("F3 ordinary token-ID mismatch on 'O'+'K' vs <[3925]> still throws", threw);
+                }
+            }
+
+            // F4: a single text token (" <", ID 366) spanning a literal prefix and the start of a
+            // control marker must be recognized as a false control marker and rolled back cleanly;
+            // a subsequent space + real control ID 151644 must trigger and enforce '{'.
+            {
+                const std::vector<llama_token> false_marker_ids = { 366, 91, 318, 62, 2468, 91, 29 };
+                std::string decoded_false;
+                for (const auto id : false_marker_ids) {
+                    decoded_false += common_token_to_piece(qvocab, id, true);
+                }
+                t.assert_equal("F4 ordinary tokens spell ' <|im_start|>'", " <|im_start|>", decoded_false);
+                t.assert_equal("F4 token 366 spans leading space and '<'", " <", common_token_to_piece(qvocab, 366, true));
+
+                const auto qspace_ids  = common_tokenize(qvocab, " ", false, false);
+                const auto qlbrace_ids = common_tokenize(qvocab, "{", false, false);
+                const auto qx_ids      = common_tokenize(qvocab, "x", false, false);
+                if (t.assert_equal("qwen2 single space token", 1u, qspace_ids.size()) &&
+                    t.assert_equal("qwen2 single '{' token", 1u, qlbrace_ids.size()) &&
+                    t.assert_equal("qwen2 single 'x' token", 1u, qx_ids.size())) {
+                    const char * f4_grammar   = "root ::= \" \" <[151644]> \"{\"";
+                    const char * f4_patterns[] = { " <\\|im_start\\|>" };
+                    sampler_ptr smpl_f4(
+                        llama_sampler_init_grammar_lazy_patterns(
+                            qvocab, f4_grammar, "root",
+                            f4_patterns, 1, nullptr, 0),
+                        llama_sampler_free);
+                    if (t.assert_true("F4 boundary-token sampler created", smpl_f4 != nullptr)) {
+                        bool ordinary_ok = true;
+                        for (const auto id : false_marker_ids) {
+                            try {
+                                llama_sampler_accept(smpl_f4.get(), id);
+                            } catch (const std::exception &) {
+                                ordinary_ok = false;
+                                break;
+                            }
+                        }
+                        if (t.assert_true("F4 boundary-spanning ordinary ' <|im_start|>' rolls back without error", ordinary_ok)) {
+                            t.assert_true("F4 stays unconstrained (allows EOS) after ordinary ' <|im_start|>'",
+                                sampler_allowed(smpl_f4.get(), qeos));
+
+                            bool real_ok = true;
+                            try {
+                                llama_sampler_accept(smpl_f4.get(), qspace_ids[0]);
+                                llama_sampler_accept(smpl_f4.get(), im_start_id);
+                            } catch (const std::exception &) {
+                                real_ok = false;
+                            }
+                            if (t.assert_true("F4 accepts subsequent space + real control <|im_start|>", real_ok)) {
+                                t.assert_true("F4 enforces '{' after space + real <|im_start|>",
+                                    sampler_allowed(smpl_f4.get(), qlbrace_ids[0]));
+                                t.assert_true("F4 rejects EOS before '{'", !sampler_allowed(smpl_f4.get(), qeos));
+                                t.assert_true("F4 rejects 'x' before '{'", !sampler_allowed(smpl_f4.get(), qx_ids[0]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 

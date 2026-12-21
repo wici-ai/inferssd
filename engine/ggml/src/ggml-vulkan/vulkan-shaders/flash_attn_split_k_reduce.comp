@@ -77,8 +77,11 @@ void main() {
     L = tmpsh[0];
 
     float sink;
-    if (p.sinks != 0) {
-        sink = data_s[n];
+    if ((p.sinks & 1u) != 0u) {
+        const uint q_off = ((p.sinks & 2u) != 0u) ? i2 : 0u;
+        const uint s_ne1 = ((p.sinks & 2u) != 0u) ? p.ne2 : 1u;
+        const uint s_off = ((p.sinks & 4u) != 0u) ? i3 : 0u;
+        sink = data_s[n + (q_off + s_off * s_ne1) * p.ne1];
 
         float ms = 1.0f;
         float vs = 1.0f;
@@ -104,7 +107,7 @@ void main() {
             float m = data_a[m_offset + k * lm_stride];
             O += exp(m - m_max) * data_a[o_offset];
         }
-        if (p.sinks != 0) {
+        if ((p.sinks & 1u) != 0u) {
             if (sink > m_max) {
                 float ms = 1.0f;
                 ms = exp(m_max - sink);

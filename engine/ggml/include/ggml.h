@@ -1472,6 +1472,7 @@ extern "C" {
 
     // DeepSeek-V4 hyper-connection reduction:
     //   x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
+    //   weights may be F32, F16 or BF16, with a singleton token dimension for broadcast
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]
     GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(
             struct ggml_context * ctx,
@@ -1489,6 +1490,7 @@ extern "C" {
     // DeepSeek-V4 hyper-connection expansion:
     //   x [n_embd, n_tokens], residual [n_embd, hc, n_tokens], post [hc, n_tokens],
     //   comb [dst_hc, src_hc, n_tokens] -> [n_embd, hc, n_tokens]
+    //   post and comb may each be F32, F16 or BF16, with a singleton token dimension for broadcast
     //   result[i, dst, t] = x[i, t]*post[dst, t] + sum_src residual[i, src, t]*comb[dst, src, t]
     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
@@ -2538,9 +2540,25 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Attach attention sinks (F32): 1D [n_head] or 2D/3D [n_head, N, n_stream] (broadcast on dims 1, 2).
+    // Stored in src[4].
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    // Attach position-indexed relative-position bias to GGML_OP_FLASH_ATTN_EXT.
+    // For each unmasked (k, q) pair:
+    //   uint32_t d = (uint32_t) q_pos[q] - (uint32_t) kv_pos[k];
+    //   bias_add = (d < (uint32_t) n_extent) ? rel_bias[d, h, q, s] : 0.0f;
+    // rel_bias: contiguous F32 [n_extent, n_head, N, n_stream] (n_extent > 0)
+    // kv_pos:   contiguous I32 [KV, 1, 1, n_stream]
+    // q_pos:    contiguous I32 [N,  1, 1, n_stream]
+    // Stored in src[6], src[7], src[8]. Requires max_bias == 0.0f and non-sparse mask mode.
+    GGML_API void ggml_flash_attn_ext_set_rel_pos_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * rel_bias,
+            struct ggml_tensor * kv_pos,
+            struct ggml_tensor * q_pos);
 
     // For GGML_FLASH_ATTN_MASK_SPARSE_IDX, append clamp(prefix_vis[row], 0, prefix_max)
     // consecutive KV indices starting at prefix_offset after the valid mask indices.

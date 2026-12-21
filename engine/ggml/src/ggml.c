@@ -3495,6 +3495,10 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
 
 // ggml_dsv4_hc_pre
 
+static bool ggml_dsv4_hc_weight_type_ok(enum ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+}
+
 static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
@@ -3502,7 +3506,11 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         float                 scale,
         bool                  gated) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    if (gated) {
+        GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    } else {
+        GGML_ASSERT(ggml_dsv4_hc_weight_type_ok(weights->type));
+    }
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -3516,7 +3524,7 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         GGML_ASSERT(weights->ne[2] == n_tokens);
     } else {
         GGML_ASSERT(weights->ne[0] == hc);
-        GGML_ASSERT(weights->ne[1] == n_tokens);
+        GGML_ASSERT(weights->ne[1] == n_tokens || weights->ne[1] == 1);
         GGML_ASSERT(weights->ne[2] == 1);
     }
     GGML_ASSERT(weights->ne[3] == 1);
@@ -3558,7 +3566,7 @@ struct ggml_tensor * ggml_dsv4_hc_post(
         struct ggml_tensor  * comb) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_dsv4_hc_weight_type_ok(post->type));
 
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
@@ -3567,10 +3575,10 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     GGML_ASSERT(hc > 0);
     GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
     GGML_ASSERT(residual->ne[0] == n_embd && residual->ne[2] == n_tokens && residual->ne[3] == 1);
-    GGML_ASSERT(post->ne[0] == hc && post->ne[1] == n_tokens && post->ne[2] == 1 && post->ne[3] == 1);
+    GGML_ASSERT(post->ne[0] == hc && (post->ne[1] == n_tokens || post->ne[1] == 1) && post->ne[2] == 1 && post->ne[3] == 1);
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
-        GGML_ASSERT(comb->ne[0] == hc && comb->ne[1] == hc && comb->ne[2] == n_tokens && comb->ne[3] == 1);
+        GGML_ASSERT(ggml_dsv4_hc_weight_type_ok(comb->type));
+        GGML_ASSERT(comb->ne[0] == hc && comb->ne[1] == hc && (comb->ne[2] == n_tokens || comb->ne[2] == 1) && comb->ne[3] == 1);
     }
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
@@ -5820,6 +5828,7 @@ void ggml_flash_attn_ext_set_mask_mode(
         GGML_ASSERT(a->src[5] == NULL);
     } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
         GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] >= 1 && mask->ne[0] <= INT32_MAX && mask->ne[2] == 1 && max_bias == 0.0f);
+        GGML_ASSERT(a->src[6] == NULL);
         if (ggml_get_op_params_i32(a, 4) == 0) {
             ggml_set_op_params_i32(a, 4, (int32_t) mask->ne[0]);
         }
@@ -5835,6 +5844,7 @@ void ggml_flash_attn_ext_set_n_kv_max(
         int32_t              n_kv_max) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(n_kv_max >= 0);
+    GGML_ASSERT(n_kv_max == 0 || a->src[6] == NULL);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
@@ -5849,10 +5859,68 @@ void ggml_flash_attn_ext_add_sinks(
 
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(a->src[4] == NULL);
-    GGML_ASSERT(a->src[0]->ne[2] == sinks->ne[0]);
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(sinks));
+    GGML_ASSERT(sinks->ne[0] == a->src[0]->ne[2]);
+    GGML_ASSERT(sinks->ne[1] == 1 || sinks->ne[1] == a->src[0]->ne[1]);
+    GGML_ASSERT(sinks->ne[2] == 1 || sinks->ne[2] == a->src[0]->ne[3]);
+    GGML_ASSERT(sinks->ne[3] == 1);
 
     a->src[4] = sinks;
+}
+
+void ggml_flash_attn_ext_set_rel_pos_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * rel_bias,
+        struct ggml_tensor * kv_pos,
+        struct ggml_tensor * q_pos) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (rel_bias == NULL) {
+        GGML_ASSERT(kv_pos == NULL && q_pos == NULL);
+        a->src[6] = NULL;
+        a->src[7] = NULL;
+        a->src[8] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(kv_pos != NULL && q_pos != NULL);
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL && a->src[8] == NULL);
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) a->op_params + 1, sizeof(max_bias));
+    GGML_ASSERT(max_bias == 0.0f);
+    GGML_ASSERT(ggml_flash_attn_ext_get_mask_mode(a) != GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(ggml_get_op_params_i32(a, 4) == 0);
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+
+    GGML_ASSERT(rel_bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(rel_bias));
+    GGML_ASSERT(rel_bias->ne[0] > 0 && rel_bias->ne[0] <= INT32_MAX);
+    GGML_ASSERT(rel_bias->ne[1] == q->ne[2]);
+    GGML_ASSERT(rel_bias->ne[2] == q->ne[1]);
+    GGML_ASSERT(rel_bias->ne[3] == q->ne[3]);
+
+    GGML_ASSERT(kv_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(kv_pos));
+    GGML_ASSERT(kv_pos->ne[0] == k->ne[1]);
+    GGML_ASSERT(kv_pos->ne[1] == 1);
+    GGML_ASSERT(kv_pos->ne[2] == 1);
+    GGML_ASSERT(kv_pos->ne[3] == q->ne[3]);
+
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(q_pos));
+    GGML_ASSERT(q_pos->ne[0] == q->ne[1]);
+    GGML_ASSERT(q_pos->ne[1] == 1);
+    GGML_ASSERT(q_pos->ne[2] == 1);
+    GGML_ASSERT(q_pos->ne[3] == q->ne[3]);
+
+    a->src[6] = rel_bias;
+    a->src[7] = kv_pos;
+    a->src[8] = q_pos;
 }
 
 void ggml_flash_attn_ext_set_sparse_prefix(

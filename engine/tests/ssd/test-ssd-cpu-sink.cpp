@@ -4946,11 +4946,12 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         predicted = nullptr;
     }
     {
-        // Three layers of 4 slots each, every expert of a layer used in a pass. Layer 2's read-ahead, planned in layer
-        // 1's call, has no finished layer to borrow from and borrows layer 3's slots, which the pass has yet to reach;
-        // layer 3's, planned in layer 2's call, finds its own slots lent to layer 2 and borrows layer 1's, a finished
-        // layer's. Both serve the same outputs. The call after it takes the borrowed slots back, and so does a decode
-        // begin. The checked pass leaves each read-ahead a gap to read in, as the GPU's work between two layers does.
+        // Three layers of 4 slots each, every expert of a layer used in a pass. Pass 0 measures prediction accuracy
+        // while keeping all slots empty (cold cache). On pass 1, layer 2's read-ahead, planned in layer 1's call,
+        // borrows layer 3's empty slots; layer 3's, planned in layer 2's call, finds its own slots lent to layer 2
+        // and borrows layer 1's empty slots. Both serve the same outputs, and layer 2's newly valid slots stay intact
+        // on the next call and across decode begin. The checked pass leaves each read-ahead a gap to read in, as the
+        // GPU's work between two layers does.
         constexpr int quota = 4;
         const auto y3 = graph(3, y2);
         auto sink = make_sink(inputs, f, threads, depth);
@@ -4977,15 +4978,15 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         for (int pass = 0; pass < 2; ++pass) {
             stderr_capture capture;
             call(meta1, 2, x, o1);
-            s2 = call(meta2, 3, o1, o2, pass == 1);
+            s2 = call(meta2, pass == 1 ? 3 : 0, o1, o2, pass == 1);
             s3 = call(meta3, 0, o2, o3, pass == 1);
             log = capture.read();
             require(same_bits(o1, y1) && same_bits(o2, y2) && same_bits(o3, y3),
                     "borrowing read-ahead: output differs from the graph");
         }
-        require(s2.ram_experts > uint64_t(quota) && s2.ram_experts <= 2 * uint64_t(quota) && s3.ram_experts >= 1 &&
-                s3.ram_experts <= uint64_t(quota),
-                "layer 2's read-ahead did not borrow layer 3's slots, or layer 3's did not borrow layer 1's (layer 2: "
+        require(s2.ram_experts > uint64_t(quota) && s2.ram_experts <= uint64_t(f.experts) && s3.ram_experts >= 1 &&
+                s3.ram_experts <= uint64_t(f.experts),
+                "layer 2's read-ahead did not borrow layer 3's empty slots, or layer 3's did not borrow layer 1's (layer 2: "
                 + std::to_string(s2.ram_experts) + ", layer 3: " + std::to_string(s3.ram_experts) + " RAM experts)");
         // the receipts of layers 1 and 2 name their plans' borrowed slots
         for (const char * at : { "[ssd_cpu_prefill_lookahead] layer=1 ", "[ssd_cpu_prefill_lookahead] layer=2 " }) {
@@ -4994,11 +4995,16 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             require(field != std::string::npos && std::stoull(log.substr(field + 10)) > 0,
                     std::string(at) + "names no borrowed slot: " + log.substr(0, 600));
         }
-        // the next pass's first call gives them back, so layer 1's own slots are its own again
+        // the next pass's first call gives them back, so layer 1's own slots are its own again and layer 2's valid
+        // entries remain intact
         call(meta1, 2, x, o1);
         require(same_bits(o1, y1), "the call after the borrowing changed layer 1's output");
+        require(cache_snapshot(sink.get()).valid_bytes == uint64_t(quota) * stride,
+                "layer 2's own valid entries were not preserved after returning borrowed slots");
         // a decode token: every slot is its own layer's, and decode computes from them
         begin_cache(sink.get(), 31, 1);
+        require(cache_snapshot(sink.get()).valid_bytes == uint64_t(quota) * stride,
+                "layer 2's own valid entries were lost across decode begin");
         std::vector<float> single(size_t(f.latent), 0.125f), out(size_t(f.latent));
         const int32_t expert = 5;
         const float one = 1.0f;
@@ -5194,16 +5200,424 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             std::printf("case=lookahead_fresh_no_room decoded=%d status=PASS\n", int(decoded));
         }
     }
+    {
+        // Non-monotonic prefix before staging: 4 equal-duration reads with estimated use 0.75, ring depth 2,
+        // and 5 observed gaps of {1.5, 1.5, 1.5, 1.5, 8} read durations yield per-read values {0.75, 0.35, -0.05, 0.15}
+        // (cumulative {0.75, 1.10, 1.05, 1.20}). With 3 slots available on the target layer and room to stage 1 more,
+        // the planner must evaluate feasible staging capacity before the final trim and plan all 4 (value 1.20)
+        // rather than trimming the 3-slot prefix to 2 (value 1.10) and skipping staging. Without room to stage,
+        // it must trim cleanly back to 2 (value 1.10) and restore the 3rd slot.
+        auto field = [](const std::string & log, const std::string & at, const char * key) {
+            const size_t line = log.find(at);
+            const size_t end = line == std::string::npos ? line : log.find('\n', line);
+            const size_t found = line == std::string::npos ? line : log.find(std::string(" ") + key + "=", line);
+            require(found != std::string::npos && found < end, at + "names no " + key + ": " + log.substr(0, 800));
+            return uint64_t(std::stoull(log.substr(found + std::strlen(key) + 2)));
+        };
+        auto lookahead_lines = [](const std::string & log) {
+            std::string out;
+            std::istringstream lines(log);
+            for (std::string line; std::getline(lines, line);) {
+                if (line.find("[ssd_cpu_prefill_lookahead]") != std::string::npos) {
+                    out += line;
+                    out += '\n';
+                }
+            }
+            return out.empty() ? log.substr(0, 1200) : out;
+        };
+        fixture dip;
+        dip.type = dip.down_type = GGML_TYPE_Q8_0;
+        dip.latent = 1024; dip.hidden = 1024; dip.experts = 8;
+        dip.layer_ids = { 1, 2 };
+        make_synthetic(dip, 20261222);
+        std::vector<tensors> dmetas;
+        dmetas.reserve(dip.layer_ids.size());
+        for (int lid : dip.layer_ids) { dmetas.emplace_back(dip, lid); }
+        uint64_t expert_read_bytes = 0;
+        for (int role = 0; role < 3; ++role) {
+            const auto * t = dmetas[0].role[role];
+            expert_read_bytes += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+        }
+        const uint64_t dip_stride = cache_slot_bytes(inputs, expert_read_bytes);
+        scoped_fixture_input dip_admit(inputs, "cache_prefill_admit", "0");
+        constexpr int dip_tokens = 4, dip_nslots = 1, dip_quota = 3;
+        // Preload fills slots 0..2 with experts {0, 1, 2}; calibrate q_0 = 0.75 using cached experts
+        // (cal_hint={0,1,2,1} vs cal_actual={0,1,2,0} -> 3/4 token matches, 0 demand SSD reads), then route the
+        // measured pass to disjoint {4, 5, 6, 7} so layer 1 holds unique valid entries (lendable == 0) while
+        // layer 2 has 3 unpredicted own slots available.
+        const std::vector<int32_t> dip_routes = { 4, 5, 6, 7 };
+        const std::vector<int32_t> hit_routes = { 0, 0, 0, 0 };
+        const std::vector<int32_t> cal_hint = { 0, 1, 2, 1 };   // 3 of 4 selected vs cal_actual -> q_0 = 0.75 exact
+        const std::vector<int32_t> cal_actual = { 0, 1, 2, 0 }; // all preloaded -> 0 demand SSD reads
+        const std::vector<float> dip_weights(dip_tokens, 1.0f);
+        std::vector<float> dip_x(size_t(dip_tokens) * dip.latent, 0.25f);
+        for (size_t i = 0; i < dip_x.size(); ++i) { dip_x[i] = 0.25f * std::sin(float(i) * 0.17f); }
+
+        // Feed exact fixed windows {1.5T, 1.5T, 1.5T, 1.5T, 8T} and known read duration T = 10 ms directly into the
+        // planner so per-read values are deterministically {0.75, 0.35, -0.05, 0.15} across all OSes and host speeds.
+        constexpr double target_read_us = 10000.0;
+        const double mb_per_expert = double(expert_read_bytes) / 1e6;
+        const double gbps = mb_per_expert * 1e3 / target_read_us;
+        char cost_buf[64];
+        std::snprintf(cost_buf, sizeof(cost_buf), "drive_gbps=%.9f", gbps);
+        scoped_fixture_input dip_drive(inputs, "place_costs", cost_buf);
+        scoped_fixture_input dip_windows(inputs, "lookahead_windows_us", "15000,15000,15000,15000,80000");
+
+        // Run allow_staging=false first (before any staging arena has been freed) with ~3.19 MiB experts and a
+        // 512 KiB headroom pin (~2.69 MiB below one staging slot) so cgroup counter batching cannot shift headroom
+        // across the 1-slot threshold.
+        for (const bool allow_staging : { false, true }) {
+            scoped_fixture_input dip_file(inputs, "cache_reclaimable_file", allow_staging ? nullptr : "1");
+            scoped_fixture_input dip_machine(inputs, "host_machine_room",
+                allow_staging ? nullptr : frozen_machine_room().c_str());
+            scoped_fixture_input dip_elastic(inputs, "cache_elastic", allow_staging ? nullptr : "1");
+            scoped_fixture_input dip_pslots(inputs, "cache_prefill_slots", allow_staging ? nullptr : "6");
+            auto sink = make_sink(inputs, dip, threads, /*ring_experts=*/2);
+            prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(prefill), error);
+            auto run_dip = [&](size_t li, const std::vector<int32_t> & routes, const std::vector<float> & in,
+                    std::vector<float> & out) {
+                out.assign(in.size(), 0.0f);
+                ssd_cpu_prefill_stats st = {};
+                require(ssd_cpu_prefill_run_activation(prefill.get(), dmetas[li].layer, in.data(),
+                    routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
+                    sizeof(error)), std::string("lookahead_staging_before_trim: ") + error);
+                return st;
+            };
+            // Configure 3 slots/layer across both layers and preload {0, 1, 2} BEFORE any prefill call so zero
+            // demand SSD reads occur prior to layer 1 planning layer 2.
+            configure_cache(sink.get(), uint64_t(dip.layer_ids.size()) * uint64_t(dip_quota) * dip_stride,
+                dip.layer_ids, dip_quota);
+            require(ssd_cpu_sink_vram_reserve(sink.get(), dip_nslots, error, sizeof(error)), error);
+            require(ssd_cpu_sink_preload(sink.get(), error, sizeof(error)), error);
+            require(cache_snapshot(sink.get()).valid_bytes ==
+                    uint64_t(dip.layer_ids.size()) * uint64_t(dip_quota) * dip_stride,
+                    "lookahead_staging_before_trim: preload did not fill all 3 slots per layer");
+
+            // Warm grouped-prefill scratch using cached hit_routes (max 4 columns/group, 0 SSD reads).
+            std::vector<float> warm_out;
+            const auto warm_st = run_dip(0, hit_routes, dip_x, warm_out);
+            require(warm_st.ssd_experts == 0 && warm_st.ram_experts == 1,
+                    "lookahead_staging_before_trim: warmup unexpectedly read from SSD");
+
+            // Calibration pass: layer 1 hints layer 2 with 3/4 matching over preloaded experts -> q_0 = 0.75, 0 reads.
+            {
+                std::vector<float> o1, o2;
+                ssd_cpu_sink_prefill_hint(sink.get(), 2, cal_hint.data(), dip_tokens, dip_nslots);
+                const auto st1 = run_dip(0, hit_routes, dip_x, o1);
+                const auto st2 = run_dip(1, cal_actual, o1, o2);
+                require(st1.ssd_experts == 0 && st2.ssd_experts == 0 && st2.ram_experts == 3,
+                        "lookahead_staging_before_trim: calibration unexpectedly read from SSD");
+            }
+
+            if (!allow_staging) {
+                probe_ledger probe;
+                inputs.configure(probe, false);
+                const uint64_t room = probe.measure(0, true).surplus();
+                const uint64_t tiny = std::min<uint64_t>(dip_stride / 4, uint64_t(512) << 10);
+                require(room != UINT64_MAX && room > tiny, "lookahead_staging_before_trim: no finite room");
+                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny, 0, 0),
+                        "lookahead_staging_before_trim: prefill room hold failed");
+            }
+
+            // Measured pass: layer 1 hints layer 2 with 4 disjoint candidates {4, 5, 6, 7}; planner uses exact
+            // fixed windows {1.5T, 1.5T, 1.5T, 1.5T, 8T} and known read duration T.
+            std::vector<float> o1, o2;
+            stderr_capture capture;
+            ssd_cpu_sink_prefill_hint(sink.get(), 2, dip_routes.data(), dip_tokens, dip_nslots);
+            run_dip(0, hit_routes, dip_x, o1);
+            // Synchronize with background lookahead completion before layer 2 handover (windows are fixed above).
+            require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                    "lookahead_staging_before_trim: timed out waiting for lookahead worker");
+            const auto st2 = run_dip(1, dip_routes, o1, o2);
+            const std::string log = capture.read();
+            const std::string l1 = "[ssd_cpu_prefill_lookahead] layer=1 ";
+            const uint64_t planned = field(log, l1, "next_planned");
+            const uint64_t staged = field(log, l1, "staged");
+            const uint64_t borrowed = field(log, l1, "borrowed");
+            const uint64_t no_slot = field(log, l1, "no_slot");
+            require(borrowed == 0, "lookahead_staging_before_trim: unexpectedly borrowed unique valid slots");
+            if (allow_staging) {
+                require(planned == 4 && staged == 1 && no_slot == 0 && st2.ram_experts == 4,
+                        "lookahead_staging_before_trim: trimmed prefix before staging 4th read (planned=" +
+                        std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
+                        std::to_string(no_slot) + ", l2_ram=" + std::to_string(st2.ram_experts) + ") log=\n" +
+                        lookahead_lines(log));
+            } else {
+                require(planned == 2 && staged == 0 && no_slot == 1 && st2.ram_experts == 2,
+                        "lookahead_staging_before_trim: no-room case did not trim to 2-read run (planned=" +
+                        std::to_string(planned) + ", staged=" + std::to_string(staged) + ", no_slot=" +
+                        std::to_string(no_slot) + ", l2_ram=" + std::to_string(st2.ram_experts) + ") log=\n" +
+                        lookahead_lines(log));
+            }
+            std::printf("case=lookahead_staging_before_trim allow_staging=%d planned=%llu staged=%llu l2_ram=%llu status=PASS\n",
+                int(allow_staging), (unsigned long long) planned, (unsigned long long) staged,
+                (unsigned long long) st2.ram_experts);
+        }
+
+        // Preserve affordable persistent fresh slots and exact fresh-room reservation sizing under the same
+        // non-monotonic prefix values {0.75, 1.10, 1.05, 1.20} (0 donors, 3 fresh slots on target layer):
+        //   1. room = 1.5 slots: even the trimmed 2-read run does not fit -> keep 1 affordable persistent fresh slot.
+        //   2. room = 2.5 slots: 3 fresh slots do not fit, 2 do -> keep 2 persistent fresh slots (never fall back
+        //      to transient staging), reserve only 2 slots, and serve both from RAM with 0 reads on pass 2.
+        //   3. room = 3.3 slots (no reclaim): 3 fresh fit, 4th staged does not -> trim to 2 persistent fresh slots,
+        //      reserve only the 2 surviving fresh slots (not 3), and serve both from RAM with 0 reads on pass 2.
+        //   4. room = 4.6 slots: 3 fresh + 1 staged fit -> plan all 4 (value 1.20), reserve 3 fresh slots, and
+        //      serve the 3 persistent fresh experts from RAM with 0 reads on pass 2.
+        {
+            // Use ~6.38 MiB experts so even 1.5 slots (~9.56 MiB) stays comfortably above the 2-MiB-THP metadata
+            // allocation guard (~8.5 MiB on Linux) when geometry() runs on the first lookahead call.
+            fixture fdip;
+            fdip.type = fdip.down_type = GGML_TYPE_Q8_0;
+            fdip.latent = 1024; fdip.hidden = 2048; fdip.experts = 8;
+            fdip.layer_ids = { 1, 2 };
+            make_synthetic(fdip, 20261224);
+            std::vector<tensors> fdmetas;
+            fdmetas.reserve(fdip.layer_ids.size());
+            for (int lid : fdip.layer_ids) { fdmetas.emplace_back(fdip, lid); }
+            uint64_t f_expert_bytes = 0;
+            for (int role = 0; role < 3; ++role) {
+                const auto * t = fdmetas[0].role[role];
+                f_expert_bytes += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+            }
+            const uint64_t f_stride = cache_slot_bytes(inputs, f_expert_bytes);
+            const double f_gbps = (double(f_expert_bytes) / 1e6) * 1e3 / target_read_us;
+            char f_cost_buf[64];
+            std::snprintf(f_cost_buf, sizeof(f_cost_buf), "drive_gbps=%.9f", f_gbps);
+            scoped_fixture_input f_drive(inputs, "place_costs", f_cost_buf);
+
+            struct fresh_hosted {
+                std::shared_ptr<ssd::host::process_arbiter> owner = std::make_shared<ssd::host::process_arbiter>();
+                std::unique_ptr<ssd::host::context_client> client;
+                sink_ptr sink;
+            };
+            auto make_fresh_host = [&](fresh_hosted & h, fixture & fx, const std::vector<int> & lids, uint64_t sbytes) {
+                auto made = h.owner->make_client();
+                require(bool(made), made.error);
+                h.client = std::move(made.value);
+                const auto saved = inputs.runtime;
+                auto services = saved;
+                services.host = h.client.get();
+                inputs.set_runtime_services(services);
+                h.sink = make_sink(inputs, fx, threads, /*ring_experts=*/2);
+                inputs.set_runtime_services(saved);
+                configure_cache(h.sink.get(), uint64_t(lids.size()) * uint64_t(dip_quota) * sbytes, lids, dip_quota);
+            };
+            auto pending_of = [](const fresh_hosted & h) {
+                const auto state = h.client->state();
+                require(bool(state), state.error);
+                return state.value.pending_bytes;
+            };
+            auto surplus_of = [](const fresh_hosted & h) {
+                const auto m = h.client->measure(0, true);
+                require(bool(m), m.error);
+                return m.value.surplus();
+            };
+            const std::vector<int32_t> fresh_cal_hint = { 4, 5, 6, 3 }; // 3/4 vs dip_routes -> q_0 = 0.75
+            const std::vector<int32_t> p2_one = { 4, 4, 4, 4 };
+            const std::vector<int32_t> p2_two = { 4, 5, 4, 5 };
+            const std::vector<int32_t> p2_three = { 4, 5, 6, 4 };
+            scoped_fixture_input fresh_file(inputs, "cache_reclaimable_file", "1");
+            scoped_fixture_input fresh_machine(inputs, "host_machine_room", frozen_machine_room().c_str());
+            struct fresh_case { const char * name; uint64_t room_tenths; uint64_t want_planned; uint64_t want_fresh; uint64_t want_staged; };
+            const fresh_case cases[] = {
+                { "room_1p5", 15, 1, 1, 0 },
+                { "room_2p5", 25, 2, 2, 0 },
+                { "room_3p3", 33, 2, 2, 0 },
+                { "room_4p6", 46, 4, 3, 1 },
+            };
+            for (const auto & tc : cases) {
+                fresh_hosted h;
+                make_fresh_host(h, fdip, fdip.layer_ids, f_stride);
+                prefill_ptr prefill(ssd_cpu_prefill_create(h.sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+                require(bool(prefill), error);
+                auto run_f = [&](size_t li, const std::vector<int32_t> & routes, const std::vector<float> & in,
+                        std::vector<float> & out) {
+                    out.assign(in.size(), 0.0f);
+                    ssd_cpu_prefill_stats st = {};
+                    require(ssd_cpu_prefill_run_activation(prefill.get(), fdmetas[li].layer, in.data(),
+                        routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
+                        sizeof(error)), std::string("lookahead_fresh_preserve_affordable: ") + error);
+                    return st;
+                };
+                // Calibration pass: warms workspace/ring and measures q_0 = 0.75 while mapping 0 cache slots.
+                {
+                    std::vector<float> o1, o2;
+                    ssd_cpu_sink_prefill_hint(h.sink.get(), 2, fresh_cal_hint.data(), dip_tokens, dip_nslots);
+                    run_f(0, hit_routes, dip_x, o1);
+                    run_f(1, dip_routes, o1, o2);
+                    const auto snap0 = cache_snapshot(h.sink.get());
+                    require(!snap0.mapped_bytes && !snap0.committed_bytes,
+                            "lookahead_fresh_preserve_affordable: calibration mapped or committed cache slots");
+                }
+                const uint64_t target_room = (f_stride * tc.room_tenths) / 10;
+                const uint64_t room = surplus_of(h);
+                require(room != UINT64_MAX && room > target_room,
+                        std::string("lookahead_fresh_preserve_affordable: insufficient room for ") + tc.name);
+                require(ssd_cpu_sink_cache_prefill_room(h.sink.get(), room - target_room, 0, 0),
+                        "lookahead_fresh_preserve_affordable: prefill room hold failed");
+
+                // Pass 1: layer 1 plans layer 2 with 3 fresh slots and 0 donors.
+                std::vector<float> o1, o2;
+                stderr_capture capture;
+                ssd_cpu_sink_prefill_hint(h.sink.get(), 2, dip_routes.data(), dip_tokens, dip_nslots);
+                run_f(0, hit_routes, dip_x, o1);
+                const uint64_t pending_l1 = pending_of(h);
+                require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                        std::string("lookahead_fresh_preserve_affordable ") + tc.name +
+                        ": timed out waiting for lookahead worker");
+                const auto st2 = run_f(1, dip_routes, o1, o2);
+                const std::string log = capture.read();
+                const std::string l1 = "[ssd_cpu_prefill_lookahead] layer=1 ";
+                const uint64_t planned = field(log, l1, "next_planned");
+                const uint64_t fresh = field(log, l1, "fresh");
+                const uint64_t staged = field(log, l1, "staged");
+                const uint64_t borrowed = field(log, l1, "borrowed");
+                const uint64_t no_room = field(log, l1, "no_room");
+                const auto snap1 = cache_snapshot(h.sink.get());
+                require(planned == tc.want_planned && fresh == tc.want_fresh && staged == tc.want_staged &&
+                        borrowed == 0 && no_room == 0 && st2.ram_experts == tc.want_planned &&
+                        pending_of(h) == 0 &&
+                        snap1.committed_bytes == tc.want_fresh * f_stride &&
+                        snap1.valid_bytes == tc.want_fresh * f_stride,
+                        std::string("lookahead_fresh_preserve_affordable ") + tc.name + ": unexpected plan "
+                        "(planned=" + std::to_string(planned) + ", fresh=" + std::to_string(fresh) +
+                        ", staged=" + std::to_string(staged) + ", no_room=" + std::to_string(no_room) +
+                        ", l2_ram=" + std::to_string(st2.ram_experts) + ", committed=" +
+                        std::to_string(snap1.committed_bytes) + ") log=\n" + lookahead_lines(log));
+                const uint64_t want_pending_slots = tc.want_fresh + tc.want_staged;
+                require(pending_l1 >= want_pending_slots * f_stride &&
+                        pending_l1 < (want_pending_slots + 1) * f_stride,
+                        std::string("lookahead_fresh_preserve_affordable ") + tc.name +
+                        ": open ledger reservation did not match surviving fresh/staging slots (pending_l1=" +
+                        std::to_string(pending_l1) + ", want_fresh=" + std::to_string(tc.want_fresh) +
+                        ", want_staged=" + std::to_string(tc.want_staged) +
+                        ", stride=" + std::to_string(f_stride) + ")");
+
+                // Pass 2 (no hint, cache_prefill_admit=0): experts persisted into fresh slots must hit RAM with 0 reads.
+                const auto & p2_routes = tc.want_fresh == 3 ? p2_three : tc.want_fresh == 2 ? p2_two : p2_one;
+                std::vector<float> p2_out;
+                const auto st_p2 = run_f(1, p2_routes, o1, p2_out);
+                require(st_p2.ram_experts == tc.want_fresh && st_p2.ssd_experts == 0 &&
+                        st_p2.stream.read_requests == 0,
+                        std::string("lookahead_fresh_preserve_affordable ") + tc.name +
+                        ": pass 2 did not reuse persisted fresh experts from RAM (ram=" +
+                        std::to_string(st_p2.ram_experts) + ", ssd=" + std::to_string(st_p2.ssd_experts) +
+                        ", reads=" + std::to_string(st_p2.stream.read_requests) + ")");
+                std::printf("case=lookahead_fresh_preserve_affordable name=%s planned=%llu fresh=%llu staged=%llu "
+                    "pending_l1=%llu p2_ram=%llu p2_reads=%llu status=PASS\n",
+                    tc.name, (unsigned long long) planned, (unsigned long long) fresh, (unsigned long long) staged,
+                    (unsigned long long) pending_l1, (unsigned long long) st_p2.ram_experts,
+                    (unsigned long long) st_p2.stream.read_requests);
+            }
+
+            // Reclaim-eligible 4-layer variant with room = 3.3 slots: cache.arena is mapped with 1 resident valid slot
+            // on layer 2 (so active_layers == 4 and reclaim cap = 0.25 * dip_stride < 1 slot). Layer 3's plan for
+            // layer 4 reserves 3 fresh slots first, staging reclaim returns 0, final trim drops 3 -> 2, and
+            // lookahead.fresh_room must cancel and re-reserve ONLY the 2 surviving fresh slots.
+            {
+                scoped_fixture_input d4_drive(inputs, "place_costs", cost_buf);
+                fixture dip4;
+                dip4.type = dip4.down_type = GGML_TYPE_Q8_0;
+                dip4.latent = 1024; dip4.hidden = 1024; dip4.experts = 8;
+                dip4.layer_ids = { 1, 2, 3, 4 };
+                make_synthetic(dip4, 20261223);
+                std::vector<tensors> d4metas;
+                d4metas.reserve(dip4.layer_ids.size());
+                for (int lid : dip4.layer_ids) { d4metas.emplace_back(dip4, lid); }
+                fresh_hosted h;
+                make_fresh_host(h, dip4, dip4.layer_ids, dip_stride);
+                prefill_ptr prefill(ssd_cpu_prefill_create(h.sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+                require(bool(prefill), error);
+                auto run_d4 = [&](size_t li, const std::vector<int32_t> & routes, const std::vector<float> & in,
+                        std::vector<float> & out) {
+                    out.assign(in.size(), 0.0f);
+                    ssd_cpu_prefill_stats st = {};
+                    require(ssd_cpu_prefill_run_activation(prefill.get(), d4metas[li].layer, in.data(),
+                        routes.data(), dip_weights.data(), dip_nslots, dip_tokens, &swiglu, out.data(), &st, error,
+                        sizeof(error)), std::string("lookahead_fresh_trim_reservation: ") + error);
+                    return st;
+                };
+                // Pass 0: calibrate q_0 = 0.75 (3/4 match).
+                {
+                    std::vector<float> o1, o2;
+                    ssd_cpu_sink_prefill_hint(h.sink.get(), 2, fresh_cal_hint.data(), dip_tokens, dip_nslots);
+                    run_d4(0, hit_routes, dip_x, o1);
+                    run_d4(1, dip_routes, o1, o2);
+                }
+                // Pass 1: lookahead populates exactly 1 persistent fresh slot on layer 2 (expert 0) while preserving
+                // q_0 = (3 + 3) / (4 + 4) = 0.75 (hint {0,0,0,0} vs actual {0,0,0,1}), mapping cache.arena with
+                // committed_bytes = 1 * dip_stride so active_layers == 4 and staging reclaim cap = 0.25 * dip_stride.
+                {
+                    std::vector<float> o1, o2;
+                    const std::vector<int32_t> seed_actual = { 0, 0, 0, 1 };
+                    ssd_cpu_sink_prefill_hint(h.sink.get(), 2, hit_routes.data(), dip_tokens, dip_nslots);
+                    run_d4(0, hit_routes, dip_x, o1);
+                    require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                            "lookahead_fresh_trim_reservation: timed out waiting for seed lookahead worker");
+                    run_d4(1, seed_actual, o1, o2);
+                    const auto snap_seed = cache_snapshot(h.sink.get());
+                    require(snap_seed.committed_bytes == dip_stride && snap_seed.valid_bytes == dip_stride,
+                            "lookahead_fresh_trim_reservation: expected 1 resident slot on layer 2 (committed=" +
+                            std::to_string(snap_seed.committed_bytes) + ")");
+                }
+                const uint64_t target_room = (dip_stride * 33) / 10;
+                const uint64_t room = surplus_of(h);
+                require(room != UINT64_MAX && room > target_room,
+                        "lookahead_fresh_trim_reservation: insufficient room");
+                require(ssd_cpu_sink_cache_prefill_room(h.sink.get(), room - target_room, 0, 0),
+                        "lookahead_fresh_trim_reservation: prefill room hold failed");
+
+                std::vector<float> o3, o4;
+                stderr_capture capture;
+                ssd_cpu_sink_prefill_hint(h.sink.get(), 4, dip_routes.data(), dip_tokens, dip_nslots);
+                run_d4(2, hit_routes, dip_x, o3);
+                const uint64_t pending_l3 = pending_of(h);
+                require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                        "lookahead_fresh_trim_reservation: timed out waiting for lookahead worker");
+                const auto st4 = run_d4(3, dip_routes, o3, o4);
+                const std::string log = capture.read();
+                const std::string l3 = "[ssd_cpu_prefill_lookahead] layer=3 ";
+                const uint64_t planned = field(log, l3, "next_planned");
+                const uint64_t fresh = field(log, l3, "fresh");
+                const uint64_t staged = field(log, l3, "staged");
+                const uint64_t borrowed = field(log, l3, "borrowed");
+                const auto snap_after = cache_snapshot(h.sink.get());
+                require(planned == 2 && fresh == 2 && staged == 0 && borrowed == 0 && st4.ram_experts == 2 &&
+                        pending_of(h) == 0 &&
+                        snap_after.committed_bytes == 3 * dip_stride && snap_after.valid_bytes == 3 * dip_stride,
+                        "lookahead_fresh_trim_reservation: unexpected plan (planned=" + std::to_string(planned) +
+                        ", fresh=" + std::to_string(fresh) + ", staged=" + std::to_string(staged) +
+                        ", l4_ram=" + std::to_string(st4.ram_experts) + ") log=\n" + lookahead_lines(log));
+                require(pending_l3 >= 2 * dip_stride && pending_l3 < 3 * dip_stride,
+                        "lookahead_fresh_trim_reservation: post-trim fresh_room kept 3-slot reservation (pending_l3=" +
+                        std::to_string(pending_l3) + ", stride=" + std::to_string(dip_stride) + ")");
+                // Pass 2 on layer 4 (no hint): both persisted experts hit RAM with 0 reads.
+                std::vector<float> p2_out;
+                const auto st_p2 = run_d4(3, p2_two, o3, p2_out);
+                require(st_p2.ram_experts == 2 && st_p2.ssd_experts == 0 && st_p2.stream.read_requests == 0,
+                        "lookahead_fresh_trim_reservation: pass 2 did not hit persisted fresh slots from RAM");
+                std::printf("case=lookahead_fresh_trim_reservation planned=%llu fresh=%llu staged=%llu "
+                    "pending_l3=%llu p2_ram=%llu p2_reads=%llu status=PASS\n",
+                    (unsigned long long) planned, (unsigned long long) fresh, (unsigned long long) staged,
+                    (unsigned long long) pending_l3, (unsigned long long) st_p2.ram_experts,
+                    (unsigned long long) st_p2.stream.read_requests);
+            }
+        }
+    }
     std::printf("CPU_SINK_LOOKAHEAD_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 
-// Grouped prefill admission into the retained RAM cache (cache_prefill_admit=1, lookahead disabled):
+// Grouped prefill admission into the retained RAM cache (cache_prefill_admit=1):
 // 1. Multi-pass grouped prefill admits SSD misses into idle/fresh slots so subsequent passes (and looped layers)
 //    hit host RAM instead of re-reading every expert from SSD.
 // 2. When all routed layers start natively homed on GPU (zero RAM slots at load) and are later evicted, grouped
 //    prefill initializes/enables RAM slots and populates them on pass 1 so pass 2 hits 100% RAM.
 // 3. Grouped prefill admission never evicts unique non-backup valid decode entries when a layer's quota is full.
 // 4. With no free host-ledger headroom, grouped prefill skips fresh admission cleanly with zero commit or reclaim.
+// 5. Partial headroom admits only the fresh slots that fit without over-committing or reclaiming.
+// 6. With both cache_prefill_admit=1 and prefill_lookahead=1 on a mixed-stride multi-layer model, lookahead never
+//    evicts unique valid RAM entries of other layers while still borrowing empty slots on a cold cache.
 static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth) {
     const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 10.0f, nullptr, 0.0f };
     scoped_fixture_input policy_env(inputs, "cache_policy", "count_decay2");
@@ -5449,6 +5863,466 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 "prefill_admit_partial_room: pass 2 did not reuse the exact admitted subset");
         std::printf("case=prefill_admit_partial_room admitted=%llu committed=%llu status=PASS\n",
             (unsigned long long) p1.stream.cache_admitted, (unsigned long long) snap1.committed_bytes);
+    }
+
+    // Case 6 (prefill_admit_with_lookahead_preserves_valid_bytes):
+    // Multi-layer mixed-stride fixture with BOTH prefill_lookahead=1 and cache_prefill_admit=1:
+    // (a) Warm cache with free headroom: valid_bytes never drops below initial valid_bytes across layers or after
+    //     decode begin (0 unique valid entries borrowed), while bounded transient staging still lands lookahead hits.
+    // (b) Cold cache (valid_bytes == 0): lookahead still borrows empty rank-0 slots and lands hits > quota.
+    // (c) Constrained full cache (< 1 staging slot of free headroom): lookahead borrows 0 unique valid entries,
+    //     uses bounded transient staging (at most one average layer's share, no further drain after warmup)
+    //     to keep overlapping lookahead reads > quota, and releases staging on decode begin so cache slots regrow.
+    {
+        scoped_fixture_input lookahead_on(inputs, "prefill_lookahead", "1");
+        scoped_fixture_input drive(inputs, "place_costs", "drive_gbps=1000");
+        fixture mix;
+        mix.latent = 256; mix.hidden = 256; mix.experts = 24;
+        mix.layer_ids = { 1, 2, 3, 4, 5, 6 };
+        // Four distinct per-layer slot sizes (distinct on both 4 KiB and 16 KiB page systems).
+        mix.layer_types = {
+            { 1, GGML_TYPE_Q8_0 }, { 2, GGML_TYPE_Q6_K }, { 3, GGML_TYPE_Q5_K },
+            { 4, GGML_TYPE_Q4_K }, { 5, GGML_TYPE_Q8_0 }, { 6, GGML_TYPE_Q6_K },
+        };
+        mix.layer_down_types = mix.layer_types;
+        make_synthetic(mix, 20261220);
+
+        std::vector<tensors> metas;
+        metas.reserve(mix.layer_ids.size());
+        std::vector<uint64_t> mix_strides;
+        mix_strides.reserve(mix.layer_ids.size());
+        constexpr int mix_quota = 4;
+        uint64_t mix_budget = 0;
+        for (int lid : mix.layer_ids) {
+            metas.emplace_back(mix, lid);
+            uint64_t s = 0;
+            for (int role = 0; role < 3; ++role) {
+                const auto * t = metas.back().role[role];
+                s += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+            }
+            s = cache_slot_bytes(inputs, s);
+            mix_strides.push_back(s);
+            mix_budget += uint64_t(mix_quota) * s;
+        }
+        require(std::set<uint64_t>(mix_strides.begin(), mix_strides.end()).size() >= 3,
+                "prefill_admit_with_lookahead_preserves_valid_bytes: expected mixed per-layer strides");
+
+        auto sum_lookahead_field = [](const std::string & log, const char * key) {
+            uint64_t total = 0;
+            const std::string needle = std::string(" ") + key + "=";
+            for (size_t pos = log.find("[ssd_cpu_prefill_lookahead] layer="); pos != std::string::npos;
+                    pos = log.find("[ssd_cpu_prefill_lookahead] layer=", pos + 1)) {
+                const size_t end = log.find('\n', pos);
+                const size_t field = log.find(needle, pos);
+                if (field != std::string::npos && (end == std::string::npos || field < end)) {
+                    total += uint64_t(std::stoull(log.substr(field + needle.size())));
+                }
+            }
+            return total;
+        };
+
+        std::vector<std::vector<float>> ref_out(mix.layer_ids.size());
+        uint64_t warm_valid = 0, warm_staged = 0, warm_max_ram = 0;
+        // (a) Warm cache with free headroom: pre-populate 3/4 slots per layer via decode, let pass 0 admit the 4th
+        //     slot while measuring prediction rates, then run aggressive lookahead passes and decode begin without
+        //     losing any valid_bytes while still landing lookahead hits via transient staging.
+        {
+            auto sink = make_sink(inputs, mix, threads, depth);
+            configure_cache(sink.get(), mix_budget, mix.layer_ids, mix_quota);
+            begin_cache(sink.get(), 81, 1);
+            const int32_t warm_ids[3] = { 0, 1, 2 };
+            const float warm_w[3] = { 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f };
+            std::vector<float> single(size_t(mix.latent), 0.125f), single_out(size_t(mix.latent));
+            uint64_t initial_valid = 0;
+            for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
+                ssd_cpu_sink_stats ds = {};
+                require(ssd_cpu_sink_run_activation(sink.get(), metas[li].layer, single.data(),
+                    warm_ids, warm_w, 3, &swiglu, single_out.data(), &ds, error, sizeof(error)), error);
+                require(ds.cache_admitted == 3,
+                        "prefill_admit_with_lookahead_preserves_valid_bytes: decode warmup did not admit 3 slots");
+                initial_valid += 3 * mix_strides[li];
+            }
+            require(cache_snapshot(sink.get()).valid_bytes == initial_valid,
+                    "prefill_admit_with_lookahead_preserves_valid_bytes: unexpected initial valid_bytes");
+            begin_cache(sink.get(), 81, 2, false);
+            prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(prefill), error);
+
+            auto run_mix_pass = [&](bool gap, uint64_t floor_valid, std::vector<std::vector<float>> & outs,
+                    uint64_t * max_ram) {
+                std::string log;
+                stderr_capture capture;
+                for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
+                    if (gap && li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+                    if (li + 1 < mix.layer_ids.size()) {
+                        ssd_cpu_sink_prefill_hint(sink.get(), mix.layer_ids[li + 1], ids.data(), ntokens, nslots);
+                    }
+                    const std::vector<float> & in = li == 0 ? x : outs[li - 1];
+                    const auto st = run_layer(prefill.get(), metas[li], ids, in, outs[li], uint64_t(mix.experts));
+                    if (max_ram) { *max_ram = std::max(*max_ram, st.ram_experts); }
+                    const uint64_t now_valid = cache_snapshot(sink.get()).valid_bytes;
+                    require(now_valid >= floor_valid,
+                            "prefill_admit_with_lookahead_preserves_valid_bytes: valid_bytes dropped after layer " +
+                            std::to_string(mix.layer_ids[li]) + " (" + std::to_string(now_valid) + " < " +
+                            std::to_string(floor_valid) + ")");
+                }
+                log = capture.read();
+                return log;
+            };
+
+            // Pass 0: measures prediction rates and fills the remaining 1 empty slot per layer via prefill_admit.
+            run_mix_pass(false, initial_valid, ref_out, nullptr);
+            warm_valid = cache_snapshot(sink.get()).valid_bytes;
+            require(warm_valid == mix_budget && warm_valid > initial_valid,
+                    "prefill_admit_with_lookahead_preserves_valid_bytes: pass 0 did not fill warm budget (" +
+                    std::to_string(warm_valid) + " vs " + std::to_string(mix_budget) + ")");
+
+            // Passes 1 & 2: aggressive lookahead across all 6 mixed-stride layers must preserve 100% of valid_bytes,
+            // borrow zero unique valid entries from other layers, and land lookahead hits via transient staging.
+            for (int p = 1; p <= 2; ++p) {
+                std::vector<std::vector<float>> outs(mix.layer_ids.size());
+                uint64_t pass_max_ram = 0;
+                const std::string log = run_mix_pass(true, warm_valid, outs, &pass_max_ram);
+                for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
+                    require(same_bits(outs[li], ref_out[li]),
+                            "prefill_admit_with_lookahead_preserves_valid_bytes: warm pass output mismatch");
+                }
+                const uint64_t borrowed = sum_lookahead_field(log, "borrowed");
+                const uint64_t staged = sum_lookahead_field(log, "staged");
+                require(borrowed == 0,
+                        "prefill_admit_with_lookahead_preserves_valid_bytes: warm pass borrowed " +
+                        std::to_string(borrowed) + " unique valid slots");
+                require(staged > 0 && pass_max_ram > uint64_t(mix_quota),
+                        "prefill_admit_with_lookahead_preserves_valid_bytes: warm pass did not stage lookahead hits "
+                        "(staged=" + std::to_string(staged) + ", max_ram_experts=" + std::to_string(pass_max_ram) + ")");
+                warm_staged += staged;
+                warm_max_ram = std::max(warm_max_ram, pass_max_ram);
+            }
+            // Decode begin returns any borrowed/staged slots: valid_bytes must remain completely intact.
+            begin_cache(sink.get(), 81, 3, true);
+            const uint64_t after_decode_begin = cache_snapshot(sink.get()).valid_bytes;
+            require(after_decode_begin == warm_valid && after_decode_begin >= initial_valid,
+                    "prefill_admit_with_lookahead_preserves_valid_bytes: valid_bytes dropped after decode begin (" +
+                    std::to_string(after_decode_begin) + " < " + std::to_string(warm_valid) + ")");
+        }
+
+        // (b) Cold cache (valid_bytes == 0): lookahead still borrows empty rank-0 slots across mixed-stride layers
+        //     and lands lookahead hits exceeding a layer's own quota.
+        uint64_t cold_borrowed = 0, cold_max_ram = 0;
+        {
+            scoped_fixture_input admit_off(inputs, "cache_prefill_admit", "0");
+            auto sink = make_sink(inputs, mix, threads, depth);
+            configure_cache(sink.get(), mix_budget, mix.layer_ids, mix_quota);
+            require(ssd_cpu_sink_vram_reserve(sink.get(), nslots, error, sizeof(error)), error);
+            prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(prefill), error);
+
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1) {
+                    require(cache_snapshot(sink.get()).valid_bytes == 0,
+                            "prefill_admit_with_lookahead_preserves_valid_bytes: cold pass did not start at valid_bytes=0");
+                }
+                std::vector<std::vector<float>> outs(mix.layer_ids.size());
+                stderr_capture capture;
+                for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
+                    if (pass == 1 && li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+                    // On pass 0 only hint layer 2 so prediction accuracy calibrates while every slot stays empty.
+                    if (li + 1 < mix.layer_ids.size() && (pass == 1 || li == 0)) {
+                        ssd_cpu_sink_prefill_hint(sink.get(), mix.layer_ids[li + 1], ids.data(), ntokens, nslots);
+                    }
+                    const std::vector<float> & in = li == 0 ? x : outs[li - 1];
+                    const auto st = run_layer(prefill.get(), metas[li], ids, in, outs[li], uint64_t(mix.experts));
+                    require(same_bits(outs[li], ref_out[li]),
+                            "prefill_admit_with_lookahead_preserves_valid_bytes: cold pass output mismatch");
+                    if (pass == 1) { cold_max_ram = std::max(cold_max_ram, st.ram_experts); }
+                }
+                const std::string log = capture.read();
+                if (pass == 1) { cold_borrowed = sum_lookahead_field(log, "borrowed"); }
+            }
+            require(cold_borrowed > 0 && cold_max_ram > uint64_t(mix_quota),
+                    "prefill_admit_with_lookahead_preserves_valid_bytes: cold cache did not borrow empty slots or land "
+                    "lookahead hits > quota (borrowed=" + std::to_string(cold_borrowed) +
+                    ", max_ram_experts=" + std::to_string(cold_max_ram) + ")");
+        }
+
+        // (c) Constrained full cache (< 1 staging slot of free headroom): bounded transient staging reclaims at most
+        //     one average active layer's cache share (exact byte bound, no extra-stride overshoot), recycles those
+        //     staging slots across layers/passes with zero further cache drain, overlaps lookahead reads beyond each
+        //     layer's full cache without borrowing unique entries, and releases staging on decode begin so reclaimed
+        //     cache slots regrow immediately.
+        uint64_t constrained_staged = 0, constrained_max_ram = 0;
+        {
+            scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+            scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
+            fixture full;
+            full.latent = 512; full.hidden = 256; full.experts = 32;
+            full.layer_ids = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            full.layer_types = {
+                { 1, GGML_TYPE_Q8_0 }, { 2, GGML_TYPE_Q6_K }, { 3, GGML_TYPE_Q5_K }, { 4, GGML_TYPE_Q4_K },
+                { 5, GGML_TYPE_Q8_0 }, { 6, GGML_TYPE_Q6_K }, { 7, GGML_TYPE_Q5_K }, { 8, GGML_TYPE_Q4_K },
+            };
+            full.layer_down_types = full.layer_types;
+            make_synthetic(full, 20261221);
+
+            std::vector<tensors> full_metas;
+            full_metas.reserve(full.layer_ids.size());
+            std::vector<uint64_t> full_strides;
+            full_strides.reserve(full.layer_ids.size());
+            constexpr int full_quota = 20;
+            uint64_t full_budget = 0, max_stride = 0;
+            for (int lid : full.layer_ids) {
+                full_metas.emplace_back(full, lid);
+                uint64_t s = 0;
+                for (int role = 0; role < 3; ++role) {
+                    const auto * t = full_metas.back().role[role];
+                    s += role_read(ggml_row_size(t->type, t->ne[0]) * uint64_t(t->ne[1]));
+                }
+                s = cache_slot_bytes(inputs, s);
+                full_strides.push_back(s);
+                full_budget += uint64_t(full_quota) * s;
+                max_stride = std::max(max_stride, s);
+            }
+            constexpr int full_tokens = 16, full_nslots = 4;
+            std::vector<int32_t> full_ids(size_t(full_tokens) * full_nslots);
+            std::vector<float> full_w(full_ids.size(), 0.25f), full_x(size_t(full_tokens) * full.latent);
+            for (int t = 0; t < full_tokens; ++t) {
+                for (int s = 0; s < full_nslots; ++s) {
+                    full_ids[size_t(t) * full_nslots + s] = int32_t((t + s * 8) % full.experts);
+                }
+            }
+            for (size_t i = 0; i < full_x.size(); ++i) { full_x[i] = 0.25f * std::sin(float(i) * 0.11f); }
+
+            auto sink = make_sink(inputs, full, threads, depth);
+            prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+            require(bool(prefill), error);
+
+            auto run_full_layer = [&](const tensors & meta, const std::vector<float> & in, std::vector<float> & out) {
+                out.assign(in.size(), 0.0f);
+                ssd_cpu_prefill_stats stats = {};
+                require(ssd_cpu_prefill_run_activation(prefill.get(), meta.layer, in.data(),
+                    full_ids.data(), full_w.data(), full_nslots, full_tokens, &swiglu, out.data(), &stats, error,
+                    sizeof(error)), std::string("constrained_full_cache: ") + error);
+                require(!stats.stream.read_errors && !stats.stream.pending_reads &&
+                    stats.stream.read_completions == stats.stream.read_requests &&
+                    stats.stream.read_requests == 3 * stats.ssd_experts &&
+                    stats.ram_experts + stats.ssd_experts == uint64_t(full.experts) &&
+                    stats.ram_routes + stats.ssd_routes == full_ids.size(),
+                    "constrained_full_cache: inconsistent prefill counters");
+                return stats;
+            };
+
+            // Warm the read ring and grouped-prefill scratch with caching disabled and capture reference outputs.
+            std::vector<std::vector<float>> full_ref(full.layer_ids.size());
+            for (size_t li = 0; li < full.layer_ids.size(); ++li) {
+                const std::vector<float> & in = li == 0 ? full_x : full_ref[li - 1];
+                run_full_layer(full_metas[li], in, full_ref[li]);
+            }
+
+            // Fill all 20 slots/layer via decode so every layer has 20 unique valid entries.
+            configure_cache(sink.get(), full_budget, full.layer_ids, full_quota);
+            begin_cache(sink.get(), 91, 1);
+            std::vector<float> single(size_t(full.latent), 0.125f), single_out(size_t(full.latent));
+            const float quarter[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
+            for (int grp = 0; grp < full_quota / 4; ++grp) {
+                const int32_t gids[4] = { grp * 4 + 0, grp * 4 + 1, grp * 4 + 2, grp * 4 + 3 };
+                for (size_t li = 0; li < full.layer_ids.size(); ++li) {
+                    require(ssd_cpu_sink_run_activation(sink.get(), full_metas[li].layer, single.data(),
+                        gids, quarter, 4, &swiglu, single_out.data(), nullptr, error, sizeof(error)), error);
+                }
+            }
+            const uint64_t full_warm_valid = cache_snapshot(sink.get()).valid_bytes;
+            require(full_warm_valid == full_budget,
+                    "constrained_full_cache: warmup did not fill cache (" + std::to_string(full_warm_valid) +
+                    " vs " + std::to_string(full_budget) + ")");
+
+            // Pass 0 calibrates prediction accuracy on layer 2 only, keeping staging uncommitted.
+            begin_cache(sink.get(), 91, 2, false);
+            {
+                std::vector<std::vector<float>> outs(full.layer_ids.size());
+                for (size_t li = 0; li < full.layer_ids.size(); ++li) {
+                    if (li == 0) {
+                        ssd_cpu_sink_prefill_hint(sink.get(), full.layer_ids[1], full_ids.data(), full_tokens, full_nslots);
+                    }
+                    const std::vector<float> & in = li == 0 ? full_x : outs[li - 1];
+                    run_full_layer(full_metas[li], in, outs[li]);
+                    require(same_bits(outs[li], full_ref[li]), "constrained_full_cache: pass 0 output mismatch");
+                }
+            }
+
+            // Pre-allocate pass output buffers before pinning host headroom so test-harness heap growth
+            // does not trigger incidental prefill_headroom shrinks while all staging slots are inflight.
+            std::vector<std::vector<float>> outs(full.layer_ids.size());
+            for (auto & o : outs) { o.assign(full_x.size(), 0.0f); }
+            std::vector<int32_t> cached_ids(full_ids.size());
+            for (size_t i = 0; i < full_ids.size(); ++i) { cached_ids[i] = full_ids[i] % full_quota; }
+
+            // Pin free host headroom to 3/4 of a staging slot (< 1 staging slot fits for free), forcing the
+            // bounded 1/active_layers reclaim path for transient staging.
+            probe_ledger probe;
+            inputs.configure(probe, false);
+            const uint64_t room = probe.measure(0, true).surplus();
+            const uint64_t tiny_cushion = (max_stride * 3) / 4;
+            require(room != UINT64_MAX && room > tiny_cushion, "constrained_full_cache: no finite room to measure");
+            require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny_cushion, 0, 0),
+                    "constrained_full_cache: prefill room hold failed");
+            const auto base_warm = cache_snapshot(sink.get());
+            const uint64_t base_warm_valid = base_warm.valid_bytes;
+            require(base_warm_valid + max_stride >= full_warm_valid,
+                    "constrained_full_cache: prefill_room shrank warm cache unexpectedly (" +
+                    std::to_string(base_warm_valid) + " vs " + std::to_string(full_warm_valid) + ")");
+
+            // Reclaim funds at most one ring wave per handover. At depth one, two passes can still leave
+            // room for another slot. Allow enough waves to fill the layer share before testing reuse, and
+            // track lookahead_staging shrinks separately from any incidental cgroup-batching prefill_headroom.
+            auto sum_shrink_bytes = [](const std::string & log, const char * reason) {
+                const std::string prefix = std::string("[ssd_cpu_sink_cache] cache_shrink=1 reason=") + reason + " ";
+                const std::string key = "released_bytes=";
+                uint64_t sum = 0;
+                size_t pos = 0;
+                while ((pos = log.find(prefix, pos)) != std::string::npos) {
+                    const size_t end = log.find('\n', pos);
+                    const size_t k = log.find(key, pos);
+                    if (k != std::string::npos && (end == std::string::npos || k < end)) {
+                        sum += std::strtoull(log.c_str() + k + key.size(), nullptr, 10);
+                    }
+                    pos += prefix.size();
+                }
+                return sum;
+            };
+            const uint64_t max_loss = std::min<uint64_t>(
+                uint64_t(256) << 20, base_warm_valid / uint64_t(full.layer_ids.size()));
+            const uint64_t staging_slots = (max_loss + tiny_cushion) / max_stride + 1;
+            const uint64_t slots_per_pass = (full.layer_ids.size() - 1) * uint64_t(std::max(depth, 1));
+            const int max_passes = std::max(3, int((staging_slots + slots_per_pass - 1) / slots_per_pass) + 3);
+            uint64_t prev_valid = base_warm_valid, final_valid = 0, final_enabled = 0;
+            uint64_t total_staging_reclaimed = 0, total_headroom_reclaimed = 0;
+            // Every resident slot started valid and disabled slots cannot regrow until decode. Reconcile
+            // both shrink reasons with the cache itself, including the reuse pass after the pressure spike.
+            auto check_reclaim = [&](const ssd_cpu_sink_cache_stats & snap, const std::string & log) {
+                const uint64_t released = total_staging_reclaimed + total_headroom_reclaimed;
+                require(total_staging_reclaimed <= max_loss && total_headroom_reclaimed <= 2 * max_stride &&
+                        snap.released_bytes == base_warm.released_bytes + released &&
+                        snap.valid_bytes + released == base_warm_valid,
+                        "constrained_full_cache: reclaim mismatch (valid=" + std::to_string(snap.valid_bytes) +
+                        ", base=" + std::to_string(base_warm_valid) + ", released=" +
+                        std::to_string(snap.released_bytes - base_warm.released_bytes) + ", staging=" +
+                        std::to_string(total_staging_reclaimed) + ", cap=" + std::to_string(max_loss) +
+                        ", headroom=" + std::to_string(total_headroom_reclaimed) + ") log=" + log);
+            };
+            bool steady_reached = false;
+            for (int pass = 1; pass <= max_passes; ++pass) {
+                uint64_t pass_max_ram = 0;
+                stderr_capture capture;
+                for (size_t li = 0; li < full.layer_ids.size(); ++li) {
+                    if (li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+                    if (li + 1 < full.layer_ids.size()) {
+                        ssd_cpu_sink_prefill_hint(sink.get(), full.layer_ids[li + 1], full_ids.data(), full_tokens, full_nslots);
+                    }
+                    const std::vector<float> & in = li == 0 ? full_x : outs[li - 1];
+                    const auto st = run_full_layer(full_metas[li], in, outs[li]);
+                    require(same_bits(outs[li], full_ref[li]), "constrained_full_cache: constrained pass output mismatch");
+                    pass_max_ram = std::max(pass_max_ram, st.ram_experts);
+                }
+                const std::string log = capture.read();
+                const uint64_t borrowed = sum_lookahead_field(log, "borrowed");
+                const uint64_t staged = sum_lookahead_field(log, "staged");
+                const uint64_t pass_staging_reclaimed = sum_shrink_bytes(log, "lookahead_staging");
+                const uint64_t pass_headroom_reclaimed = sum_shrink_bytes(log, "prefill_headroom");
+                total_staging_reclaimed += pass_staging_reclaimed;
+                total_headroom_reclaimed += pass_headroom_reclaimed;
+                require(borrowed == 0,
+                        "constrained_full_cache: pass " + std::to_string(pass) + " borrowed " +
+                        std::to_string(borrowed) + " unique valid slots");
+                require(staged > 0 && pass_max_ram > uint64_t(full_quota),
+                        "constrained_full_cache: pass " + std::to_string(pass) +
+                        " did not overlap lookahead via bounded staging (staged=" + std::to_string(staged) +
+                        ", max_ram_experts=" + std::to_string(pass_max_ram) + ")");
+                const auto snap = cache_snapshot(sink.get());
+                check_reclaim(snap, log);
+                const bool steady = pass >= 2 && pass_staging_reclaimed == 0 && snap.valid_bytes == prev_valid;
+                prev_valid = snap.valid_bytes;
+                constrained_staged += staged;
+                constrained_max_ram = std::max(constrained_max_ram, pass_max_ram);
+                if (steady) {
+                    steady_reached = true;
+                    break;
+                }
+            }
+            require(total_staging_reclaimed > 0, "constrained_full_cache: staging never exercised bounded reclaim");
+            require(steady_reached,
+                    "constrained_full_cache: did not reach steady-state valid_bytes within " +
+                    std::to_string(max_passes) + " wave-paced passes (depth=" + std::to_string(depth) + ")");
+
+            // Incremental pressure shedding: run one all-cached layer (matching max_group so no new workspace
+            // is allocated) to ensure all resident staging slots are idle even without end-of-layer release,
+            // then inject a half-slot host pressure spike and verify lookahead_staging_discard_idle sheds only
+            // enough tail slots to recover headroom (not the whole pool or persistent cache).
+            {
+                ssd_cpu_prefill_stats idle_st = {};
+                require(ssd_cpu_prefill_run_activation(prefill.get(), full_metas[0].layer, full_x.data(),
+                    cached_ids.data(), full_w.data(), full_nslots, full_tokens, &swiglu, outs[0].data(),
+                    &idle_st, error, sizeof(error)), std::string("constrained_full_cache idle flush: ") + error);
+                const uint64_t room_before_shed = probe.measure(0, true).surplus();
+                require(room_before_shed != UINT64_MAX, "constrained_full_cache: no finite room before pressure shed");
+                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room_before_shed + max_stride / 2, 0, 0),
+                        "constrained_full_cache: pressure prefill room hold failed");
+                begin_cache(sink.get(), 91, 2, false);
+                const uint64_t room_after_shed = probe.measure(0, true).surplus();
+                const uint64_t shed_bytes = room_after_shed > room_before_shed ? room_after_shed - room_before_shed : 0;
+                const auto after_shed = cache_snapshot(sink.get());
+                require(after_shed.valid_bytes == prev_valid,
+                        "constrained_full_cache: small pressure spike shrank persistent cache instead of tail staging (" +
+                        std::to_string(after_shed.valid_bytes) + " vs " + std::to_string(prev_valid) + ")");
+                require(shed_bytes >= max_stride / 2 && shed_bytes <= 3 * max_stride,
+                        "constrained_full_cache: pressure shed discarded too many idle staging slots (shed=" +
+                        std::to_string(shed_bytes) + ", max_stride=" + std::to_string(max_stride) + ")");
+                uint64_t reused_max_ram = 0;
+                stderr_capture capture;
+                for (size_t li = 0; li < full.layer_ids.size(); ++li) {
+                    if (li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+                    if (li + 1 < full.layer_ids.size()) {
+                        ssd_cpu_sink_prefill_hint(sink.get(), full.layer_ids[li + 1], full_ids.data(), full_tokens, full_nslots);
+                    }
+                    const std::vector<float> & in = li == 0 ? full_x : outs[li - 1];
+                    const auto st = run_full_layer(full_metas[li], in, outs[li]);
+                    require(same_bits(outs[li], full_ref[li]), "constrained_full_cache: post-shed output mismatch");
+                    reused_max_ram = std::max(reused_max_ram, st.ram_experts);
+                }
+                const std::string log = capture.read();
+                const uint64_t staged = sum_lookahead_field(log, "staged");
+                total_staging_reclaimed += sum_shrink_bytes(log, "lookahead_staging");
+                total_headroom_reclaimed += sum_shrink_bytes(log, "prefill_headroom");
+                const auto reused = cache_snapshot(sink.get());
+                check_reclaim(reused, log);
+                require(staged > 0 && reused_max_ram > uint64_t(full_quota),
+                        "constrained_full_cache: reuse after incremental shed failed (staged=" +
+                        std::to_string(staged) + ", max_ram=" + std::to_string(reused_max_ram) +
+                        ", staging_reclaimed=" + std::to_string(total_staging_reclaimed) +
+                        ", cap=" + std::to_string(max_loss) + ", valid=" + std::to_string(reused.valid_bytes) + ")");
+                final_valid = reused.valid_bytes;
+                final_enabled = reused.enabled_bytes;
+                // Restore original constrained prefill room before decode regrow check.
+                require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny_cushion, 0, 0),
+                        "constrained_full_cache: restore prefill room failed");
+            }
+
+            // Decode begin releases the transient staging pool and regrows disabled cache slots within the
+            // exact same constrained host room.
+            begin_cache(sink.get(), 91, 3, true);
+            const auto after_decode = cache_snapshot(sink.get());
+            require(after_decode.valid_bytes == final_valid && after_decode.enabled_bytes > final_enabled,
+                    "constrained_full_cache: decode begin did not release staging and regrow cache slots "
+                    "(enabled " + std::to_string(final_enabled) + " -> " +
+                    std::to_string(after_decode.enabled_bytes) + ", valid " +
+                    std::to_string(final_valid) + " -> " + std::to_string(after_decode.valid_bytes) + ")");
+        }
+
+        std::printf("case=prefill_admit_with_lookahead_preserves_valid_bytes warm_valid=%llu warm_staged=%llu "
+            "warm_max_ram=%llu cold_borrowed=%llu cold_max_ram=%llu constrained_staged=%llu constrained_max_ram=%llu "
+            "status=PASS\n",
+            (unsigned long long) warm_valid, (unsigned long long) warm_staged, (unsigned long long) warm_max_ram,
+            (unsigned long long) cold_borrowed, (unsigned long long) cold_max_ram,
+            (unsigned long long) constrained_staged, (unsigned long long) constrained_max_ram);
     }
 
     std::printf("CPU_SINK_PREFILL_ADMIT_OK threads=%d ring_experts=%d\n", threads, depth);

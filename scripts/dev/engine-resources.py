@@ -10,7 +10,7 @@ from typing import Optional
 
 # The framework beside this script reads a build's GPU backends, whether or not it is installed.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "framework" / "src"))
-from inferssd.launch.resources import cmake_gpu_backends  # noqa: E402
+from inferssd.launch.resources import cmake_gpu_backends, shared_library  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--build", required=True, type=Path)
@@ -84,5 +84,8 @@ value = {
         "cpu": args.build / ("bin/inferssd-cpuprobe" + executable),
     }.items() if path.is_file()},
 }
+io_library = args.build / "bin" / shared_library(platform, "inferssd_io")
+if io_library.is_file():
+    value["libraries"] = {"io": str(io_library.resolve())}
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps(value, indent=2) + "\n")

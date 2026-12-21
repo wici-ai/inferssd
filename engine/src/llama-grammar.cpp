@@ -6,7 +6,9 @@
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <stdexcept>
 
@@ -89,6 +91,59 @@ static std::pair<std::vector<uint32_t>, llama_partial_utf8> decode_utf8(
     code_points.push_back(0);
 
     return std::make_pair(std::move(code_points), llama_partial_utf8{ value, n_remain });
+}
+
+static std::vector<std::pair<uint32_t, size_t>> decode_utf8_with_offsets(
+        const std::string & src,
+        llama_partial_utf8 partial_start) {
+    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
+    const char * base = src.c_str();
+    const char * pos  = base;
+    std::vector<std::pair<uint32_t, size_t>> code_points;
+    code_points.reserve(src.size());
+
+    uint32_t value    = partial_start.value;
+    int      n_remain = partial_start.n_remain;
+
+    while (*pos != 0 && n_remain > 0) {
+        uint8_t next_byte = static_cast<uint8_t>(*pos);
+        if ((next_byte >> 6) != 2) {
+            return {};
+        }
+        value = (value << 6) + (next_byte & 0x3F);
+        ++pos;
+        --n_remain;
+    }
+
+    if (partial_start.n_remain > 0 && n_remain == 0) {
+        code_points.emplace_back(value, 0);
+    }
+
+    while (*pos != 0) {
+        const size_t cp_offset = (size_t) (pos - base);
+        uint8_t first_byte = static_cast<uint8_t>(*pos);
+        uint8_t highbits   = first_byte >> 4;
+        n_remain = lookup[highbits] - 1;
+
+        if (n_remain < 0) {
+            return {};
+        }
+
+        uint8_t mask = (1 << (7 - n_remain)) - 1;
+        value = first_byte & mask;
+
+        ++pos;
+        while (*pos != 0 && n_remain > 0) {
+            value = (value << 6) + (static_cast<uint8_t>(*pos) & 0x3F);
+            ++pos;
+            --n_remain;
+        }
+        if (n_remain == 0) {
+            code_points.emplace_back(value, cp_offset);
+        }
+    }
+
+    return code_points;
 }
 
 static bool is_digit_char(char c) {
@@ -374,37 +429,1033 @@ static void print_rule(
 // Regex utilities
 //
 
-size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
-    auto find_start_pos = [](const std::smatch & match) {
+static llama_grammar_trigger_match llama_grammar_regex_find_match_from(
+        const std::string & input,
+        const std::regex  & regex,
+        bool                is_full_anchored,
+        size_t              search_offset) {
+    auto make_match = [search_offset](const std::smatch & match) -> llama_grammar_trigger_match {
         // get from the first matched capturing group to the end of the string
-        size_t start = std::string::npos;
+        size_t start         = std::string::npos;
+        size_t winning_group = 0;
         for (auto i = 1u; i < match.size(); i++) {
             if (match.length(i) > 0) {
-                start = match.position(i);
+                start         = search_offset + (size_t) match.position(i);
+                winning_group = i;
                 break;
             }
         }
+        const size_t full_match_pos = search_offset + (size_t) match.position(0);
         if (start == std::string::npos) {
-            start = match.position(0);
+            start = full_match_pos;
         }
-        return start;
+        const size_t end = full_match_pos + (size_t) match.length(0);
+        return { start, end, full_match_pos, winning_group };
     };
 
-    if (!pattern.empty() && pattern.front() == '^' && pattern.back() == '$') {
+    if (is_full_anchored) {
+        if (search_offset > 0) {
+            return {};
+        }
         // match against the entire input
         std::smatch match;
         if (std::regex_match(input, match, regex)) {
-            return find_start_pos(match);
+            return make_match(match);
         }
     }
 
-    // search anywhere
-    std::smatch match;
-    if (std::regex_search(input, match, regex)) {
-        return find_start_pos(match);
+    if (search_offset > input.size()) {
+        return {};
     }
 
-    return std::string::npos;
+    // search anywhere from search_offset
+    std::smatch match;
+    const auto flags = search_offset > 0 ? std::regex_constants::match_not_bol : std::regex_constants::match_default;
+    if (std::regex_search(input.cbegin() + search_offset, input.cend(), match, regex, flags)) {
+        return make_match(match);
+    }
+
+    return {};
+}
+
+// Evaluate the original trigger buffer after a replay start has been excluded or
+// std::regex throws. Preserve ECMAScript traversal order while backtracking past
+// rejected starts, and report search exhaustion separately from a missing match.
+struct llama_grammar_regex_ast {
+    enum node_kind {
+        NODE_ALT,
+        NODE_CONCAT,
+        NODE_QUANT,
+        NODE_GROUP,
+        NODE_CHAR_CLASS,
+        NODE_ANCHOR,
+        NODE_BACKREF,
+        NODE_ATOM,
+    };
+
+    enum group_kind {
+        GROUP_CAP,
+        GROUP_NONCAP,
+        GROUP_POS_LOOKAHEAD,
+        GROUP_NEG_LOOKAHEAD,
+    };
+
+    enum class match_result {
+        nomatch,
+        excluded,
+        matched,
+        exhausted,
+    };
+
+    struct cap_span {
+        size_t start   = 0;
+        size_t end     = 0;
+        bool   matched = false;
+
+        bool operator==(const cap_span & o) const {
+            return matched == o.matched && (!matched || (start == o.start && end == o.end));
+        }
+    };
+
+    using cap_vec = std::vector<cap_span>;
+    using cont_fn = std::function<match_result(size_t, cap_vec &)>;
+
+    struct eval_ctx {
+        const std::string      & input;
+        const std::set<size_t> * rejected_starts;
+        size_t                 & steps;
+        size_t                   max_steps;
+    };
+
+    static constexpr int    QUANT_UNBOUNDED = -1;
+    static constexpr size_t MAX_EVAL_STEPS  = 1000000;
+
+    struct node {
+        node_kind             kind               = NODE_CONCAT;
+        group_kind            gkind              = GROUP_NONCAP;
+        size_t                group_id           = 0; // 1-based for GROUP_CAP
+        int                   qmin               = 0;
+        int                   qmax               = 0; // QUANT_UNBOUNDED for unbounded
+        bool                  qlazy              = false;
+        bool                  is_single_byte     = false; // true for capture-free single-byte matchers (atom/class/noncap/alt)
+        bool                  can_prune_excluded = false; // true for GROUP_CAP outside repeats/enclosing caps/lookaheads
+        size_t                backref_id         = 0; // 1-based for NODE_BACKREF
+        std::string           text;
+        std::array<bool, 256> char_mask {};
+        std::vector<size_t>   children;
+        std::vector<size_t>   contained_caps;
+    };
+
+    std::vector<node> nodes;
+    size_t            root       = 0;
+    size_t            n_captures = 0;
+    bool              valid      = false;
+
+    static bool is_hex_digit(char c) {
+        return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F');
+    }
+
+    static bool is_ascii_alpha(char c) {
+        return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+    }
+
+    static bool is_word_byte(unsigned char b) {
+        return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_';
+    }
+
+    static bool compile_regex_byte_mask(const std::string & expr, std::array<bool, 256> & mask) {
+        mask.fill(false);
+        try {
+            const std::regex rx(expr, std::regex::ECMAScript);
+            std::string s(1, '\0');
+            for (int b = 0; b < 256; ++b) {
+                s[0] = (char) (unsigned char) b;
+                mask[(unsigned char) b] = std::regex_match(s, rx);
+            }
+            return true;
+        } catch (const std::regex_error &) {
+            return false;
+        }
+    }
+
+    static bool compile_atom_mask(const std::string & text, std::array<bool, 256> & mask) {
+        mask.fill(false);
+        if (text.empty()) {
+            return false;
+        }
+        if (text.size() == 1 && text[0] != '.') {
+            mask[(unsigned char) text[0]] = true;
+            return true;
+        }
+        return compile_regex_byte_mask(text, mask);
+    }
+
+    static bool compile_char_class_mask(const std::string & text, std::array<bool, 256> & mask) {
+        if (text.size() < 2 || text.front() != '[' || text.back() != ']') {
+            return false;
+        }
+        return compile_regex_byte_mask(text, mask);
+    }
+
+    size_t add_node(node n) {
+        const size_t idx = nodes.size();
+        nodes.push_back(std::move(n));
+        return idx;
+    }
+
+    void collect_contained_caps(size_t idx) {
+        auto & n = nodes[idx];
+        n.contained_caps.clear();
+        if (n.kind == NODE_GROUP && n.gkind == GROUP_CAP) {
+            n.contained_caps.push_back(n.group_id);
+        }
+        for (const size_t c : n.children) {
+            collect_contained_caps(c);
+            const auto & child_caps = nodes[c].contained_caps;
+            n.contained_caps.insert(n.contained_caps.end(), child_caps.begin(), child_caps.end());
+        }
+    }
+
+    void mark_prune_flags(size_t idx, bool in_repeat, bool in_cap) {
+        auto & n = nodes[idx];
+        if (n.kind == NODE_GROUP) {
+            if (n.gkind == GROUP_CAP) {
+                n.can_prune_excluded = !in_repeat && !in_cap;
+                mark_prune_flags(n.children[0], in_repeat, /* in_cap = */ true);
+                return;
+            }
+            if (n.gkind == GROUP_NEG_LOOKAHEAD) {
+                return;
+            }
+            mark_prune_flags(n.children[0], in_repeat, in_cap);
+            return;
+        }
+        if (n.kind == NODE_QUANT) {
+            const bool child_repeat = in_repeat || (n.qmax == QUANT_UNBOUNDED || n.qmax > 1);
+            mark_prune_flags(n.children[0], child_repeat, in_cap);
+            return;
+        }
+        for (const size_t c : n.children) {
+            mark_prune_flags(c, in_repeat, in_cap);
+        }
+    }
+
+    bool always_starts_at_bol(size_t idx) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ANCHOR:
+                return n.text == "^";
+            case NODE_CONCAT:
+                return !n.children.empty() && always_starts_at_bol(n.children.front());
+            case NODE_ALT:
+                if (n.children.empty()) {
+                    return false;
+                }
+                for (const size_t b : n.children) {
+                    if (!always_starts_at_bol(b)) {
+                        return false;
+                    }
+                }
+                return true;
+            case NODE_GROUP:
+                return (n.gkind == GROUP_CAP || n.gkind == GROUP_NONCAP) && always_starts_at_bol(n.children[0]);
+            case NODE_QUANT:
+                return n.qmin >= 1 && always_starts_at_bol(n.children[0]);
+            default:
+                return false;
+        }
+    }
+
+    bool always_ends_at_eol(size_t idx) const {
+        const auto & n = nodes[idx];
+        switch (n.kind) {
+            case NODE_ANCHOR:
+                return n.text == "$";
+            case NODE_CONCAT:
+                return !n.children.empty() && always_ends_at_eol(n.children.back());
+            case NODE_ALT:
+                if (n.children.empty()) {
+                    return false;
+                }
+                for (const size_t b : n.children) {
+                    if (!always_ends_at_eol(b)) {
+                        return false;
+                    }
+                }
+                return true;
+            case NODE_GROUP:
+                return (n.gkind == GROUP_CAP || n.gkind == GROUP_NONCAP) && always_ends_at_eol(n.children[0]);
+            case NODE_QUANT:
+                return n.qmin >= 1 && always_ends_at_eol(n.children[0]);
+            default:
+                return false;
+        }
+    }
+
+    bool parse(const std::string & src) {
+        nodes.clear();
+        n_captures = 0;
+        valid      = true;
+        size_t pos = 0;
+        root = parse_alt(src, pos);
+        if (!valid || pos != src.size()) {
+            valid = false;
+            return false;
+        }
+        // Reclassify numeric escapes > n_captures and precompile byte masks.
+        for (auto & n : nodes) {
+            if (n.kind == NODE_BACKREF && n.backref_id > n_captures) {
+                n.kind       = NODE_ATOM;
+                n.backref_id = 0;
+            }
+            if (n.kind == NODE_ATOM) {
+                if (!compile_atom_mask(n.text, n.char_mask)) {
+                    valid = false;
+                    return false;
+                }
+                n.is_single_byte = true;
+            } else if (n.kind == NODE_CHAR_CLASS) {
+                if (!compile_char_class_mask(n.text, n.char_mask)) {
+                    valid = false;
+                    return false;
+                }
+                n.is_single_byte = true;
+            }
+        }
+        collect_contained_caps(root);
+        compute_single_byte_masks(root);
+        // Only disable early exclusion pruning when a capturing positive lookahead exists;
+        // capture-free positive lookaheads commit on first success and never distinguish
+        // nomatch from excluded on retries.
+        bool has_capturing_positive_lookahead = false;
+        for (const auto & n : nodes) {
+            if (n.kind == NODE_GROUP && n.gkind == GROUP_POS_LOOKAHEAD &&
+                !nodes[n.children[0]].contained_caps.empty()) {
+                has_capturing_positive_lookahead = true;
+                break;
+            }
+        }
+        if (!has_capturing_positive_lookahead) {
+            mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false);
+        }
+        return true;
+    }
+
+    void compute_single_byte_masks(size_t idx) {
+        auto & n = nodes[idx];
+        for (const size_t c : n.children) {
+            compute_single_byte_masks(c);
+        }
+        if (n.kind == NODE_GROUP && n.gkind == GROUP_NONCAP && nodes[n.children[0]].is_single_byte) {
+            n.char_mask      = nodes[n.children[0]].char_mask;
+            n.is_single_byte = true;
+        } else if (n.kind == NODE_ALT && !n.children.empty()) {
+            bool all_single = true;
+            for (const size_t b : n.children) {
+                if (!nodes[b].is_single_byte) {
+                    all_single = false;
+                    break;
+                }
+            }
+            if (all_single) {
+                n.char_mask.fill(false);
+                for (const size_t b : n.children) {
+                    for (int i = 0; i < 256; ++i) {
+                        if (nodes[b].char_mask[i]) {
+                            n.char_mask[i] = true;
+                        }
+                    }
+                }
+                n.is_single_byte = true;
+            }
+        }
+    }
+
+    size_t parse_alt(const std::string & src, size_t & pos) {
+        std::vector<size_t> branches;
+        branches.push_back(parse_concat(src, pos));
+        while (valid && pos < src.size() && src[pos] == '|') {
+            ++pos;
+            branches.push_back(parse_concat(src, pos));
+        }
+        if (branches.size() == 1) {
+            return branches[0];
+        }
+        node n;
+        n.kind     = NODE_ALT;
+        n.children = std::move(branches);
+        return add_node(std::move(n));
+    }
+
+    size_t parse_concat(const std::string & src, size_t & pos) {
+        std::vector<size_t> items;
+        while (valid && pos < src.size() && src[pos] != '|' && src[pos] != ')') {
+            size_t term = parse_atom(src, pos);
+            if (!valid) {
+                return 0;
+            }
+            if (nodes[term].kind != NODE_ANCHOR) {
+                int  qmin  = 0;
+                int  qmax  = 0;
+                bool qlazy = false;
+                if (try_parse_quantifier(src, pos, qmin, qmax, qlazy)) {
+                    node q;
+                    q.kind     = NODE_QUANT;
+                    q.qmin     = qmin;
+                    q.qmax     = qmax;
+                    q.qlazy    = qlazy;
+                    q.children = { term };
+                    term = add_node(std::move(q));
+                }
+            }
+            items.push_back(term);
+        }
+        if (items.size() == 1) {
+            return items[0];
+        }
+        node n;
+        n.kind     = NODE_CONCAT;
+        n.children = std::move(items);
+        return add_node(std::move(n));
+    }
+
+    bool try_parse_quantifier(const std::string & src, size_t & pos, int & qmin, int & qmax, bool & qlazy) {
+        if (pos >= src.size()) {
+            return false;
+        }
+        const size_t saved = pos;
+        const char c = src[pos];
+        if (c == '*') {
+            qmin = 0;
+            qmax = QUANT_UNBOUNDED;
+            ++pos;
+        } else if (c == '+') {
+            qmin = 1;
+            qmax = QUANT_UNBOUNDED;
+            ++pos;
+        } else if (c == '?') {
+            qmin = 0;
+            qmax = 1;
+            ++pos;
+        } else if (c == '{') {
+            ++pos;
+            auto parse_uint = [&](int & out) -> bool {
+                if (pos >= src.size() || !is_digit_char(src[pos])) {
+                    return false;
+                }
+                long long val = 0;
+                while (pos < src.size() && is_digit_char(src[pos])) {
+                    val = val * 10 + (src[pos] - '0');
+                    if (val > 1000000) {
+                        return false;
+                    }
+                    ++pos;
+                }
+                out = (int) val;
+                return true;
+            };
+            if (!parse_uint(qmin)) {
+                pos = saved;
+                return false;
+            }
+            if (pos < src.size() && src[pos] == '}') {
+                qmax = qmin;
+                ++pos;
+            } else if (pos < src.size() && src[pos] == ',') {
+                ++pos;
+                if (pos < src.size() && src[pos] == '}') {
+                    qmax = QUANT_UNBOUNDED;
+                    ++pos;
+                } else if (parse_uint(qmax) && pos < src.size() && src[pos] == '}' && qmax >= qmin) {
+                    ++pos;
+                } else {
+                    pos = saved;
+                    return false;
+                }
+            } else {
+                pos = saved;
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        qlazy = false;
+        if (pos < src.size() && src[pos] == '?') {
+            qlazy = true;
+            ++pos;
+        }
+        return true;
+    }
+
+    size_t parse_atom(const std::string & src, size_t & pos) {
+        const char c = src[pos];
+        if (c == '^' || c == '$') {
+            node n;
+            n.kind = NODE_ANCHOR;
+            n.text.assign(1, c);
+            ++pos;
+            return add_node(std::move(n));
+        }
+        if (c == '[') {
+            const size_t start = pos++;
+            bool escaped = false;
+            while (pos < src.size()) {
+                const char ch = src[pos++];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (ch == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (ch == '[' && pos < src.size() && (src[pos] == ':' || src[pos] == '=' || src[pos] == '.')) {
+                    // POSIX bracket sub-expression ([:class:], [=equiv=], [.coll.]):
+                    // consume through matching delim + ']' so the inner ']' does not close the outer class.
+                    const char delim = src[pos];
+                    size_t j = pos + 1;
+                    while (j < src.size() && src[j] != ']') {
+                        if (src[j] == delim && j + 1 < src.size() && src[j + 1] == ']') {
+                            pos = j + 2;
+                            break;
+                        }
+                        ++j;
+                    }
+                    continue;
+                }
+                if (ch == ']') {
+                    node n;
+                    n.kind = NODE_CHAR_CLASS;
+                    n.text = src.substr(start, pos - start);
+                    return add_node(std::move(n));
+                }
+            }
+            valid = false;
+            return 0;
+        }
+        if (c == '(') {
+            ++pos;
+            group_kind gk = GROUP_CAP;
+            size_t gid    = 0;
+            if (pos < src.size() && src[pos] == '?') {
+                ++pos;
+                if (pos >= src.size()) {
+                    valid = false;
+                    return 0;
+                }
+                if (src[pos] == ':') {
+                    gk = GROUP_NONCAP;
+                    ++pos;
+                } else if (src[pos] == '=') {
+                    gk = GROUP_POS_LOOKAHEAD;
+                    ++pos;
+                } else if (src[pos] == '!') {
+                    gk = GROUP_NEG_LOOKAHEAD;
+                    ++pos;
+                } else {
+                    valid = false;
+                    return 0;
+                }
+            } else {
+                gid = ++n_captures;
+            }
+            const size_t child = parse_alt(src, pos);
+            if (!valid || pos >= src.size() || src[pos] != ')') {
+                valid = false;
+                return 0;
+            }
+            ++pos;
+            node n;
+            n.kind     = NODE_GROUP;
+            n.gkind    = gk;
+            n.group_id = gid;
+            n.children = { child };
+            return add_node(std::move(n));
+        }
+        if (c == '\\') {
+            if (pos + 1 >= src.size()) {
+                valid = false;
+                return 0;
+            }
+            const char next = src[pos + 1];
+            if (next == 'b' || next == 'B') {
+                node n;
+                n.kind = NODE_ANCHOR;
+                n.text = src.substr(pos, 2);
+                pos += 2;
+                return add_node(std::move(n));
+            }
+            if (next >= '1' && next <= '9') {
+                const size_t start = pos;
+                pos += 2;
+                size_t ref = (size_t) (next - '0');
+                while (pos < src.size() && is_digit_char(src[pos])) {
+                    ref = ref * 10 + (size_t) (src[pos] - '0');
+                    ++pos;
+                }
+                node n;
+                n.kind       = NODE_BACKREF;
+                n.backref_id = ref;
+                n.text       = src.substr(start, pos - start);
+                return add_node(std::move(n));
+            }
+            size_t len = 2;
+            if (next == 'x' && pos + 3 < src.size() && is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3])) {
+                len = 4;
+            } else if (next == 'u' && pos + 5 < src.size() &&
+                       is_hex_digit(src[pos + 2]) && is_hex_digit(src[pos + 3]) &&
+                       is_hex_digit(src[pos + 4]) && is_hex_digit(src[pos + 5])) {
+                len = 6;
+            } else if (next == 'c' && pos + 2 < src.size() && is_ascii_alpha(src[pos + 2])) {
+                len = 3;
+            }
+            node n;
+            n.kind = NODE_ATOM;
+            n.text = src.substr(pos, len);
+            pos += len;
+            return add_node(std::move(n));
+        }
+        node n;
+        n.kind = NODE_ATOM;
+        n.text.assign(1, c);
+        ++pos;
+        return add_node(std::move(n));
+    }
+
+    bool match_anchor(const node & n, const std::string & input, size_t pos) const {
+        if (n.text == "^") {
+            return pos == 0;
+        }
+        if (n.text == "$") {
+            return pos == input.size();
+        }
+        if (n.text == "\\b" || n.text == "\\B") {
+            const bool prev_w = (pos > 0) && is_word_byte((unsigned char) input[pos - 1]);
+            const bool curr_w = (pos < input.size()) && is_word_byte((unsigned char) input[pos]);
+            return (n.text == "\\b") ? (prev_w != curr_w) : (prev_w == curr_w);
+        }
+        return false;
+    }
+
+    match_result eval(
+            size_t          idx,
+            size_t          pos,
+            cap_vec       & caps,
+            const cont_fn & cont,
+            eval_ctx      & ctx) const {
+        if (++ctx.steps > ctx.max_steps) {
+            return match_result::exhausted;
+        }
+
+        const std::string & input = ctx.input;
+        const auto & n = nodes[idx];
+        if (n.is_single_byte) {
+            if (pos < input.size() && n.char_mask[(unsigned char) input[pos]]) {
+                return cont(pos + 1, caps);
+            }
+            return match_result::nomatch;
+        }
+        switch (n.kind) {
+            case NODE_ATOM:
+            case NODE_CHAR_CLASS:
+                if (pos < input.size() && n.char_mask[(unsigned char) input[pos]]) {
+                    return cont(pos + 1, caps);
+                }
+                return match_result::nomatch;
+
+            case NODE_ANCHOR:
+                return match_anchor(n, input, pos) ? cont(pos, caps) : match_result::nomatch;
+
+            case NODE_BACKREF: {
+                const auto & sp = caps[n.backref_id];
+                if (!sp.matched) {
+                    return cont(pos, caps);
+                }
+                const size_t len = sp.end - sp.start;
+                if (pos + len <= input.size() && input.compare(pos, len, input, sp.start, len) == 0) {
+                    return cont(pos + len, caps);
+                }
+                return match_result::nomatch;
+            }
+
+            case NODE_CONCAT: {
+                auto eval_seq = [&](auto & self, size_t ci, size_t cur_pos, cap_vec & cur_caps) -> match_result {
+                    // Advance iteratively over non-branching single-byte matchers and anchors.
+                    while (ci < n.children.size()) {
+                        const auto & ch = nodes[n.children[ci]];
+                        if (ch.is_single_byte) {
+                            if (cur_pos >= input.size() || !ch.char_mask[(unsigned char) input[cur_pos]]) {
+                                return match_result::nomatch;
+                            }
+                            ++cur_pos;
+                            ++ci;
+                            continue;
+                        }
+                        if (ch.kind == NODE_ANCHOR) {
+                            if (!match_anchor(ch, input, cur_pos)) {
+                                return match_result::nomatch;
+                            }
+                            ++ci;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (ci == n.children.size()) {
+                        return cont(cur_pos, cur_caps);
+                    }
+                    return eval(n.children[ci], cur_pos, cur_caps,
+                        [&](size_t next_pos, cap_vec & next_caps) -> match_result {
+                            return self(self, ci + 1, next_pos, next_caps);
+                        }, ctx);
+                };
+                return eval_seq(eval_seq, 0, pos, caps);
+            }
+
+            case NODE_ALT: {
+                bool saw_excluded = false;
+                for (const size_t branch : n.children) {
+                    cap_vec branch_caps = caps;
+                    const auto r = eval(branch, pos, branch_caps, cont, ctx);
+                    if (r == match_result::matched || r == match_result::exhausted) {
+                        return r;
+                    }
+                    if (r == match_result::excluded) {
+                        saw_excluded = true;
+                    }
+                }
+                return saw_excluded ? match_result::excluded : match_result::nomatch;
+            }
+
+            case NODE_GROUP: {
+                const size_t child = n.children[0];
+                if (n.gkind == GROUP_NONCAP) {
+                    return eval(child, pos, caps, cont, ctx);
+                }
+                if (n.gkind == GROUP_CAP) {
+                    const size_t gid = n.group_id;
+                    return eval(child, pos, caps,
+                        [&](size_t end_pos, cap_vec & after_caps) -> match_result {
+                            // Early prune when this group's non-empty match irrevocably fixes an
+                            // already-rejected replay start (no enclosing repeat, enclosing capture,
+                            // or lookahead can override or re-enter it).
+                            if (n.can_prune_excluded && end_pos > pos &&
+                                ctx.rejected_starts != nullptr && ctx.rejected_starts->count(pos) != 0) {
+                                bool earlier_nonempty = false;
+                                for (size_t j = 1; j < gid; ++j) {
+                                    if (after_caps[j].matched && after_caps[j].end > after_caps[j].start) {
+                                        earlier_nonempty = true;
+                                        break;
+                                    }
+                                }
+                                if (!earlier_nonempty) {
+                                    return match_result::excluded;
+                                }
+                            }
+                            cap_vec next_caps = after_caps;
+                            next_caps[gid] = { pos, end_pos, true };
+                            return cont(end_pos, next_caps);
+                        }, ctx);
+                }
+                if (n.gkind == GROUP_POS_LOOKAHEAD) {
+                    const auto & la_caps_list = nodes[child].contained_caps;
+                    // A capture-free positive lookahead cannot alter pos or caps, so retrying
+                    // it can never change the continuation result: commit on first success and
+                    // propagate cont(pos, caps) once.
+                    if (la_caps_list.empty()) {
+                        cap_vec probe_caps = caps;
+                        bool child_matched = false;
+                        eval_ctx probe_ctx = { ctx.input, nullptr, ctx.steps, ctx.max_steps };
+                        const auto pr = eval(child, pos, probe_caps,
+                            [&](size_t, cap_vec &) -> match_result {
+                                child_matched = true;
+                                return match_result::matched;
+                            }, probe_ctx);
+                        if (pr == match_result::exhausted) {
+                            return match_result::exhausted;
+                        }
+                        if (!child_matched) {
+                            return match_result::nomatch;
+                        }
+                        return cont(pos, caps);
+                    }
+
+                    // Per ECMA-262 §21.2.2.8, a capturing positive lookahead commits on its first
+                    // match when the outer continuation returns nomatch, and retries on excluded
+                    // while deduplicating identical exported capture snapshots.
+                    bool saw_excluded    = false;
+                    bool la_stop_nomatch = false;
+                    std::vector<cap_vec> excluded_snapshots;
+                    cap_vec la_caps      = caps;
+                    const auto res = eval(child, pos, la_caps,
+                        [&](size_t /* la_end */, cap_vec & inner_caps) -> match_result {
+                            cap_vec snap;
+                            snap.reserve(la_caps_list.size());
+                            for (const size_t cid : la_caps_list) {
+                                snap.push_back(inner_caps[cid]);
+                            }
+                            if (std::find(excluded_snapshots.begin(), excluded_snapshots.end(), snap) != excluded_snapshots.end()) {
+                                saw_excluded = true;
+                                return match_result::excluded;
+                            }
+                            cap_vec outer_caps = inner_caps;
+                            const auto r = cont(pos, outer_caps);
+                            if (r == match_result::matched || r == match_result::exhausted) {
+                                return r;
+                            }
+                            if (r == match_result::excluded) {
+                                saw_excluded = true;
+                                excluded_snapshots.push_back(std::move(snap));
+                                return match_result::excluded;
+                            }
+                            la_stop_nomatch = true;
+                            return match_result::matched; // unwind lookahead immediately
+                        }, ctx);
+                    if (res == match_result::exhausted) {
+                        return match_result::exhausted;
+                    }
+                    if (la_stop_nomatch) {
+                        return saw_excluded ? match_result::excluded : match_result::nomatch;
+                    }
+                    return res;
+                }
+                // GROUP_NEG_LOOKAHEAD: ignore rejected_starts and discard captures inside (?!...).
+                cap_vec neg_caps   = caps;
+                bool child_matched = false;
+                eval_ctx neg_ctx   = { ctx.input, nullptr, ctx.steps, ctx.max_steps };
+                const auto nr = eval(child, pos, neg_caps,
+                    [&](size_t, cap_vec &) -> match_result {
+                        child_matched = true;
+                        return match_result::matched;
+                    }, neg_ctx);
+                if (nr == match_result::exhausted) {
+                    return match_result::exhausted;
+                }
+                if (child_matched) {
+                    return match_result::nomatch;
+                }
+                return cont(pos, caps);
+            }
+
+            case NODE_QUANT: {
+                const size_t child = n.children[0];
+                const auto & ch    = nodes[child];
+
+                // Iterative O(1)-stack fast path for capture-free single-byte matchers
+                // (.*, .*?, [ -~]*, [^<]*, [[:print:]]*?, [\s\S]*?, (?:.|\s)*, \s*, etc.).
+                if (ch.is_single_byte) {
+                    const size_t avail   = input.size() - pos;
+                    const size_t max_lim = (n.qmax == QUANT_UNBOUNDED) ? avail : std::min<size_t>((size_t) n.qmax, avail);
+                    size_t hi = 0;
+                    while (hi < max_lim && ch.char_mask[(unsigned char) input[pos + hi]]) {
+                        ++hi;
+                    }
+                    if (hi < (size_t) n.qmin) {
+                        return match_result::nomatch;
+                    }
+                    bool saw_excluded = false;
+                    if (n.qlazy) {
+                        for (size_t rep = (size_t) n.qmin; rep <= hi; ++rep) {
+                            cap_vec step_caps = caps;
+                            const auto r = cont(pos + rep, step_caps);
+                            if (r == match_result::matched || r == match_result::exhausted) {
+                                return r;
+                            }
+                            if (r == match_result::excluded) {
+                                saw_excluded = true;
+                            }
+                        }
+                    } else {
+                        for (size_t rep = hi + 1; rep-- > (size_t) n.qmin; ) {
+                            cap_vec step_caps = caps;
+                            const auto r = cont(pos + rep, step_caps);
+                            if (r == match_result::matched || r == match_result::exhausted) {
+                                return r;
+                            }
+                            if (r == match_result::excluded) {
+                                saw_excluded = true;
+                            }
+                        }
+                    }
+                    return saw_excluded ? match_result::excluded : match_result::nomatch;
+                }
+
+                // For unbounded capture-free quantifiers (e.g. (?:.|\s)*), caps are invariant
+                // across iterations, so once rep >= qmin each input position needs to be explored
+                // at most once (turning O(2^N) ambiguous alternations into O(N)).
+                const bool memoize = ch.contained_caps.empty() && n.qmax == QUANT_UNBOUNDED;
+                std::vector<uint8_t> visited_unbounded;
+                if (memoize) {
+                    visited_unbounded.assign(input.size() + 1, 0);
+                }
+
+                // General ECMA-262 §21.2.2.5.1 quantifier backtracking.
+                auto step = [&](auto & self, int rep, size_t cur_pos, cap_vec & cur_caps) -> match_result {
+                    if (++ctx.steps > ctx.max_steps) {
+                        return match_result::exhausted;
+                    }
+                    if (memoize && rep >= n.qmin) {
+                        const uint8_t cached = visited_unbounded[cur_pos];
+                        if (cached != 0) {
+                            return cached == 2 ? match_result::excluded : match_result::nomatch;
+                        }
+                    }
+                    const bool can_stop = (rep >= n.qmin);
+                    const bool can_more = (n.qmax == QUANT_UNBOUNDED || rep < n.qmax);
+
+                    auto try_more = [&]() -> match_result {
+                        if (!can_more) {
+                            return match_result::nomatch;
+                        }
+                        cap_vec iter_caps = cur_caps;
+                        for (const size_t cid : ch.contained_caps) {
+                            iter_caps[cid] = {};
+                        }
+                        return eval(child, cur_pos, iter_caps,
+                            [&](size_t next_pos, cap_vec & after_caps) -> match_result {
+                                if (rep >= n.qmin && next_pos == cur_pos) {
+                                    return match_result::nomatch;
+                                }
+                                return self(self, rep + 1, next_pos, after_caps);
+                            }, ctx);
+                    };
+
+                    auto try_stop = [&]() -> match_result {
+                        if (!can_stop) {
+                            return match_result::nomatch;
+                        }
+                        cap_vec stop_caps = cur_caps;
+                        return cont(cur_pos, stop_caps);
+                    };
+
+                    bool saw_excluded = false;
+                    const auto r1 = n.qlazy ? try_stop() : try_more();
+                    if (r1 == match_result::matched || r1 == match_result::exhausted) {
+                        return r1;
+                    }
+                    if (r1 == match_result::excluded) {
+                        saw_excluded = true;
+                    }
+                    const auto r2 = n.qlazy ? try_more() : try_stop();
+                    if (r2 == match_result::matched || r2 == match_result::exhausted) {
+                        return r2;
+                    }
+                    if (r2 == match_result::excluded) {
+                        saw_excluded = true;
+                    }
+                    const auto res = saw_excluded ? match_result::excluded : match_result::nomatch;
+                    if (memoize && rep >= n.qmin) {
+                        visited_unbounded[cur_pos] = (res == match_result::excluded) ? 2 : 1;
+                    }
+                    return res;
+                };
+                return step(step, 0, pos, caps);
+            }
+        }
+        return match_result::nomatch;
+    }
+
+    llama_grammar_trigger_match search(
+            const std::string      & input,
+            const std::set<size_t> & rejected_starts,
+            bool                     is_full_anchored,
+            size_t                   max_steps = MAX_EVAL_STEPS) const {
+        if (!valid) {
+            return {};
+        }
+
+        auto run_at = [&](size_t start_pos, bool require_full_end, llama_grammar_trigger_match & out_match) -> match_result {
+            if (n_captures == 0 && rejected_starts.count(start_pos) != 0) {
+                return match_result::excluded;
+            }
+            cap_vec caps(n_captures + 1);
+            size_t steps = 0;
+            eval_ctx ctx = { input, &rejected_starts, steps, max_steps };
+
+            const auto accept = [&](size_t end_pos, cap_vec & final_caps) -> match_result {
+                if (require_full_end && end_pos != input.size()) {
+                    return match_result::nomatch;
+                }
+                size_t replay_start  = start_pos;
+                size_t winning_group = 0;
+                for (size_t g = 1; g <= n_captures; ++g) {
+                    if (final_caps[g].matched && final_caps[g].end > final_caps[g].start) {
+                        replay_start  = final_caps[g].start;
+                        winning_group = g;
+                        break;
+                    }
+                }
+                if (rejected_starts.count(replay_start) != 0) {
+                    return match_result::excluded;
+                }
+                out_match = { replay_start, end_pos, start_pos, winning_group, /* exhausted = */ false };
+                return match_result::matched;
+            };
+
+            return eval(root, start_pos, caps, accept, ctx);
+        };
+
+        llama_grammar_trigger_match result;
+        const bool bol_only = always_starts_at_bol(root);
+        const bool eol_only = always_ends_at_eol(root);
+
+        if (is_full_anchored) {
+            const auto r = run_at(0, /* require_full_end = */ true, result);
+            if (r == match_result::matched) {
+                return result;
+            }
+            if (r == match_result::exhausted) {
+                result.exhausted = true;
+                return result;
+            }
+            if (bol_only && eol_only) {
+                return {};
+            }
+        }
+        const size_t max_start = bol_only ? 0 : input.size();
+        for (size_t start_pos = 0; start_pos <= max_start; ++start_pos) {
+            const auto r = run_at(start_pos, /* require_full_end = */ false, result);
+            if (r == match_result::matched) {
+                return result;
+            }
+            if (r == match_result::exhausted) {
+                result.exhausted = true;
+                return result;
+            }
+        }
+        return {};
+    }
+};
+
+static llama_grammar_trigger_match llama_grammar_find_match_with_ast(
+        const llama_grammar_trigger_pattern & trigger_pattern,
+        const std::string                   & input,
+        const std::set<size_t>              & rejected_starts,
+        bool                                  is_full_anchored,
+        bool                                * ast_ok = nullptr) {
+    if (!trigger_pattern.ast_parsed) {
+        auto parsed = std::make_shared<llama_grammar_regex_ast>();
+        if (parsed->parse(trigger_pattern.pattern)) {
+            trigger_pattern.ast = std::move(parsed);
+        }
+        trigger_pattern.ast_parsed = true;
+    }
+    if (ast_ok != nullptr) {
+        *ast_ok = (trigger_pattern.ast != nullptr);
+    }
+    if (!trigger_pattern.ast) {
+        return {};
+    }
+    return trigger_pattern.ast->search(input, rejected_starts, is_full_anchored);
+}
+
+size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
+    return find_match(input).start;
+}
+
+llama_grammar_trigger_match llama_grammar_trigger_pattern::find_match(const std::string & input) const {
+    const bool is_full_anchored = !pattern.empty() && pattern.front() == '^' && pattern.back() == '$';
+    return llama_grammar_regex_find_match_from(input, regex, is_full_anchored, 0);
 }
 
 
@@ -1014,7 +2065,7 @@ llama_grammar_stacks & llama_grammar_get_stacks(struct llama_grammar * grammar) 
 }
 
 static void llama_grammar_accept_chr(
-        struct llama_grammar       & grammar,
+        const struct llama_grammar & grammar,
         const llama_grammar_stack  & stack,
               uint32_t               chr,
               llama_grammar_stacks & new_stacks) {
@@ -1189,6 +2240,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
+        /* .trigger_rejected_starts = */  {},
     };
 }
 
@@ -1281,6 +2333,8 @@ struct llama_grammar * llama_grammar_init_impl(
         trigger.regex = std::regex(trigger.pattern);
     }
 
+    const size_t n_trigger_patterns = vec_trigger_patterns.size();
+
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
     // then the pointers would be invalidated when the local vec_rules goes out of scope.
@@ -1295,6 +2349,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
+        std::vector<std::set<size_t>>(n_trigger_patterns),
     };
 }
 
@@ -1318,6 +2373,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
+        grammar.trigger_rejected_starts,
     };
 
     // redirect elements in stacks to point to new rules
@@ -1379,15 +2435,101 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     }
 }
 
+static size_t llama_grammar_find_control_provenance_mismatch(
+        const struct llama_grammar & grammar,
+        const llama_grammar_stacks & stacks_before_token,
+        const llama_partial_utf8   & partial_utf8_before_token,
+        llama_token                  token,
+        const std::string          & piece,
+        size_t                       piece_start,
+        size_t                       match_end) {
+    if (grammar.vocab == nullptr) {
+        return std::string::npos;
+    }
+
+    auto check_control_token_elem = [&](const llama_grammar_element * pos, size_t fail_byte, bool require_different_token) -> bool {
+        if (pos->type != LLAMA_GRETYPE_TOKEN) {
+            return false;
+        }
+        if (require_different_token && llama_grammar_match_token(pos, token)) {
+            return false;
+        }
+        const llama_token expected_id = (llama_token) pos->value;
+        if (expected_id < 0 || expected_id >= (llama_token) grammar.vocab->n_tokens()) {
+            return false;
+        }
+        if (!grammar.vocab->is_control(expected_id)) {
+            return false;
+        }
+        const std::string & expected_piece = grammar.vocab->token_to_piece(expected_id);
+        return !expected_piece.empty() &&
+               fail_byte + expected_piece.size() <= match_end &&
+               grammar.trigger_buffer.compare(fail_byte, expected_piece.size(), expected_piece) == 0;
+    };
+
+    // 1. Direct control-token requirement at the start of this token.
+    for (const auto & stack : stacks_before_token) {
+        if (!stack.empty() && check_control_token_elem(stack.back(), piece_start, /* require_different_token = */ true)) {
+            return piece_start;
+        }
+    }
+
+    // 2. Mid-token boundary where a text token spans a literal prefix into a control marker
+    // (e.g. a single token containing a leading space and the start of a control marker).
+    const auto decoded = decode_utf8_with_offsets(piece, partial_utf8_before_token);
+    if (decoded.empty()) {
+        return std::string::npos;
+    }
+
+    for (const auto & stack : stacks_before_token) {
+        if (stack.empty()) {
+            continue;
+        }
+        const llama_grammar_element * pos = stack.back();
+        if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
+            continue;
+        }
+
+        llama_grammar_stacks current_stacks = { stack };
+        for (const auto & [cp, byte_off] : decoded) {
+            const size_t fail_byte = piece_start + byte_off;
+            for (const auto & cur_stack : current_stacks) {
+                if (!cur_stack.empty() && check_control_token_elem(cur_stack.back(), fail_byte, /* require_different_token = */ false)) {
+                    return fail_byte;
+                }
+            }
+
+            llama_grammar_stacks next_stacks;
+            for (const auto & cur_stack : current_stacks) {
+                llama_grammar_accept_chr(grammar, cur_stack, cp, next_stacks);
+            }
+            current_stacks = std::move(next_stacks);
+            if (current_stacks.empty()) {
+                break;
+            }
+        }
+    }
+
+    return std::string::npos;
+}
+
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
     const auto & piece = grammar.vocab->token_to_piece(token);
 
     if (grammar.awaiting_trigger) {
+        auto clear_trigger_state = [&grammar]() {
+            grammar.trigger_buffer.clear();
+            grammar.trigger_buffer_positions.clear();
+            for (auto & rejected : grammar.trigger_rejected_starts) {
+                rejected.clear();
+            }
+        };
+
         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
             grammar.awaiting_trigger = false;
-            grammar.trigger_buffer.clear();
+            clear_trigger_state();
             llama_grammar_accept_token(grammar, token, piece);
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
@@ -1396,29 +2538,97 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
 
-            for (const auto & trigger_pattern : grammar.trigger_patterns) {
-                auto start = trigger_pattern.find(grammar.trigger_buffer);
-                if (start != std::string::npos) {
-                    grammar.awaiting_trigger = false;
+            if (grammar.trigger_rejected_starts.size() != grammar.trigger_patterns.size()) {
+                grammar.trigger_rejected_starts.resize(grammar.trigger_patterns.size());
+            }
 
-                    // replay tokens that overlap with [start, end)
+            // Preserve configured trigger_patterns order (first matching pattern wins).
+            for (size_t pi = 0; pi < grammar.trigger_patterns.size(); ++pi) {
+                const auto & trigger_pattern = grammar.trigger_patterns[pi];
+                auto & rejected_starts = grammar.trigger_rejected_starts[pi];
+                const bool is_full_anchored =
+                    !trigger_pattern.pattern.empty() &&
+                    trigger_pattern.pattern.front() == '^' &&
+                    trigger_pattern.pattern.back() == '$';
+
+                while (true) {
+                    llama_grammar_trigger_match match;
+                    if (rejected_starts.empty()) {
+                        try {
+                            match = trigger_pattern.find_match(grammar.trigger_buffer);
+                        } catch (const std::regex_error &) {
+                            // Some std::regex implementations (e.g. MSVC STL) throw error_stack
+                            // on long buffers for patterns like (?:.|\s)*$; fall back to our AST
+                            // evaluator on the unmodified trigger_buffer.
+                            bool ast_ok = false;
+                            match = llama_grammar_find_match_with_ast(
+                                trigger_pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored, &ast_ok);
+                            if (!ast_ok) {
+                                throw;
+                            }
+                        }
+                    } else {
+                        match = llama_grammar_find_match_with_ast(
+                            trigger_pattern, grammar.trigger_buffer, rejected_starts, is_full_anchored);
+                    }
+                    if (match.exhausted) {
+                        grammar.awaiting_trigger = false;
+                        clear_trigger_state();
+                        grammar.stacks.clear();
+                        throw std::runtime_error("Lazy grammar trigger search budget exhausted for pattern: " + trigger_pattern.pattern);
+                    }
+                    if (match.start == std::string::npos) {
+                        break;
+                    }
+
+                    const auto saved_stacks       = grammar.stacks;
+                    const auto saved_partial_utf8 = grammar.partial_utf8;
+                    size_t mismatch_byte          = std::string::npos;
+
+                    // replay tokens that overlap with [match.start, end)
                     for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
                         auto [tok_start, tok_end] = tok_pos;
-                        if (tok_end <= start) {
+                        if (tok_end <= match.start) {
                             continue;
                         }
 
-                        size_t piece_start = (tok_start < start) ? start : tok_start; // allow for partial token pieces
-                        size_t piece_len = tok_end - piece_start;
-                        auto tok_piece = grammar.trigger_buffer.substr(piece_start, piece_len);
-                        llama_grammar_accept_token(grammar, tok, tok_piece);
+                        size_t piece_start = (tok_start < match.start) ? match.start : tok_start; // allow for partial token pieces
+                        size_t piece_len   = tok_end - piece_start;
+                        auto tok_piece     = grammar.trigger_buffer.substr(piece_start, piece_len);
+                        const auto stacks_before_tok       = grammar.stacks;
+                        const auto partial_utf8_before_tok = grammar.partial_utf8;
+                        try {
+                            llama_grammar_accept_token(grammar, tok, tok_piece);
+                        } catch (const std::runtime_error &) {
+                            mismatch_byte = llama_grammar_find_control_provenance_mismatch(
+                                grammar, stacks_before_tok, partial_utf8_before_tok, tok, tok_piece, piece_start, match.end);
+                            if (mismatch_byte != std::string::npos) {
+                                break;
+                            }
+                            // Genuine trigger followed by a real grammar violation: leave the grammar
+                            // triggered (empty stacks) and propagate the error just like the base path.
+                            grammar.awaiting_trigger = false;
+                            clear_trigger_state();
+                            throw;
+                        }
                     }
 
-                    auto constrained_str = grammar.trigger_buffer.substr(start);
-                    grammar.trigger_buffer.clear();
-                    grammar.trigger_buffer_positions.clear();
-                    LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", constrained_str.c_str());
-                    return;
+                    if (mismatch_byte == std::string::npos) {
+                        grammar.awaiting_trigger = false;
+                        auto constrained_str = grammar.trigger_buffer.substr(match.start);
+                        clear_trigger_state();
+                        LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", constrained_str.c_str());
+                        return;
+                    }
+
+                    // False trigger (ordinary text spelling of a required CONTROL <[token_id]> marker):
+                    // restore grammar state, exclude this capture start while keeping the exact
+                    // original trigger_buffer intact, and continue searching.
+                    grammar.stacks       = saved_stacks;
+                    grammar.partial_utf8 = saved_partial_utf8;
+                    if (!rejected_starts.insert(match.start).second) {
+                        break;
+                    }
                 }
             }
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());

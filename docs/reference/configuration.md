@@ -123,40 +123,64 @@ predicts the next layer's experts for every token; an expert's chance of use com
 from how often each rank of the prediction was right so far. The experts the
 prediction names that neither the GPU tier nor the RAM cache holds are read into
 that layer's RAM cache slots, likeliest first, weighed by the decode prefetch's
-rule over the gaps the pass has had so far. What a read gains if it lands is the
-expert's chance of use, less the chance the pass would have used what its slot
-held; a gap that ends during the read costs the share of it left, and one that ends
-before the read is issued costs nothing. A plan keeps the run of reads worth the
-most, since the gaps differ from layer to layer. The next layer takes what landed
-as RAM hits instead of reading them. A read takes a free slot of the layer first, else the layer's coldest
-entry of an expert the prediction does not name, else a slot of the layer that holds
-no memory yet: the RAM cache commits a slot's memory when decode first admits an
+rule over the gaps the pass has had so far. A completed read saves the next
+layer a drive access if it uses the expert. If the gap ends during a read,
+the planner subtracts the fraction of the read still outstanding. Unissued
+reads cost nothing. The plan keeps the sequence of reads with the highest
+total value across the measured gaps.
+
+Within the target layer, a read takes an empty resident slot first,
+then a RAM copy of an expert the GPU tier holds, then the coldest entry
+the prediction does not name, and finally a slot without
+committed memory. The RAM cache commits a slot's memory when decode first admits an
 expert into it, and on unified memory beside a GPU tier it has no slots before the
 first decode token. The read-ahead commits such a slot as a decode admission does,
 after the same host-memory check, and reads nothing into it when the check finds no
-room. When the layer's own slots are all taken, it borrows slots of the other
-layers, except the one the pass is computing:
-an empty slot first, then the RAM copy of an expert the GPU tier also holds, then
-the coldest entry of a layer the pass has computed, and last the coldest entry of a
-layer it has yet to reach, which the pass would have used as often as its calls so
-far used the entries they held. A borrowed slot serves that one layer's read and
-comes back empty, so a pass cycles a few slots instead of emptying other layers. The
-read-ahead holds no memory beside the RAM cache's slots: what it read into the
-layer's own slots stays cached. It reads until the next layer's call starts, and a
-slot's entry goes only once a read into it is issued. It needs a RAM cache that a
-prompt pass reads. `0` turns this off, for A/B timing.
+room. When the target layer runs out of slots, the read-ahead can borrow idle
+resident slots from other layers except the one currently computing. It borrows
+empty slots first, then RAM copies of experts the GPU tier also holds. Within
+each group it prefers the smallest slot that fits the target layer's expert,
+leaving unique valid entries in other layers intact. When no non-destructive donor slot is available, the read-ahead evaluates
+whether extending the plan into a bounded transient staging pool increases
+total read value over the observed gaps before trimming the plan. Staging
+slots hold whole experts sized to the largest layer and ping-pong across two
+consecutive layers (the current layer consuming landed hits while the next
+layer reads ahead), so the virtual pool is bounded by two layers of experts
+and a 256 MiB ceiling matching the sink's per-region host-import limit and
+Windows working-set headroom. Slots commit lazily on demand: before the first
+gap is observed, initial growth is capped to one full I/O ring wave of whole
+experts; once gaps are measured, the value rule sizes demand directly, while
+reclaim-backed growth stays paced to at most one ring wave per layer. Only
+persistent zero-residency in-place backends register staging slots with the GPU;
+all other backends keep staging slots pageable and commit/populate newly
+admitted slots lazily on the I/O thread only when their reads are actually
+issued. On a
+host with free headroom, staging uses free ledger room without touching the
+persistent RAM cache. On a full cache with partial reclaim enabled and at
+least four active cache layers (so a double-buffered pool amortizes over at
+least three layer handovers), staging may reclaim at most one average active
+layer's cache share (never exceeding 256 MiB and strictly enforced by victim
+byte size before discarding each slot) while protecting landed lookahead
+entries, current-layer hits, and next-layer predicted hits. Reclaimed staging
+slots are recycled across subsequent layers and passes, shed incrementally from
+the tail under host pressure before persistent cache is shrunk, and released
+when decode begins so the
+cache regrows its slots. A borrowed or staged slot serves one layer's read
+and is then recycled. Reads into the layer's own slots stay cached.
+The planner stops issuing reads when the next layer's call starts. A reserved
+slot keeps its original entry unless a read into it was issued. Lookahead
+requires a RAM cache that the prompt pass reads. `0` disables it for A/B timing.
 
 At load, once the server's first pass is done and before any request, the expert
 caches take their experts from the drive. No request has named an expert yet, so
 each layer's experts are taken in their order: the GPU tier's empty slots, shared
 alike among the layers, take each layer's first experts, and the RAM cache's empty
-slots the next ones. Nothing from earlier runs is kept or used. An expert loaded
-this way and not used since is as good as an empty slot to whatever allocates
-later: a prompt's seeds and decode's admissions take its slot as they take an
-empty one, and a prompt pass's read-ahead takes it unless the pass is likely to
-use it. The experts a prompt puts into the GPU tier, over all the passes the
-server runs it in, become the same once the next prompt starts if the decode
-between never used them: they stay cached until something takes their slot. On a
+slots the next ones. Nothing from earlier runs is kept or used. A prompt's seeds
+and decode's admissions treat a slot holding an unused preloaded expert like
+an empty slot. Within that expert's own layer, the read-ahead can reuse its
+slot if the prediction leaves it out. At the next prompt, the GPU tier treats
+experts loaded during the previous prompt the same way if decode never used
+them. They stay cached until something takes their slot. On a
 discrete GPU the tier is made at load and first grows into the card, once the
 load's pass has shown that the device memory other work holds has
 settled. The load then leaves the graph reserved for decode's single token, as a

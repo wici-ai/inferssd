@@ -517,7 +517,6 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * weights = dst->src[1];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -530,6 +529,11 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+    if (!gated && (weights->type != GGML_TYPE_F32 || hc == 3 || weights->ne[1] != n_tokens)) {
+        ggml_cuda_op_dsv4_hc_pre_ext(ctx, dst);
+        return;
+    }
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
     const unsigned int grid_y = dsv4_hc_grid_yz(n_tokens);
 
     if (gated) {
@@ -645,8 +649,6 @@ static void dsv4_hc_post_launch(
         float post_post_scale) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
-    GGML_ASSERT(comb == nullptr || comb->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -656,6 +658,22 @@ static void dsv4_hc_post_launch(
     if (n_embd <= 0 || n_tokens <= 0 || hc <= 0) {
         return;
     }
+
+    if constexpr (!fused_post_act) {
+        if (post->type != GGML_TYPE_F32 ||
+            (comb != nullptr && comb->type != GGML_TYPE_F32) ||
+            hc == 3 ||
+            post->ne[1] != n_tokens ||
+            (comb != nullptr && comb->ne[2] != n_tokens)) {
+            ggml_cuda_op_dsv4_hc_post_ext(ctx, dst);
+            return;
+        }
+    }
+
+    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(comb == nullptr || comb->type == GGML_TYPE_F32);
+    GGML_ASSERT(post->ne[1] == n_tokens);
+    GGML_ASSERT(comb == nullptr || comb->ne[2] == n_tokens);
 
     const int64_t sc0 = comb ? comb->nb[0] / sizeof(float) : 0;
     const int64_t sc1 = comb ? comb->nb[1] / sizeof(float) : 0;

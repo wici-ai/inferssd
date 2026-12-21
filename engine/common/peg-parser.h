@@ -2,12 +2,14 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
 #include <string_view>
 #include <functional>
+#include <utility>
 #include <vector>
 #include <variant>
 
@@ -326,7 +328,9 @@ class common_peg_arena {
 
     void resolve_refs();
 
-    void build_grammar(const common_grammar_builder & builder, bool lazy = false) const;
+    void build_grammar(const common_grammar_builder & builder,
+                       bool lazy = false,
+                       const std::vector<std::pair<std::string, int32_t>> & control_tokens = {}) const;
 
     std::string dump(common_peg_parser_id id) const;
 

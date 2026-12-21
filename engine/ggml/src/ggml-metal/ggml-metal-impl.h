@@ -448,6 +448,14 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  sp_stride;
+    int32_t  n_rel_extent;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb61;
+    uint64_t nb62;
+    uint64_t nb63;
+    uint64_t nb73;
+    uint64_t nb83;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -484,6 +492,14 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  sp_stride;
+    int32_t  n_rel_extent;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb61;
+    uint64_t nb62;
+    uint64_t nb63;
+    uint64_t nb73;
+    uint64_t nb83;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -1354,7 +1370,7 @@ typedef struct {
     uint64_t nbd0;
     uint64_t nbd1;
      int32_t vec4;
-     int32_t _pad;
+     int32_t w_type; // 0 = F32, 1 = F16, 2 = BF16
 } ggml_metal_kargs_dsv4_hc_pre;
 
 typedef struct {
@@ -1375,6 +1391,8 @@ typedef struct {
     uint64_t nbd0;
     uint64_t nbd1;
     uint64_t nbd2;
+     int32_t p_type; // 0 = F32, 1 = F16, 2 = BF16
+     int32_t c_type; // 0 = F32, 1 = F16, 2 = BF16
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

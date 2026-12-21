@@ -20,6 +20,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -5078,11 +5079,18 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
     };
 
     struct trace_state {
-        bool                 recording    = false;
-        int64_t              n_head_q     = 4;
-        std::vector<int64_t> gather_tiles;
-        std::vector<int64_t> fa_tiles;
-        bool                 aligned_ok   = true;
+        bool                  recording           = false;
+        int64_t               n_head_q            = 4;
+        llama_context       * lctx                = nullptr;
+        ggml_backend_dev_t    target_gpu_dev      = nullptr;
+        std::vector<int64_t>  gather_tiles;
+        std::vector<int64_t>  fa_tiles;
+        size_t                fa_rel_bias_nodes   = 0;
+        size_t                fa_bias_pad_nodes   = 0;
+        size_t                fa_target_gpu_nodes = 0;
+        size_t                fa_cpu_nodes        = 0;
+        std::set<std::string> fa_exec_devs;
+        bool                  aligned_ok          = true;
     };
     auto trace_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
         auto * st = static_cast<trace_state *>(user_data);
@@ -5097,6 +5105,34 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             }
         } else if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[0]) {
             st->fa_tiles.push_back(t->src[0]->ne[1]);
+            if (t->src[6] != nullptr) {
+                ++st->fa_rel_bias_nodes;
+                const ggml_tensor * rb = t->src[6];
+                while (rb && rb->op == GGML_OP_RESHAPE && rb->src[0]) {
+                    rb = rb->src[0];
+                }
+                if (rb && rb->op == GGML_OP_CONT && rb->src[0] && rb->src[0]->op == GGML_OP_VIEW &&
+                        rb->src[0]->src[0] && rb->src[0]->src[0]->op == GGML_OP_MUL_MAT &&
+                        rb->src[0]->src[0]->src[0] && rb->src[0]->src[0]->src[0]->op == GGML_OP_PAD &&
+                        rb->src[0]->src[0]->ne[0] == t->src[6]->ne[0] + 1) {
+                    ++st->fa_bias_pad_nodes;
+                }
+            }
+            ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
+            ggml_backend_t exec_backend = sched ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
+            ggml_backend_dev_t exec_dev = exec_backend ? ggml_backend_get_device(exec_backend) : nullptr;
+            if (!exec_dev && t->buffer != nullptr) {
+                exec_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            }
+            if (exec_dev != nullptr) {
+                st->fa_exec_devs.insert(ggml_backend_dev_name(exec_dev));
+                if (st->target_gpu_dev != nullptr && exec_dev == st->target_gpu_dev) {
+                    ++st->fa_target_gpu_nodes;
+                }
+                if (ggml_backend_dev_type(exec_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    ++st->fa_cpu_nodes;
+                }
+            }
         }
         return false;
     };
@@ -5193,20 +5229,432 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
         all_ok = all_ok && ok;
     };
 
+    // 2. Non-FA (-fa off) dense relative-bias query tiling still works accurately under tight budgets.
     // Initial 128/140-token batch activates 256 KV cells (both full and SWA layers), n_head=4, DV=32:
     // bytes_per_q = 256 * 4 * 8 = 8 KiB/tok:
-    //   budget=524288 (512 KiB) -> q_tile=64 (CPU tiled FA GGML_FA_TILE_Q=64)
-    //   budget=262144 (256 KiB) -> q_tile=32 (CPU one_chunk fallback)
+    //   budget=524288 (512 KiB) -> q_tile=64
     //   budget=122880 (120 KiB) -> q_tile=15 (misaligned second tile t0=15 -> verifies 256-byte GET_ROWS alignment)
-    //   budget= 32768 ( 32 KiB) -> q_tile= 4 (many small tiles)
-    run_case(1024, 128, 524288, 64, true,  "q-tile-64-even");
-    run_case(1024, 140, 524288, 64, true,  "q-tile-64-tail");
-    run_case(1024, 140, 524288, 64, false, "q-tile-64-tail");
-    run_case(1024, 140, 262144, 32, true,  "q-tile-32-tail");
-    run_case(1024, 140, 122880, 15, true,  "q-tile-15-misalign-tail");
-    run_case(1024, 140, 122880, 15, false, "q-tile-15-misalign-tail");
-    run_case(1024, 143, 122880, 15, false, "q-tile-15-misalign-tail8");
-    run_case(1024, 140,  32768,  4, true,  "q-tile-4-tail");
+    run_case(1024, 140, 524288, 64, false, "nofa-q-tile-64-tail");
+    run_case(1024, 140, 122880, 15, false, "nofa-q-tile-15-misalign-tail");
+    run_case(1024, 143, 122880, 15, false, "nofa-q-tile-15-misalign-tail8");
+
+    auto dev_supports_fa = [](ggml_backend_dev_t dev, bool fused_rel_bias) -> bool {
+        if (!dev) {
+            return false;
+        }
+        alignas(GGML_MEM_ALIGN) uint8_t buf[32768];
+        const ggml_init_params ip = { sizeof(buf), buf, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 16, 6, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 2, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 2, 1);
+        ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 16, 1, 1);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / 8.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+        if (fused_rel_bias) {
+            ggml_tensor * sinks    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6, 16);
+            ggml_tensor * rel_bias = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 6, 16, 1);
+            ggml_tensor * kv_pos   = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 64, 1, 1, 1);
+            ggml_tensor * q_pos    = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 16, 1, 1, 1);
+            ggml_flash_attn_ext_add_sinks(fa, sinks);
+            ggml_flash_attn_ext_set_rel_pos_bias(fa, rel_bias, kv_pos, q_pos);
+        }
+        const bool ok = ggml_backend_dev_supports_op(dev, fa);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    auto check_swa_cell_reuse = [](llama_context * ctx, uint32_t & out_swa_size) -> bool {
+        out_swa_size = 0;
+        auto * mem = dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory());
+        if (!mem || !mem->get_mem_attn() || !mem->get_mem_attn()->get_swa()) {
+            return false;
+        }
+        const llama_kv_cache * kv_swa = mem->get_mem_attn()->get_swa();
+        out_swa_size = kv_swa->get_size();
+        const auto & seq_cells = kv_swa->get_cells(0).seq_pos_get(0);
+        if (seq_cells.empty() || out_swa_size == 0) {
+            return false;
+        }
+        bool has_post_wrap_pos = false;
+        bool has_wrapped_order = false;
+        uint32_t prev_cell = 0;
+        bool first = true;
+        for (const auto & [cell_pos, cell_idx] : seq_cells) {
+            if (cell_pos >= (llama_pos) out_swa_size && cell_idx < out_swa_size) {
+                has_post_wrap_pos = true;
+            }
+            if (!first && cell_idx < prev_cell) {
+                has_wrapped_order = true;
+            }
+            prev_cell = cell_idx;
+            first = false;
+        }
+        return has_post_wrap_pos && has_wrapped_order;
+    };
+
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    const char * gpu_reg_name = gpu_dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu_dev)) : "";
+    const bool gpu_backend_implements_fused_fa =
+        strcmp(gpu_reg_name, "CUDA")   == 0 ||
+        strcmp(gpu_reg_name, "ROCm")   == 0 ||
+        strcmp(gpu_reg_name, "MTL")    == 0 ||
+        strcmp(gpu_reg_name, "Vulkan") == 0;
+    const bool gpu_supports_base_fa  = dev_supports_fa(gpu_dev, false);
+    const bool gpu_supports_fused_fa = dev_supports_fa(gpu_dev, true);
+    if (gpu_dev != nullptr && gpu_supports_base_fa && gpu_backend_implements_fused_fa && !gpu_supports_fused_fa) {
+        printf("%s: gpu-fused-fa-capability (dev=%s reg=%s base_fa=1 fused_fa=0) -> FAIL\n",
+            __func__, ggml_backend_dev_name(gpu_dev), gpu_reg_name);
+        all_ok = false;
+    }
+
+    // 3. Fused FlashAttention relative-position bias & 2D per-query sinks:
+    //    verify logits match -fa off reference (< 1e-5 NMSE) across prefill + multi-step decode + SWA wrap
+    //    (both n_pos <= n_extent and n_kv > n_extent), with zero GET_ROWS dense-bias materialization nodes
+    //    and zero query tiling, on both CPU and the default GPU device (when available).
+    auto run_fused_fa_case = [&](llm_arch arch, uint32_t n_ctx, uint32_t n_ubatch,
+            const std::vector<size_t> & prefill_chunks, size_t n_decode_steps,
+            bool use_gpu, llama_flash_attn_type fa_mode, bool expect_swa_wrap, const char * label) {
+        gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true, n_ctx);
+        // Use D=64, H=6, H_kv=2 (gqa_ratio=3) so CUDA/ROCm/Metal/Vulkan FlashAttention runs natively on GPU
+        // (CUDA FlashAttention does not implement D=32) and exercises non-power-of-2 GQA.
+        {
+            const LLM_KV kv_names(arch);
+            gguf_set_val_u32(kv.get(), kv_names(LLM_KV_ATTENTION_HEAD_COUNT).c_str(),    6u);
+            gguf_set_val_u32(kv.get(), kv_names(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(), 2u);
+            gguf_set_val_u32(kv.get(), kv_names(LLM_KV_ATTENTION_KEY_LENGTH).c_str(),    64u);
+            gguf_set_val_u32(kv.get(), kv_names(LLM_KV_ATTENTION_VALUE_LENGTH).c_str(),  64u);
+        }
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[]  = { nullptr };
+        ggml_backend_dev_t gpu_devices[] = { gpu_dev, nullptr };
+        mparams.devices = use_gpu ? gpu_devices : no_devices;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to init inkling2 model for fused FA test");
+        }
+        size_t total_tokens = n_decode_steps;
+        for (size_t c : prefill_chunks) {
+            total_tokens += c;
+        }
+        const std::vector<llama_token> tokens = get_tokens(total_tokens, 128, seed + (use_gpu ? 17 : 0));
+
+        auto eval = [&](llama_flash_attn_type fa_type, uint64_t budget_bytes,
+                uint32_t & out_max_nodes, bool & out_swa_wrapped, uint32_t & out_swa_size,
+                trace_state & tr) -> std::vector<float> {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx             = n_ctx;
+            cparams.n_batch           = n_ubatch;
+            cparams.n_ubatch          = n_ubatch;
+            cparams.n_seq_max         = 1;
+            cparams.kv_unified        = true;
+            cparams.swa_full          = false;
+            cparams.flash_attn_type   = fa_type;
+            cparams.n_threads         = 4;
+            cparams.n_threads_batch   = 4;
+            cparams.cb_eval           = trace_cb;
+            cparams.cb_eval_user_data = &tr;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to init context for fused FA test");
+            }
+            ctx->set_inkling2_rel_bias_budget_for_test(budget_bytes);
+            out_max_nodes = ctx->graph_max_nodes(n_ubatch);
+            std::vector<float> out;
+            size_t pos = 0;
+            tr.lctx = ctx.get();
+            tr.recording = true;
+            for (size_t chunk : prefill_chunks) {
+                const auto logits = decode_range(ctx.get(), tokens, pos, pos + chunk);
+                out.insert(out.end(), logits.begin(), logits.end());
+                pos += chunk;
+            }
+            out_swa_wrapped = check_swa_cell_reuse(ctx.get(), out_swa_size);
+            for (size_t d = 0; d < n_decode_steps; ++d) {
+                const auto logits = decode_range(ctx.get(), tokens, pos, pos + 1);
+                out.insert(out.end(), logits.begin(), logits.end());
+                ++pos;
+            }
+            tr.recording = false;
+            tr.lctx = nullptr;
+            return out;
+        };
+
+        uint32_t ref_max_nodes   = 0;
+        uint32_t fa_max_nodes    = 0;
+        bool     ref_swa_wrapped = false;
+        bool     fa_swa_wrapped  = false;
+        uint32_t ref_swa_size    = 0;
+        uint32_t fa_swa_size     = 0;
+        trace_state ref_trace, fa_trace;
+        ref_trace.n_head_q       = 6;
+        fa_trace.n_head_q        = 6;
+        fa_trace.target_gpu_dev  = use_gpu ? gpu_dev : nullptr;
+        // Reference: -fa off with full budget (untiled)
+        const std::vector<float> ref  = eval(LLAMA_FLASH_ATTN_TYPE_DISABLED, LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES,
+            ref_max_nodes, ref_swa_wrapped, ref_swa_size, ref_trace);
+        // Candidate: fused FA with tiny budget (must still emit zero GET_ROWS tiling!)
+        const std::vector<float> cand = eval(fa_mode, 32768,
+            fa_max_nodes, fa_swa_wrapped, fa_swa_size, fa_trace);
+
+        const double err = nmse(ref, cand);
+        const size_t n_attn_layers = (arch == LLM_ARCH_INKLING2_LOOP) ? 4 : 3;
+        const size_t n_steps = prefill_chunks.size() + n_decode_steps;
+        const bool zero_dense_gather = fa_trace.gather_tiles.empty();
+        const bool exact_fa_count = fa_trace.fa_tiles.size() == n_attn_layers * n_steps &&
+            fa_trace.fa_rel_bias_nodes == fa_trace.fa_tiles.size() &&
+            fa_trace.fa_bias_pad_nodes == fa_trace.fa_rel_bias_nodes;
+        bool untiled_fa_shapes = exact_fa_count;
+        if (exact_fa_count) {
+            size_t idx = 0;
+            for (size_t chunk : prefill_chunks) {
+                for (size_t l = 0; l < n_attn_layers; ++l, ++idx) {
+                    if (fa_trace.fa_tiles[idx] != (int64_t) chunk) {
+                        untiled_fa_shapes = false;
+                    }
+                }
+            }
+            for (size_t d = 0; d < n_decode_steps; ++d) {
+                for (size_t l = 0; l < n_attn_layers; ++l, ++idx) {
+                    if (fa_trace.fa_tiles[idx] != 1) {
+                        untiled_fa_shapes = false;
+                    }
+                }
+            }
+        }
+        std::string fa_devs_str;
+        for (const auto & dname : fa_trace.fa_exec_devs) {
+            if (!fa_devs_str.empty()) {
+                fa_devs_str += ",";
+            }
+            fa_devs_str += dname;
+        }
+        if (fa_devs_str.empty()) {
+            fa_devs_str = "none";
+        }
+        // On GPUs that support fused FLASH_ATTN_EXT, both ENABLED and AUTO must run all FA nodes on gpu_dev
+        // with zero dense gathers. On devices lacking fused FLASH_ATTN_EXT (e.g. paravirtual GPUs without
+        // simdgroup_mm or unimplemented backends), AUTO must fall back cleanly to dense non-FA and ENABLED
+        // must execute fused FA on CPU.
+        const bool expect_fa     = (fa_mode != LLAMA_FLASH_ATTN_TYPE_AUTO) || !use_gpu || gpu_supports_fused_fa;
+        const bool expect_gpu_fa = expect_fa && use_gpu && gpu_supports_fused_fa;
+        const bool swa_wrap_ok   = !expect_swa_wrap ||
+            (ref_swa_wrapped && fa_swa_wrapped && fa_swa_size > 0 && fa_swa_size < total_tokens);
+        const bool exec_place_ok = !expect_fa || (expect_gpu_fa
+            ? (fa_trace.fa_target_gpu_nodes == fa_trace.fa_tiles.size())
+            : (fa_trace.fa_target_gpu_nodes == 0 && fa_trace.fa_cpu_nodes == fa_trace.fa_tiles.size()));
+        const bool ok = expect_fa
+            ? (std::isfinite(err) && err < 1e-5 && swa_wrap_ok && exec_place_ok &&
+               zero_dense_gather && untiled_fa_shapes && fa_max_nodes <= ref_max_nodes)
+            : (std::isfinite(err) && err < 1e-5 && swa_wrap_ok &&
+               fa_trace.fa_tiles.empty() && !fa_trace.gather_tiles.empty());
+        printf("%s: %s (req_dev=%s fa_dev=%s fa_gpu=%zu/%zu fa_nodes=%zu/%zu gathers=%zu swa_wrap=%d/%u nodes=%u->%u) nmse=%.3g -> %s\n",
+            __func__, label,
+            use_gpu ? ggml_backend_dev_name(gpu_dev) : "CPU",
+            fa_devs_str.c_str(),
+            fa_trace.fa_target_gpu_nodes, fa_trace.fa_tiles.size(),
+            fa_trace.fa_rel_bias_nodes, fa_trace.fa_tiles.size(),
+            fa_trace.gather_tiles.size(),
+            fa_swa_wrapped ? 1 : 0, fa_swa_size,
+            ref_max_nodes, fa_max_nodes, err, ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+
+    // CPU: short (n_pos <= n_extent=16), long multi-chunk + SWA wrap (n_swa=64, swa_size=256, 296 tokens > 256), both archs
+    run_fused_fa_case(LLM_ARCH_INKLING2,      512, 96, { 12 },          4, false, LLAMA_FLASH_ATTN_TYPE_ENABLED, false, "fused-fa-inkling2-near-cpu");
+    run_fused_fa_case(LLM_ARCH_INKLING2,      512, 96, { 96, 96, 96 },  8, false, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-wrap-cpu");
+    run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 12 },          4, false, LLAMA_FLASH_ATTN_TYPE_ENABLED, false, "fused-fa-inkling2-loop-near-cpu");
+    run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 96, 96 },  8, false, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-loop-wrap-cpu");
+    run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 48 },      4, false, LLAMA_FLASH_ATTN_TYPE_AUTO,    false, "fused-fa-auto-cpu");
+
+    if (gpu_dev != nullptr) {
+        run_fused_fa_case(LLM_ARCH_INKLING2,      512, 96, { 12 },          4, true, LLAMA_FLASH_ATTN_TYPE_ENABLED, false, "fused-fa-inkling2-near-gpu");
+        run_fused_fa_case(LLM_ARCH_INKLING2,      512, 96, { 96, 96, 96 },  8, true, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-wrap-gpu");
+        run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 96, 96 },  8, true, LLAMA_FLASH_ATTN_TYPE_ENABLED, true,  "fused-fa-inkling2-loop-wrap-gpu");
+        run_fused_fa_case(LLM_ARCH_INKLING2_LOOP, 512, 96, { 96, 48 },      4, true, LLAMA_FLASH_ATTN_TYPE_AUTO,    false, "fused-fa-auto-gpu");
+    }
+
+    // 4. Verify Inkling-2-Mini padded [16, 1025] projection + valid-extent compaction for [16, 1024] x [16, 24, 512]
+    //    (and decode [16, 24, 1]) matches the baseline padded projection bit-for-bit across all valid entries and
+    //    preserves strict FP32 precision on the 512-query batched projection under normal CUDA settings.
+    auto check_rel_bias_proj_fp32 = [&](ggml_backend_dev_t dev, const char * label) {
+        if (!dev) {
+            return;
+        }
+        constexpr int64_t K  = 16;
+        constexpr int64_t M  = 1024;
+        constexpr int64_t Mp = 1025;
+        constexpr int64_t H  = 24;
+        constexpr int64_t B  = 512;
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            printf("%s: %s (dev=%s init failed) -> FAIL\n", __func__, label, ggml_backend_dev_name(dev));
+            all_ok = false;
+            return;
+        }
+        const size_t ctx_size = ggml_tensor_overhead() * 24 + ggml_graph_overhead();
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ ctx_buf.size(), ctx_buf.data(), /* no_alloc = */ true });
+
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+        ggml_tensor * w_pad  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, Mp);
+        ggml_tensor * r_pref = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, H, B);
+        ggml_tensor * r_dec  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, H, 1);
+
+        // Baseline: padded [16, 1025] projection
+        ggml_tensor * out_pad     = ggml_mul_mat(ctx, w_pad, r_pref);
+        ggml_tensor * out_dec_pad = ggml_mul_mat(ctx, w_pad, r_dec);
+
+        // Fused Inkling2 path: ggml_pad + ggml_mul_mat + view/cont compaction of valid M=1024 rows
+        ggml_tensor * w_padded     = ggml_pad(ctx, w, 0, 1, 0, 0);
+        ggml_tensor * out_pref_raw = ggml_mul_mat(ctx, w_padded, r_pref);
+        ggml_tensor * out_pref     = ggml_cont_3d(ctx,
+            ggml_view_3d(ctx, out_pref_raw, M, H, B, out_pref_raw->nb[1], out_pref_raw->nb[2], 0), M, H, B);
+        ggml_tensor * out_dec_raw  = ggml_mul_mat(ctx, w_padded, r_dec);
+        ggml_tensor * out_dec      = ggml_cont_3d(ctx,
+            ggml_view_3d(ctx, out_dec_raw, M, H, 1, out_dec_raw->nb[1], out_dec_raw->nb[2], 0), M, H, 1);
+
+        // Direct graph execution has no scheduler to move unsupported ops to the CPU.
+        if (dev == gpu_dev && (!ggml_backend_dev_supports_op(dev, w_padded) ||
+                               !ggml_backend_dev_supports_op(dev, out_pad) ||
+                               !ggml_backend_dev_supports_op(dev, out_dec_pad) ||
+                               !ggml_backend_dev_supports_op(dev, out_pref_raw) ||
+                               !ggml_backend_dev_supports_op(dev, out_pref) ||
+                               !ggml_backend_dev_supports_op(dev, out_dec_raw) ||
+                               !ggml_backend_dev_supports_op(dev, out_dec))) {
+            printf("%s: %s (dev=%s does not support these F32 projections) -> SKIP\n",
+                   __func__, label, ggml_backend_dev_name(dev));
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            return;
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out_pad);
+        ggml_build_forward_expand(gf, out_dec_pad);
+        ggml_build_forward_expand(gf, out_pref);
+        ggml_build_forward_expand(gf, out_dec);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (!buf) {
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            printf("%s: %s (dev=%s alloc failed) -> FAIL\n", __func__, label, ggml_backend_dev_name(dev));
+            all_ok = false;
+            return;
+        }
+
+        std::mt19937 rng(uint32_t(seed + 101));
+        std::normal_distribution<float> dis(0.0f, 1.0f);
+        std::vector<float> hw(M * K), hw_pad(Mp * K, 0.0f), hr(B * H * K);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t k = 0; k < K; ++k) {
+                const float v = dis(rng);
+                hw[r * K + k] = v;
+                hw_pad[r * K + k] = v;
+            }
+        }
+        for (float & x : hr) {
+            x = dis(rng);
+        }
+        ggml_backend_tensor_set(w,      hw.data(),     0, hw.size() * sizeof(float));
+        ggml_backend_tensor_set(w_pad,  hw_pad.data(), 0, hw_pad.size() * sizeof(float));
+        ggml_backend_tensor_set(r_pref, hr.data(),     0, hr.size() * sizeof(float));
+        ggml_backend_tensor_set(r_dec,  hr.data(),     0, (size_t) H * K * sizeof(float));
+
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+
+        std::vector<float> h_pad((size_t) B * H * Mp);
+        std::vector<float> h_dec_pad((size_t) H * Mp);
+        std::vector<float> h_pref((size_t) B * H * M);
+        std::vector<float> h_dec((size_t) H * M);
+        if (status == GGML_STATUS_SUCCESS) {
+            ggml_backend_tensor_get(out_pad,     h_pad.data(),     0, h_pad.size() * sizeof(float));
+            ggml_backend_tensor_get(out_dec_pad, h_dec_pad.data(), 0, h_dec_pad.size() * sizeof(float));
+            ggml_backend_tensor_get(out_pref,    h_pref.data(),    0, h_pref.size() * sizeof(float));
+            ggml_backend_tensor_get(out_dec,     h_dec.data(),     0, h_dec.size() * sizeof(float));
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+
+        size_t diffs_vs_pad     = 0;
+        size_t diffs_dec_vs_pad = 0;
+        const size_t total      = (size_t) B * H * M;
+        double max_abs_vs_pad   = 0.0;
+        double mse_diff = 0.0;
+        double mse_ref  = 0.0;
+        if (status == GGML_STATUS_SUCCESS) {
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t h = 0; h < H; ++h) {
+                    const float * p_pad  = h_pad.data()  + ((size_t) b * H + h) * Mp;
+                    const float * p_pref = h_pref.data() + ((size_t) b * H + h) * M;
+                    for (int64_t m = 0; m < M; ++m) {
+                        const float ref = p_pad[m];
+                        const float got = p_pref[m];
+                        if (memcmp(&ref, &got, sizeof(float)) != 0) {
+                            ++diffs_vs_pad;
+                        }
+                        const double d = (double) ref - (double) got;
+                        max_abs_vs_pad = std::max(max_abs_vs_pad, std::abs(d));
+                        mse_diff += d * d;
+                        mse_ref  += (double) ref * (double) ref;
+                    }
+                }
+            }
+            for (int64_t h = 0; h < H; ++h) {
+                const float * p_pad = h_dec_pad.data() + (size_t) h * Mp;
+                const float * p_dec = h_dec.data()     + (size_t) h * M;
+                for (int64_t m = 0; m < M; ++m) {
+                    if (memcmp(&p_pad[m], &p_dec[m], sizeof(float)) != 0) {
+                        ++diffs_dec_vs_pad;
+                    }
+                }
+            }
+        }
+        const double nmse_vs_pad = mse_ref > 0.0 ? mse_diff / mse_ref : 0.0;
+
+        double max_abs_f64_pad  = 0.0;
+        double max_abs_f64_pref = 0.0;
+        if (status == GGML_STATUS_SUCCESS) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t m = 0; m < M; ++m) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        acc += (double) hw[m * K + k] * (double) hr[h * K + k];
+                    }
+                    max_abs_f64_pad  = std::max(max_abs_f64_pad,  std::abs(acc - (double) h_pad [h * Mp + m]));
+                    max_abs_f64_pref = std::max(max_abs_f64_pref, std::abs(acc - (double) h_pref[h * M  + m]));
+                }
+            }
+        }
+        // Compacted padded projection must match the baseline padded projection bit-for-bit across all
+        // 12,582,912 prefill and 24,576 decode values on every backend, and preserve strict FP32 precision
+        // (~1-2e-6 vs double; TF32 degrades to ~3e-3) on the 512-query projection for non-Vulkan backends.
+        const char * dev_reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        const bool is_vulkan = strcmp(dev_reg, "Vulkan") == 0;
+        const bool ok = status == GGML_STATUS_SUCCESS &&
+            std::all_of(h_pref.begin(), h_pref.end(), [](float x) { return std::isfinite(x); }) &&
+            std::all_of(h_dec.begin(), h_dec.end(), [](float x) { return std::isfinite(x); }) &&
+            diffs_vs_pad == 0 && diffs_dec_vs_pad == 0 &&
+            (is_vulkan || (max_abs_f64_pref < 1e-5 && max_abs_f64_pad < 1e-5));
+        printf("%s: %s (dev=%s diffs_vs_pad=%zu/%zu diffs_dec=%zu/%zu max_abs_pad=%.3e max_abs_f64=pad:%.3e/pref:%.3e nmse=%.3e) -> %s\n",
+            __func__, label, ggml_backend_dev_name(dev), diffs_vs_pad, total, diffs_dec_vs_pad, (size_t) (H * M),
+            max_abs_vs_pad, max_abs_f64_pad, max_abs_f64_pref, nmse_vs_pad, ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+
+    check_rel_bias_proj_fp32(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), "rel-bias-proj-fp32-cpu");
+    if (gpu_dev != nullptr) {
+        check_rel_bias_proj_fp32(gpu_dev, "rel-bias-proj-fp32-gpu");
+    }
 
     // Verify CPU-only context derives a stable host-memory budget (no fixed 256 MiB cap).
     {
@@ -5430,6 +5878,29 @@ static int test_long_context_graph(const llm_arch target_arch, const size_t seed
                 break;
             }
             node_counts.push_back(ggml_graph_n_nodes(gf));
+
+            if (spec.arch == LLM_ARCH_NEMOCHONK && n_tokens == 1) {
+                // A rank-one adapter on the stream mix must contribute to the graph even with HC fusion enabled.
+                llm_graph_result adapted(init_max_nodes);
+                const auto * mix = model->layers[0].hc_attn_mix;
+                auto * a = ggml_new_tensor_2d(adapted.get_ctx(), GGML_TYPE_F32, mix->ne[0], 1);
+                auto * b = ggml_new_tensor_2d(adapted.get_ctx(), GGML_TYPE_F32, 1, mix->ne[1]);
+                ggml_set_name(a, "mix.lora_a");
+                ggml_set_name(b, "mix.lora_b");
+                llama_adapter_lora adapter(model.get());
+                adapter.alpha = 1.0f;
+                adapter.ab_map[mix->name] = { a, b };
+                llama_adapter_loras active = { { &adapter, 1.0f } };
+                auto adapted_params = gp;
+                adapted_params.loras = &active;
+                adapted_params.res = &adapted;
+                ggml_cgraph * ag = model->build_graph(adapted_params);
+                if (!ag || ggml_graph_get_tensor(ag, a->name) != a || ggml_graph_get_tensor(ag, b->name) != b) {
+                    fprintf(stderr, "FAIL [%s]: stream mix lost its LoRA weights\n", aname);
+                    arch_ok = false;
+                    break;
+                }
+            }
 
             if ((int64_t) n_tokens == kQuadCheckTokens) {
                 // Dense [n_kv, n_tokens] masks and scores have two axes at least this large.

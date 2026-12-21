@@ -21,6 +21,7 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
     "muse": "templates/muse-spark.jinja"
   },
   "probes": {},
+  "libraries": {},
   "capabilities": {
     "settings": "inferssd-settings 1",
     "telemetry": 1,
@@ -60,7 +61,9 @@ GPU lane on integrated Vulkan GPUs. Without the `gpu_backends` field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
 machine's GPUs. Only `dsv` and `muse` select bundled chat templates by default.
-Other profiles use the chat template in their GGUF. Missing selected resources or incompatible
+Other profiles use the chat template in their GGUF. The optional `libraries` map
+names shared libraries shipped beside the server, such as `io` for
+`libinferssd_io`. Missing selected resources or incompatible
 contract versions fail before engine startup. The descriptor is an operator's
 explicit deployment contract, not a claim that untrusted binaries were verified.
 Normal process ownership, memory policy and runtime evidence checks still apply.
