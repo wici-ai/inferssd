@@ -512,6 +512,10 @@ struct llama_grammar_regex_ast {
         size_t start   = 0;
         size_t end     = 0;
         bool   matched = false;
+
+        bool operator==(const cap_span & o) const {
+            return matched == o.matched && (!matched || (start == o.start && end == o.end));
+        }
     };
 
     using cap_vec = std::vector<cap_span>;
@@ -699,11 +703,7 @@ struct llama_grammar_regex_ast {
             return false;
         }
         // Reclassify numeric escapes > n_captures and precompile byte masks.
-        bool has_positive_lookahead = false;
         for (auto & n : nodes) {
-            if (n.kind == NODE_GROUP && n.gkind == GROUP_POS_LOOKAHEAD) {
-                has_positive_lookahead = true;
-            }
             if (n.kind == NODE_BACKREF && n.backref_id > n_captures) {
                 n.kind       = NODE_ATOM;
                 n.backref_id = 0;
@@ -721,9 +721,18 @@ struct llama_grammar_regex_ast {
             }
         }
         collect_contained_caps(root);
-        // Only enable early exclusion pruning when no positive lookahead exists in the pattern;
-        // positive lookaheads observe the difference between nomatch (commit) and excluded (retry).
-        if (!has_positive_lookahead) {
+        // Only disable early exclusion pruning when a capturing positive lookahead exists;
+        // capture-free positive lookaheads commit on first success and never distinguish
+        // nomatch from excluded on retries.
+        bool has_capturing_positive_lookahead = false;
+        for (const auto & n : nodes) {
+            if (n.kind == NODE_GROUP && n.gkind == GROUP_POS_LOOKAHEAD &&
+                !nodes[n.children[0]].contained_caps.empty()) {
+                has_capturing_positive_lookahead = true;
+                break;
+            }
+        }
+        if (!has_capturing_positive_lookahead) {
             mark_prune_flags(root, /* in_repeat = */ false, /* in_cap = */ false);
         }
         return true;
@@ -1110,15 +1119,46 @@ struct llama_grammar_regex_ast {
                         }, ctx);
                 }
                 if (n.gkind == GROUP_POS_LOOKAHEAD) {
-                    // Per ECMA-262 §21.2.2.8, a positive lookahead commits on its first match and
-                    // does not backtrack when the outer continuation returns nomatch; however, when
-                    // the outer continuation rejects the match purely as an excluded replay start,
-                    // continue backtracking inside the lookahead for the next eligible match.
+                    const auto & la_caps_list = nodes[child].contained_caps;
+                    // A capture-free positive lookahead cannot alter pos or caps, so retrying
+                    // it can never change the continuation result: commit on first success and
+                    // propagate cont(pos, caps) once.
+                    if (la_caps_list.empty()) {
+                        cap_vec probe_caps = caps;
+                        bool child_matched = false;
+                        eval_ctx probe_ctx = { ctx.input, nullptr, ctx.steps, ctx.max_steps };
+                        const auto pr = eval(child, pos, probe_caps,
+                            [&](size_t, cap_vec &) -> match_result {
+                                child_matched = true;
+                                return match_result::matched;
+                            }, probe_ctx);
+                        if (pr == match_result::exhausted) {
+                            return match_result::exhausted;
+                        }
+                        if (!child_matched) {
+                            return match_result::nomatch;
+                        }
+                        return cont(pos, caps);
+                    }
+
+                    // Per ECMA-262 §21.2.2.8, a capturing positive lookahead commits on its first
+                    // match when the outer continuation returns nomatch, and retries on excluded
+                    // while deduplicating identical exported capture snapshots.
                     bool saw_excluded    = false;
                     bool la_stop_nomatch = false;
+                    std::vector<cap_vec> excluded_snapshots;
                     cap_vec la_caps      = caps;
                     const auto res = eval(child, pos, la_caps,
                         [&](size_t /* la_end */, cap_vec & inner_caps) -> match_result {
+                            cap_vec snap;
+                            snap.reserve(la_caps_list.size());
+                            for (const size_t cid : la_caps_list) {
+                                snap.push_back(inner_caps[cid]);
+                            }
+                            if (std::find(excluded_snapshots.begin(), excluded_snapshots.end(), snap) != excluded_snapshots.end()) {
+                                saw_excluded = true;
+                                return match_result::excluded;
+                            }
                             cap_vec outer_caps = inner_caps;
                             const auto r = cont(pos, outer_caps);
                             if (r == match_result::matched || r == match_result::exhausted) {
@@ -1126,6 +1166,7 @@ struct llama_grammar_regex_ast {
                             }
                             if (r == match_result::excluded) {
                                 saw_excluded = true;
+                                excluded_snapshots.push_back(std::move(snap));
                                 return match_result::excluded;
                             }
                             la_stop_nomatch = true;

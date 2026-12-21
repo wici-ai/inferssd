@@ -2803,6 +2803,8 @@ static void test_ctrl_token_tool_calls_analysis(testing & t) {
                 check_f9_ambiguous_suffix("F9 40x ambiguous suffix", "^.*?(<ctrl3>)(?:.|\\s)*$", 40);
                 check_f9_ambiguous_suffix("F9 40x ambiguous suffix inside lookahead", "^(?=.*?(<ctrl3>)(?:.|\\s)*$).*$", 40);
                 check_f9_ambiguous_suffix("F9 20x ambiguous suffix after preceding lookahead", "^.*?(?=.*)(<ctrl3>)(?:.|\\s)*$", 20);
+                check_f9_ambiguous_suffix("F11 100x after preceding lookahead", R"(^.*?(?=.*)(<ctrl3>)(?:.|\s)*$)", 100);
+                check_f9_ambiguous_suffix("F11 100x after capturing lookahead", R"(^.*?(?=.*($))(<ctrl3>)(?:.|\s)*$)", 100);
 
                 // Verify search-budget exhaustion is surfaced as an error (distinct from no match).
                 // Guard intermediate prefixes with (?=.*x$) so fast-path std::regex never fails
