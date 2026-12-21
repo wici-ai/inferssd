@@ -47,6 +47,12 @@ struct execution_policy {
     int ring_experts, const execution_policy & policy,
     const runtime_services * services, const ssd_expert_layout * layout,
     char * error, size_t error_size) noexcept;
+
+// Waits up to `timeout_ms` for the background I/O worker to finish issuing and
+// completing the active prefill lookahead plan without disturbing handover or
+// open host-ledger reservations. Returns true once idle, false on timeout.
+[[nodiscard]] GGML_BACKEND_API bool wait_lookahead_idle(
+    ssd_cpu_sink * sink, int timeout_ms) noexcept;
 }  // namespace testing
 }  // namespace cpu
 }  // namespace ssd

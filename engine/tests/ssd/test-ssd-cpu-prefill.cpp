@@ -1787,8 +1787,9 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
                         b12.weights.data(), b12.slots, b12.tokens, 2, 25, out.data(), &pst, error, sizeof(error)),
                         std::string(tc.name) + " stage layer 1: " + error);
                 const uint64_t staging_regs = slm_regs() - regs_before;
-                // Wait briefly for the I/O thread to land the 2 small (~40 KiB) staged reads before layer 2 handover.
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                // Wait for the I/O thread to land the 2 staged reads before layer 2 handover.
+                require(ssd::cpu::testing::wait_lookahead_idle(se.sink.get(), 5000),
+                        std::string(tc.name) + ": timed out waiting for lookahead worker");
                 require(ssd_cpu_prefill_run(se.prefill.get(), meta2.layer, b5612.x.data(), b5612.ids.data(),
                         b5612.weights.data(), b5612.slots, b5612.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
                         std::string(tc.name) + " stage layer 2: " + error);

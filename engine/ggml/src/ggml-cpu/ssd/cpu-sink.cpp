@@ -6336,6 +6336,16 @@ ssd_cpu_sink * create(int ring_experts, const execution_policy & policy,
         return nullptr;
     }
 }
+
+bool wait_lookahead_idle(ssd_cpu_sink * sink, int timeout_ms) noexcept {
+    if (!sink) { return false; }
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max(0, timeout_ms));
+    std::unique_lock<std::mutex> lock(sink->io_mutex);
+    return sink->io_cv.wait_until(lock, deadline, [&] {
+        return sink->io_done && !sink->lookahead.active;
+    });
+}
 }  // namespace testing
 }  // namespace cpu
 }  // namespace ssd

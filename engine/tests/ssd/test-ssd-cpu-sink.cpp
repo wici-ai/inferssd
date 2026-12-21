@@ -5326,8 +5326,9 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             stderr_capture capture;
             ssd_cpu_sink_prefill_hint(sink.get(), 2, dip_routes.data(), dip_tokens, dip_nslots);
             run_dip(0, hit_routes, dip_x, o1);
-            // Allow background lookahead reads to complete before layer 2 handover (windows are fixed above).
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            // Synchronize with background lookahead completion before layer 2 handover (windows are fixed above).
+            require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                    "lookahead_staging_before_trim: timed out waiting for lookahead worker");
             const auto st2 = run_dip(1, dip_routes, o1, o2);
             const std::string log = capture.read();
             const std::string l1 = "[ssd_cpu_prefill_lookahead] layer=1 ";
@@ -5462,7 +5463,9 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                 ssd_cpu_sink_prefill_hint(h.sink.get(), 2, dip_routes.data(), dip_tokens, dip_nslots);
                 run_f(0, hit_routes, dip_x, o1);
                 const uint64_t pending_l1 = pending_of(h);
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                        std::string("lookahead_fresh_preserve_affordable ") + tc.name +
+                        ": timed out waiting for lookahead worker");
                 const auto st2 = run_f(1, dip_routes, o1, o2);
                 const std::string log = capture.read();
                 const std::string l1 = "[ssd_cpu_prefill_lookahead] layer=1 ";
@@ -5550,7 +5553,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                     const std::vector<int32_t> seed_actual = { 0, 0, 0, 1 };
                     ssd_cpu_sink_prefill_hint(h.sink.get(), 2, hit_routes.data(), dip_tokens, dip_nslots);
                     run_d4(0, hit_routes, dip_x, o1);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                            "lookahead_fresh_trim_reservation: timed out waiting for seed lookahead worker");
                     run_d4(1, seed_actual, o1, o2);
                     const auto snap_seed = cache_snapshot(h.sink.get());
                     require(snap_seed.committed_bytes == dip_stride && snap_seed.valid_bytes == dip_stride,
@@ -5569,7 +5573,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                 ssd_cpu_sink_prefill_hint(h.sink.get(), 4, dip_routes.data(), dip_tokens, dip_nslots);
                 run_d4(2, hit_routes, dip_x, o3);
                 const uint64_t pending_l3 = pending_of(h);
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000),
+                        "lookahead_fresh_trim_reservation: timed out waiting for lookahead worker");
                 const auto st4 = run_d4(3, dip_routes, o3, o4);
                 const std::string log = capture.read();
                 const std::string l3 = "[ssd_cpu_prefill_lookahead] layer=3 ";
