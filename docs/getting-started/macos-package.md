@@ -69,8 +69,8 @@ all three are published, the release job attaches the archives, manifests and pi
 the GitHub release named by the version, which tags the commit when it is published. A version
 that is already a tag stops the run before anything is built. `APP_VERSIONING_TOKEN` is required.
 
-The [English release notes](../development/pr-digest.md) group the merged pull requests under
-Highlights and Performance, followed by Contributors. They include the version's introduction
+The [English release notes](../development/pr-digest.md) group key pull requests by topic under
+Highlights, followed by Performance and Contributors. They include the version's introduction
 from [CHANGELOG.md](../../CHANGELOG.md) when available. The release workflow saves a bilingual
 poster with English and Simplified Chinese views as an Actions artifact.
 
