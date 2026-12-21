@@ -3,13 +3,12 @@ import { MessageRole } from '$lib/enums';
 import { DatabaseService as db } from '$lib/services/database.service';
 import { ChatService } from '$lib/services/chat.service';
 import { filterByLeafNodeId, getMessageDisplayList } from '$lib/utils/branching';
-import { chatMessages, visible } from './model';
+import { chatMessages, thinkingParams, visible } from './model';
 
 export type Draft = { text: string; files: DatabaseMessageExtraTextFile[] };
 export const blank = (): Draft => ({ text: '', files: [] });
 
-// A run owns its thread even when the reader navigates elsewhere. Persist
-// a complete or interrupted reply once, not one IndexedDB write per token.
+// A run owns its thread even when the reader navigates elsewhere.
 export class Thread {
 	messages = $state.raw<DatabaseMessage[]>([]);
 	leaf = $state('');
@@ -36,7 +35,9 @@ export class Thread {
 		]);
 		if (!thread) return false;
 		this.messages = messages;
-		this.leaf = thread.currNode || '';
+		// Older cancelled queues can have a root but no saved selection.
+		this.leaf =
+			thread.currNode || messages.find((m: DatabaseMessage) => m.type === 'root')?.id || '';
 		return true;
 	}
 
@@ -82,15 +83,63 @@ export class Thread {
 				await this.load();
 			}
 			const path = filterByLeafNodeId(this.messages, parent);
+			let replyId = resume?.id;
+			let content = this.answer;
+			let writing: Promise<void> | undefined;
+			let writeError: unknown;
+
+			// Publish only committed text. Reload can destroy the page without
+			// running cleanup, so every checkpoint is a resumable reply.
+			const save = async (interrupted: boolean) => {
+				const reply = {
+					content,
+					reasoningContent: this.reasoning,
+					timings,
+					model,
+					interrupted,
+					timestamp: Date.now()
+				};
+				if (replyId) {
+					await db.updateMessage(replyId, reply);
+				} else {
+					const message = await db.createMessageBranch(
+						{
+							...reply,
+							convId: this.id,
+							type: 'text',
+							role: MessageRole.ASSISTANT,
+							parent,
+							children: []
+						},
+						parent
+					);
+					replyId = message.id;
+				}
+				this.answer = reply.content;
+			};
+			// Coalesce chunks received during a write. One writer owns the
+			// branch ID and finalization waits for it before clearing the flag.
+			const checkpoint = async () => {
+				try {
+					while (content !== this.answer) await save(true);
+				} catch (error) {
+					writeError = error;
+					controller.abort();
+				} finally {
+					writing = undefined;
+				}
+			};
 			try {
 				await ChatService.sendMessage(
 					chatMessages(path),
 					{
 						stream: true,
 						model,
-						custom:
-							effort && effort !== 'on' ? JSON.stringify({ reasoning_effort: effort }) : undefined,
-						onChunk: (chunk: string) => (this.answer += chunk),
+						custom: thinkingParams(effort),
+						onChunk: (chunk: string) => {
+							content += chunk;
+							if (!writing && content.trim()) writing = checkpoint();
+						},
 						onReasoningChunk: (chunk: string) => (this.reasoning += chunk),
 						onTimings: (data?: ChatMessageTimings) => {
 							if (data) timings = data;
@@ -102,34 +151,15 @@ export class Thread {
 					this.id,
 					controller.signal
 				);
-				if ((!complete || !this.answer.trim()) && !controller.signal.aborted)
-					this.error = 'incomplete';
+				if ((!complete || !content.trim()) && !controller.signal.aborted) this.error = 'incomplete';
 			} catch (error) {
 				if (!controller.signal.aborted)
 					this.error = error instanceof Error ? error.message : String(error);
 			}
-			if (this.answer.trim()) {
-				const reply = {
-					content: this.answer,
-					reasoningContent: this.reasoning,
-					timings,
-					model,
-					interrupted: !complete,
-					timestamp: Date.now()
-				};
-				if (resume) await db.updateMessage(resume.id, reply);
-				else
-					await db.createMessageBranch(
-						{
-							...reply,
-							convId: this.id,
-							type: 'text',
-							role: MessageRole.ASSISTANT,
-							parent,
-							children: []
-						},
-						parent
-					);
+			await writing;
+			if (writeError) throw writeError;
+			if (replyId) {
+				if (complete) await save(false);
 				await this.load();
 			} else if (controller.signal.aborted) {
 				this.error = 'stopped';

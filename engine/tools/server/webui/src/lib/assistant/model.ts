@@ -16,6 +16,16 @@ export function thinkingOptions(info: ApiLlamaCppServerProps['reasoning']) {
 	return choices.length > 1 ? choices : [];
 }
 
+// The top-level field triggers the server's effort resolver. The template
+// field preserves the exact advertised mode (client "low" can mean Off).
+export function thinkingParams(effort: string) {
+	if (!effort || effort === 'on') return undefined;
+	return JSON.stringify({
+		reasoning_effort: effort,
+		chat_template_kwargs: effort === 'none' ? undefined : { reasoning_effort: effort }
+	});
+}
+
 // Only text and explicitly attached text files belong in this client. Never replay
 // hidden system prompts, tools, MCP payloads or reasoning from older conversations.
 export function chatMessages(path: readonly DatabaseMessage[]): ApiChatMessageData[] {

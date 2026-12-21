@@ -180,3 +180,177 @@ test('an authenticated server requires its key before sending', async ({ page })
 	await expect(page.locator('.model')).toHaveText('test-model');
 	expect(requests).toHaveLength(0);
 });
+
+// A fulfilled Playwright route closes its body immediately. Keep the first
+// stream open after visible text so Stop and reload happen before [DONE].
+async function holdFirstReply(page: Page) {
+	await page.addInitScript(() => {
+		const fetch = window.fetch.bind(window);
+		window.fetch = async (url, init) => {
+			const response = await fetch(url, init);
+			if (!response.url.endsWith('/v1/chat/completions') || sessionStorage.getItem('held'))
+				return response;
+			sessionStorage.setItem('held', 'yes');
+			const encoder = new TextEncoder();
+			const stream = new ReadableStream({
+				start(controller) {
+					for (const content of ['Partial', ' reply']) {
+						const data = JSON.stringify({ choices: [{ delta: { content } }] });
+						controller.enqueue(encoder.encode('data: ' + data + '\n\n'));
+					}
+					init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+				}
+			});
+			return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+		};
+	});
+}
+
+async function startPartial(page: Page) {
+	await page.goto('/');
+	await page.getByLabel('Thinking', { exact: true }).selectOption('high');
+	await page.getByLabel('Message', { exact: true }).fill('First');
+	await page.getByTitle('Send message').click();
+	await expect(page.locator('article[aria-busy=true] .markdown')).toHaveText('Partial reply');
+}
+
+for (const stop of [false, true]) {
+	test(
+		'one reply survives ' + (stop ? 'Stop then reload' : 'reload during streaming'),
+		async ({ page }) => {
+			const requests = await server(page);
+			await holdFirstReply(page);
+			await startPartial(page);
+			const resume = page.getByText('Continue', { exact: true });
+			if (stop) {
+				await page.getByTitle('Stop').click();
+				await expect(resume).toBeEnabled();
+			}
+			await page.reload();
+			await expect(page.locator('.markdown')).toHaveText('Partial reply');
+			await expect(resume).toBeEnabled();
+			expect(requests).toHaveLength(1);
+
+			const thinking = page.getByLabel('Thinking', { exact: true });
+			await thinking.selectOption('high');
+			await resume.click();
+			await expect(page.getByTitle('Regenerate')).toBeEnabled();
+			expect(requests[1]).toMatchObject({
+				reasoning_effort: 'none',
+				messages: [
+					{ role: 'user', content: 'First' },
+					{ role: 'assistant', content: 'Partial reply' }
+				]
+			});
+			expect(requests[1]).not.toHaveProperty('chat_template_kwargs');
+			await expect(thinking).toHaveValue('high');
+			await page.reload();
+			await expect(page.locator('.markdown')).toContainText('Partial replyAnswer 2');
+			await expect(page.locator('article')).toHaveCount(2);
+			await expect(resume).toHaveCount(0);
+			await expect(page.getByTitle('Previous version')).toHaveCount(0);
+			expect(requests).toHaveLength(2);
+		}
+	);
+}
+
+test('always-thinking models recover by regenerating from the user message', async ({ page }) => {
+	const requests = await server(page);
+	await page.route('**/props', (route) =>
+		route.fulfill({ json: { ...props, reasoning: { ...props.reasoning, can_turn_off: false } } })
+	);
+	await holdFirstReply(page);
+	await startPartial(page);
+	await page.getByTitle('Stop').click();
+	await expect(page.getByTitle('Regenerate')).toBeEnabled();
+	await expect(page.getByText('Continue', { exact: true })).toHaveCount(0);
+	await page.getByTitle('Regenerate').click();
+	await expect(page.locator('.markdown strong')).toHaveText('2');
+	expect(requests[1]).toMatchObject({
+		messages: [{ role: 'user', content: 'First' }],
+		chat_template_kwargs: { reasoning_effort: 'high' }
+	});
+});
+
+test('native low is distinct from Off on a model with Qwen4 efforts', async ({ page }) => {
+	const requests = await server(page);
+	await page.route('**/props', (route) =>
+		route.fulfill({
+			json: {
+				...props,
+				reasoning: { can_turn_off: true, efforts: ['xhigh', 'high', 'low'], default_effort: 'high' }
+			}
+		})
+	);
+	await page.goto('/');
+	await page.getByLabel('Thinking', { exact: true }).selectOption('low');
+	await page.getByLabel('Message', { exact: true }).fill('Test low');
+	await page.getByTitle('Send message').click();
+	await expect(page.getByTitle('Regenerate')).toBeEnabled();
+	expect(requests[0]).toMatchObject({
+		reasoning_effort: 'low',
+		chat_template_kwargs: { reasoning_effort: 'low' }
+	});
+	await page.getByLabel('Thinking', { exact: true }).selectOption('none');
+	await page.getByTitle('Regenerate').click();
+	await expect(page.locator('.markdown strong')).toHaveText('2');
+	expect(requests[1].reasoning_effort).toBe('none');
+	expect(requests[1]).not.toHaveProperty('chat_template_kwargs');
+});
+
+test('a cancelled first queued turn can be reopened and sent after reload', async ({ page }) => {
+	const requests = await server(page);
+	await holdFirstReply(page);
+	await startPartial(page);
+	await page.getByRole('navigation').getByTitle('New chat').click();
+	await expect(page.locator('h1')).toBeVisible();
+	const input = page.getByLabel('Message', { exact: true });
+	await input.fill('Cancel me');
+	await page.getByTitle('Send message').click();
+	await page.locator('.queue').getByTitle('Cancel').click();
+	await expect(page.locator('.queue')).toHaveCount(0);
+	await page.reload();
+	await expect(page.getByTitle('Rename', { exact: true })).toBeVisible();
+	await input.fill('Second');
+	await page.getByTitle('Send message').click();
+	await expect(page.locator('.markdown strong')).toHaveText('2');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	expect(requests[1].messages).toEqual([{ role: 'user', content: 'Second' }]);
+});
+
+test('a delayed tutorial prompt sends once without taking the live draft or its file', async ({
+	page
+}) => {
+	const requests = await server(page);
+	await page.route('**/props', (route) =>
+		route.request().headers().authorization === 'Bearer test-key'
+			? route.fulfill({ json: props })
+			: route.fulfill({ status: 401 })
+	);
+	await page.goto('/?q=lesson');
+	const key = page.getByPlaceholder('Server API key');
+	await expect(key).toBeVisible();
+	const input = page.getByLabel('Message', { exact: true });
+	await input.fill('Separate draft');
+	await page
+		.locator('input[type=file]')
+		.setInputFiles({
+			name: 'draft.txt',
+			mimeType: 'text/plain',
+			buffer: Buffer.from('separate note')
+		});
+	await expect(page.locator('.file')).toContainText('draft.txt');
+	await key.fill('test-key');
+	await page.getByRole('button', { name: 'Connect', exact: true }).click();
+	await expect(page.getByTitle('Regenerate')).toBeEnabled();
+	expect(requests).toHaveLength(1);
+	expect(requests[0].messages).toEqual([{ role: 'user', content: 'lesson' }]);
+	await expect(input).toHaveValue('Separate draft');
+	await expect(page.locator('.file')).toContainText('draft.txt');
+	await page.getByTitle('Send message').click();
+	await expect(page.locator('.markdown strong').last()).toHaveText('2');
+	expect(JSON.stringify(requests[1].messages)).toContain('separate note');
+	await page.reload();
+	await expect(page.locator('.markdown strong').last()).toHaveText('2');
+	expect(requests).toHaveLength(2);
+});

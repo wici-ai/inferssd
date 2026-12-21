@@ -69,6 +69,9 @@
 	let apiKey = $state('');
 	let effort = $state('');
 	let choices = $derived(thinkingOptions(props?.reasoning));
+	// The server cannot prefill an assistant message while thinking. Models
+	// that require thinking can still regenerate from the original prompt.
+	let canContinue = $derived(!props?.reasoning || props.reasoning.can_turn_off);
 	let notice = $state('');
 	let copied = $state('');
 	let scrollArea: HTMLElement = $state()!;
@@ -206,10 +209,7 @@
 		if (ready && !current.id && !historyOpen && handoff) {
 			const text = handoff;
 			handoff = '';
-			untrack(() => {
-				current.draft.text = text;
-				void send();
-			});
+			untrack(() => void send({ text, files: [] }));
 		}
 	});
 
@@ -284,10 +284,11 @@
 		input.style.height = input.scrollHeight + 'px';
 	}
 
-	async function send() {
-		if (!ready || !current.draft.text.trim()) return;
-		const draft = $state.snapshot(current.draft);
+	async function send(lesson?: Draft) {
+		if (!ready) return;
+		const draft = lesson ?? $state.snapshot(current.draft);
 		draft.text = draft.text.trim();
+		if (!draft.text) return;
 		notice = '';
 		busy = true;
 		try {
@@ -295,11 +296,14 @@
 				const chat = await db.createConversation(Array.from(draft.text).slice(0, 60).join(''));
 				const thread = new Thread(chat.id);
 				thread.leaf = await db.createRootMessage(chat.id);
+				await db.updateCurrentNode(chat.id, thread.leaf);
+				// A delayed handoff must not consume text or files entered during connection.
+				if (lesson) thread.draft = current.draft;
 				current = thread;
 				await refresh();
 				await goto('#/chat/' + chat.id);
 			}
-			current.draft = blank();
+			if (!lesson) current.draft = blank();
 			if (active) queued.push({ thread: current, draft, effort });
 			else void run(current, current.leaf, draft);
 			await tick();
@@ -308,7 +312,7 @@
 				input.focus();
 			}
 		} catch {
-			current.draft = draft;
+			if (!lesson) current.draft = draft;
 			storageError();
 		} finally {
 			busy = false;
@@ -322,12 +326,13 @@
 		resume?: DatabaseMessage,
 		choice = effort
 	) {
-		if (active || status !== 'ready') return;
+		if (active || status !== 'ready' || (resume && !canContinue)) return;
 		follow = true;
 		active = thread;
 		editing = '';
 		try {
-			await thread.generate(model, choice, parent, draft, resume);
+			const requestEffort = resume && props?.reasoning?.can_turn_off ? 'none' : choice;
+			await thread.generate(model, requestEffort, parent, draft, resume);
 			await refresh();
 		} catch {
 			storageError();
@@ -613,7 +618,7 @@
 												disabled={!!active || !ready}
 												onclick={() => retry(m)}><RotateCw /></button
 											>
-											{#if m.interrupted && m.id === current.last?.id}<button
+											{#if canContinue && m.interrupted && m.id === current.last?.id}<button
 													disabled={!!active || !ready}
 													onclick={() => run(current, m.id, undefined, m)}><Play />Continue</button
 												>{/if}
