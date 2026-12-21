@@ -3150,10 +3150,11 @@ static bool ggml_vk_admit_device_local_alloc(
         const uint64_t prev_budget = budget_bytes;
         const uint64_t prev_usage  = usage_bytes;
         size_t freed = 0;
+        const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(budget_bytes, usage_bytes, need_bytes);
         if (device_lock) {
             device_lock->unlock();
         }
-        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, deficit, &freed);
+        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, reclaim_req, &freed);
         if (device_lock) {
             device_lock->lock();
         }
@@ -19236,6 +19237,62 @@ static size_t ggml_backend_vk_buffer_get_commit_granularity(ggml_backend_buffer_
         : size_t(1);
 }
 
+static size_t ggml_backend_vk_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return size_t(1);
+}
+
+static bool ggml_backend_vk_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !dev->context || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    *out_free_bytes    = 0;
+    *out_overage_bytes = 0;
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    const vk_device device = ggml_vk_get_device(ctx->device);
+    if (!device) {
+        return false;
+    }
+    if (device->uma || device->allow_sysmem_fallback) {
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_vk_get_device_memory(static_cast<int>(ctx->device), &free_bytes, &total_bytes);
+        *out_free_bytes    = free_bytes;
+        *out_overage_bytes = 0;
+        return true;
+    }
+    if (device->idx >= vk_instance.device_supports_membudget.size() ||
+        !vk_instance.device_supports_membudget[device->idx]) {
+        return false;
+    }
+    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+    vk::MemoryRequirements any_req = {};
+    any_req.memoryTypeBits = UINT32_MAX;
+    uint32_t heap_idx = UINT32_MAX;
+    for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
+        const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &any_req, flags);
+        if (!mtypes.empty()) {
+            heap_idx = mem_props.memoryTypes[mtypes.front()].heapIndex;
+            break;
+        }
+    }
+    uint64_t budget_bytes = 0;
+    uint64_t usage_bytes  = 0;
+    if (heap_idx == UINT32_MAX || !ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
+        return false;
+    }
+    if (usage_bytes <= budget_bytes) {
+        *out_free_bytes    = static_cast<size_t>(std::min<uint64_t>(budget_bytes - usage_bytes, SIZE_MAX));
+        *out_overage_bytes = 0;
+    } else {
+        *out_free_bytes    = 0;
+        *out_overage_bytes = static_cast<size_t>(std::min<uint64_t>(usage_bytes - budget_bytes, SIZE_MAX));
+    }
+    return true;
+}
+
 static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return ssd::gpu::graph_lane_provider();
@@ -20309,6 +20366,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_dev_get_admission_headroom;
     }
     if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_buft_get_last_alloc_failure;

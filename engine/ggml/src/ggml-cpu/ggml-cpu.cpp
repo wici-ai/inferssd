@@ -703,6 +703,25 @@ static size_t ggml_backend_cpu_buffer_get_commit_granularity(ggml_backend_buffer
         ggml_backend_cpu_growable_page() : size_t(1);
 }
 
+static size_t ggml_backend_cpu_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    return (buft && buft->iface.alloc_buffer == ggml_backend_cpu_growable_type_alloc_buffer) ?
+        ggml_backend_cpu_growable_page() : size_t(1);
+}
+
+static bool ggml_backend_cpu_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+    *out_free_bytes    = free_bytes;
+    *out_overage_bytes = 0;
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
 
@@ -1049,6 +1068,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
         return (void *)ggml_backend_cpu_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cpu_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cpu_dev_get_admission_headroom;
     }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;

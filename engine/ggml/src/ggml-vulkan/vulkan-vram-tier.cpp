@@ -1107,11 +1107,8 @@ struct vk_tier {
             if (total > 0) {
                 const size_t reserve = watermark ? (watermark_low_mib << 20) : 0;
                 constexpr size_t vk_page_bytes = size_t(2) << 20;
-                const size_t req_aligned = requested > (SIZE_MAX - (vk_page_bytes - 1))
-                    ? SIZE_MAX
-                    : align_up(requested, vk_page_bytes);
-                const size_t need = req_aligned > SIZE_MAX - reserve ? SIZE_MAX : req_aligned + reserve;
-                const size_t shortfall = need > free_bytes ? need - free_bytes : 0;
+                const size_t shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
+                    requested, free_bytes, reserve, vk_page_bytes);
                 n_blocks = blocks_for_shortfall(shortfall, blocks.size());
             }
         }
@@ -1479,69 +1476,75 @@ struct vk_tier {
             }
         } guard{ this, prev_armed };
 
-        const auto input_req = ssd::gpu::vk_prefill_min_input_requirement(
-            gpu_prefill_gather_ok, ntokens, x_rows, x_need, idx_need, in_need, buft_max_size);
-        const bool out_possible = (buft_max_size == 0 || out_need <= buft_max_size);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto get_fail = reg
+            ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
+                  ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
+            : nullptr;
 
-        auto capture_dev_alloc_failure = [&](bool remaining_possible, size_t remaining_mandatory_bytes) {
-            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            auto get_fail = reg
-                ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
-                      ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
-                : nullptr;
-            ggml_backend_alloc_failure_info info = {};
-            const bool have_info = get_fail != nullptr && get_fail(dev_buft, &info);
-            last_pass_fail = ssd::gpu::vk_prefill_pass_failure(
-                info, have_info, remaining_possible, remaining_mandatory_bytes);
+        const ssd::gpu::vk_prefill_mandatory_spec spec = {
+            gpu_prefill_gather_ok, ntokens, x_rows,
+            work_need, out_need, x_need, idx_need, in_need, buft_max_size,
         };
+        ssd::gpu::vk_prefill_mandatory_allocs<ggml_backend_buffer_t> mandatory = {};
+        bool failed_input = false;
+        const bool ok_mandatory = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+            spec,
+            [&](size_t bytes) -> ggml_backend_buffer_t {
+                return ggml_backend_buft_alloc_buffer(dev_buft, bytes);
+            },
+            [](ggml_backend_buffer_t buf) {
+                ggml_backend_buffer_free(buf);
+            },
+            [&](ggml_backend_alloc_failure_info * info) -> bool {
+                return get_fail != nullptr && get_fail(dev_buft, info);
+            },
+            mandatory,
+            last_pass_fail,
+            &failed_input);
+        if (!ok_mandatory) {
+            free_prefill_buffers();
+            throw std::runtime_error(failed_input
+                ? "Vulkan VRAM tier cannot allocate prefill input buffer"
+                : "Vulkan VRAM tier cannot allocate prefill working buffers");
+        }
 
-        prefill_work_buf = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
-        if (!prefill_work_buf) {
-            const size_t rem = out_need > SIZE_MAX - input_req.min_bytes
-                ? SIZE_MAX
-                : out_need + input_req.min_bytes;
-            capture_dev_alloc_failure(out_possible && input_req.possible, rem);
-            free_prefill_buffers();
-            throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
-        }
-        prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
-        if (!prefill_out_buf) {
-            capture_dev_alloc_failure(input_req.possible, input_req.min_bytes);
-            free_prefill_buffers();
-            throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
-        }
-        prefill_work_bytes = work_need;
-        prefill_out_bytes = out_need;
+        prefill_work_buf      = mandatory.work;
+        prefill_work_bytes    = work_need;
+        prefill_out_buf       = mandatory.out;
+        prefill_out_bytes     = out_need;
         prefill_reserved_rows = rows;
+        if (mandatory.x) {
+            prefill_x_buf   = mandatory.x;
+            prefill_x_bytes = x_need;
+            prefill_x_rows  = x_rows;
+        }
+        if (mandatory.idx) {
+            prefill_idx_buf   = mandatory.idx;
+            prefill_idx_bytes = idx_need;
+        }
+        if (mandatory.in) {
+            prefill_in_buf   = mandatory.in;
+            prefill_in_bytes = in_need;
+        }
 
-        // Best-effort index, route-weight, and post-norm metadata buffers (used by both GPU gather and GPU scatter-add).
-        prefill_idx_buf = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
-        if (prefill_idx_buf) { prefill_idx_bytes = idx_need; }
-        prefill_w_buf = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
-        if (prefill_w_buf) { prefill_w_bytes = w_need; }
-        prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
-        if (prefill_norm_buf) { prefill_norm_bytes = norm_need; }
-
-        // Best-effort GPU input gather & device-resident FP32 accumulator (fall back cleanly to CPU path if unavailable).
-        if (gpu_prefill_gather_ok && prefill_idx_buf && x_need <= buft_max_size) {
+        // Best-effort metadata, optional sub-chunk GPU gather, and FP32 accumulator are allocated
+        // strictly AFTER the mandatory input path so they can never crowd out prefill_in_buf.
+        if (!prefill_idx_buf) {
+            prefill_idx_buf = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
+            if (prefill_idx_buf) { prefill_idx_bytes = idx_need; }
+        }
+        if (!prefill_x_buf && gpu_prefill_gather_ok && prefill_idx_buf && x_need <= buft_max_size) {
             prefill_x_buf = ggml_backend_buft_alloc_buffer(dev_buft, x_need);
             if (prefill_x_buf) {
                 prefill_x_bytes = x_need;
                 prefill_x_rows = x_rows;
             }
         }
-        // Allocate CPU-gathered prefill_in_buf eagerly when GPU gather is unavailable or when
-        // the reserved pass exceeds prefill_x_rows, so long prefills never attempt a lazy
-        // allocation inside a live layer while VRAM is tight and the reclaimer is disarmed.
-        if (!prefill_x_buf || ntokens > prefill_x_rows) {
-            prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
-            if (!prefill_in_buf) {
-                capture_dev_alloc_failure(true, 0);
-                free_prefill_buffers();
-                throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill input buffer");
-            }
-            prefill_in_bytes = in_need;
-        }
+        prefill_w_buf = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
+        if (prefill_w_buf) { prefill_w_bytes = w_need; }
+        prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
+        if (prefill_norm_buf) { prefill_norm_bytes = norm_need; }
         if (prefill_idx_buf && prefill_w_buf && acc_need <= buft_max_size) {
             prefill_acc_buf = ggml_backend_buft_alloc_buffer(dev_buft, acc_need);
             if (prefill_acc_buf) {

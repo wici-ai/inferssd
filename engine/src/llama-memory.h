@@ -494,11 +494,12 @@ struct llama_memory_i {
 
     // Compress one resident GPU F16 KV layer in-place to RESIDENT Q8_0 (+Hadamard) without spilling off-device.
     // When `dev` is non-null, restricts selection to layers whose home device is `dev`.
-    // When `out_freed_bytes` is non-null, only selects resident layers whose commitment rounding actually
-    // releases > 0 device bytes and writes the actual committed device bytes freed.
+    // When `out_freed_bytes` is non-null, only selects resident layers whose replacement can stay resident
+    // under strict admission and whose pool has net positive release, writing the exact signed net device
+    // bytes released (including newly allocated rotation storage on the affected pool).
     virtual bool compress_one_device_f16_layer(
             ggml_backend_dev_t dev = nullptr,
-            size_t * out_freed_bytes = nullptr) {
+            int64_t * out_freed_bytes = nullptr) {
         (void) dev;
         if (out_freed_bytes) { *out_freed_bytes = 0; }
         return false;

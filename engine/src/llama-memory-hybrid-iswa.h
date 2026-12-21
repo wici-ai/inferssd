@@ -81,7 +81,7 @@ public:
     bool can_spill() const override { return mem_attn->can_spill(); }
     bool has_compressible_device_f16_layers() const override { return mem_attn->has_compressible_device_f16_layers(); }
     size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const override { return mem_attn->reclaimable_device_f16_bytes(dev); }
-    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, size_t * out_freed_bytes = nullptr) override {
+    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, int64_t * out_freed_bytes = nullptr) override {
         return mem_attn->compress_one_device_f16_layer(dev, out_freed_bytes);
     }
     bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }

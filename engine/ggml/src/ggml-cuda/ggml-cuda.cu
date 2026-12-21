@@ -7862,6 +7862,46 @@ static size_t ggml_backend_cuda_buffer_get_commit_granularity(ggml_backend_buffe
     return ggml_cuda_memory_is_unified(ctx->device) ? size_t(1) : ssd::gpu::device_pages(1);
 }
 
+static size_t ggml_backend_cuda_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    if (!buft || !ggml_backend_buft_is_cuda(buft)) {
+        return 1;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_type_context *>(buft->context);
+    return ggml_cuda_memory_is_unified(ctx->device) ? size_t(1) : ssd::gpu::device_pages(1);
+}
+
+static bool ggml_backend_cuda_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !dev->context || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    *out_free_bytes    = 0;
+    *out_overage_bytes = 0;
+    const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
+    size_t free_bytes = 0, total_bytes = 0;
+    if (ggml_cuda_memory_info(device, &free_bytes, &total_bytes) != cudaSuccess) {
+        return false;
+    }
+    if (ggml_cuda_memory_is_unified(device)) {
+        *out_free_bytes    = free_bytes;
+        *out_overage_bytes = 0;
+        return true;
+    }
+    const size_t reserve = std::max(g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed),
+                                    g_cuda_context_reserves.maximum(device));
+    const size_t available = ggml_cuda_free_under_reserve(device, free_bytes);
+    if (available >= reserve) {
+        *out_free_bytes    = available - reserve;
+        *out_overage_bytes = 0;
+    } else {
+        *out_free_bytes    = 0;
+        *out_overage_bytes = reserve - available;
+    }
+    return true;
+}
+
 struct ggml_cuda_kv_copy_pool {
     static constexpr int kMaxHelpers = 7; // + caller thread = up to 8 threads total
 
@@ -8517,6 +8557,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_dev_get_admission_headroom;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return (void *)ggml_backend_cuda_device_shares_host_memory;

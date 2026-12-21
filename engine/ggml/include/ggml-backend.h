@@ -365,6 +365,8 @@ extern "C" {
     #define GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME      "ggml_backend_get_last_reserve_failure"
     #define GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME   "ggml_backend_buft_get_last_alloc_failure"
     #define GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME "ggml_backend_buffer_get_commit_granularity"
+    #define GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME    "ggml_backend_buft_get_alloc_granularity"
+    #define GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME    "ggml_backend_dev_get_admission_headroom"
 
     typedef bool (*ggml_backend_get_last_reserve_failure_fn)(
         ggml_backend_t backend, struct ggml_backend_alloc_failure_info * out);
@@ -372,6 +374,10 @@ extern "C" {
         ggml_backend_buffer_type_t buft, struct ggml_backend_alloc_failure_info * out);
     typedef size_t (*ggml_backend_buffer_get_commit_granularity_fn)(
         ggml_backend_buffer_t buffer);
+    typedef size_t (*ggml_backend_buft_get_alloc_granularity_fn)(
+        ggml_backend_buffer_type_t buft);
+    typedef bool (*ggml_backend_dev_get_admission_headroom_fn)(
+        ggml_backend_dev_t dev, size_t * out_free_bytes, size_t * out_overage_bytes);
 
     struct ggml_backend_sched_reserve_failure_info {
         enum ggml_backend_sched_reserve_failure kind;

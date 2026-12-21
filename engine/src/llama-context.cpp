@@ -2836,7 +2836,7 @@ void llama_context::sched_reserve() {
                 if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
                     const uint64_t reclaimable = memory->reclaimable_device_f16_bytes(dev);
                     if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
-                        size_t freed = 0;
+                        int64_t freed = 0;
                         compressed = memory->compress_one_device_f16_layer(dev, &freed) && freed > 0;
                     }
                 } else if (last_reserve_failure.host_constrained && kv_spill_budget) {
@@ -2849,7 +2849,7 @@ void llama_context::sched_reserve() {
                     }
                     if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
                         for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
-                            size_t freed = 0;
+                            int64_t freed = 0;
                             if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                                 compressed = true;
                                 break;
@@ -6917,7 +6917,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         bool compressed = false;
         for (const auto & [dev, need] : shared_bytes) {
             (void) need;
-            size_t freed = 0;
+            int64_t freed = 0;
             if (memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                 compressed = true;
                 break;
@@ -6925,7 +6925,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         }
         if (!compressed && kv_spill_budget) {
             for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
-                size_t freed = 0;
+                int64_t freed = 0;
                 if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                     compressed = true;
                     break;
@@ -7000,19 +7000,30 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                         compressed = try_compress_shared_kv(true, pass_fail.deficit_bytes);
                     } else if (failed_pass_exec_dev != nullptr && !kv_pinned_tuner_reserving_alt && memory) {
                         uint64_t remaining_deficit = pass_fail.deficit_bytes;
+                        int64_t total_net_freed = 0;
                         if (memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
                             while (remaining_deficit > 0 &&
                                     memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
-                                size_t freed = 0;
-                                if (!memory->compress_one_device_f16_layer(failed_pass_exec_dev, &freed) || freed == 0) {
+                                int64_t freed = 0;
+                                if (!memory->compress_one_device_f16_layer(failed_pass_exec_dev, &freed)) {
                                     break;
                                 }
-                                compressed = true;
-                                remaining_deficit = uint64_t(freed) >= remaining_deficit
-                                    ? 0
-                                    : remaining_deficit - uint64_t(freed);
+                                total_net_freed += freed;
+                                if (freed > 0) {
+                                    remaining_deficit = uint64_t(freed) >= remaining_deficit
+                                        ? 0
+                                        : remaining_deficit - uint64_t(freed);
+                                } else if (freed < 0) {
+                                    const uint64_t cost = uint64_t(-freed);
+                                    remaining_deficit = cost > UINT64_MAX - remaining_deficit
+                                        ? UINT64_MAX
+                                        : remaining_deficit + cost;
+                                } else {
+                                    break;
+                                }
                             }
                         }
+                        compressed = total_net_freed > 0;
                         if (compressed) {
                             host_note_memory_change();
                         }
@@ -7134,20 +7145,23 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             uint64_t shortfall = device_full_shortfall(bytes, keep, free);
             if (!kv_pinned_tuner_reserving_alt && memory && shortfall > 0 &&
                     memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
-                bool compressed_any = false;
+                int64_t total_net_freed = 0;
                 while (bytes > avail &&
                         memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
-                    size_t freed = 0;
-                    if (!memory->compress_one_device_f16_layer(dev, &freed) || freed == 0) {
+                    int64_t freed = 0;
+                    if (!memory->compress_one_device_f16_layer(dev, &freed)) {
                         break;
                     }
-                    compressed_any = true;
+                    total_net_freed += freed;
                     ggml_backend_dev_memory(dev, &free, &total);
                     if (total > 0 && free > total) { free = 0; }
                     avail     = free > keep ? free - keep : 0;
                     shortfall = device_full_shortfall(bytes, keep, free);
+                    if (freed == 0) {
+                        break;
+                    }
                 }
-                if (compressed_any) {
+                if (total_net_freed > 0) {
                     host_note_memory_change();
                     room_ticket.cancel();
                     rollback_pass();
@@ -7235,19 +7249,30 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             bool compressed = false;
             if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
                 uint64_t remaining_deficit = last_reserve_failure.shortfall_bytes;
+                int64_t total_net_freed = 0;
                 if (memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
                     while (remaining_deficit > 0 &&
                             memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
-                        size_t freed = 0;
-                        if (!memory->compress_one_device_f16_layer(dev, &freed) || freed == 0) {
+                        int64_t freed = 0;
+                        if (!memory->compress_one_device_f16_layer(dev, &freed)) {
                             break;
                         }
-                        compressed = true;
-                        remaining_deficit = uint64_t(freed) >= remaining_deficit
-                            ? 0
-                            : remaining_deficit - uint64_t(freed);
+                        total_net_freed += freed;
+                        if (freed > 0) {
+                            remaining_deficit = uint64_t(freed) >= remaining_deficit
+                                ? 0
+                                : remaining_deficit - uint64_t(freed);
+                        } else if (freed < 0) {
+                            const uint64_t cost = uint64_t(-freed);
+                            remaining_deficit = cost > UINT64_MAX - remaining_deficit
+                                ? UINT64_MAX
+                                : remaining_deficit + cost;
+                        } else {
+                            break;
+                        }
                     }
                 }
+                compressed = total_net_freed > 0;
                 if (!compressed) {
                     last_reserve_failure.kv_compression_feasible = false;
                 }

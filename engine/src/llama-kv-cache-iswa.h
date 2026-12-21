@@ -104,7 +104,7 @@ public:
         const size_t b = kv_swa->reclaimable_device_f16_bytes(dev);
         return b > SIZE_MAX - a ? SIZE_MAX : a + b;
     }
-    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, size_t * out_freed_bytes = nullptr) override {
+    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, int64_t * out_freed_bytes = nullptr) override {
         return kv_base->compress_one_device_f16_layer(dev, out_freed_bytes) ||
                kv_swa->compress_one_device_f16_layer(dev, out_freed_bytes);
     }
