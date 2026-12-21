@@ -576,3 +576,339 @@ def test_cli_diffusion_isolated_read_invalid_range(tmp_path, capsys):
         cli_main(["diffusion", "isolated-read", str(sample), "--offset", "10"])
     assert error.value.code == 2
     assert "select a nonempty range" in capsys.readouterr().err
+
+
+def test_final_scope_check_failure_invalidates_comparison_and_preserves_evidence(
+    tmp_path, monkeypatch
+):
+    """F5: Mid-run cgroup limit drift fails wrapper, clears limits_verified, and blocks summary."""
+    from inferssd.platform.resources import inspect_linux_cgroup_scope as real_inspect
+
+    mount = tmp_path / "cgroup"
+    parent = mount / "user.slice"
+    leaf = parent / "stage1.scope"
+    leaf.mkdir(parents=True)
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/user.slice/stage1.scope\n", encoding="utf-8")
+
+    limit_bytes = 11 * 2**30
+    (parent / "memory.max").write_text("max\n", encoding="utf-8")
+    (parent / "memory.swap.max").write_text("max\n", encoding="utf-8")
+    (parent / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+    (leaf / "memory.max").write_text(f"{limit_bytes}\n", encoding="utf-8")
+    (leaf / "memory.swap.max").write_text("0\n", encoding="utf-8")
+    (leaf / "memory.current").write_text("4096\n", encoding="utf-8")
+    (leaf / "memory.peak").write_text("8192\n", encoding="utf-8")
+    (leaf / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+
+    monkeypatch.setattr(telemetry, "pid_cgroup", lambda pid="self": leaf)
+    monkeypatch.setattr(
+        telemetry,
+        "inspect_linux_cgroup_scope",
+        lambda budget, **kw: real_inspect(budget, mount=mount, proc_cgroup_path=proc_cg, **kw),
+    )
+
+    out_dir = tmp_path / "run_out"
+
+    # Simulate systemd_user_scope launching telemetry.worker in-process against our cgroup fixture.
+    # The child writes a completed H3 driver_result.json and widens memory.max from 11 to 22 GiB.
+    real_popen = subprocess.Popen
+
+    class _FakeOuterPopen:
+        def __init__(self, cmd, **kwargs):
+            self._cmd = cmd
+            self._env = kwargs.get("env", {})
+            self.pid = os.getpid()
+            self.returncode = None
+            self._ran = False
+
+        def _run_once(self):
+            if self._ran:
+                return
+            self._ran = True
+            # Inside worker, run the child command (which mutates memory.max and writes receipt).
+            idx = self._cmd.index("_worker")
+            worker_out = Path(self._cmd[idx + 1])
+            worker_mode = self._cmd[idx + 2]
+            child_cmd = self._cmd[idx + 3 :]
+            prev_limit = os.environ.get(telemetry.LIMIT_ENV)
+            os.environ[telemetry.LIMIT_ENV] = str(limit_bytes)
+            try:
+                monkeypatch.setattr(telemetry.subprocess, "Popen", real_popen)
+                self.returncode = telemetry.worker(
+                    worker_out, child_cmd, worker_mode, limit_bytes=limit_bytes
+                )
+            finally:
+                if prev_limit is None:
+                    os.environ.pop(telemetry.LIMIT_ENV, None)
+                else:
+                    os.environ[telemetry.LIMIT_ENV] = prev_limit
+
+        def poll(self):
+            self._run_once()
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self._run_once()
+            return self.returncode
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    child_script = tmp_path / "mutate_and_pass.py"
+    child_script.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"Path({str(leaf / 'memory.max')!r}).write_text(str(22 * 2**30) + '\\n')\n"
+        "out = Path(os.environ['STAGE1_OUTPUT_DIR']) / 'driver_result.json'\n"
+        "out.write_text(json.dumps({\n"
+        "  'backend': 'ssd_direct_native',\n"
+        "  'implementation': 'inferssd.diffusion:Courier',\n"
+        "  'implementation_applied': True,\n"
+        "  'scope': 'steady_5_step_projected',\n"
+        "  'status': 'pass',\n"
+        "  'workload': 'h3_shark_geometry_bf16_blocks',\n"
+        "  'synthetic': False,\n"
+        "  'device_sm_count': 170,\n"
+        "  'steps_requested': 6,\n"
+        "  'steps_completed': 6,\n"
+        "  'timing': {\n"
+        "    'loop_wall_s': 123.0,\n"
+        "    'steady_step_s': 20.0,\n"
+        "    'steady_step_count': 5,\n"
+        "    'projected_49_step_s': 1000.0,\n"
+        "    'steps': [\n"
+        "      {'start_monotonic_s': 1 + i * 20, 'end_monotonic_s': 21 + i * 20}\n"
+        "      for i in range(6)\n"
+        "    ],\n"
+        "  },\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(telemetry.subprocess, "Popen", _FakeOuterPopen)
+    rc = telemetry.run_scope([sys.executable, str(child_script)], out_dir, memory_limit_gib=11)
+    assert rc != 0
+
+    cg_summary = telemetry.read_json(out_dir / "cgroup_summary.json")
+    assert cg_summary["limits_verified"] is False
+    assert cg_summary["after_scope_error"]
+    assert cg_summary["after"]["memory.max"] == 22 * 2**30
+    assert cg_summary["oom_kill_delta"] == 0
+    assert cg_summary["diagnostics"]
+
+    res = telemetry.read_json(out_dir / "result.json")
+    assert res["status"] == "failed"
+    assert res["limits_verified"] is False
+    assert res["error"]
+
+    row = summary.summarize_run(out_dir / "result.json", tmp_path)
+    assert row["status"] == "failed"
+    assert row["limits_verified"] is False
+    assert row["comparison_49_step_s"] is None
+    assert row["mfu_percent"] is None
+    assert row["sustained_tflops"] is None
+
+
+def test_setup_backend_passes_checkpoint_shards_for_profile_drive_matching(tmp_path, monkeypatch):
+    """F6: matched_block_bench passes checkpoint shard paths to load_storage_profile."""
+    import copy
+    from types import ModuleType
+
+    import inferssd.diffusion.config as diff_config
+
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "machine"
+    raw_profile = json.loads((fixtures / "linux-x86-rtx5090.json").read_text())
+    drive_a = copy.deepcopy(raw_profile["storage"][0])
+    drive_b = copy.deepcopy(raw_profile["storage"][0])
+    drive_b["drive_key"] = "nvme:secondary-drive"
+    raw_profile["storage"] = [drive_a, drive_b]
+    raw_profile["sections"]["storage:nvme:secondary-drive"] = copy.deepcopy(
+        raw_profile["sections"][f"storage:{drive_a['drive_key']}"]
+    )
+    profile_path = tmp_path / "multi_drive.json"
+    profile_path.write_text(json.dumps(raw_profile), encoding="utf-8")
+
+    shard_a = tmp_path / "shard-0.safetensors"
+    shard_b = tmp_path / "shard-1.safetensors"
+    shard_a.write_bytes(b"")
+    shard_b.write_bytes(b"")
+    fake_checkpoint = SimpleNamespace(shards=[shard_a, shard_b])
+
+    args = SimpleNamespace(
+        backend="ssd_direct_native",
+        io_backend="native",
+        native_lib=None,
+        prefetch_depth=1,
+        workers=1,
+        profile=profile_path,
+        memory_limit_gib=11,
+    )
+
+    captured_storage: list[object] = []
+
+    class _FakeCourierLoader:
+        def __init__(self, checkpoint, workers, resources, **kwargs):
+            captured_storage.append(kwargs.get("storage"))
+
+        def active_io_backend(self):
+            return "native:io_uring"
+
+        def forward(self, model, arguments):
+            return None
+
+        def describe(self):
+            return {}
+
+    import scripts.bench.diffusion as diffusion_pkg
+
+    fake_backends = ModuleType("scripts.bench.diffusion.backends")
+    fake_backends.CourierLoader = _FakeCourierLoader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scripts.bench.diffusion.backends", fake_backends)
+    monkeypatch.setattr(diffusion_pkg, "backends", fake_backends, raising=False)
+
+    seen_model_paths: list[list[str]] = []
+
+    def _fake_drive_key(paths):
+        seen_model_paths.append(list(paths))
+        return "nvme:unprofiled-drive"
+
+    monkeypatch.setattr(diff_config, "model_drive_key", _fake_drive_key)
+    with ExitStack() as resources, pytest.raises(ValueError, match="no measurement of the drive"):
+        driver.setup_backend(args, {}, lambda: None, resources, None, fake_checkpoint, (), TINY)
+    assert seen_model_paths == [[str(shard_a), str(shard_b)]]
+
+    monkeypatch.setattr(diff_config, "model_drive_key", lambda paths: "nvme:secondary-drive")
+    with ExitStack() as resources:
+        driver.setup_backend(args, {}, lambda: None, resources, None, fake_checkpoint, (), TINY)
+    assert len(captured_storage) == 1
+    assert captured_storage[0]["drive_key"] == "nvme:secondary-drive"
+
+
+def test_checkpoint_source_selection_precedence_and_conflict(tmp_path, monkeypatch):
+    """F7: --synthetic-blocks ignores SSDIFFUSE_CHECKPOINT and rejects explicit --checkpoint."""
+    ext_dir = tmp_path / "external_ckpt"
+    ext_dir.mkdir()
+    monkeypatch.setenv("SSDIFFUSE_CHECKPOINT", str(ext_dir))
+
+    parser = driver.build_parser()
+    # Synthetic request ignores SSDIFFUSE_CHECKPOINT so metadata and file source agree.
+    syn_args = parser.parse_args(
+        ["--backend", "ssd_direct_ours", "--geometry", "tiny", "--synthetic-blocks", "2"]
+    )
+    assert driver.resolve_checkpoint_source(syn_args) is None
+
+    # Explicit --checkpoint + --synthetic-blocks is rejected.
+    conflict_args = parser.parse_args(
+        [
+            "--backend",
+            "ssd_direct_ours",
+            "--checkpoint",
+            str(ext_dir),
+            "--synthetic-blocks",
+            "2",
+        ]
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        driver.resolve_checkpoint_source(conflict_args)
+
+    with pytest.raises(SystemExit) as exc_info:
+        driver.main(
+            [
+                "--backend",
+                "ssd_direct_ours",
+                "--checkpoint",
+                str(ext_dir),
+                "--synthetic-blocks",
+                "2",
+                "--no-cgroup",
+                "--output-dir",
+                str(tmp_path / "conflict_out"),
+            ]
+        )
+    assert exc_info.value.code == 2
+
+    # Non-synthetic request without explicit --checkpoint resolves SSDIFFUSE_CHECKPOINT.
+    real_args = parser.parse_args(["--backend", "ssd_direct_ours", "--geometry", "tiny"])
+    assert driver.resolve_checkpoint_source(real_args) == ext_dir
+
+
+def test_unscoped_run_rejects_nonempty_output_dir_without_overwriting_files(tmp_path):
+    """F8: --no-cgroup applies the empty-directory guard before writing any files."""
+    out_dir = tmp_path / "nonempty"
+    out_dir.mkdir()
+    sentinel = out_dir / "existing_shard.bin"
+    sentinel.write_bytes(b"0123456789")
+
+    with pytest.raises(SystemExit) as exc_info:
+        driver.main(
+            [
+                "--backend",
+                "ssd_direct_ours",
+                "--no-cgroup",
+                "--geometry",
+                "tiny",
+                "--synthetic-blocks",
+                "2",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert sentinel.read_bytes() == b"0123456789"
+    assert not (out_dir / "result.json").exists()
+    assert not (out_dir / "synthetic_checkpoint").exists()
+
+
+def test_unscoped_run_applies_gpu_selector_before_cuda_init(tmp_path, monkeypatch):
+    """F9: --no-cgroup applies --gpu to CUDA_VISIBLE_DEVICES before CUDA initialization."""
+    # Ensure monkeypatch always restores CUDA_VISIBLE_DEVICES even when initially unset.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    # Simulate a fresh process before CUDA initialization even when earlier tests used CUDA.
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_initialized=lambda: False))
+    )
+    out_dir = tmp_path / "gpu_select_out"
+    observed: dict[str, object] = {}
+
+    def _fake_benchmark(args, result, save):
+        observed["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
+        observed["gpu_selector"] = result.get("gpu_selector")
+        observed["checkpoint"] = args.checkpoint
+
+    monkeypatch.setattr(driver, "benchmark", _fake_benchmark)
+    code = driver.main(
+        [
+            "--backend",
+            "ssd_direct_ours",
+            "--no-cgroup",
+            "--geometry",
+            "tiny",
+            "--synthetic-blocks",
+            "2",
+            "--gpu",
+            "1",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert code == 0
+    assert observed == {
+        "cuda_visible_devices": "1",
+        "gpu_selector": "1",
+        "checkpoint": None,
+    }
+    written = telemetry.read_json(out_dir / "result.json")
+    assert written["gpu_selector"] == "1"
+    assert written["synthetic"] is True
+
+    # If torch.cuda is already initialized with a different selector, fail explicitly.
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_initialized=lambda: True))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(RuntimeError, match="after CUDA initialization"):
+        driver._apply_unscoped_gpu_selector("1")

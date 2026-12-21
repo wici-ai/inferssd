@@ -23,7 +23,7 @@ python -m scripts.bench.diffusion.matched_block_bench --backend ssd_direct_nativ
 
 # Full H3 checkpoint comparison under an 11 GiB cgroup v2 cap
 export SSDIFFUSE_CHECKPOINT=/path/to/original-bf16/FL2VA/transformer
-python -m scripts.bench.diffusion.matched_block_bench --backend ssd_direct_ours --workers 1 --output-dir results/direct-w1
+python -m scripts.bench.diffusion.matched_block_bench --backend ssd_direct_ours --io-backend python --workers 1 --output-dir results/direct-w1
 python -m scripts.bench.diffusion.matched_block_bench --backend ssd_direct_native --workers 1 --output-dir results/direct-native
 python -m scripts.bench.diffusion.matched_block_bench --backend ssd_direct_staged --workers 1 --output-dir results/direct-staged
 python -m scripts.bench.diffusion.matched_block_bench --backend pagecache_mmap --output-dir results/pagecache
@@ -48,7 +48,7 @@ python -m scripts.bench.diffusion.cgroup_telemetry --output-dir results/custom -
 
 | Backend | Weight path |
 | --- | --- |
-| `ssd_direct_ours` | `inferssd.diffusion.Courier` with coalesced `ReadSpan` direct I/O, pinned host ring slots, preallocated GPU weight slots, and dual CUDA event fencing. Uses `--io-backend auto|native|python` and optional `--native-lib`. |
+| `ssd_direct_ours` | `inferssd.diffusion.Courier` with coalesced `ReadSpan` direct I/O, pinned host ring slots, preallocated GPU weight slots, and dual CUDA event fencing. Uses `--io-backend native|python` and optional `--native-lib`. |
 | `ssd_direct_native` | Same `inferssd.diffusion.Courier` pipeline with `io_backend="native"` forced, using `libinferssd_io` (`io_uring` on Linux, `IoRing` on Windows, thread-pool ring on macOS). |
 | `ssd_direct_staged` | Original standalone `StagedLoader` with aligned `os.preadv` `O_DIRECT` spans and event-ordered async H2D. |
 | `pagecache_mmap` | Raw file-backed mmap into pinned slots with a CUDA transfer stream. |
@@ -62,7 +62,7 @@ python -m scripts.bench.diffusion.cgroup_telemetry --output-dir results/custom -
 
 | Preset | Blocks | Hidden | Heads × Head Dim | FFN | Tokens | Block Payload |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
-| `tiny` | 2 | 16 | 2 × 8 | 32 | 12 | ~28 KiB |
+| `tiny` | 2 | 16 | 2 × 8 | 32 | 12 | 10,400 B |
 | `medium` | 12 | 2,048 | 16 × 128 | 5,632 | 4,096 | ~170 MiB |
 | `h3` | 50 | 5,376 | 56 × 128 | 14,336 | 32,640 | 1,291,143,680 B (60.12 GiB total) |
 

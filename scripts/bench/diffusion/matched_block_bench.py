@@ -59,6 +59,29 @@ def implementation(package: str) -> str:
     return f"upstream_library:{package}=={version}"
 
 
+def resolve_checkpoint_source(
+    args: argparse.Namespace,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Path]:
+    """Resolve the single checkpoint source across CLI flags and SSDIFFUSE_CHECKPOINT.
+
+    Precedence:
+    - Explicit ``--checkpoint`` and ``--synthetic-blocks`` together are rejected.
+    - ``--dry-run`` or ``--synthetic-blocks`` always selects a synthetic workload (returning
+      ``None``) and ignores ``SSDIFFUSE_CHECKPOINT`` so metadata and loaded weights always agree.
+    - Otherwise uses explicit ``--checkpoint``, falling back to ``SSDIFFUSE_CHECKPOINT``.
+    """
+    if args.checkpoint is not None and args.synthetic_blocks is not None:
+        raise ValueError("--checkpoint and --synthetic-blocks are mutually exclusive")
+    if args.dry_run or args.synthetic_blocks is not None:
+        return None
+    if args.checkpoint is not None:
+        return args.checkpoint
+    source = os.environ if env is None else env
+    env_path = source.get("SSDIFFUSE_CHECKPOINT")
+    return Path(env_path) if env_path else None
+
+
 def resolve_geometry(args: argparse.Namespace) -> Tuple[str, Geometry, bool]:
     if args.dry_run:
         name = args.geometry or "tiny"
@@ -216,7 +239,10 @@ def setup_backend(
         if getattr(args, "profile", None) is not None:
             from inferssd.diffusion import load_storage_profile
 
-            storage = load_storage_profile(args.profile)
+            storage = load_storage_profile(
+                args.profile,
+                model_paths=[str(shard) for shard in checkpoint.shards],
+            )
         loader = backends.CourierLoader(
             checkpoint,
             args.workers,
@@ -395,6 +421,24 @@ def process_io() -> Dict[str, int]:
     }
 
 
+def _apply_unscoped_gpu_selector(gpu: str) -> None:
+    """Apply --gpu via CUDA_VISIBLE_DEVICES before CUDA initialization for --no-cgroup runs."""
+    target = str(gpu)
+    if "torch" in sys.modules:
+        loaded_torch = sys.modules["torch"]
+        cuda_mod = getattr(loaded_torch, "cuda", None)
+        if (
+            cuda_mod is not None
+            and callable(getattr(cuda_mod, "is_initialized", None))
+            and cuda_mod.is_initialized()
+            and os.environ.get("CUDA_VISIBLE_DEVICES") != target
+        ):
+            raise RuntimeError(
+                "cannot apply --gpu in --no-cgroup mode after CUDA initialization"
+            )
+    os.environ["CUDA_VISIBLE_DEVICES"] = target
+
+
 def benchmark(args: argparse.Namespace, result: Dict[str, Any], save: Callable[[], None]) -> None:
     if not args.no_cgroup:
         group = telemetry.pid_cgroup()
@@ -406,6 +450,8 @@ def benchmark(args: argparse.Namespace, result: Dict[str, Any], save: Callable[[
         telemetry.verify_limits(group, telemetry.cgroup_snapshot(group), limit_bytes=limit_bytes)
     else:
         result["limits_verified"] = False
+        result["gpu_selector"] = str(args.gpu)
+        _apply_unscoped_gpu_selector(args.gpu)
 
     import torch
 
@@ -430,11 +476,13 @@ def benchmark(args: argparse.Namespace, result: Dict[str, Any], save: Callable[[
         path.name: sha256(path.read_bytes()).hexdigest()
         for path in sorted(Path(__file__).parent.glob("*.py"))
     }
-    if args.checkpoint is None:
+    if is_synthetic:
         syn_dir = args.output_dir / "synthetic_checkpoint"
         checkpoint = write_synthetic_checkpoint(syn_dir, geometry, seed=args.seed)
     else:
-        require_original = (geom_name == "h3") and (not is_synthetic)
+        if args.checkpoint is None:
+            raise ValueError("checkpoint path is required for non-synthetic benchmarks")
+        require_original = geom_name == "h3"
         checkpoint = Checkpoint(args.checkpoint, geometry, require_original=require_original)
     result["checkpoint"] = checkpoint.describe()
     setup_started = time.monotonic()
@@ -496,8 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=os.environ.get("SSDIFFUSE_CHECKPOINT"),
-        help="BF16 safetensors transformer directory (or set SSDIFFUSE_CHECKPOINT)",
+        default=None,
+        help="BF16 safetensors transformer directory (falls back to SSDIFFUSE_CHECKPOINT when --synthetic-blocks is not set)",
     )
     parser.add_argument(
         "--geometry",
@@ -574,6 +622,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--memory-limit-gib must be a positive integer")
     if args.synthetic_blocks is not None and args.synthetic_blocks < 1:
         parser.error("--synthetic-blocks must be at least 1")
+    try:
+        args.checkpoint = resolve_checkpoint_source(args)
+    except ValueError as error:
+        parser.error(str(error))
     if not args.dry_run and args.checkpoint is None and args.synthetic_blocks is None:
         parser.error(
             "--checkpoint, SSDIFFUSE_CHECKPOINT, or --synthetic-blocks is required for a CUDA benchmark"
@@ -604,10 +656,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.output_dir is None:
         parser.error("--output-dir is required outside the telemetry wrapper")
     if args.dry_run or args.no_cgroup:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        path = args.output_dir / "result.json"
-        if path.exists():
-            parser.error("result.json exists; choose a fresh run directory")
+        output = args.output_dir.resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        if any(output.iterdir()):
+            parser.error(f"run output must be empty: {output}")
+        args.output_dir = output
+        if args.no_cgroup and not args.dry_run:
+            _apply_unscoped_gpu_selector(args.gpu)
+            result["gpu_selector"] = str(args.gpu)
+        path = output / "result.json"
         code = run_driver(args, result, path)
         print(path)
         return code

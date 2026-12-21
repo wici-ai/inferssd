@@ -82,6 +82,8 @@ def summarize_run(path: Path, root: Path) -> Dict[str, Any]:
         status == "pass"
         and result.get("scope") in ("full_49_step", "steady_5_step_projected")
         and result.get("limits_verified") is True
+        and cgroup.get("limits_verified", True) is True
+        and not cgroup.get("after_scope_error")
         and result.get("implementation_applied") is True
         and result.get("synthetic") is False
         and result.get("workload") == WORKLOAD

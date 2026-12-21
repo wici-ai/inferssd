@@ -213,13 +213,13 @@ def verify_limits(
         if "memory.peak" not in snapshot:
             raise RuntimeError(f"{group} lacks cgroup v2 memory.peak counter")
     rel = "/" + str(group.relative_to(root)).lstrip("/") if group != root else "/"
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=True) as proc_file:
-        proc_file.write(f"0::{rel}\n")
-        proc_file.flush()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        proc_file = Path(tmpdir) / "cgroup"
+        proc_file.write_text(f"0::{rel}\n", encoding="utf-8")
         return inspect_linux_cgroup_scope(
             limit_bytes,
             mount=root,
-            proc_cgroup_path=Path(proc_file.name),
+            proc_cgroup_path=proc_file,
         )
 
 
@@ -238,6 +238,7 @@ def worker(
     )
     state_path = output / "scope_state.json"
     state: Dict[str, Any] = {"mode": mode, "supervisor_pid": os.getpid()}
+    status = 125
     try:
         group = pid_cgroup()
         before = cgroup_snapshot(group)
@@ -281,6 +282,10 @@ def worker(
                     state["oom_deltas"] = after_scope["oom_deltas"]
                 except (OSError, RuntimeError, ValueError) as after_error:
                     state["after_scope_error"] = str(after_error)
+                    state["limits_verified"] = False
+                    state.setdefault("error", str(after_error))
+                    if status == 0:
+                        status = 125
         write_json(state_path, state)
     return status if status >= 0 else 128 - status
 
@@ -420,6 +425,9 @@ def run_scope(
             except OSError as error:
                 errors.append(str(error))
             scope_state = read_json(output / "scope_state.json")
+            if scope_state.get("after_scope_error"):
+                errors.append(str(scope_state["after_scope_error"]))
+                break
             if scope_state.get("limits_verified"):
                 break
             errors.append(
@@ -446,7 +454,8 @@ def run_scope(
         ),
         default=None,
     )
-    verified = bool(scope_state.get("limits_verified"))
+    after_scope_error = scope_state.get("after_scope_error")
+    verified = bool(scope_state.get("limits_verified")) and not after_scope_error
     summary = {
         **scope_state,
         "limits_verified": verified,
@@ -485,8 +494,17 @@ def run_scope(
         result["status"] = "oom"
     elif returncode == 130 and "benchmark interrupted" in errors:
         result["status"] = "interrupted"
+    elif after_scope_error:
+        result["status"] = "failed"
+        result.setdefault("error", str(after_scope_error))
+        if returncode == 0:
+            returncode = 125
+            result["wrapper_returncode"] = returncode
     elif not verified:
         result["status"] = "cgroup_unavailable"
+        if returncode == 0:
+            returncode = 125
+            result["wrapper_returncode"] = returncode
     elif result.get("status") in ("unavailable", "cuda_oom", "failed"):
         pass
     elif returncode:
@@ -499,7 +517,7 @@ def run_scope(
     write_json(output / "result.json", result)
     if errors:
         print("\n".join(errors), file=sys.stderr)
-    return returncode or (1 if result["status"] == "oom" else 0)
+    return returncode or (1 if result["status"] in ("oom", "failed", "cgroup_unavailable") else 0)
 
 
 def main() -> int:
