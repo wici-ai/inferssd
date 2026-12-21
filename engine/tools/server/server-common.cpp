@@ -11,6 +11,7 @@
 #include "inferssd/identifiers.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <deque>
@@ -1999,23 +2000,35 @@ json oaicompat_chat_params_parse(
                 }
                 return text;
             };
-            const auto trimmed_tail = [](const std::string & raw) -> std::string {
-                const size_t first = raw.find_first_not_of(" \t\r\n");
-                if (first == std::string::npos) {
+            const auto is_ws = [](char c) {
+                return std::isspace(static_cast<unsigned char>(c)) != 0;
+            };
+            const auto trimmed_tail = [&](const std::string & raw) -> std::string {
+                size_t first = 0;
+                while (first < raw.size() && is_ws(raw[first])) {
+                    ++first;
+                }
+                if (first == raw.size()) {
                     return {};
                 }
-                const size_t last = raw.find_last_not_of(" \t\r\n");
-                const size_t len = last - first + 1;
+                size_t last = raw.size();
+                while (last > first && is_ws(raw[last - 1])) {
+                    --last;
+                }
+                const size_t len = last - first;
                 const size_t take = std::min<size_t>(len, 64);
-                return raw.substr(first + len - take, take);
+                return raw.substr(last - take, take);
             };
             common_chat_templates_inputs probe_inputs = inputs;
             probe_inputs.messages.resize(n + 1);
             probe_inputs.add_generation_prompt = false;
             common_chat_msg & first = probe_inputs.messages.back();
             const std::string words = text_of(first, true, false);
-            const size_t at_words = words.find_first_not_of(" \t\r\n");
-            first.content = at_words != std::string::npos && words[at_words] == '-' ? "+" : "-";
+            size_t at_words = 0;
+            while (at_words < words.size() && is_ws(words[at_words])) {
+                ++at_words;
+            }
+            first.content = at_words < words.size() && words[at_words] == '-' ? "+" : "-";
             first.content_parts.clear();
             std::string probe;
             try {

@@ -515,15 +515,25 @@ static void test_template_that_needs_a_user_message() {
         require(!no_system.contains("shared_prefix_chars") && !no_system.contains("conversation_prefix_chars"),
                 path + ": a chat without a system message reports a shared prefix");
 
-        // leading/trailing whitespace and multi-part system text that render the same share the same prefix
+        // leading/trailing whitespace (including form feed and vertical tab, matching Jinja strip())
+        // and multi-part system text that render the same share the same prefix
         const json hi = {{"role", "user"}, {"content", "hi"}};
         const json dash_hi = {{"role", "user"}, {"content", "-hi"}};
         const json plain_sys = {{"role", "system"}, {"content", "Be concise."}};
-        const json padded_sys = {{"role", "system"}, {"content", " Be concise. "}};
         const std::string shared_plain = prefix(parse(json::array({plain_sys, hi}), tools, low), "shared_prefix_chars");
-        const std::string shared_padded = prefix(parse(json::array({padded_sys, hi}), tools, low), "shared_prefix_chars");
-        require(!shared_plain.empty() && ends_with(shared_plain, end) && shared_padded == shared_plain,
-                path + ": leading/trailing whitespace in system text lost the shared prefix");
+        require(!shared_plain.empty() && ends_with(shared_plain, end),
+                path + ": plain system text lost the shared prefix");
+        for (const std::string & padded : {" Be concise. ", "Be concise.\f", "\vBe concise.\f"}) {
+            const json padded_sys = {{"role", "system"}, {"content", padded}};
+            const std::string shared_padded = prefix(parse(json::array({padded_sys, hi}), tools, low), "shared_prefix_chars");
+            require(shared_padded == shared_plain,
+                    path + ": leading/trailing whitespace in system text lost the shared prefix");
+        }
+        for (const std::string & ws_dash : {"\f-", "\v-"}) {
+            const json ws_dash_user = {{"role", "user"}, {"content", ws_dash}};
+            require(prefix(parse(json::array({plain_sys, ws_dash_user}), tools, low), "shared_prefix_chars") == shared_plain,
+                    path + ": leading whitespace before '-' in user text changed the shared prefix");
+        }
 
         const json parts_sys = {{"role", "system"},
                                 {"content", json::array({{{"type", "text"}, {"text", "Be concise."}},
