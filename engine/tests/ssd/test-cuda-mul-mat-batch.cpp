@@ -210,6 +210,63 @@ static void test_mxfp4_partial_block_boundary(ggml_backend_t backend, ggml_prec 
                 (long long) (k * m), prec == GGML_PREC_F32 ? "f32" : "default");
 }
 
+static void test_mxfp4_dequant_write_boundary(ggml_backend_t backend, int64_t ne) {
+    // Guarded destination test for partial QK_K (< 256) MXFP4 dequantization on both FP16 and FP32.
+    // Fails immediately if dequantize_block_mxfp4 writes beyond `ne` into the sentinel tail.
+    using dequantize_row_fn = bool (*)(ggml_backend_t, enum ggml_type, const void *, enum ggml_type, void *, int64_t);
+    auto dequantize_row = reinterpret_cast<dequantize_row_fn>(
+            ggml_backend_reg_get_proc_address(ggml_backend_cuda_reg(), "ggml_backend_cuda_dequantize_row"));
+    check(dequantize_row != nullptr, "missing ggml_backend_cuda_dequantize_row proc");
+
+    constexpr int64_t total_elems = 256; // full QK_K tile covered by one threadblock
+    check(ne > 0 && ne < total_elems && ne % 32 == 0, "invalid partial-block element count");
+
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+    check(ctx != nullptr, "mxfp4 guard ctx init");
+
+    ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_MXFP4, 32, ne / 32);
+    ggml_tensor * dst_f16 = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, total_elems);
+    ggml_tensor * dst_f32 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, total_elems);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    check(buf != nullptr, "mxfp4 guard tensor allocation");
+
+    std::vector<float> src_f32((size_t) ne, 1.0f);
+    std::vector<uint8_t> src_q(ggml_nbytes(src));
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, src_f32.data(), src_q.data(), 0, ne / 32, 32, nullptr);
+    ggml_backend_tensor_set(src, src_q.data(), 0, src_q.size());
+
+    const ggml_fp16_t sentinel_f16 = ggml_fp32_to_fp16(-123.5f);
+    std::vector<ggml_fp16_t> host_f16((size_t) total_elems, sentinel_f16);
+    ggml_backend_tensor_set(dst_f16, host_f16.data(), 0, ggml_nbytes(dst_f16));
+    check(dequantize_row(backend, GGML_TYPE_MXFP4, src->data, GGML_TYPE_F16, dst_f16->data, ne),
+          "dequantize_row MXFP4->F16 failed");
+    ggml_backend_tensor_get(dst_f16, host_f16.data(), 0, ggml_nbytes(dst_f16));
+    for (int64_t i = 0; i < ne; ++i) {
+        check_near(ggml_fp16_to_fp32(host_f16[(size_t) i]), 1.0f, 1e-2f, "mxfp4->f16 dequant value mismatch");
+    }
+    for (int64_t i = ne; i < total_elems; ++i) {
+        check(host_f16[(size_t) i] == sentinel_f16, "mxfp4->f16 wrote beyond conversion buffer");
+    }
+
+    const float sentinel_f32 = -123.5f;
+    std::vector<float> host_f32((size_t) total_elems, sentinel_f32);
+    ggml_backend_tensor_set(dst_f32, host_f32.data(), 0, ggml_nbytes(dst_f32));
+    check(dequantize_row(backend, GGML_TYPE_MXFP4, src->data, GGML_TYPE_F32, dst_f32->data, ne),
+          "dequantize_row MXFP4->F32 failed");
+    ggml_backend_tensor_get(dst_f32, host_f32.data(), 0, ggml_nbytes(dst_f32));
+    for (int64_t i = 0; i < ne; ++i) {
+        check_near(host_f32[(size_t) i], 1.0f, 1e-2f, "mxfp4->f32 dequant value mismatch");
+    }
+    for (int64_t i = ne; i < total_elems; ++i) {
+        check(std::memcmp(&host_f32[(size_t) i], &sentinel_f32, sizeof(float)) == 0,
+              "mxfp4->f32 wrote beyond conversion buffer");
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    std::printf("PASS MXFP4 guarded write boundary (ne=%lld, f16 & f32)\n", (long long) ne);
+}
+
 static void test_compute_buffer_multi_matrix_q8_0(ggml_backend_t backend, int64_t n) {
     // Contiguous compute-buffer quantized src0 with ne02 > 1 and ne00 % MATRIX_ROW_PADDING != 0:
     // padding clear must occur after all ne02*ne03 matrices rather than zeroing matrix 1+.
@@ -284,6 +341,8 @@ int main() {
     test_large_mxfp4_batch(backend, 70000, 1);
     test_mxfp4_partial_block_boundary(backend, GGML_PREC_DEFAULT);
     test_mxfp4_partial_block_boundary(backend, GGML_PREC_F32);
+    test_mxfp4_dequant_write_boundary(backend, 128);
+    test_mxfp4_dequant_write_boundary(backend, 32);
     test_compute_buffer_multi_matrix_q8_0(backend, 1);
     test_compute_buffer_multi_matrix_q8_0(backend, 9);
 

@@ -8346,8 +8346,37 @@ static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_ab
 #include "kv-gather.cuh"
 #endif
 
+static bool ggml_backend_cuda_dequantize_row(
+        ggml_backend_t backend, enum ggml_type src_type, const void * src,
+        enum ggml_type dst_type, void * dst, int64_t ne) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    if (dst_type == GGML_TYPE_F16) {
+        const to_fp16_cuda_t fn = ggml_get_to_fp16_cuda(src_type);
+        if (!fn) {
+            return false;
+        }
+        fn(src, (half *) dst, ne, stream);
+    } else if (dst_type == GGML_TYPE_F32) {
+        const to_fp32_cuda_t fn = ggml_get_to_fp32_cuda(src_type);
+        if (!fn) {
+            return false;
+        }
+        fn(src, (float *) dst, ne, stream);
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_dequantize_row") == 0) {
+        return (void *)ggml_backend_cuda_dequantize_row;
+    }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
     }
