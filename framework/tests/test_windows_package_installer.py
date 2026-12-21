@@ -105,12 +105,48 @@ def windows_install(tmp_path):
                 INFERSSD_PACKAGES=listing.as_uri() if isinstance(listing, Path) else listing,
                 **extra,
             ),
+            # Windows PowerShell may emit OEM-encoded paths even in Python's
+            # UTF-8 mode. Only the ASCII status messages are part of the test.
+            errors="replace",
             text=True,
             capture_output=True,
             timeout=60,
         )
 
     return home, bindir, env, make_package, run
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_launcher_uses_the_installation_under_a_unicode_path(windows_install, tmp_path, separate):
+    _, _, env, make, run = windows_install
+    home = tmp_path / "中文 café Ω"
+    bindir = tmp_path / "commands" if separate else home / "bin"
+    env.update(INFERSSD_HOME=str(home), INFERSSD_BIN_DIR=str(bindir))
+    listing, _ = make(401)
+    result = run(listing)
+    assert result.returncode == 0, result.stderr
+    # Use a private console with a code page that cannot represent the path.
+    for key in ("INFERSSD_HOME", "INFERSSD_BIN_DIR"):
+        env.pop(key)
+    env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "chcp 437 >nul && inferssd --version --json && chcp"],
+        env=env,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    version, page = result.stdout.splitlines()
+    assert json.loads(version)["build"] == 401
+    assert page.rstrip().endswith(b"437")
+    failed = subprocess.run(
+        ["cmd.exe", "/d", "/c", "chcp 65001 >nul && inferssd --version"],
+        env=dict(env, FAIL_PACKAGE="1"),
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=30,
+    )
+    assert failed.returncode == 9
 
 
 def test_install_and_upgrade_prebuilt_without_developer_tools(windows_install):
