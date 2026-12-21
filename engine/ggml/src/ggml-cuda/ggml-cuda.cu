@@ -2868,25 +2868,26 @@ static void ggml_cuda_op_mul_mat(
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
         const void ** ptrs_src, void ** ptrs_dst,
-        int64_t ne12, int64_t ne13,
+        int64_t ne12,
         int64_t ne23,
         size_t  nb02, size_t  nb03,
         size_t  nb12, size_t  nb13,
         size_t  nbd2, size_t  nbd3,
         int64_t r2,   int64_t r3) {
-    const int64_t i13 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t i12 = blockIdx.y * blockDim.y + threadIdx.y;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (i13 >= ne13 || i12 >= ne12) {
+    if (idx >= ne23) {
         return;
     }
 
+    const int64_t i12 = idx % ne12;
+    const int64_t i13 = idx / ne12;
     const int64_t i03 = i13 / r3;
     const int64_t i02 = i12 / r2;
 
-    ptrs_src[0*ne23 + i12 + i13*ne12] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
-    ptrs_src[1*ne23 + i12 + i13*ne12] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
-    ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
+    ptrs_src[0*ne23 + idx] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
+    ptrs_src[1*ne23 + idx] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
+    ptrs_dst[0*ne23 + idx] = (      char *)         dst + i12*nbd2 + i13*nbd3;
 }
 
 // Type traits for mapping ggml types to CUDA/cuBLAS types
@@ -3066,18 +3067,14 @@ static void ggml_cuda_mul_mat_batched_cublas_impl(ggml_backend_cuda_context & ct
 
         size_t src1_stride_size = sizeof(cuda_t);
 
-        const int threads_x = 16;
-        const int threads_y = 16;
-        dim3 block_dims(threads_x, threads_y);
-
-        dim3 grid_dims(
-            (ne13 + threads_x - 1) / threads_x,
-            (ne12 + threads_y - 1) / threads_y
-        );
+        // 1D grid avoids the 65535 gridDim.y cap while supporting any cuBLAS int batchCount.
+        const int64_t threads = 256;
+        const dim3 block_dims(threads, 1, 1);
+        const dim3 grid_dims((ne23 + threads - 1) / threads, 1, 1);
         k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
                 src0_ptr, src1_ptr, dst_t,
                 ptrs_src.get(), ptrs_dst.get(),
-                ne12, ne13,
+                ne12,
                 ne23,
                 nb02, nb03,
                 (src1->type == src0_type) ? nb12 : s12*src1_stride_size,
@@ -3376,7 +3373,6 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     const bool mmq_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_CDNA(cc);
     const bool batch_fits_mmq = batch_fits_grid && (mmq_stream_k || src1->ne[2]*src1->ne[3] <= UINT16_MAX);
-    const bool batch_fits_batched_cublas = (src1->ne[2] + 15) / 16 <= UINT16_MAX && src1->ne[2] <= INT32_MAX / src1->ne[3];
 
     if (!split && use_mul_mat_vec_f && ggml_cuda_should_use_mmvf_f16_cpu(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_F16_CPU;
@@ -3394,7 +3390,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         return GGML_CUDA_MUL_MAT_VEC_Q;
     } else if (!split && batch_fits_mmq && use_mul_mat_q) {
         return GGML_CUDA_MUL_MAT_Q;
-    } else if (!split && batch_fits_batched_cublas && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
+    } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
         // general KQ + KQV multi-batch without FlashAttention
         return GGML_CUDA_MUL_MAT_BATCHED_CUBLAS;
@@ -3402,7 +3398,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         return GGML_CUDA_MUL_MAT_OP_VEC_F;
     } else if (use_mul_mat_vec_q) {
         return GGML_CUDA_MUL_MAT_OP_VEC_Q;
-    } else if (use_mul_mat_q) {
+    } else if (use_mul_mat_q && (split || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4))) {
         return GGML_CUDA_MUL_MAT_OP_Q;
     }
     return GGML_CUDA_MUL_MAT_OP_CUBLAS;
@@ -3548,6 +3544,9 @@ static size_t ggml_cuda_op_mul_mat_pool_size(
 static size_t ggml_cuda_mul_mat_pool_size(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         bool * needs_cublas = nullptr) {
+    if (ggml_is_empty(dst) || ggml_is_empty(src0) || ggml_is_empty(src1)) {
+        return 0;
+    }
     const ggml_cuda_mul_mat_kernel kernel = ggml_cuda_mul_mat_select(ctx, src0, src1, dst);
     if (needs_cublas && (kernel == GGML_CUDA_MUL_MAT_OP_CUBLAS || kernel == GGML_CUDA_MUL_MAT_BATCHED_CUBLAS)) {
         *needs_cublas = true;
@@ -6572,6 +6571,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 // The most that computing `node` takes from the memory pool, worked out from the kernels the op would run.
 // The ops left out take no pool memory, or a few KiB for small reductions.
 static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tensor * node, bool & needs_cublas) {
+    if (ggml_is_empty(node)) {
+        return 0;
+    }
     switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_pool_size(ctx, node);
