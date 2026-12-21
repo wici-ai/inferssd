@@ -9,6 +9,7 @@ synthetic BF16 checkpoints, and inferssd diffusion CLI subcommands).
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import mmap
 import os
@@ -200,6 +201,15 @@ def test_checkpoint_reads_original_bf16_ranges_without_loading_payload(tmp_path)
     with pytest.raises(ValueError, match="expected BF16 range"):
         Checkpoint(tmp_path, TINY)
 
+    # Overlapping tensor extents are rejected via shared inferssd.diffusion.parse_safetensors.
+    header["blocks.0.attn.k_norm.weight"]["dtype"] = "BF16"
+    header["blocks.0.norm2.weight"]["data_offsets"] = list(
+        header["blocks.0.norm1.weight"]["data_offsets"]
+    )
+    write_shard()
+    with pytest.raises(ValueError, match="overlap"):
+        Checkpoint(tmp_path, TINY)
+
 
 def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path):
     torch = pytest.importorskip("torch")
@@ -239,6 +249,26 @@ def test_synthetic_checkpoint_and_courier_loader_cpu_parity(tmp_path):
         assert receipt["payload_read_bytes"] == geom.blocks * geom.block_bytes
         assert receipt["pinned_host_slots"] == 2
         assert receipt["coalesce_reads"] is True
+
+        # Preserved TensorSpec file identity detects shard replacement after checkpoint admission.
+        shard0 = checkpoint.shards[0]
+        replacement = shard0.with_suffix(".replaced")
+        replacement.write_bytes(shard0.read_bytes())
+        os.replace(replacement, shard0)
+        with ExitStack() as resources:
+            stale_loader = CourierLoader(
+                checkpoint,
+                workers=1,
+                resources=resources,
+                prefetch_depth=1,
+                io_backend="python",
+                device="cpu",
+                coalesce_reads=True,
+                strict_direct=False,
+            )
+            with pytest.raises(OSError) as exc_info:
+                stale_loader.forward(Stack(geom, "meta").eval(), args)
+            assert exc_info.value.errno == errno.ESTALE
 
 
 def test_geometry_and_direct_ranges(tmp_path):

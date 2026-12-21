@@ -105,37 +105,42 @@ class ReadPlan:
 
 
 def direct_plan(entries: List[TensorSlice]) -> ReadPlan:
-    """Coalesce physically adjacent tensors and split aligned spans across workers."""
-    runs: List[List[TensorSlice]] = []
-    for entry in sorted(entries, key=lambda item: (item.shard, item.offset)):
-        if runs:
-            previous = runs[-1][-1]
-            if previous.shard == entry.shard and previous.offset + previous.nbytes == entry.offset:
-                runs[-1].append(entry)
-                continue
-        runs.append([entry])
-    spans: List[ReadSpan] = []
-    offsets: Dict[str, int] = {}
-    size = 0
-    for run in runs:
-        first, last = run[0], run[-1]
-        start = first.offset // ALIGNMENT * ALIGNMENT
-        end = last.offset + last.nbytes
-        for entry in run:
-            offsets[entry.name] = size + entry.offset - start
-        for offset in range(start, align_up(end), READ_CHUNK_BYTES):
-            amount = min(READ_CHUNK_BYTES, align_up(end) - offset)
-            spans.append(
-                ReadSpan(
-                    first.shard,
-                    offset,
-                    size + offset - start,
-                    amount,
-                    min(amount, end - offset),
-                )
+    """Plan aligned direct spans via the shared inferssd.diffusion.plan_direct_spans.
+
+    Splits contiguous same-file runs at READ_CHUNK_BYTES (32 MiB), the fixed chunk
+    protocol of the standalone ssd_direct_staged preadv reference baseline.
+    """
+    from inferssd.diffusion import FileRange, TensorSpec, plan_direct_spans
+
+    specs = {
+        entry.name: (
+            entry.spec
+            if entry.spec is not None
+            else TensorSpec(
+                source=FileRange(str(entry.shard), entry.offset, entry.nbytes),
+                shape=entry.shape,
+                dtype="BF16",
             )
-        size += align_up(end) - start
-    return ReadPlan(tuple(spans), offsets, size)
+        )
+        for entry in entries
+    }
+    shared = plan_direct_spans(specs, max_span_bytes=READ_CHUNK_BYTES, alignment=ALIGNMENT)
+    spans = tuple(
+        ReadSpan(
+            shard=Path(span.path),
+            source=span.file_offset,
+            destination=span.slot_offset,
+            amount=span.span_bytes,
+            required=span.required_bytes,
+        )
+        for span in shared
+    )
+    offsets: Dict[str, int] = {}
+    for span in shared:
+        for item in span.slices:
+            offsets[item.key] = item.slot_offset
+    slot_bytes = max((span.slot_offset + span.span_bytes for span in shared), default=0)
+    return ReadPlan(spans, offsets, slot_bytes)
 
 
 def pread_aligned(fd: int, view: memoryview, span: ReadSpan) -> int:
@@ -197,10 +202,14 @@ class CourierLoader:
         self.coalesce_reads = coalesce_reads
         self.block_specs: List[Dict[str, Any]] = [
             {
-                entry.name: TensorSpec(
-                    source=FileRange(str(entry.shard), entry.offset, entry.nbytes),
-                    shape=entry.shape,
-                    dtype="BF16",
+                entry.name: (
+                    entry.spec
+                    if entry.spec is not None
+                    else TensorSpec(
+                        source=FileRange(str(entry.shard), entry.offset, entry.nbytes),
+                        shape=entry.shape,
+                        dtype="BF16",
+                    )
                 )
                 for entry in entries
             }

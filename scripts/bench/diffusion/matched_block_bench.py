@@ -21,6 +21,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from inferssd.diffusion.telemetry import RTX_5090D_REFERENCE_PFLOP
 from scripts.bench.diffusion import cgroup_telemetry as telemetry
 from scripts.bench.diffusion.workload import (
     GEOMETRIES,
@@ -44,7 +45,7 @@ BACKENDS = (
 )
 DIRECT_BACKENDS = ("ssd_direct_ours", "ssd_direct_native", "ssd_direct_staged")
 FULL_STEPS = 49
-FULL_LOOP_PFLOP = 136.384698
+FULL_LOOP_PFLOP = RTX_5090D_REFERENCE_PFLOP
 WORKLOAD = "h3_shark_geometry_bf16_blocks"
 
 

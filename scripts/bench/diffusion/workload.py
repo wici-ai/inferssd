@@ -14,7 +14,9 @@ from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from math import prod
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from inferssd.diffusion import TensorSpec, parse_safetensors
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,7 @@ class TensorSlice:
     shape: Tuple[int, ...]
     offset: int
     nbytes: int
+    spec: Optional[TensorSpec] = None
 
 
 def write_synthetic_checkpoint(
@@ -179,19 +182,19 @@ class Checkpoint:
         shards = sorted(set(weight_map.values()))
         self.shards = [self.directory / shard for shard in shards]
         self.identities: Dict[str, Dict[str, Any]] = {}
-        headers: Dict[Path, Tuple[int, Dict[str, Any]]] = {}
+        shard_specs: Dict[Path, Dict[str, TensorSpec]] = {}
         total = 0
         for shard in self.shards:
             if shard.parent != self.directory or shard.suffix != ".safetensors":
                 raise ValueError(f"invalid checkpoint shard path: {shard}")
+            # Delegate header validation, non-overlapping extent checks, and file-identity
+            # capture ((st_dev, st_ino)) to the shared inferssd.diffusion parser.
+            specs = parse_safetensors(shard)
             with shard.open("rb") as handle:
                 stat = shard.stat()
                 (size,) = struct.unpack("<Q", handle.read(8))
-                if not 2 <= size <= min(stat.st_size - 8, 100_000_000):
-                    raise ValueError(f"invalid safetensors header length: {shard}")
                 raw_header = handle.read(size)
-                header = json.loads(raw_header)
-            headers[shard] = (8 + size, header)
+            shard_specs[shard] = specs
             total += stat.st_size - 8 - size
             self.identities[shard.name] = {
                 "size_bytes": stat.st_size,
@@ -212,19 +215,18 @@ class Checkpoint:
             for name, shape in geometry.shapes.items():
                 key = f"blocks.{block}.{name}"
                 shard = self.directory / weight_map[key]
-                base, header = headers[shard]
-                info = header[key]
-                start, stop = info["data_offsets"]
+                spec = shard_specs[shard].get(key)
                 size = 2 * prod(shape)
                 if (
-                    info["dtype"] != "BF16"
-                    or tuple(info["shape"]) != shape
-                    or stop - start != size
-                    or start < 0
-                    or base + stop > self.identities[shard.name]["size_bytes"]
+                    spec is None
+                    or spec.dtype != "BF16"
+                    or spec.shape != shape
+                    or spec.source.nbytes != size
                 ):
                     raise ValueError(f"checkpoint tensor differs from expected BF16 range: {key}")
-                slices.append(TensorSlice(name, key, shard, shape, base + start, size))
+                slices.append(
+                    TensorSlice(name, key, shard, shape, spec.source.offset, size, spec=spec)
+                )
             self.blocks.append(slices)
 
     def describe(self) -> Dict[str, Any]:

@@ -22,6 +22,11 @@ from typing import Any, Dict, List, Optional, Union
 import tempfile
 from uuid import uuid4
 
+from inferssd.diffusion.telemetry import (
+    GPUSample,
+    NvidiaSMISampler,
+    parse_nvidia_smi_csv,
+)
 from inferssd.platform.resources import (
     inspect_linux_cgroup_scope,
     systemd_memory_scope_command,
@@ -113,13 +118,45 @@ def parse_proc_status(content: str) -> Dict[str, int]:
     return result
 
 
+def _sample_to_csv_row(sample: GPUSample, timestamp: str) -> Dict[str, str]:
+    def _fmt(value: Any) -> str:
+        return "N/A" if value is None else str(value)
+
+    mask = (
+        sample.clocks_event_reasons_raw
+        if sample.clocks_event_reasons_raw is not None
+        else (
+            hex(sample.clocks_event_reasons_active)
+            if sample.clocks_event_reasons_active is not None
+            else "N/A"
+        )
+    )
+    return {
+        "timestamp": timestamp,
+        "memory.used": _fmt(sample.memory_used_mib),
+        "utilization.gpu": _fmt(sample.utilization_pct),
+        "temperature.gpu": _fmt(sample.temperature_c),
+        "power.draw": _fmt(sample.power_w),
+        "clocks.sm": _fmt(sample.sm_clock_mhz),
+        "clocks.mem": _fmt(sample.mem_clock_mhz),
+        "clocks_event_reasons.active": mask,
+    }
+
+
 def parse_gpu_csv(content: str) -> List[Dict[str, str]]:
+    """Parse timestamp-prefixed GPU CSV rows via inferssd.diffusion.telemetry.parse_nvidia_smi_csv."""
     rows: List[Dict[str, str]] = []
-    for row in csv.reader(content.splitlines(), skipinitialspace=True):
-        if len(row) >= len(GPU_FIELDS):
-            # Drivers can emit a comma-separated hexadecimal mask list in the final field.
-            values = row[: len(GPU_FIELDS) - 1] + [",".join(row[len(GPU_FIELDS) - 1 :])]
-            rows.append(dict(zip(GPU_FIELDS, (value.strip() for value in values))))
+    for raw_row in csv.reader(content.splitlines(), skipinitialspace=True):
+        if len(raw_row) < len(GPU_FIELDS):
+            continue
+        ts = raw_row[0].strip()
+        used, util, temp, power, sm, mem = (cell.strip() for cell in raw_row[1:7])
+        mask = ",".join(cell.strip() for cell in raw_row[7:])
+        # Reorder into parse_nvidia_smi_csv's field order with an empty index column so
+        # multi-value comma-separated masks in the trailing field stay unambiguous.
+        reordered = f", {sm}, {mem}, {power}, {temp}, {util}, {used}, {mask}"
+        for sample in parse_nvidia_smi_csv(reordered):
+            rows.append(_sample_to_csv_row(sample, ts))
     return rows
 
 
@@ -248,23 +285,6 @@ def worker(
     return status if status >= 0 else 128 - status
 
 
-def gpu_query(gpu: str, alias: str) -> str:
-    fields = (*GPU_FIELDS[:-1], alias)
-    return subprocess.run(
-        [
-            "nvidia-smi",
-            "-i",
-            gpu,
-            "--query-gpu=" + ",".join(fields),
-            "--format=csv,noheader,nounits",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=2,
-    ).stdout
-
-
 def run_scope(
     command: List[str],
     output: Path,
@@ -297,7 +317,7 @@ def run_scope(
     shim = [sys.executable, str(Path(__file__).resolve()), "_worker", str(output)]
     errors: List[str] = []
     gpu_failure: Optional[str] = None
-    gpu_alias = GPU_FIELDS[-1]
+    sampler = NvidiaSMISampler(gpu=gpu, timeout_s=2.0)
     samples = 0
     peaks: Dict[str, int] = {}
     scope_state: Dict[str, Any] = {}
@@ -305,7 +325,7 @@ def run_scope(
     started = time.monotonic()
 
     def observe(process: subprocess.Popen) -> int:  # type: ignore[type-arg]
-        nonlocal samples, gpu_failure, gpu_alias, scope_state
+        nonlocal samples, gpu_failure, scope_state
         next_poll = time.monotonic()
         while process.poll() is None:
             now = time.monotonic()
@@ -336,20 +356,12 @@ def run_scope(
                 if value is not None:
                     peaks[name] = max(peaks.get(name, 0), value)
             try:
-                try:
-                    gpu_rows = parse_gpu_csv(gpu_query(gpu, gpu_alias))
-                except subprocess.CalledProcessError as error:
-                    if (
-                        "not a valid field" not in error.stdout + error.stderr
-                        or gpu_alias != GPU_FIELDS[-1]
-                    ):
-                        raise
-                    gpu_alias = "clocks_throttle_reasons.active"
-                    gpu_rows = parse_gpu_csv(gpu_query(gpu, gpu_alias))
+                utc_now = datetime.now(timezone.utc).strftime("%Y/%m/%d %H:%M:%S.%f")[:-3]
+                gpu_rows = [_sample_to_csv_row(sample, utc_now) for sample in sampler.sample()]
                 samples += len(gpu_rows)
                 if not gpu_rows:
                     gpu_failure = "nvidia-smi produced no parseable GPU row"
-            except (OSError, subprocess.SubprocessError) as error:
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
                 diagnostics = (
                     getattr(error, "stderr", None)
                     or getattr(error, "stdout", None)
@@ -448,7 +460,7 @@ def run_scope(
         "gpu_samples": samples,
         "gpu_selector": gpu,
         "gpu_error": gpu_failure,
-        "gpu_event_query": gpu_alias,
+        "gpu_event_query": GPU_FIELDS[-1],
         "sample_interval_s": 1,
         "diagnostics": errors,
         "wall_s": time.monotonic() - started,

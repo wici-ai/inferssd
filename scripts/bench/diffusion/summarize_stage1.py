@@ -14,12 +14,16 @@ import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from inferssd.diffusion.telemetry import (
+    rtx_5090d_bf16_mfu,
+    rtx_5090d_bf16_roofline_gflops,
+)
 from scripts.bench.diffusion.cgroup_telemetry import read_json, write_json
 from scripts.bench.diffusion.matched_block_bench import FULL_LOOP_PFLOP, FULL_STEPS, WORKLOAD
 
 RESIDENT_LOOP_S = (614.4, 629.8)
 SM_COUNT = 170
-BF16_FLOP_PER_SM_CYCLE = 512
+BF16_FLOP_PER_SM_CYCLE = int(round(rtx_5090d_bf16_roofline_gflops(1.0) / SM_COUNT))
 
 
 def number(value: Any) -> Optional[float]:
@@ -65,7 +69,7 @@ def summarize_run(path: Path, root: Path) -> Dict[str, Any]:
     median_clock = statistics.median(clocks) if clocks else None
     matching_sm_count = result.get("device_sm_count") == SM_COUNT
     peak_tflops = (
-        SM_COUNT * BF16_FLOP_PER_SM_CYCLE * (mean_clock / 1000) / 1000
+        rtx_5090d_bf16_roofline_gflops(mean_clock / 1000.0) / 1000.0
         if mean_clock and matching_sm_count
         else None
     )
@@ -121,8 +125,11 @@ def summarize_run(path: Path, root: Path) -> Dict[str, Any]:
         "operating_bf16_peak_tflops": peak_tflops,
         "sustained_tflops": sustained_tflops,
         "mfu_percent": (
-            100 * sustained_tflops / peak_tflops
-            if sustained_tflops is not None and peak_tflops
+            100.0
+            * rtx_5090d_bf16_mfu(
+                comparison_s, mean_clock / 1000.0, workload_pflop=FULL_LOOP_PFLOP
+            )
+            if comparable and comparison_s and mean_clock and matching_sm_count
             else None
         ),
         "slowdown_vs_resident_ratio": (
