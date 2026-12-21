@@ -649,6 +649,15 @@ def test_mmproj_works_with_hf_and_fails_before_download_when_missing(
 
     projector = ready_app.with_name("mmproj-F16.gguf")
     projector.write_bytes(b"GGUF")
+    monkeypatch.setenv("LLAMA_ARG_MMPROJ_AUTO", "0")
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "-hf", "owner/model", "--mmproj", str(projector)])
+    assert error.value.code == 2
+    assert "LLAMA_ARG_MMPROJ_AUTO" in capsys.readouterr().err
+    download.assert_not_called()
+    launch.assert_not_called()
+    monkeypatch.delenv("LLAMA_ARG_MMPROJ_AUTO")
+
     assert main(["serve", "-hf", "owner/model", "--mmproj", str(projector)]) == 0
     assert download.call_args.kwargs["auto_projector"] is False
     assert launch.call_args.args[0].mmproj == projector.absolute()

@@ -14,7 +14,7 @@ from inferssd.app.hub import download
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
-from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
+from inferssd.launch.typed import LOOPBACK, connect_host, listen_host, reject_mmproj_conflicts
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
@@ -179,6 +179,7 @@ def run(args: argparse.Namespace) -> int:
         mmproj = args.mmproj.expanduser().absolute()
         if not mmproj.is_file():
             raise ValueError(f"mmproj file does not exist: {mmproj}")
+        reject_mmproj_conflicts((), os.environ, platform=host_platform())
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(

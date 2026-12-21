@@ -157,6 +157,47 @@ MODEL_OPTIONS = frozenset(
     ("-m", "--model", "-mu", "--model-url", "-dr", "--docker-repo")
     + ("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file")
 )
+# Server flags and environment variables that conflict with an explicit typed --mmproj path
+# by naming another projector source or disabling multimodal loading. Offload controls
+# (--mmproj-offload / --no-mmproj-offload / LLAMA_ARG_MMPROJ_OFFLOAD) stay allowed.
+MMPROJ_CONFLICT_OPTIONS = frozenset(
+    (
+        "-mm",
+        "--mmproj",
+        "-mmu",
+        "--mmproj-url",
+        "--mmproj-auto",
+        "--no-mmproj",
+        "--no-mmproj-auto",
+    )
+)
+MMPROJ_CONFLICT_ENV = frozenset(
+    (
+        "LLAMA_ARG_MMPROJ",
+        "LLAMA_ARG_MMPROJ_URL",
+        "LLAMA_ARG_MMPROJ_AUTO",
+        "LLAMA_ARG_NO_MMPROJ_AUTO",
+    )
+)
+
+
+def reject_mmproj_conflicts(
+    extra: Sequence[str], environment: Mapping[str, str], *, platform: str = ""
+) -> None:
+    """Reject passthrough flags and environment variables that override or disable --mmproj."""
+    for item in extra:
+        name = item.split("=", 1)[0]
+        if name.startswith("--"):
+            name = name.replace("_", "-")
+        if name in ("-mm", "--mmproj"):
+            raise ValueError("--mmproj cannot be set both directly and after --")
+        if name in MMPROJ_CONFLICT_OPTIONS:
+            raise ValueError(f"--mmproj cannot be combined with {name} after --")
+    for env_name in environment:
+        key = env_name.upper() if platform == "windows" else env_name
+        if key in MMPROJ_CONFLICT_ENV:
+            raise ValueError(f"--mmproj cannot be combined with environment variable {env_name}")
+
 
 # Keep the original profile order and defaults, including ordinary-graph variants.
 ARCHITECTURES = {
@@ -593,12 +634,7 @@ def _resolve(
     if spec.mmproj is not None:
         if not spec.mmproj.strip():
             raise ValueError("--mmproj requires a GGUF file path")
-        for extra_item in s.inputs.extra:
-            extra_name = extra_item.split("=", 1)[0]
-            if extra_name.startswith("--"):
-                extra_name = extra_name.replace("_", "-")
-            if extra_name in ("-mm", "--mmproj"):
-                raise ValueError("--mmproj cannot be set both directly and after --")
+        reject_mmproj_conflicts(s.inputs.extra, s.env, platform=platform)
         mmproj = s.text("resolved_path", spec.mmproj)
         if not s.value("is_file", mmproj):
             raise ValueError("missing mmproj GGUF file: " + mmproj)

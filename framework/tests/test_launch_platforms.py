@@ -25,8 +25,8 @@ def golden(name):
     return next(item for item in GOLDENS if item["case"]["name"] == name)
 
 
-def render(case):
-    files, written = set(case["files"]), {}
+def _resolve_case(case, *, mmproj=None, extra=(), environment=(), extra_files=()):
+    files, written = set(case["files"]) | set(extra_files), {}
 
     def observe(fact):
         name, arguments = fact.name, fact.arguments
@@ -53,9 +53,10 @@ def render(case):
         case["settings_file"],
         tuple((key, value) for key, value in case["overrides"]),
         threads=Threads(pools.get("decode"), pools.get("batch"), tuple(pools.get("cpus", ()))),
+        mmproj=mmproj,
     )
     result = prepare(
-        LaunchInput(case["repo"], (), (), case["profile"]),
+        LaunchInput(case["repo"], tuple(environment), tuple(extra), case["profile"]),
         resolver=partial(
             resolve_typed,
             spec=spec,
@@ -66,6 +67,11 @@ def render(case):
         observe=observe,
         emit=lambda _: None,
     )
+    return result, written
+
+
+def render(case):
+    result, written = _resolve_case(case)
     assert result.code == 0 and not result.assigned_environment
     return {"argv": list(result.argv), "scope": list(result.scope), "settings": written}
 
@@ -130,56 +136,12 @@ def test_windows_owned_execution_reaches_the_owned_runtime(tmp_path, monkeypatch
     assert calls == ["windows"] and not list(tmp_path.iterdir())
 
 
-def _resolve_case(case, *, mmproj=None, extra=(), extra_files=()):
-    files = set(case["files"]) | set(extra_files)
-    written = {}
-
-    def observe(fact):
-        name, arguments = fact.name, fact.arguments
-        if name == "resolved_path":
-            return Reply(arguments[0])
-        if name in ("is_file", "is_executable"):
-            return Reply(arguments[0] in files)
-        if name == "read_text":
-            return Reply(case["settings"])
-        if name == "mkdir":
-            return Reply()
-        if name == "write_exclusive":
-            written[arguments[0]] = arguments[1]
-            return Reply()
-        if name == "engine_gpu_backends":
-            return Reply(case["host"].get(name))
-        return Reply(case["host"][name])
-
-    pools = case["threads"]
-    spec = LaunchSpec(
-        case["model"],
-        8080,
-        case["settings_file"],
-        tuple((key, value) for key, value in case["overrides"]),
-        threads=Threads(pools.get("decode"), pools.get("batch"), tuple(pools.get("cpus", ()))),
-        mmproj=mmproj,
-    )
-    return prepare(
-        LaunchInput(case["repo"], (), tuple(extra), case["profile"]),
-        resolver=partial(
-            resolve_typed,
-            spec=spec,
-            platform=case["platform"],
-            directory=case["directory"],
-            memory=16 << 30,
-        ),
-        observe=observe,
-        emit=lambda _: None,
-    )
-
-
 def test_mmproj_is_forwarded_to_server_and_validated():
     expected = golden("windows-qwen4exp")
     case = expected["case"]
     projector = "C:\\inferssd\\models\\mmproj-F16.gguf"
 
-    result = _resolve_case(case, mmproj=projector, extra_files=[projector])
+    result, _ = _resolve_case(case, mmproj=projector, extra_files=[projector])
     assert result.code == 0
     argv = list(result.argv)
     idx = argv.index("--mmproj")
@@ -196,11 +158,61 @@ def test_mmproj_is_forwarded_to_server_and_validated():
         with pytest.raises(ValueError, match="cannot be set both directly and after --"):
             _resolve_case(case, mmproj=projector, extra=duplicate, extra_files=[projector])
 
-    with pytest.raises(ValueError, match="explicit typed launch options"):
-        _resolve_case(case, mmproj=projector, extra=("-mm", projector), extra_files=[projector])
+    for short_flag in (("-mm", projector), ("-mmu", "https://example.invalid/mmproj.gguf")):
+        with pytest.raises(ValueError, match="explicit typed launch options"):
+            _resolve_case(case, mmproj=projector, extra=short_flag, extra_files=[projector])
 
-    legacy = _resolve_case(case, extra=("--mmproj", projector))
-    assert legacy.code == 0 and list(legacy.argv)[-2:] == ["--mmproj", projector]
+    for conflict in (
+        ("--mmproj-url", "https://example.invalid/mmproj.gguf"),
+        ("--mmproj-url=https://example.invalid/mmproj.gguf",),
+        ("--mmproj_url=https://example.invalid/mmproj.gguf",),
+        ("--mmproj-auto",),
+        ("--no-mmproj",),
+        ("--no-mmproj-auto",),
+        ("--no_mmproj_auto",),
+    ):
+        with pytest.raises(ValueError, match="--mmproj cannot be combined with"):
+            _resolve_case(case, mmproj=projector, extra=conflict, extra_files=[projector])
+
+    for env_pair in (
+        ("LLAMA_ARG_MMPROJ", projector),
+        ("LLAMA_ARG_MMPROJ_URL", "https://example.invalid/mmproj.gguf"),
+        ("LLAMA_ARG_MMPROJ_AUTO", "0"),
+        ("LLAMA_ARG_MMPROJ_AUTO", ""),
+        ("LLAMA_ARG_NO_MMPROJ_AUTO", "1"),
+        ("llama_arg_mmproj_auto", "0"),
+    ):
+        with pytest.raises(ValueError, match="--mmproj cannot be combined with environment"):
+            _resolve_case(case, mmproj=projector, environment=(env_pair,), extra_files=[projector])
+
+    # Offload controls remain allowed alongside typed --mmproj.
+    offload, _ = _resolve_case(
+        case,
+        mmproj=projector,
+        extra=("--no-mmproj-offload", "--image-min-tokens", "256"),
+        environment=(("LLAMA_ARG_MMPROJ_OFFLOAD", "0"),),
+        extra_files=[projector],
+    )
+    assert offload.code == 0
+    assert "--mmproj" in offload.argv and "--no-mmproj-offload" in offload.argv
+
+    # Legacy passthrough and environment controls stay untouched when typed --mmproj is unset.
+    for extra, env in (
+        (("--mmproj", projector), ()),
+        (("--mmproj-url", "https://example.invalid/mmproj.gguf"), ()),
+        (("--no-mmproj-auto",), ()),
+        (
+            (),
+            (
+                ("LLAMA_ARG_MMPROJ_AUTO", "0"),
+                ("LLAMA_ARG_MMPROJ_URL", "https://example.invalid/p.gguf"),
+            ),
+        ),
+    ):
+        legacy, _ = _resolve_case(case, extra=extra, environment=env)
+        assert legacy.code == 0
+        if extra:
+            assert list(legacy.argv)[-len(extra) :] == list(extra)
 
 
 @pytest.mark.parametrize("option", ["--mmproj", "-mm"])
