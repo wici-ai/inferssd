@@ -514,6 +514,38 @@ static void test_template_that_needs_a_user_message() {
         const json no_system = parse(json::array({first}), tools, low);
         require(!no_system.contains("shared_prefix_chars") && !no_system.contains("conversation_prefix_chars"),
                 path + ": a chat without a system message reports a shared prefix");
+
+        // leading/trailing whitespace and multi-part system text that render the same share the same prefix
+        const json hi = {{"role", "user"}, {"content", "hi"}};
+        const json dash_hi = {{"role", "user"}, {"content", "-hi"}};
+        const json plain_sys = {{"role", "system"}, {"content", "Be concise."}};
+        const json padded_sys = {{"role", "system"}, {"content", " Be concise. "}};
+        const std::string shared_plain = prefix(parse(json::array({plain_sys, hi}), tools, low), "shared_prefix_chars");
+        const std::string shared_padded = prefix(parse(json::array({padded_sys, hi}), tools, low), "shared_prefix_chars");
+        require(!shared_plain.empty() && ends_with(shared_plain, end) && shared_padded == shared_plain,
+                path + ": leading/trailing whitespace in system text lost the shared prefix");
+
+        const json parts_sys = {{"role", "system"},
+                                {"content", json::array({{{"type", "text"}, {"text", "Be concise."}},
+                                                         {{"type", "text"}, {"text", "Use plain text."}}})}};
+        const json parts_parsed = parse(json::array({parts_sys, hi}), tools, low);
+        const std::string shared_parts = prefix(parts_parsed, "shared_prefix_chars");
+        require(!shared_parts.empty() && ends_with(shared_parts, end) &&
+                shared_parts.find("Use plain text.") != std::string::npos,
+                path + ": multi-part system text lost the shared prefix:\n" + shared_parts);
+        const bool joined_with_nl = parts_parsed.at("prompt").get<std::string>().find("Be concise.\nUse plain text.") != std::string::npos;
+        const json equiv_sys = {{"role", "system"}, {"content", joined_with_nl ? "Be concise.\nUse plain text." : "Be concise.Use plain text."}};
+        require(prefix(parse(json::array({equiv_sys, hi}), tools, low), "shared_prefix_chars") == shared_parts,
+                path + ": equivalent single-string and multi-part system messages have different shared prefixes");
+
+        // a system message equal to the probe's stand-in character must not be shadowed by the synthetic user message
+        for (const std::string & marker : {"-", "+"}) {
+            const json marker_sys = {{"role", "system"}, {"content", marker}};
+            const std::string shared_a = prefix(parse(json::array({marker_sys, hi}), tools, low), "shared_prefix_chars");
+            const std::string shared_b = prefix(parse(json::array({marker_sys, dash_hi}), tools, low), "shared_prefix_chars");
+            require(!shared_a.empty() && ends_with(shared_a, end) && shared_a == shared_b,
+                    path + ": system text '" + marker + "' lost or changed its shared prefix across user messages");
+        }
     }
 }
 

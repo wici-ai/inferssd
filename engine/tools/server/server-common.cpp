@@ -1975,26 +1975,45 @@ json oaicompat_chat_params_parse(
         // For templates that render the leading system messages only with a user message after them (Qwen3.5 to
         // Qwen3.8 raise "No user query found" otherwise): where the first user message's text (message n) starts.
         // The messages up to it are rendered with one other character for its text, and the length they share with
-        // the prompt, up to the start of the line it ends in, is the answer if all of the last system message's text
-        // lies inside it; 0 otherwise. Every conversation of the same setup starts with that much, so it stands for
-        // the system messages and the tools rendered on their own. A line start is where tokenizers start a token.
+        // the prompt, up to the start of the line it ends in, is the answer if all of the last system message's
+        // rendered text lies inside that returned prefix; 0 otherwise. Every conversation of the same setup starts
+        // with that much, so it stands for the system messages and the tools rendered on their own. A line start is
+        // where tokenizers start a token.
         const auto user_text_start_chars = [&](size_t n) -> size_t {
-            const auto text_of = [](const common_chat_msg & msg, bool media_too) {
+            const auto text_of = [](const common_chat_msg & msg, bool media_too, bool join_parts_with_nl) {
                 std::string text = msg.content;
+                bool last_was_media = false;
                 for (const auto & part : msg.content_parts) {
                     if (part.type == "text") {
+                        if (join_parts_with_nl && !last_was_media && !text.empty()) {
+                            text += '\n';
+                        }
+                        last_was_media = false;
                         text += part.text;
                     } else if (media_too) {
+                        last_was_media = true;
                         text += '<';
+                    } else if (part.type == "media_marker") {
+                        last_was_media = true;
                     }
                 }
                 return text;
+            };
+            const auto trimmed_tail = [](const std::string & raw) -> std::string {
+                const size_t first = raw.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos) {
+                    return {};
+                }
+                const size_t last = raw.find_last_not_of(" \t\r\n");
+                const size_t len = last - first + 1;
+                const size_t take = std::min<size_t>(len, 64);
+                return raw.substr(first + len - take, take);
             };
             common_chat_templates_inputs probe_inputs = inputs;
             probe_inputs.messages.resize(n + 1);
             probe_inputs.add_generation_prompt = false;
             common_chat_msg & first = probe_inputs.messages.back();
-            const std::string words = text_of(first, true);
+            const std::string words = text_of(first, true, false);
             const size_t at_words = words.find_first_not_of(" \t\r\n");
             first.content = at_words != std::string::npos && words[at_words] == '-' ? "+" : "-";
             first.content_parts.clear();
@@ -2009,16 +2028,28 @@ json oaicompat_chat_params_parse(
             while (common < probe.size() && common < prompt.size() && probe[common] == prompt[common]) {
                 ++common;
             }
-            // templates may trim a message's text, so its end is looked for without trailing white space
-            std::string system = text_of(inputs.messages[n - 1], false);
-            system = system.substr(0, system.find_last_not_of(" \t\r\n") + 1);
-            const std::string tail = system.substr(system.size() - std::min<size_t>(system.size(), 64));
-            const size_t at = tail.empty() ? std::string::npos : probe.rfind(tail);
-            if (common == 0 || at == std::string::npos || at + tail.size() > common) {
+            if (common == 0) {
                 return 0;
             }
             const size_t line = prompt.rfind('\n', common - 1);
-            return line == std::string::npos ? 0 : line + 1;
+            if (line == std::string::npos) {
+                return 0;
+            }
+            const size_t prefix_end = line + 1;
+            const std::string_view prefix_view(prompt.data(), prefix_end);
+            // Templates may trim both ends of a message's text, and string-only templates join text parts with '\n'
+            // (render_message_to_json) while typed-content templates concatenate parts directly. Restrict the search
+            // to the returned prefix so the probe's stand-in user character at offset `common` cannot hide a match.
+            const auto & last_system = inputs.messages[n - 1];
+            const auto contains_tail = [&](const std::string & raw) {
+                const std::string tail = trimmed_tail(raw);
+                return !tail.empty() && prefix_view.rfind(tail) != std::string_view::npos;
+            };
+            if (!contains_tail(text_of(last_system, false, false)) &&
+                (last_system.content_parts.empty() || !contains_tail(text_of(last_system, false, true)))) {
+                return 0;
+            }
+            return prefix_end;
         };
 
         size_t n_system = 0;
