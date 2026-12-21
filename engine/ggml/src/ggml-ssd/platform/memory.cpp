@@ -187,36 +187,77 @@ int arena_populate_select_threads(int max_threads, double (*measure)(int, void *
     if (max_threads <= 4 || !measure) {
         return std::max(1, max_threads);
     }
-    std::vector<int> candidates;
-    for (int w = 4; w < max_threads; w *= 2) {
-        candidates.push_back(w);
-    }
-    candidates.push_back(max_threads);
 
-    int best_w = candidates.front();
-    double best_bw = -1.0;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        const int w = candidates[i];
-        const double bw = measure(w, ctx);
+    // Probe from full concurrency downward so non-contended hardware (e.g. Apple M5 Max)
+    // runs the first probe at full speed and exits after a single half-width comparison.
+    int best_w = max_threads;
+    double best_bw = measure(max_threads, ctx);
+    if (best_bw <= 0.0) {
+        return max_threads;
+    }
+
+    // 5% exceeds normal ~2-3% per-window macOS page-fault timing jitter on 64 MiB slices;
+    // an 8% drop signals descending past the contention-free throughput band.
+    constexpr double scale_margin = 1.05;
+    constexpr double drop_ratio   = 0.92;
+
+    struct sample {
+        int w;
+        double bw;
+    };
+    std::vector<sample> samples;
+    samples.push_back({ max_threads, best_bw });
+
+    int cur = std::max(4, max_threads / 2);
+    while (cur < samples.back().w) {
+        const double bw = measure(cur, ctx);
+        samples.push_back({ cur, bw });
         if (bw > best_bw) {
             best_bw = bw;
-            best_w = w;
+            best_w = cur;
         }
-        // Stop doubling once higher concurrency loses >8% to kernel VM contention,
-        // and check the midpoint between the last non-contended width and this one.
-        if (i > 0 && best_bw > 0.0 && bw < best_bw * 0.92) {
-            const int prev = candidates[i - 1];
-            const int mid = prev + (w - prev) / 2;
-            if (mid > prev && mid < w) {
+        // Fast-exit when full concurrency beats half concurrency by >5% (no VM contention).
+        if (samples.size() == 2 && samples[0].bw > bw * scale_margin) {
+            return max_threads;
+        }
+        // Stop descending once fewer workers lose >8% to under-parallelism.
+        if (best_bw > 0.0 && bw < best_bw * drop_ratio) {
+            break;
+        }
+        if (cur <= 4) {
+            break;
+        }
+        cur = std::max(4, cur / 2);
+    }
+
+    // Refine the bracket around a lower peak with midpoint probes (e.g. 6 between 4 and 8).
+    if (best_w < max_threads) {
+        const int peak_w = best_w;
+        size_t peak_idx = 0;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            if (samples[i].w == peak_w) {
+                peak_idx = i;
+                break;
+            }
+        }
+        auto probe_mid = [&](int lo, int hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (mid > lo && mid < hi) {
                 const double mid_bw = measure(mid, ctx);
                 if (mid_bw > best_bw) {
                     best_bw = mid_bw;
                     best_w = mid;
                 }
             }
-            break;
+        };
+        if (peak_idx > 0) {
+            probe_mid(peak_w, samples[peak_idx - 1].w);
+        }
+        if (peak_idx + 1 < samples.size()) {
+            probe_mid(samples[peak_idx + 1].w, peak_w);
         }
     }
+
     return best_bw > 0.0 ? best_w : max_threads;
 }
 
@@ -246,6 +287,7 @@ void populate_slice(const arena_span * spans, size_t n_spans, size_t total_bytes
     }
 }
 
+#if defined(__APPLE__)
 struct populate_pool {
     const size_t page;
     std::mutex mutex;
@@ -349,7 +391,6 @@ struct populate_pool {
     }
 };
 
-#if defined(__APPLE__)
 struct span_cursor {
     const arena_span * spans;
     size_t n_spans;
@@ -395,23 +436,28 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
     const size_t page = page_size();
     const size_t total_pages = (total_bytes + page - 1) / page;
     const size_t max_workers = std::min<size_t>(size_t(std::max(1, max_threads)), std::max<size_t>(1, total_pages));
-    populate_pool pool(page);
 
 #if defined(__APPLE__)
-    constexpr size_t probe_min_arena = size_t(1) << 30;
+    // Amortization crossover:
+    // - 16 MiB warmup (1,024 macOS 16 KiB pages) runs at full concurrency after a single pool spawn.
+    // - Each 64 MiB probe (4,096 pages) lasts ~0.8-1.2 ms at 50-80 GiB/s, >40x the ~20 us barrier cost.
+    // - On non-contended Macs fast-exit touches only one 64 MiB half-width window (~0.2-0.4 ms delta);
+    //   at >= 8 GiB (~107 ms on M5 Max) that is <0.4% overhead, while a 5-probe descent (320 MiB = 3.9%)
+    //   repays itself whenever contention exceeds ~10%. Smaller arenas bypass probing with zero overhead.
+    constexpr size_t probe_min_arena = size_t(8) << 30;
+    constexpr size_t warmup_bytes    = size_t(16) << 20;
+    constexpr size_t probe_bytes     = size_t(64) << 20;
     if (max_workers > 4 && total_bytes >= probe_min_arena) {
+        populate_pool pool(page);
+        const size_t pool_workers = std::max<size_t>(1, pool.grow(max_workers));
         span_cursor cursor{ spans, n_spans };
         std::vector<arena_span> slice;
         slice.reserve(n_spans);
 
-        // Warm up Mach VM object / page-table state on the opening 16 MiB before timing probes.
-        const size_t warmup_bytes = std::min<size_t>(size_t(16) << 20, (total_bytes / 64) & ~(page - 1));
-        if (warmup_bytes >= page) {
-            const size_t got = cursor.take(warmup_bytes, slice);
-            if (got > 0) { pool.run(slice.data(), slice.size(), got, 4); }
-        }
+        // Warm up Mach VM object / page-table state at full concurrency before timing probes.
+        const size_t warm = cursor.take(warmup_bytes, slice);
+        if (warm > 0) { pool.run(slice.data(), slice.size(), warm, pool_workers); }
 
-        const size_t probe_bytes = std::max(page, std::min<size_t>(size_t(256) << 20, (total_bytes / 16) & ~(page - 1)));
         struct probe_state {
             populate_pool & pool;
             span_cursor & cursor;
@@ -423,15 +469,13 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
             auto & st = *static_cast<probe_state *>(raw);
             const size_t got = st.cursor.take(st.probe_bytes, st.slice);
             if (got == 0) { return 0.0; }
-            // Spawn any new helper threads before starting the timer so thread creation is excluded.
-            const size_t active = st.pool.grow(size_t(std::max(1, w)));
             const auto t0 = std::chrono::steady_clock::now();
-            st.pool.run(st.slice.data(), st.slice.size(), got, active);
+            st.pool.run(st.slice.data(), st.slice.size(), got, size_t(std::max(1, w)));
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return sec > 0.0 ? double(got) / sec : 0.0;
         };
 
-        const size_t best_workers = size_t(arena_populate_select_threads(int(max_workers), measure, &state));
+        const size_t best_workers = size_t(arena_populate_select_threads(int(pool_workers), measure, &state));
         const size_t rest = cursor.take(total_bytes, slice);
         size_t used = best_workers;
         if (rest > 0) {
@@ -442,9 +486,31 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
     }
 #endif
 
-    const size_t used = pool.run(spans, n_spans, total_bytes, max_workers);
-    if (out_threads) { *out_threads = used; }
-    return !pool.touched.load(std::memory_order_relaxed);
+    // Direct single-pass path for Linux, Windows, and macOS arenas below the probe crossover:
+    // no worker-pool mutex or condition-variable handshakes.
+    std::atomic<bool> touched{false};
+    if (max_workers == 1) {
+        populate_slice(spans, n_spans, total_bytes, page, 0, 1, touched);
+        if (out_threads) { *out_threads = 1; }
+        return !touched.load(std::memory_order_relaxed);
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(max_workers - 1);
+    size_t started = 1;
+    try {
+        for (; started < max_workers; ++started) {
+            workers.emplace_back([&, started]() {
+                populate_slice(spans, n_spans, total_bytes, page, started, max_workers, touched);
+            });
+        }
+    } catch (...) {}
+    for (size_t w = started; w < max_workers; ++w) {
+        populate_slice(spans, n_spans, total_bytes, page, w, max_workers, touched);
+    }
+    populate_slice(spans, n_spans, total_bytes, page, 0, max_workers, touched);
+    for (auto & t : workers) { t.join(); }
+    if (out_threads) { *out_threads = started; }
+    return !touched.load(std::memory_order_relaxed);
 }
 
 void arena_release(void * p, size_t bytes) {

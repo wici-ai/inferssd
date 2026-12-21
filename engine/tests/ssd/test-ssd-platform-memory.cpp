@@ -214,31 +214,46 @@ static void test_arena_populate_parallel() {
         return 0.0;
     };
 
-    // High-core contention curve (e.g. dual-die Apple Silicon): peaks at 6, collapses at 8/16/32.
+    // High-core contention curve (e.g. dual-die Apple Silicon): collapses at 32/16, peaks at 6.
     {
-        curve_ctx c{ { {4, 59.0}, {6, 68.0}, {8, 48.0}, {16, 17.0}, {32, 11.0} }, {} };
+        curve_ctx c{ { {4, 58.0}, {6, 68.0}, {8, 46.0}, {16, 17.0}, {32, 11.0} }, {} };
         require(arena_populate_select_threads(32, eval_curve, &c) == 6, "contention curve picks midpoint peak 6");
-        require(c.probed == std::vector<int>({4, 8, 6}), "contention curve stops before 16 and 32");
+        require(c.probed == std::vector<int>({32, 16, 8, 4, 6}), "contention curve descends and refines midpoint");
     }
 
-    // Scaling curve (e.g. Apple M5 Max): throughput keeps improving up to all 18 threads.
+    // Flat lock-saturated tail: 32 and 16 tie at low bandwidth, still descends to discover peak at 6.
     {
-        curve_ctx c{ { {4, 62.0}, {8, 72.0}, {16, 78.0}, {18, 79.0} }, {} };
+        curve_ctx c{ { {4, 58.0}, {6, 68.0}, {8, 46.0}, {16, 12.0}, {32, 12.0} }, {} };
+        require(arena_populate_select_threads(32, eval_curve, &c) == 6, "flat saturated tail picks midpoint peak 6");
+        require(c.probed == std::vector<int>({32, 16, 8, 4, 6}), "flat saturated tail does not stop at 16");
+    }
+
+    // Scaling curve (e.g. Apple M5 Max): fast-exits after a single half-width check at 9.
+    {
+        curve_ctx c{ { {4, 62.0}, {9, 72.0}, {18, 79.0} }, {} };
         require(arena_populate_select_threads(18, eval_curve, &c) == 18, "scaling curve keeps all 18 threads");
-        require(c.probed == std::vector<int>({4, 8, 16, 18}), "scaling curve probes full doubling sequence");
+        require(c.probed == std::vector<int>({18, 9}), "scaling curve fast-exits after two probes");
     }
 
-    // Mid-range peak on 18 cores: drops at 16, probes midpoint 12 and stops before 18.
+    // Shallow scaling curve: checks 4 when 18 vs 9 is within 5%, then keeps 18 without midpoint probes.
     {
-        curve_ctx c{ { {4, 62.0}, {8, 86.0}, {12, 90.0}, {16, 74.0}, {18, 60.0} }, {} };
-        require(arena_populate_select_threads(18, eval_curve, &c) == 12, "mid-range peak picks midpoint 12");
-        require(c.probed == std::vector<int>({4, 8, 16, 12}), "mid-range peak stops after midpoint");
+        curve_ctx c{ { {4, 62.0}, {9, 76.0}, {18, 78.0} }, {} };
+        require(arena_populate_select_threads(18, eval_curve, &c) == 18, "shallow scaling curve keeps all 18 threads");
+        require(c.probed == std::vector<int>({18, 9, 4}), "shallow scaling curve checks 4 then keeps 18");
     }
 
-    // Flat curve on 14 cores (e.g. M4 Pro): mild plateau picks best without slowing down.
+    // Mid-range peak on 18 cores: descends to 9, drops at 4, refines both brackets (13 and 6).
     {
-        curve_ctx c{ { {4, 77.0}, {8, 76.0}, {14, 73.0} }, {} };
-        require(arena_populate_select_threads(14, eval_curve, &c) == 4, "flat curve picks highest measured width");
+        curve_ctx c{ { {4, 62.0}, {6, 75.0}, {9, 86.0}, {13, 89.0}, {18, 60.0} }, {} };
+        require(arena_populate_select_threads(18, eval_curve, &c) == 13, "mid-range peak picks upper midpoint 13");
+        require(c.probed == std::vector<int>({18, 9, 4, 13, 6}), "mid-range peak refines brackets around 9");
+    }
+
+    // Mild contention on 14 cores (e.g. M4 Pro): peaks at midpoint 5.
+    {
+        curve_ctx c{ { {4, 77.0}, {5, 79.0}, {7, 76.0}, {14, 73.0} }, {} };
+        require(arena_populate_select_threads(14, eval_curve, &c) == 5, "mild contention picks midpoint 5");
+        require(c.probed == std::vector<int>({14, 7, 4, 5}), "mild contention descends and refines midpoint");
     }
 
     // Multi-span parallel populate makes every page resident across disjoint spans.
