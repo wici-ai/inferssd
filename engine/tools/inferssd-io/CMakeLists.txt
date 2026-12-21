@@ -25,7 +25,10 @@ else()
 endif()
 target_link_libraries(inferssd-io PRIVATE ggml-ssd-platform)
 
-if (UNIX AND NOT APPLE)
+# The static ring and platform objects were compiled with their own visibility.
+if (APPLE)
+    target_link_options(inferssd-io PRIVATE "-Wl,-exported_symbol,_inferssd_io_*")
+elseif (UNIX)
     target_link_options(inferssd-io PRIVATE "-Wl,--exclude-libs,ALL")
 endif()
 

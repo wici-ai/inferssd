@@ -164,6 +164,12 @@ int main() {
 
     // 5. pread_some (buffered, direct aligned, and direct unaligned-EOF).
     {
+        uint8_t buf[31]{};
+        CHECK(inferssd_io_pread_some(fd_buf, buf, sizeof(buf), 17u) == 31);
+        CHECK(std::memcmp(buf, aligned_data.data() + 17u, sizeof(buf)) == 0);
+        CHECK(inferssd_io_pread_some(fd_buf, buf, sizeof(buf), UINT64_MAX) == -EINVAL);
+    }
+    {
         aligned_buf buf(4096u, 16384u);
         const int64_t n = inferssd_io_pread_some(fd_direct, buf.ptr, 16384u, 8192u);
         CHECK(n == 16384);
@@ -250,6 +256,31 @@ int main() {
         CHECK(comps[4].user_data == 105u && comps[4].res == 0);
         CHECK(comps[5].user_data == 106u && comps[5].res == 4096);
         CHECK(std::memcmp(ok_buf.bytes(), aligned_data.data() + 4096u, 4096u) == 0);
+    }
+
+    // Invalid ranges fail individually, including between two valid reads.
+    {
+        aligned_buf slab(4096u, 5u * 4096u);
+        std::vector<inferssd_io_read_req> reqs = {
+            { fd_direct, 0u, 0u, 4096u, slab.ptr, 201u },
+            { fd_direct, 0u, UINT64_MAX, 4096u, slab.bytes() + 4096u, 202u },
+#if defined(_WIN32)
+            { fd_direct, 0u, 512u, 4096u, slab.bytes() + 8192u, 203u },
+            { fd_direct, 0u, 0u, 512u, slab.bytes() + 12288u, 204u },
+#endif
+            { fd_direct, 0u, 4096u, 4096u, slab.bytes() + 16384u, 205u },
+        };
+        std::vector<inferssd_io_completion> comps(reqs.size());
+        CHECK(inferssd_io_ring_read_batch(ring, reqs.data(), uint32_t(reqs.size()), comps.data()) == 0);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            CHECK(comps[i].user_data == reqs[i].user_data);
+            if (i == 0 || i == reqs.size() - 1) {
+                CHECK(comps[i].res == 4096);
+                CHECK(std::memcmp(reqs[i].dst, aligned_data.data() + reqs[i].offset, 4096u) == 0);
+            } else {
+                CHECK(comps[i].res == -EINVAL);
+            }
+        }
     }
 
     // 8. Ring remains healthy for a follow-up batch after error completions.

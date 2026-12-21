@@ -90,9 +90,14 @@ INFERSSD_IO_API void inferssd_io_ring_destroy(inferssd_io_ring * ring);
 
 /* Submits count read requests through ring (pipelining safely when count > depth)
  * and writes 1:1 completions into out_completions[0..count-1] preserving each
- * request's user_data. Each dst pointer must be 4096-byte aligned for non-empty
- * reads. Returns 0 on ring-level success (inspect out_completions[i].res >= 0
- * vs negative errno per request), or a negative errno on ring-level failure. */
+ * request's user_data. Keep descriptors and buffers alive until return.
+ * For non-empty reads, dst must be 4096-byte aligned, offset must fit in
+ * int64_t and nbytes must be at most 0x7ffff000. Direct reads also require
+ * the file's alignment. Windows rings require 4096-byte multiples for offset
+ * and nbytes. Returns 0 on ring-level success (inspect out_completions[i].res
+ * for a byte count or negative errno), or a negative errno on ring-level failure.
+ * If the OS cannot drain outstanding I/O, the process aborts to prevent reuse
+ * of buffers that are still in flight. */
 INFERSSD_IO_API int32_t inferssd_io_ring_read_batch(
     inferssd_io_ring *           ring,
     const inferssd_io_read_req * reqs,

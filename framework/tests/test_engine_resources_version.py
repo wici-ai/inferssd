@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from inferssd.launch.resources import read_resources
+
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="the stand-in server is a shell script"
@@ -86,6 +88,21 @@ def resources(clone, **environ):
 def commits(clone, count, date=DAY):
     for number in range(count):
         git(clone[0], "commit", "-q", "--allow-empty", "-m", f"change {number}", date=date)
+
+
+def test_io_library_is_published_only_when_built(clone):
+    _, build = clone
+    path = build / "resources.json"
+    resources(clone)
+    assert "libraries" not in json.loads(path.read_text())
+    library = (
+        build
+        / "bin"
+        / ("libinferssd_io.dylib" if sys.platform == "darwin" else "libinferssd_io.so")
+    )
+    library.touch()
+    resources(clone)
+    assert dict(read_resources(path).libraries) == {"io": str(library.resolve())}
 
 
 def test_every_build_is_named_by_its_day_and_build_number(clone):

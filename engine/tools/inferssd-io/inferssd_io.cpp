@@ -7,6 +7,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <new>
 
 struct inferssd_io_ring {
@@ -45,6 +47,29 @@ inline int errno_from_status(ssd::status code, int fallback_errno) noexcept {
 }
 
 void discard_completion(void *, const ssd::io::completion &) {}
+
+// As in the CPU sink, never return caller buffers still owned by the OS.
+void drain_all(inferssd_io_ring * ring) noexcept {
+    const auto drained = ring->ring.drain(nullptr, discard_completion);
+    if (!drained) {
+        std::fprintf(stderr, "[inferssd_io] cannot drain reads: %s\n", drained.error.c_str());
+        std::abort();
+    }
+}
+
+bool valid_range(const inferssd_io_read_req & req) noexcept {
+    // Offsets are positional. io_uring interprets UINT64_MAX as the shared file position.
+    if (req.offset > INT64_MAX || req.nbytes > k_max_single_read) {
+        return false;
+    }
+#if defined(_WIN32)
+    // win_ring::queue rejects these ranges before submission, even on 512-byte sectors.
+    if (req.offset % k_alignment || req.nbytes % k_alignment) {
+        return false;
+    }
+#endif
+    return true;
+}
 
 } // namespace
 
@@ -180,7 +205,7 @@ int64_t inferssd_io_pread_some(int32_t fd, void * dst, uint64_t nbytes, uint64_t
         if (fd < 0) {
             return -EBADF;
         }
-        if (!dst) {
+        if (!dst || offset > INT64_MAX) {
             return -EINVAL;
         }
         const bool   direct = ssd::platform::is_direct(static_cast<int>(fd));
@@ -255,7 +280,7 @@ void inferssd_io_ring_destroy(inferssd_io_ring * ring) {
         if (!ring) {
             return;
         }
-        (void) ring->ring.drain(nullptr, discard_completion);
+        drain_all(ring);
         ring->ring.close_ring();
         delete ring;
     } catch (...) {
@@ -287,10 +312,6 @@ int32_t inferssd_io_ring_read_batch(
 
         uint32_t next      = 0u;
         uint32_t in_flight = 0u;
-
-        auto drain_all = [&]() noexcept {
-            (void) ring->ring.drain(nullptr, discard_completion);
-        };
 
         auto harvest = [&]() noexcept -> int32_t {
             ssd::io::completion cqe{};
@@ -330,7 +351,7 @@ int32_t inferssd_io_ring_read_batch(
                     continue;
                 }
                 const uintptr_t addr = reinterpret_cast<uintptr_t>(req.dst);
-                if (!req.dst || req.nbytes > k_max_single_read || (addr % k_alignment) != 0u) {
+                if (!req.dst || !valid_range(req) || (addr % k_alignment) != 0u) {
                     out_completions[idx].res   = -EINVAL;
                     out_completions[idx].flags = 0u;
                     continue;
@@ -343,7 +364,7 @@ int32_t inferssd_io_ring_read_batch(
                 };
                 const auto qres = ring->ring.queue(range, req.dst, static_cast<uint64_t>(idx), false);
                 if (!qres) {
-                    drain_all();
+                    drain_all(ring);
                     return -static_cast<int32_t>(errno_from_status(qres.code, 0));
                 }
                 ++queued;
@@ -353,26 +374,26 @@ int32_t inferssd_io_ring_read_batch(
             if (queued > 0u) {
                 const auto sres = ring->ring.submit(queued);
                 if (!sres) {
-                    drain_all();
+                    drain_all(ring);
                     return -static_cast<int32_t>(errno_from_status(sres.code, 0));
                 }
             }
 
             const int32_t h1 = harvest();
             if (h1 < 0) {
-                drain_all();
+                drain_all(ring);
                 return h1;
             }
 
             if (in_flight > 0u && (next == count || in_flight >= ring->depth)) {
                 const auto wres = ring->ring.wait();
                 if (!wres) {
-                    drain_all();
+                    drain_all(ring);
                     return -static_cast<int32_t>(errno_from_status(wres.code, 0));
                 }
                 const int32_t h2 = harvest();
                 if (h2 < 0) {
-                    drain_all();
+                    drain_all(ring);
                     return h2;
                 }
             }
@@ -380,10 +401,10 @@ int32_t inferssd_io_ring_read_batch(
 
         return 0;
     } catch (const std::bad_alloc &) {
-        (void) ring->ring.drain(nullptr, discard_completion);
+        drain_all(ring);
         return -ENOMEM;
     } catch (...) {
-        (void) ring->ring.drain(nullptr, discard_completion);
+        drain_all(ring);
         return -EIO;
     }
 }
