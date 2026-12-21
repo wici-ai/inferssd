@@ -1,11 +1,17 @@
 #include "memory.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -177,14 +183,268 @@ bool arena_populate(void * begin, size_t bytes) {
     return false;
 }
 
-int arena_populate_threads() {
+int arena_populate_select_threads(int max_threads, double (*measure)(int, void *), void * ctx) {
+    if (max_threads <= 4 || !measure) {
+        return std::max(1, max_threads);
+    }
+    std::vector<int> candidates;
+    for (int w = 4; w < max_threads; w *= 2) {
+        candidates.push_back(w);
+    }
+    candidates.push_back(max_threads);
+
+    int best_w = candidates.front();
+    double best_bw = -1.0;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const int w = candidates[i];
+        const double bw = measure(w, ctx);
+        if (bw > best_bw) {
+            best_bw = bw;
+            best_w = w;
+        }
+        // Stop doubling once higher concurrency loses >8% to kernel VM contention,
+        // and check the midpoint between the last non-contended width and this one.
+        if (i > 0 && best_bw > 0.0 && bw < best_bw * 0.92) {
+            const int prev = candidates[i - 1];
+            const int mid = prev + (w - prev) / 2;
+            if (mid > prev && mid < w) {
+                const double mid_bw = measure(mid, ctx);
+                if (mid_bw > best_bw) {
+                    best_bw = mid_bw;
+                    best_w = mid;
+                }
+            }
+            break;
+        }
+    }
+    return best_bw > 0.0 ? best_w : max_threads;
+}
+
+namespace {
+
+void populate_slice(const arena_span * spans, size_t n_spans, size_t total_bytes, size_t page,
+        size_t worker, size_t workers, std::atomic<bool> & touched) {
+    const size_t total_pages = (total_bytes + page - 1) / page;
+    const size_t p0 = total_pages * worker / workers;
+    const size_t p1 = total_pages * (worker + 1) / workers;
+    const size_t lo = std::min(total_bytes, p0 * page);
+    const size_t hi = std::min(total_bytes, p1 * page);
+    if (hi <= lo) { return; }
+
+    size_t off = 0;
+    for (size_t i = 0; i < n_spans && off < hi; ++i) {
+        const size_t end = off + spans[i].bytes;
+        if (end > lo) {
+            const size_t a = std::max(lo, off);
+            const size_t b = std::min(hi, end);
+            char * ptr = static_cast<char *>(spans[i].begin) + (a - off);
+            if (!arena_populate(ptr, b - a)) {
+                touched.store(true, std::memory_order_relaxed);
+            }
+        }
+        off = end;
+    }
+}
+
+struct populate_pool {
+    const size_t page;
+    std::mutex mutex;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    const arena_span * chunk = nullptr;
+    size_t n_chunk = 0;
+    size_t chunk_bytes = 0;
+    size_t active_workers = 0;
+    size_t ready = 0;
+    size_t remaining = 0;
+    uint64_t generation = 0;
+    bool stop = false;
+    std::atomic<bool> touched{false};
+
+    explicit populate_pool(size_t page_bytes) : page(page_bytes) {}
+
+    ~populate_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : threads) {
+            if (t.joinable()) { t.join(); }
+        }
+    }
+
+    size_t grow(size_t target_workers) {
+        const size_t target_helpers = target_workers > 1 ? target_workers - 1 : 0;
+        if (threads.size() < target_helpers) {
+            const uint64_t initial_gen = generation;
+            try {
+                threads.reserve(target_helpers);
+                while (threads.size() < target_helpers) {
+                    const size_t id = threads.size() + 1;
+                    threads.emplace_back([this, id, initial_gen]() {
+                        uint64_t seen = initial_gen;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            ++ready;
+                            cv_done.notify_one();
+                        }
+                        for (;;) {
+                            size_t active = 0;
+                            const arena_span * spans = nullptr;
+                            size_t n_spans = 0;
+                            size_t total_bytes = 0;
+                            {
+                                std::unique_lock<std::mutex> lock(mutex);
+                                cv_work.wait(lock, [&] {
+                                    return stop || (generation != seen && id < active_workers);
+                                });
+                                if (stop) { return; }
+                                seen = generation;
+                                active = active_workers;
+                                spans = chunk;
+                                n_spans = n_chunk;
+                                total_bytes = chunk_bytes;
+                            }
+                            populate_slice(spans, n_spans, total_bytes, page, id, active, touched);
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                if (--remaining == 0) {
+                                    cv_done.notify_one();
+                                }
+                            }
+                        }
+                    });
+                }
+            } catch (...) {}
+            std::unique_lock<std::mutex> lock(mutex);
+            cv_done.wait(lock, [&] { return ready == threads.size(); });
+        }
+        return std::min(target_workers, threads.size() + 1);
+    }
+
+    size_t run(const arena_span * spans, size_t n_spans, size_t total_bytes, size_t requested_workers) {
+        const size_t workers = std::max<size_t>(1, grow(requested_workers));
+        if (workers == 1) {
+            populate_slice(spans, n_spans, total_bytes, page, 0, 1, touched);
+            return 1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            chunk = spans;
+            n_chunk = n_spans;
+            chunk_bytes = total_bytes;
+            active_workers = workers;
+            remaining = workers - 1;
+            ++generation;
+        }
+        cv_work.notify_all();
+        populate_slice(spans, n_spans, total_bytes, page, 0, workers, touched);
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv_done.wait(lock, [&] { return remaining == 0; });
+        }
+        return workers;
+    }
+};
+
 #if defined(__APPLE__)
-    // The kernel hands out fresh pages one thread at a time: the first touch of 44 GB on an M3 Ultra ran at 24 GB/s from
-    // one thread, 58 from 4, 46 from 8, 17 from 16 and 12 from 24.
-    return 4;
-#else
-    return std::numeric_limits<int>::max();
+struct span_cursor {
+    const arena_span * spans;
+    size_t n_spans;
+    size_t index = 0;
+    size_t offset = 0;
+
+    size_t take(size_t max_bytes, std::vector<arena_span> & out) {
+        out.clear();
+        size_t taken = 0;
+        while (index < n_spans && taken < max_bytes) {
+            const size_t avail = spans[index].bytes - offset;
+            if (avail == 0) {
+                ++index;
+                offset = 0;
+                continue;
+            }
+            const size_t step = std::min(avail, max_bytes - taken);
+            out.push_back({ static_cast<char *>(spans[index].begin) + offset, step });
+            offset += step;
+            taken += step;
+            if (offset == spans[index].bytes) {
+                ++index;
+                offset = 0;
+            }
+        }
+        return taken;
+    }
+};
 #endif
+
+} // namespace
+
+bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_threads, size_t * out_threads) {
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < n_spans; ++i) {
+        total_bytes += spans[i].bytes;
+    }
+    if (total_bytes == 0) {
+        if (out_threads) { *out_threads = 1; }
+        return true;
+    }
+
+    const size_t page = page_size();
+    const size_t total_pages = (total_bytes + page - 1) / page;
+    const size_t max_workers = std::min<size_t>(size_t(std::max(1, max_threads)), std::max<size_t>(1, total_pages));
+    populate_pool pool(page);
+
+#if defined(__APPLE__)
+    constexpr size_t probe_min_arena = size_t(1) << 30;
+    if (max_workers > 4 && total_bytes >= probe_min_arena) {
+        span_cursor cursor{ spans, n_spans };
+        std::vector<arena_span> slice;
+        slice.reserve(n_spans);
+
+        // Warm up Mach VM object / page-table state on the opening 16 MiB before timing probes.
+        const size_t warmup_bytes = std::min<size_t>(size_t(16) << 20, (total_bytes / 64) & ~(page - 1));
+        if (warmup_bytes >= page) {
+            const size_t got = cursor.take(warmup_bytes, slice);
+            if (got > 0) { pool.run(slice.data(), slice.size(), got, 4); }
+        }
+
+        const size_t probe_bytes = std::max(page, std::min<size_t>(size_t(256) << 20, (total_bytes / 16) & ~(page - 1)));
+        struct probe_state {
+            populate_pool & pool;
+            span_cursor & cursor;
+            std::vector<arena_span> & slice;
+            size_t probe_bytes;
+        } state{ pool, cursor, slice, probe_bytes };
+
+        const auto measure = [](int w, void * raw) -> double {
+            auto & st = *static_cast<probe_state *>(raw);
+            const size_t got = st.cursor.take(st.probe_bytes, st.slice);
+            if (got == 0) { return 0.0; }
+            // Spawn any new helper threads before starting the timer so thread creation is excluded.
+            const size_t active = st.pool.grow(size_t(std::max(1, w)));
+            const auto t0 = std::chrono::steady_clock::now();
+            st.pool.run(st.slice.data(), st.slice.size(), got, active);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return sec > 0.0 ? double(got) / sec : 0.0;
+        };
+
+        const size_t best_workers = size_t(arena_populate_select_threads(int(max_workers), measure, &state));
+        const size_t rest = cursor.take(total_bytes, slice);
+        size_t used = best_workers;
+        if (rest > 0) {
+            used = pool.run(slice.data(), slice.size(), rest, best_workers);
+        }
+        if (out_threads) { *out_threads = used; }
+        return !pool.touched.load(std::memory_order_relaxed);
+    }
+#endif
+
+    const size_t used = pool.run(spans, n_spans, total_bytes, max_workers);
+    if (out_threads) { *out_threads = used; }
+    return !pool.touched.load(std::memory_order_relaxed);
 }
 
 void arena_release(void * p, size_t bytes) {

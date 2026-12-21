@@ -1508,8 +1508,6 @@ struct expert_cache {
         if (!keep_across_requests || !gives_room_back() || paused || !stats.budget_bytes || arena || layers.empty()) {
             return 0;
         }
-        std::vector<std::thread> pool;
-        pool.reserve(size_t(std::max(1, threads))); // before anything changes: a failure here leaves the cache as it was
         struct decode_view {
             bool & projection;
             explicit decode_view(bool & p) : projection(p) { projection = true; }
@@ -1565,25 +1563,16 @@ struct expert_cache {
             if (!commit_slots(run.first, run.second)) { release(); return skipped("commit_failed", last_room); }
         }
         const auto start = detail::cache_clock::now();
-        const size_t workers = size_t(std::max(1, std::min(threads, int(n))));
-        std::atomic<bool> touched{false};
-        // each worker pages in its share of every run
-        auto populate = [&](size_t w) {
-            for (const auto & run : runs) {
-                char * begin = arena + offsets[run.first + run.second * w / workers];
-                char * end = arena + offsets[run.first + run.second * (w + 1) / workers];
-                if (end > begin && !ssd::platform::arena_populate(begin, size_t(end - begin))) { touched = true; }
-            }
-        };
-        // this thread takes part 0 and whatever no started thread took (the pool's storage is reserved, so only a
-        // thread's creation can fail, and then nothing was added)
-        size_t started = 1;
-        try {
-            for (; started < workers; ++started) { pool.emplace_back(populate, started); }
-        } catch (...) {}
-        for (size_t w = started; w < workers; ++w) { populate(w); }
-        populate(0);
-        for (auto & t : pool) { t.join(); }
+        std::vector<ssd::platform::arena_span> spans;
+        spans.reserve(runs.size());
+        for (const auto & run : runs) {
+            char * begin = arena + offsets[run.first];
+            char * end = arena + offsets[run.first + run.second];
+            if (end > begin) { spans.push_back({ begin, size_t(end - begin) }); }
+        }
+        size_t workers = 1;
+        const bool touched = !ssd::platform::arena_populate_parallel(
+            spans.data(), spans.size(), std::max(1, std::min(threads, int(n))), &workers);
         // Page-aligned production strides are fully populated by the workers;
         // also touch the tail for a valid nonaligned legacy/test geometry.
         for (const auto & run : runs) { touch_pages(arena + offsets[run.first + run.second] - 1, 1, size_t(page_size)); }

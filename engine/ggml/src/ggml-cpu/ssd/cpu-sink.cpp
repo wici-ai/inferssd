@@ -2271,9 +2271,8 @@ struct ssd_cpu_sink {
         if (cache.layers.empty() || !cache.keep_across_requests || !cache.gives_room_back() || cache.arena) { return; }
         if (cache.stats.budget_bytes == sink_cache::auto_budget) { reserve_ring(true); }
         double us = 0;
-        // load time: nothing else runs, so as many CPUs page the arena in as the OS gains from
-        cache.reserve_at_load(size_t(std::max(1, experts_used)),
-            std::min(sink_process_cpus(), ssd::platform::arena_populate_threads()), us);
+        // load time: nothing else runs, so every CPU pages the arena in
+        cache.reserve_at_load(size_t(std::max(1, experts_used)), sink_process_cpus(), us);
     }
     // At load, after the load's passes, before any request (ssd_cpu_sink_preload): the expert caches filled from the
     // drive, which nothing else uses then. No request has named an expert yet, so every expert of a layer is as likely
