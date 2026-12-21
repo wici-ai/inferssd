@@ -4990,7 +4990,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             hc_post->type != GGML_TYPE_F32 ||
             !hc_post->src[0] || hc_post->src[0]->type != GGML_TYPE_F32 ||
             !hc_post->src[1] || hc_post->src[1]->type != GGML_TYPE_F32 ||
-            (hc_post->src[3] && hc_post->src[3]->type != GGML_TYPE_F32)) {
+            (hc_post->src[3] && hc_post->src[3]->type != GGML_TYPE_F32) ||
+            raw->ne[1] != hc_post->ne[2] ||
+            (hc_post->src[3] && hc_post->src[3]->ne[2] != hc_post->ne[2])) {
             return false;
         }
         if (unary->src[0] != scale1 || ggml_get_unary_op(unary) != GGML_UNARY_OP_SIGMOID ||
