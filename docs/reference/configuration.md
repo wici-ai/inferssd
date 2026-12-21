@@ -149,7 +149,12 @@ layer reads ahead), so the virtual pool is bounded by two layers of experts
 and a 256 MiB ceiling matching the sink's per-region host-import limit and
 Windows working-set headroom. Slots commit lazily on demand: before the first
 gap is observed, initial growth is capped to one full I/O ring wave of whole
-experts; once gaps are measured, the value rule sizes demand directly. On a
+experts; once gaps are measured, the value rule sizes demand directly, while
+reclaim-backed growth stays paced to at most one ring wave per layer. Only
+persistent zero-residency in-place backends register staging slots with the GPU;
+all other backends keep staging slots pageable and commit/populate newly
+admitted slots lazily on the I/O thread only when their reads are actually
+issued. On a
 host with free headroom, staging uses free ledger room without touching the
 persistent RAM cache. On a full cache with partial reclaim enabled and at
 least four active cache layers (so a double-buffered pool amortizes over at
@@ -157,8 +162,9 @@ least three layer handovers), staging may reclaim at most one average active
 layer's cache share (never exceeding 256 MiB and strictly enforced by victim
 byte size before discarding each slot) while protecting landed lookahead
 entries, current-layer hits, and next-layer predicted hits. Reclaimed staging
-slots are recycled across subsequent layers and passes, discarded before
-persistent cache under host pressure, and released when decode begins so the
+slots are recycled across subsequent layers and passes, shed incrementally from
+the tail under host pressure before persistent cache is shrunk, and released
+when decode begins so the
 cache regrows its slots. A borrowed or staged slot serves one layer's read
 and is then recycled. Reads into the layer's own slots stay cached.
 The planner stops issuing reads when the next layer's call starts. A reserved

@@ -452,8 +452,9 @@ struct sink_lookahead_read {
     void * target[3] = {};
     unsigned remaining = 0, ready_roles = 0;
     bool issued = false, failed = false;
-    // fresh: the slot has no pages yet, and the I/O thread pages it in before its read (paged once it has)
-    bool fresh = false, paged = false;
+    // fresh: the cache slot has no pages yet, and the I/O thread pages it in before its read (paged once it has).
+    // staging_fresh: the unlocked staging slot has no pages yet, and the I/O thread commits and pages it in lazily.
+    bool fresh = false, staging_fresh = false, paged = false;
 };
 struct sink_lookahead_staging_slot {
     int32_t layer = -1;
@@ -847,9 +848,11 @@ struct ssd_cpu_sink {
         // reads it while `active` (io_mutex). next, inflight and batch are the I/O thread's.
         int32_t layer = -1;
         std::vector<sink_lookahead_read> plan;
-        // The host ledger's room for the plan's fresh slots (sink_cache::take_fresh; run_mutex), open until the plan is
-        // finished and the slots it paged in are counted.
+        // The host ledger's room for the plan's fresh cache slots (sink_cache::take_fresh) and lazy uncommitted
+        // staging slots (run_mutex), open until the plan is finished and the slots paged in by the I/O thread are
+        // counted.
         ssd::host::allocation_ticket fresh_room;
+        ssd::host::allocation_ticket staging_room;
         size_t next = 0;
         unsigned inflight = 0;                     // role reads in flight
         std::vector<std::pair<size_t, int>> batch; // (plan index, role) of the reads one step queues
@@ -1269,7 +1272,7 @@ struct ssd_cpu_sink {
         out.reclaim_cache = [this](uint64_t bytes) {
             const bool nested = run_mutex.held();
             return quiescent([&] {
-                bool released_staging = lookahead_staging_discard_idle();
+                bool released_staging = lookahead_staging_discard_idle(bytes, true);
                 if (released_staging && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
                     return true;
                 }
@@ -1280,9 +1283,10 @@ struct ssd_cpu_sink {
                     }
                     lookahead_finish(-1, nullptr);
                     lookahead.landed_entries.clear();
-                    lookahead_staging_release();
-                    released_staging = true;
-                    if (cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
+                    lookahead.landed_staging.clear();
+                    lookahead_staging_release_unused(-1);
+                    if (lookahead_staging_discard_idle(bytes, true)) { released_staging = true; }
+                    if (released_staging && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
                         return true;
                     }
                 }
@@ -4038,7 +4042,7 @@ struct ssd_cpu_sink {
     bool lookahead_issue(bool may_page, size_t reserve_inflight) {
         auto & batch = lookahead.batch;
         batch.clear();
-        size_t paging = SIZE_MAX; // the plan's read whose fresh slot this step pages in
+        size_t paging = SIZE_MAX; // the plan's read whose fresh cache or staging slot this step pages in
         {
             std::lock_guard<std::mutex> lock(io_mutex);
             if (!lookahead.active || lookahead.stop || io_stop || io_failed || poisoned) { return false; }
@@ -4046,7 +4050,8 @@ struct ssd_cpu_sink {
             while (!lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size() &&
                     reserve_inflight + lookahead.inflight + batch.size() + 3 <= depth) {
                 auto & read = lookahead.plan[lookahead.next];
-                if (read.fresh && (!may_page || !batch.empty())) { break; }
+                const bool needs_page = read.fresh || read.staging_fresh;
+                if (needs_page && (!may_page || !batch.empty())) { break; }
                 read.issued = true;
                 read.remaining = 0;
                 for (int role = 0; role < 3; ++role) {
@@ -4056,13 +4061,20 @@ struct ssd_cpu_sink {
                 }
                 ++lookahead.next;
                 ++lookahead.issued;
-                if (read.fresh) { paging = lookahead.next - 1; break; }
+                if (needs_page) { paging = lookahead.next - 1; break; }
             }
         }
         if (paging != SIZE_MAX) {
             // the slot is inflight: nothing else touches it, and the arena stays until this read is over
             auto & read = lookahead.plan[paging];
-            const bool paged = cache.page_in(size_t(read.entry));
+            bool paged = false;
+            if (read.staging_fresh) {
+                char * base = lookahead.staging_arena + size_t(read.staging) * lookahead.staging_slot_stride;
+                paged = ssd::platform::arena_commit(base, lookahead.staging_slot_stride);
+                if (paged) { (void) ssd::platform::arena_populate(base, lookahead.staging_slot_stride); }
+            } else {
+                paged = cache.page_in(size_t(read.entry));
+            }
             std::lock_guard<std::mutex> lock(io_mutex);
             read.paged = paged;
             if (!paged) {
@@ -4266,12 +4278,12 @@ struct ssd_cpu_sink {
         if (!vram.context || !vram.host_api) { return false; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
-        // Bounded in-place backends (e.g. Vulkan UMA) manage host imports through slot_import_pass() with
-        // speed probing and active-byte caps; never register per-slot transient staging buffers on them.
-        if (c.in_place) {
-            return host_gpu_enabled && c.in_place_only >= SSD_VRAM_IN_PLACE_PERSISTENT;
-        }
-        return vram.ring_locked;
+        // Only persistent zero-residency in-place backends (e.g. Metal) register transient staging slots.
+        // Bounded in-place backends (Vulkan UMA) manage host imports via slot_import_pass(); discrete DMA
+        // backends keep prefill RAM hits pageable (host_lock runs on decode), so leaving staging slots
+        // pageable avoids WDDM/OS pinned-memory pressure, synchronous register_host() stalls on the
+        // planning thread, and locked/pageable interleaving on the GPU prefill upload stream.
+        return host_gpu_enabled && c.in_place && c.in_place_only >= SSD_VRAM_IN_PLACE_PERSISTENT;
     }
     void lookahead_staging_lock_resident() {
         if (!lookahead.staging_arena || !lookahead_staging_should_lock()) { return; }
@@ -4307,10 +4319,16 @@ struct ssd_cpu_sink {
             s.valid = false;
         }
     }
-    bool lookahead_staging_discard_idle() {
+    // Discard idle staging slots from the tail so active front ping-pong slots remain resident. When `until_room_ok`
+    // is set, stop as soon as host-ledger headroom covers `bytes` instead of wiping the entire staging pool on a
+    // small transient pressure blip.
+    bool lookahead_staging_discard_idle(uint64_t bytes = 0, bool until_room_ok = false) {
         if (!lookahead.staging_arena) { return false; }
         bool discarded = false;
-        for (size_t i = 0; i < lookahead.staging.size(); ++i) {
+        for (size_t i = lookahead.staging.size(); i-- > 0; ) {
+            if (until_room_ok && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
+                break;
+            }
             auto & s = lookahead.staging[i];
             if (!s.resident || s.inflight || s.layer >= 0) { continue; }
             lookahead_staging_unlock_slot(i);
@@ -4324,6 +4342,7 @@ struct ssd_cpu_sink {
         return discarded;
     }
     void lookahead_staging_release() {
+        lookahead.staging_room.cancel();
         lookahead.landed_staging.clear();
         lookahead.staging_reclaimed_bytes = 0;
         if (!lookahead.staging_arena) { lookahead.staging.clear(); return; }
@@ -4351,12 +4370,17 @@ struct ssd_cpu_sink {
             ? lookahead.staging_slot_stride : lookahead_staging_layout(role_off);
         return stride_bytes ? cache.slot_cost(stride_bytes) : 0;
     }
-    // Commit up to `want` uncommitted staging slots within host-ledger headroom. When free headroom is exhausted and
-    // partial reclaim is enabled across at least 4 active cache layers (so a 2-layer ping-pong pool serves >= 3
-    // handovers and strictly amortizes its 2x double-buffer footprint), reclaim at most one average active layer's
-    // cache share (<= min(lookahead_staging_max_bytes, combined_committed / active_layers)) with exact byte enforcement.
-    size_t lookahead_staging_grow(size_t want, int32_t current_layer, int32_t next_layer,
-            const std::vector<uint8_t> & next_keep) {
+    // Prepare up to `want` uncommitted staging slots within host-ledger headroom. Free headroom can fund up to `want`
+    // slots immediately; when free headroom is exhausted and partial reclaim is enabled across at least 4 active cache
+    // layers (so a 2-layer ping-pong pool serves >= 3 handovers and strictly amortizes its 2x double-buffer footprint),
+    // reclaim at most `max_reclaim_slots` (one ring wave) per call within one average active layer's cache share
+    // (<= min(lookahead_staging_max_bytes, combined_committed / active_layers)) with exact byte enforcement.
+    // Persistent zero-residency in-place backends commit, populate and register immediately; all other backends keep
+    // `lookahead.staging_room` open and commit/populate lazily on the I/O thread only for reads actually issued.
+    size_t lookahead_staging_prepare(size_t want, size_t max_reclaim_slots, int32_t current_layer, int32_t next_layer,
+            const std::vector<uint8_t> & next_keep, std::vector<size_t> & out_slots, bool & out_lazy) {
+        out_slots.clear();
+        out_lazy = false;
         if (!want) { return 0; }
         uint64_t surplus = 0;
         if (cache.check_room(0, nullptr, &surplus, true) != sink_cache::room_ok) { return 0; }
@@ -4367,11 +4391,12 @@ struct ssd_cpu_sink {
         const size_t active_layers = lookahead_staging_active_layers();
         const bool can_reclaim = active_layers >= 4 && cache.partial_reclaim && !cache.elastic &&
             cache.arena && cache.stride && cache.page_slots();
-        if (free_usable_est < per_slot_est && !can_reclaim) { return 0; }
+        if (free_usable_est < per_slot_est && (!can_reclaim || !max_reclaim_slots)) { return 0; }
         if (!lookahead_staging_init()) { return 0; }
         std::vector<size_t> free_uncommitted;
         for (size_t i = 0; i < lookahead.staging.size(); ++i) {
-            if (!lookahead.staging[i].resident) { free_uncommitted.push_back(i); }
+            const auto & s = lookahead.staging[i];
+            if (!s.resident && !s.inflight && s.layer < 0) { free_uncommitted.push_back(i); }
         }
         const size_t grow = std::min(want, free_uncommitted.size());
         if (!grow) { return 0; }
@@ -4380,7 +4405,8 @@ struct ssd_cpu_sink {
         const uint64_t free_usable = surplus > arena_overhead ? surplus - arena_overhead : 0;
         const size_t free_fit = std::min(grow, size_t(free_usable / per_slot));
         size_t target = free_fit;
-        if (target < grow && can_reclaim) {
+        if (target < grow && can_reclaim && max_reclaim_slots) {
+            const size_t reclaim_goal = std::min(grow, free_fit + max_reclaim_slots);
             const uint64_t combined_committed = sink_cache::add(
                 cache.stats.committed_bytes, lookahead.staging_reclaimed_bytes);
             const uint64_t total_cap = std::min<uint64_t>(
@@ -4389,7 +4415,7 @@ struct ssd_cpu_sink {
                 const uint64_t avail_reclaim = total_cap - lookahead.staging_reclaimed_bytes;
                 const uint64_t total_avail = sink_cache::add(surplus, avail_reclaim);
                 const uint64_t total_usable = total_avail > arena_overhead ? total_avail - arena_overhead : 0;
-                const size_t capped = std::min(grow, size_t(total_usable / per_slot));
+                const size_t capped = std::min(reclaim_goal, size_t(total_usable / per_slot));
                 if (capped > free_fit) {
                     // Protect entries needed immediately by the current layer (landed lookahead + current requests)
                     // and predicted cached hits for the next layer before shrinking cold persistent entries.
@@ -4460,6 +4486,12 @@ struct ssd_cpu_sink {
         }
         if (!take_n) { return 0; }
         const bool lock_staging = lookahead_staging_should_lock();
+        if (!lock_staging) {
+            out_slots.assign(free_uncommitted.begin(), free_uncommitted.begin() + ptrdiff_t(take_n));
+            out_lazy = true;
+            lookahead.staging_room = std::move(ticket);
+            return take_n;
+        }
         size_t committed = 0;
         for (size_t k = 0; k < take_n; ++k) {
             const size_t idx = free_uncommitted[k];
@@ -4473,9 +4505,8 @@ struct ssd_cpu_sink {
             s.layer = -1;
             s.id = -1;
             s.nbytes = 0;
-            if (lock_staging) {
-                s.locked = vram.register_host(base, lookahead.staging_slot_stride);
-            }
+            s.locked = vram.register_host(base, lookahead.staging_slot_stride);
+            out_slots.push_back(idx);
             ++committed;
         }
         if (committed) { ticket.commit(); }
@@ -4512,6 +4543,7 @@ struct ssd_cpu_sink {
             if (read.staging >= 0) {
                 auto & s = lookahead.staging[size_t(read.staging)];
                 s.inflight = false;
+                if (read.staging_fresh && read.paged) { s.resident = true; }
                 const bool landed = read.issued && !read.remaining && !read.failed;
                 if (landed && published_staging && lookahead.layer == layer) {
                     s.valid = true;
@@ -4534,6 +4566,7 @@ struct ssd_cpu_sink {
         }
         // the slots paged in are counted, and those never reached have no pages: the ledger's debit ends
         lookahead.fresh_room.commit();
+        lookahead.staging_room.commit();
         lookahead.plan.clear();
         lookahead.next = 0;
         lookahead.layer = -1;
@@ -4739,7 +4772,7 @@ struct ssd_cpu_sink {
         std::vector<double> worths;
         size_t skipped = 0;
         size_t next_candidate = 0;
-        auto bind_staging = [&](sink_lookahead_read & read, int st) {
+        auto bind_staging = [&](sink_lookahead_read & read, int st, bool is_fresh = false) {
             auto & s = lookahead.staging[size_t(st)];
             s.layer = next;
             s.id = read.expert;
@@ -4750,6 +4783,7 @@ struct ssd_cpu_sink {
             read.staging = st;
             read.entry = -1;
             read.fresh = false;
+            read.staging_fresh = is_fresh;
             ++r.staged;
         };
         auto restore_plan_from = [&](size_t from) {
@@ -4909,27 +4943,60 @@ struct ssd_cpu_sink {
         // Evaluate feasible staging capacity over the untrimmed candidate sequence BEFORE the final best_read_run
         // trim, so a non-monotonic prefix dip (e.g. an in-flight read on short gaps followed by a positive read on
         // longer gaps) still considers staging the remaining candidates to reach the higher-value run.
+        size_t reserved_staging_fresh = 0;
         if (target_len > plan.size()) {
             const size_t want = target_len - plan.size();
-            if (lookahead_staging_grow(want, layer, next, keep) > 0) {
+            std::vector<size_t> ready_staging;
+            bool staging_lazy = false;
+            if (lookahead_staging_prepare(want, depth, layer, next, keep, ready_staging, staging_lazy) > 0) {
                 r.no_slot = 0;
+                size_t ready_next = 0;
                 for (; next_candidate < resolved_list.size() && plan.size() < target_len; ++next_candidate) {
                     const auto & rc = resolved_list[next_candidate];
                     if (cache.prefill_holds(next, rc.expert)) { ++skipped; continue; }
-                    const int st = lookahead_staging_take_free();
+                    int st = -1;
+                    bool st_fresh = false;
+                    if (ready_next < ready_staging.size()) {
+                        st = int(ready_staging[ready_next++]);
+                        st_fresh = staging_lazy;
+                    } else {
+                        st = lookahead_staging_take_free();
+                    }
                     if (st < 0) { ++r.no_slot; break; }
                     sink_lookahead_read read;
                     read.expert = rc.expert;
                     for (int role = 0; role < 3; ++role) { read.role[role] = rc.role[role]; }
-                    bind_staging(read, st);
+                    bind_staging(read, st, st_fresh);
                     worths.push_back(worth_at(rc.gain, read.role, plan.size()));
                     plan.push_back(read);
                 }
+                if (staging_lazy) { reserved_staging_fresh = ready_staging.size(); }
             }
         }
-        // Final trim on the actual available run, reserving only the surviving fresh slots.
+        // Final trim on the actual available run, reserving only the surviving fresh cache and lazy staging slots.
         const size_t best = ssd::place::best_read_run(worths);
         restore_plan_from(best);
+        const size_t retained_staging_fresh = size_t(std::count_if(plan.begin(), plan.end(),
+            [](const sink_lookahead_read & read) { return read.staging >= 0 && read.staging_fresh; }));
+        if (lookahead.staging_room && retained_staging_fresh != reserved_staging_fresh) {
+            lookahead.staging_room.cancel();
+            if (retained_staging_fresh > 0) {
+                const uint64_t per_slot = cache.slot_cost(lookahead.staging_slot_stride);
+                const uint64_t cost = sink_cache::multiply(retained_staging_fresh, per_slot);
+                auto res = cache.ledger.client->try_take_free(cost, 0, ssd::host::requester::ram_cache, true,
+                    ssd::host::allocation_class::tracked);
+                if (res) {
+                    lookahead.staging_room = std::move(res.value);
+                } else {
+                    size_t first_sf = plan.size();
+                    for (size_t j = 0; j < plan.size(); ++j) {
+                        if (plan[j].staging >= 0 && plan[j].staging_fresh) { first_sf = j; break; }
+                    }
+                    restore_plan_from(first_sf);
+                    restore_plan_from(ssd::place::best_read_run(worths));
+                }
+            }
+        }
         r.fresh = count_fresh();
         if (lookahead.fresh_room && r.fresh != reserved_fresh) {
             lookahead.fresh_room.cancel();
@@ -4937,6 +5004,7 @@ struct ssd_cpu_sink {
                 lookahead.fresh_room = cache.take_fresh(r.fresh);
                 if (!lookahead.fresh_room) {
                     ++r.no_room;
+                    lookahead.staging_room.cancel();
                     restore_plan_from(0);
                     make(0);
                     restore_plan_from(ssd::place::best_read_run(worths));
@@ -5685,7 +5753,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (sink->lookahead.staging_arena &&
                 sink->cache.check_room(0, nullptr, nullptr, true) == sink_cache::room_pressure) {
             sink->lookahead_staging_release_unused(layer);
-            sink->lookahead_staging_discard_idle();
+            sink->lookahead_staging_discard_idle(0, true);
         }
         sink->cache.begin(0, 0, false);
         sink->vram.set_host_demand(sink->host_demand());
@@ -6070,8 +6138,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             [&] { return sink->place_table(batch->ntokens, route_bytes); });
         if (!sink->requests.empty()) { sink->vram.set_host_demand(sink->host_demand()); }
         // CPU-consumed RAM leases were released immediately. Transient GPU
-        // sources remain leased until finish drained H2D and compute.
+        // sources remain leased until finish drained H2D and compute. Completed
+        // layer staging slots are released here too so any between-layer host
+        // pressure can shed them incrementally without disturbing in-flight
+        // next-layer lookahead or shrinking persistent RAM cache.
         sink->cache.release_prefill_leases(sink->requests);
+        sink->lookahead.landed_staging.clear();
+        sink->lookahead_staging_release_unused(-1);
         batch->ssd_bytes = sink->current.read_bytes;
         GGML_LOG_INFO(
             "[ssd_cpu_prefill_sources] layer=%d vram_experts=%llu vram_routes=%llu "
@@ -6362,7 +6435,7 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         sink->refresh_floor(decode ? "decode" : "prefill");
         sink->file_identities.clear();
         sink->vram.begin(epoch, token, decode, sink->cache, request);
-        if (!decode && sink->lookahead.fresh_room) {
+        if (!decode && (sink->lookahead.fresh_room || sink->lookahead.staging_room)) {
             bool active = false;
             {
                 std::lock_guard<std::mutex> lock(sink->io_mutex);
@@ -6370,20 +6443,22 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
             }
             if (!active) {
                 sink->lookahead.fresh_room.commit();
+                sink->lookahead.staging_room.commit();
             } else if (sink->cache.check_room(0, nullptr, nullptr, true) == sink_cache::room_pressure) {
                 {
                     std::unique_lock<std::mutex> lock(sink->io_mutex);
                     sink->lookahead_stop(lock);
                 }
                 sink->lookahead.fresh_room.commit();
+                sink->lookahead.staging_room.commit();
             }
         }
         if (!decode && sink->lookahead.staging_arena &&
                 sink->cache.check_room(0, nullptr, nullptr, true) == sink_cache::room_pressure) {
             // Between prefill layer calls, no stream_hybrid is executing; non-inflight staging slots
-            // belonged to completed layers and can be shed before prefill_headroom touches persistent cache.
+            // belonged to completed layers and can be shed incrementally until host headroom recovers.
             sink->lookahead_staging_release_unused(-1);
-            sink->lookahead_staging_discard_idle();
+            sink->lookahead_staging_discard_idle(0, true);
         }
         sink->cache.begin(epoch, token, decode);
         sink->vram.set_host_demand(sink->host_demand());

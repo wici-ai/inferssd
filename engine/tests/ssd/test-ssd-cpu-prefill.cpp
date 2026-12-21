@@ -1595,8 +1595,9 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
     // Sub-test H: lookahead transient staging host-registration policy across backend contracts.
     // - SSD_VRAM_IN_PLACE_BOUNDED (e.g. Vulkan UMA): ring is locked, but transient staging slots must NOT call
     //   per-slot register_host (bounded in-place backends manage host imports via slot_import_pass).
+    // - Discrete DMA (in_place == 0, ring_locked == 1): prefill RAM cache hits stay pageable while host_lock runs
+    //   on decode, so transient staging slots must stay pageable too (no synchronous register_host on prefill).
     // - SSD_VRAM_IN_PLACE_PERSISTENT (e.g. Metal): staging slots register once and release on decode / teardown.
-    // - Discrete DMA (in_place == 0, ring_locked == 1): staging slots register once and release on decode / teardown.
     {
         struct staging_lock_case {
             const char * name;
@@ -1606,8 +1607,8 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         };
         const staging_lock_case cases[] = {
             { "bounded_in_place",    1, SSD_VRAM_IN_PLACE_BOUNDED,    false },
+            { "discrete_dma",        0, 0,                            false },
             { "persistent_in_place", 1, SSD_VRAM_IN_PLACE_PERSISTENT, true  },
-            { "discrete_dma",        0, 0,                            true  },
         };
         struct staging_lock_mock {
             struct range { const char * base; size_t bytes; };
@@ -1808,10 +1809,9 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
                             std::string(tc.name) + ": expected >= 2 staging host registrations released on decode (got " +
                             std::to_string(staging_unregs_on_decode) + ", staging_regs=" + std::to_string(staging_regs) + ")");
                 } else {
-                    require(staging_regs == 0 && staging_unregs_on_decode == 0,
-                            std::string(tc.name) + ": bounded in-place backend unexpectedly registered " +
-                            std::to_string(staging_regs) + " / unregistered " +
-                            std::to_string(staging_unregs_on_decode) + " transient staging slots");
+                    require(staging_unregs_on_decode == 0 && (tc.in_place == 0 || staging_regs == 0),
+                            std::string(tc.name) + ": backend unexpectedly registered/unregistered transient staging slots (" +
+                            std::to_string(staging_regs) + " / " + std::to_string(staging_unregs_on_decode) + ")");
                 }
             }
             require(slm.total_regs == slm.total_unregs && slm.active.empty(),
