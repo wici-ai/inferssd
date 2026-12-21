@@ -33,7 +33,7 @@ void inferssd_test_backend_load_all() {
 
 int main(int argc, char ** argv) {
     std::istringstream hub_request;
-    if (argc == 3 && std::strcmp(argv[1], "--ssd-hub-plan") == 0) {
+    if (argc == 3 && (std::strcmp(argv[1], "--ssd-hub-plan") == 0 || std::strcmp(argv[1], "--ssd-hub-options") == 0)) {
         // Feed the test listing to the real stdin query without a shell pipeline.
         hub_request.str(argv[2]);
         std::cin.rdbuf(hub_request.rdbuf());

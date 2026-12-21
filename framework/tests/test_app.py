@@ -325,6 +325,42 @@ def test_native_hub_selector_on_the_packaged_entry_point():
     )
 
 
+def test_native_options_sends_the_listing_to_the_engine_query(monkeypatch):
+    names = ["Model-Q8_0.gguf", "mmproj-F16.gguf", "mtp-Model-Q8_0.gguf"]
+    options = [{"quant": "Q8_0", "model": [names[0]], "projector": [names[1]]}]
+    runner = Mock(
+        return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"options": options}))
+    )
+    monkeypatch.setattr(hub, "run_captured", runner)
+    assert hub.native_options("engine", names) == options
+    assert runner.call_args.args == (["engine", "--ssd-hub-options"],)
+    assert json.loads(runner.call_args.kwargs["input_text"]) == {"files": names}
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"quant": "Q8_0", "model": ["missing.gguf"], "projector": []},
+        {"quant": "Q8_0", "model": [], "projector": []},
+        {"quant": "Q8_0", "model": ["Model-Q8_0.gguf"], "projector": ["missing.gguf"]},
+        {"model": ["Model-Q8_0.gguf"], "projector": []},
+    ],
+)
+def test_native_options_rejects_files_the_listing_does_not_hold(monkeypatch, option):
+    reply = SimpleNamespace(returncode=0, stdout=json.dumps({"options": [option]}))
+    monkeypatch.setattr(hub, "run_captured", Mock(return_value=reply))
+    with pytest.raises(ValueError, match="invalid engine model options"):
+        hub.native_options("engine", ["Model-Q8_0.gguf"])
+
+
+def test_native_options_reports_the_engines_reason(monkeypatch):
+    reason = "incomplete GGUF shard set for 'mmproj-F16-00001-of-00002.gguf'"
+    reply = SimpleNamespace(returncode=1, stdout="", stderr=f"error: {reason}\n")
+    monkeypatch.setattr(hub, "run_captured", Mock(return_value=reply))
+    with pytest.raises(ValueError, match="the engine cannot list the models: incomplete GGUF"):
+        hub.native_options("engine", ["Model-Q8_0.gguf"])
+
+
 @pytest.fixture
 def ready_app(tmp_path, monkeypatch):
     monkeypatch.setenv("INFERSSD_HOME", str(tmp_path))
@@ -348,6 +384,25 @@ def ready_app(tmp_path, monkeypatch):
     model = tmp_path / "model.gguf"
     model.write_bytes(b"GGUF")
     return model
+
+
+def test_model_options_prints_the_engines_options(ready_app, monkeypatch, tmp_path, capsys):
+    names = ["Model-Q8_0.gguf", "README.md"]
+    options = [{"quant": "Q8_0", "model": names[:1], "projector": []}]
+    query = Mock(return_value=options)
+    monkeypatch.setattr(command, "native_options", query)
+    listing = tmp_path / "listing.json"
+    listing.write_text(json.dumps({"files": names}))
+    assert main(["model-options", str(listing)]) == 0
+    assert capsys.readouterr().out == json.dumps({"options": options}, separators=(",", ":")) + "\n"
+    assert query.call_args.args == (str(tmp_path / "server"), names)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"files": names})))
+    assert main(["model-options", "-"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"options": options}
+    listing.write_text(json.dumps(names))
+    with pytest.raises(SystemExit) as error:
+        main(["model-options", str(listing)])
+    assert error.value.code == 2 and '{"files": [NAME, ...]}' in capsys.readouterr().err
 
 
 def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):

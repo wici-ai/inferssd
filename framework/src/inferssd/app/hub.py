@@ -102,6 +102,43 @@ def native_plan(
     return model, projector
 
 
+def native_options(binary: str, names: Sequence[str]) -> list[dict[str, object]]:
+    """Ask the installed engine which models the files NAMES hold.
+
+    See docs/reference/model-options.md.
+    """
+    result = run_captured(
+        [binary, "--ssd-hub-options"], input_text=json.dumps({"files": list(names)}), timeout=30.0
+    )
+    if result.returncode:
+        errors = [
+            line.removeprefix("error: ")
+            for line in result.stderr.splitlines()
+            if line.startswith("error: ")
+        ]
+        raise ValueError(
+            "the engine cannot list the models: " + (errors[-1] if errors else "query failed")
+        )
+    value = json.loads(result.stdout)
+    options = value.get("options") if isinstance(value, dict) else None
+    if not isinstance(options, list):
+        raise ValueError("invalid engine model options")
+    available = set(names)
+    for option in options:
+        if (
+            not isinstance(option, dict)
+            or not isinstance(option.get("quant"), str)
+            or not option.get("model")
+            or any(
+                not isinstance(files, list)
+                or any(not isinstance(name, str) or name not in available for name in files)
+                for files in (option.get("model"), option.get("projector"))
+            )
+        ):
+            raise ValueError("invalid engine model options")
+    return options
+
+
 def download(
     reference: str,
     revision: str,

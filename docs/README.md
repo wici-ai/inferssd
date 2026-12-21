@@ -18,7 +18,7 @@
 
 ## Runtime reference
 
-- [Framework commands](../framework/README.md): `serve`, `cli`, and `profile`, typed settings, and owned launches.
+- [Framework commands](../framework/README.md): `serve`, `cli`, `profile` and `model-options`, typed settings, and owned launches.
 - [Configuration](reference/configuration.md): the typed `inferssd-settings 1` contract.
 - [Machine profile](reference/machine-profile.md): what `inferssd profile` measures, caching rules, and speed estimates.
 - [Engine resources](reference/engine-resources.md): engine descriptors for installations outside a checkout.
@@ -26,6 +26,7 @@
 - [Runtime telemetry](reference/telemetry.md): the versioned `native-events.jsonl` writer and reader.
 - [Usage events](reference/usage-events.md): per-request usage logs recorded for the host.
 - [Server log contract](reference/server-log.md): log lines parsed by the desktop app.
+- [Models in a file listing](reference/model-options.md): `inferssd model-options`, which groups a folder's or repository's GGUFs into the models a host can add.
 
 ## Architecture & internals
 
