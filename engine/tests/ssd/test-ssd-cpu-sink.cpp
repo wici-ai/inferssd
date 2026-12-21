@@ -6160,7 +6160,8 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             require(room != UINT64_MAX && room > tiny_cushion, "constrained_full_cache: no finite room to measure");
             require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny_cushion, 0, 0),
                     "constrained_full_cache: prefill room hold failed");
-            const uint64_t base_warm_valid = cache_snapshot(sink.get()).valid_bytes;
+            const auto base_warm = cache_snapshot(sink.get());
+            const uint64_t base_warm_valid = base_warm.valid_bytes;
             require(base_warm_valid + max_stride >= full_warm_valid,
                     "constrained_full_cache: prefill_room shrank warm cache unexpectedly (" +
                     std::to_string(base_warm_valid) + " vs " + std::to_string(full_warm_valid) + ")");
@@ -6190,6 +6191,19 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             const int max_passes = std::max(3, int((staging_slots + slots_per_pass - 1) / slots_per_pass) + 3);
             uint64_t prev_valid = base_warm_valid, final_valid = 0, final_enabled = 0;
             uint64_t total_staging_reclaimed = 0, total_headroom_reclaimed = 0;
+            // Every resident slot started valid and disabled slots cannot regrow until decode. Reconcile
+            // both shrink reasons with the cache itself, including the reuse pass after the pressure spike.
+            auto check_reclaim = [&](const ssd_cpu_sink_cache_stats & snap, const std::string & log) {
+                const uint64_t released = total_staging_reclaimed + total_headroom_reclaimed;
+                require(total_staging_reclaimed <= max_loss && total_headroom_reclaimed <= 2 * max_stride &&
+                        snap.released_bytes == base_warm.released_bytes + released &&
+                        snap.valid_bytes + released == base_warm_valid,
+                        "constrained_full_cache: reclaim mismatch (valid=" + std::to_string(snap.valid_bytes) +
+                        ", base=" + std::to_string(base_warm_valid) + ", released=" +
+                        std::to_string(snap.released_bytes - base_warm.released_bytes) + ", staging=" +
+                        std::to_string(total_staging_reclaimed) + ", cap=" + std::to_string(max_loss) +
+                        ", headroom=" + std::to_string(total_headroom_reclaimed) + ") log=" + log);
+            };
             bool steady_reached = false;
             for (int pass = 1; pass <= max_passes; ++pass) {
                 uint64_t pass_max_ram = 0;
@@ -6219,19 +6233,9 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                         " did not overlap lookahead via bounded staging (staged=" + std::to_string(staged) +
                         ", max_ram_experts=" + std::to_string(pass_max_ram) + ")");
                 const auto snap = cache_snapshot(sink.get());
-                require(total_staging_reclaimed <= max_loss,
-                        "constrained_full_cache: lookahead_staging exceeded exact layer-share cap (" +
-                        std::to_string(total_staging_reclaimed) + " > " + std::to_string(max_loss) + ") log=" + log);
-                require(total_headroom_reclaimed <= 2 * max_stride &&
-                        snap.valid_bytes + max_loss + total_headroom_reclaimed >= base_warm_valid,
-                        "constrained_full_cache: valid_bytes shrank past exact layer-share cap (" +
-                        std::to_string(snap.valid_bytes) + " vs base " + std::to_string(base_warm_valid) +
-                        ", cap " + std::to_string(max_loss) + ", headroom " +
-                        std::to_string(total_headroom_reclaimed) + ") log=" + log);
+                check_reclaim(snap, log);
                 const bool steady = pass >= 2 && pass_staging_reclaimed == 0 && snap.valid_bytes == prev_valid;
                 prev_valid = snap.valid_bytes;
-                final_valid = snap.valid_bytes;
-                final_enabled = snap.enabled_bytes;
                 constrained_staged += staged;
                 constrained_max_ram = std::max(constrained_max_ram, pass_max_ram);
                 if (steady) {
@@ -6239,6 +6243,7 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     break;
                 }
             }
+            require(total_staging_reclaimed > 0, "constrained_full_cache: staging never exercised bounded reclaim");
             require(steady_reached,
                     "constrained_full_cache: did not reach steady-state valid_bytes within " +
                     std::to_string(max_passes) + " wave-paced passes (depth=" + std::to_string(depth) + ")");
@@ -6283,9 +6288,8 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 total_staging_reclaimed += sum_shrink_bytes(log, "lookahead_staging");
                 total_headroom_reclaimed += sum_shrink_bytes(log, "prefill_headroom");
                 const auto reused = cache_snapshot(sink.get());
-                require(staged > 0 && reused_max_ram > uint64_t(full_quota) &&
-                        total_staging_reclaimed <= max_loss &&
-                        reused.valid_bytes + max_loss + total_headroom_reclaimed >= base_warm_valid,
+                check_reclaim(reused, log);
+                require(staged > 0 && reused_max_ram > uint64_t(full_quota),
                         "constrained_full_cache: reuse after incremental shed failed (staged=" +
                         std::to_string(staged) + ", max_ram=" + std::to_string(reused_max_ram) +
                         ", staging_reclaimed=" + std::to_string(total_staging_reclaimed) +
