@@ -4717,7 +4717,6 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .event_wait              = */ ggml_backend_sycl_event_wait,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
-    /* .graph_reserve_last_failure = */ NULL,
 };
 
 static ggml_guid_t ggml_backend_sycl_guid() {

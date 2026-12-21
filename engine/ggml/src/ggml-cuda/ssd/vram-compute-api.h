@@ -80,7 +80,7 @@ struct vram_group_layer_stats {
                                 // whatever the stream waited for between them: the copies they were ready after)
 };
 struct vram_group_compute_api {
-    uint32_t version, size;   // 5
+    uint32_t version, size;   // 6
     // An engine for `formats` expert formats of one geometry: format f has up of up_types[f], gate of gate_types[f]
     // and down of down_types[f]. A reserve covers every one of them; each layer names its format at begin_layer.
     void * (*create)(int device, int latent, int hidden, int max_groups, int formats, const int32_t * up_types,
@@ -112,6 +112,7 @@ struct vram_group_compute_api {
     void (*geometry)(void *, struct vram_group_geometry * geometry);
     size_t (*device_bytes)(void *);
     size_t (*host_bytes)(void *);
+    void (*last_reserve_failure)(void *, struct ssd_reserve_failure * out);
 };
 typedef const vram_group_compute_api * (*vram_group_compute_get_api_fn)();
 

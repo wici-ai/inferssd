@@ -1461,18 +1461,8 @@ struct tier {
         const int rc=group_api->reserve(group,rows,rows*16,error,sizeof(error));
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=armed;}
         if(rc){
-            const bool is_oom=std::strstr(error,"out of memory")!=nullptr;
-            if(is_oom){
-                size_t free_after=0,total_after=0;
-                mem_info(&free_after,&total_after);
-                const size_t safety=elastic_active?watermark_low_mib*size_t(1024*1024):0;
-                const size_t target=need>SIZE_MAX-safety?SIZE_MAX:need+safety;
-                if(total_after>0 && (held>0 || group_fixed_bytes>0) && target>free_after){
-                    last_pass_fail={SSD_RESERVE_FAIL_RESOURCE,true,uint64_t(target-free_after),false};
-                } else {
-                    last_pass_fail={SSD_RESERVE_FAIL_RESOURCE,false,0,false};
-                }
-            } else {
+            group_api->last_reserve_failure(group,&last_pass_fail);
+            if(last_pass_fail.cause==SSD_RESERVE_FAIL_NONE){
                 last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,false};
             }
             throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
@@ -2245,10 +2235,10 @@ struct tier {
             // The batched prefill engine, one for all the formats. Formats the CUDA backend's products do not serve keep
             // the CPU for their grouped prefill.
             group_api=ssd_vram_group_compute_get_api();
-            if(!group_api || group_api->version!=5 || group_api->size!=sizeof(*group_api) || !group_api->create ||
+            if(!group_api || group_api->version!=6 || group_api->size!=sizeof(*group_api) || !group_api->create ||
                     !group_api->reserve || !group_api->release || !group_api->begin_layer || !group_api->compute ||
                     !group_api->finish_layer || !group_api->input_rows || !group_api->geometry || !group_api->destroy ||
-                    !group_api->device_bytes || !group_api->host_bytes)
+                    !group_api->device_bytes || !group_api->host_bytes || !group_api->last_reserve_failure)
                 throw std::runtime_error("grouped VRAM engine ABI mismatch");
             std::vector<int32_t> ups,gates,downs;
             for(const auto & x:formats){ups.push_back(x.type[0]);gates.push_back(x.type[1]);downs.push_back(x.type[2]);}

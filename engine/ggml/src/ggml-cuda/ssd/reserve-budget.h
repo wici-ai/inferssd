@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 namespace ssd { namespace gpu {
 
@@ -10,6 +11,13 @@ namespace ssd { namespace gpu {
 [[nodiscard]] inline size_t device_pages(size_t bytes) noexcept {
     constexpr size_t page = size_t{2} << 20;
     return (bytes + page - 1) & ~(page - 1);
+}
+
+// Exact shortfall when admitting `size` bytes against `available` bytes while preserving `reserve`.
+// Returns 0 iff `available >= reserve && size <= available - reserve`.
+[[nodiscard]] inline size_t reserve_admission_deficit(size_t size, size_t available, size_t reserve) noexcept {
+    const size_t target = size > SIZE_MAX - reserve ? SIZE_MAX : size + reserve;
+    return target > available ? target - available : 0;
 }
 
 // Keeps a VRAM reserve on a discrete GPU against what this process holds. The card's free memory cannot say whose

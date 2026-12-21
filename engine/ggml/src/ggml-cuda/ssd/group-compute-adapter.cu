@@ -44,13 +44,6 @@ void cuda_check(cudaError_t rc, const char * operation) {
 
 size_t aligned(size_t bytes) { return (bytes + 255) & ~size_t(255); }
 
-// The engine's device buffers: an allocation that runs out of memory is retried once the OOM reclaimer gives memory back
-// (the VRAM tier's blocks), as a backend buffer's is. The room the tier makes before a reserve is an estimate of these
-// buffers; the card gives them more (whole 2 MiB pages, the products' own allocations, kernels loaded on first use).
-template <typename T> void device_alloc(int device, T ** ptr, size_t bytes, const char * operation) {
-    cuda_check(ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(ptr), bytes, device), operation);
-}
-
 __global__ void group_activate(const float * up, const float * gate, const float * up_bias,
         const float * gate_bias, const float * route_weights,
         bool has_up_scale, float up_scale, bool has_gate_scale, float gate_scale,
@@ -182,6 +175,7 @@ struct group_engine {
     std::vector<uint8_t> done_groups;
     cudaEvent_t begin_start = nullptr, begin_end = nullptr, finish_start = nullptr, finish_end = nullptr;
     uint64_t layer_h2d = 0;
+    ssd_reserve_failure last_reserve_fail = {};
 
     group_engine(int device_, int latent_, int hidden_, int max_groups, int count, const int32_t * up_types, const int32_t * gate_types,
             const int32_t * down_types) :
@@ -248,7 +242,7 @@ struct group_engine {
     // The part of a reservation that does not grow with the pass: the products' own (the stream-k fixup, a GEMM's
     // scratch, their kernels loaded), the chunk scratch and the post norm, and the engine's own kernels loaded (CUDA
     // loads a kernel, and takes device memory for it, on its first use).
-    void reserve_fixed() {
+    void reserve_fixed(size_t remaining_pass_dev_bytes) {
         if (scratch) {
             return;
         }
@@ -266,6 +260,7 @@ struct group_engine {
             if (!mm_reserve(mm_context, f.up, hidden, latent, chunk, stream) ||
                     (separate_gate && !mm_reserve(mm_context, f.gate, hidden, latent, chunk, stream)) ||
                     !mm_reserve(mm_context, f.down, latent, hidden, chunk, stream)) {
+                last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
                 mm_release(mm_context);
                 throw std::runtime_error("CUDA grouped expert product reservation");
             }
@@ -287,6 +282,19 @@ struct group_engine {
         const cudaError_t rc = ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(&scratch), scratch_bytes, device);
         if (rc != cudaSuccess) {
             (void) cudaGetLastError();
+            bool is_mem = false, has_def = false;
+            size_t def = 0;
+            const bool have_info = ggml_cuda_malloc_reclaiming_last_failure(&is_mem, &has_def, &def);
+            if (have_info && is_mem && has_def && def > 0) {
+                const size_t full = def > SIZE_MAX - remaining_pass_dev_bytes
+                    ? SIZE_MAX
+                    : def + remaining_pass_dev_bytes;
+                last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(full), false };
+            } else if ((have_info && is_mem) || rc == cudaErrorMemoryAllocation) {
+                last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+            } else {
+                last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            }
             scratch = nullptr;
             scratch_bytes = 0;
             mm_release(mm_context);
@@ -356,13 +364,66 @@ struct group_engine {
 
     size_t fixed_bytes() const { return scratch ? scratch_bytes + mm_device_bytes(mm_context) : 0; }
 
+    template <typename T>
+    void alloc_pass_device(T ** ptr, size_t bytes, size_t remaining_dev_bytes, const char * operation) {
+        const cudaError_t rc = ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(ptr), bytes, device);
+        if (rc != cudaSuccess) {
+            (void) cudaGetLastError();
+            bool is_mem = false, has_def = false;
+            size_t def = 0;
+            const bool have_info = ggml_cuda_malloc_reclaiming_last_failure(&is_mem, &has_def, &def);
+            if (have_info && is_mem && has_def && def > 0) {
+                const size_t full = def > SIZE_MAX - remaining_dev_bytes
+                    ? SIZE_MAX
+                    : def + remaining_dev_bytes;
+                last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(full), false };
+            } else if ((have_info && is_mem) || rc == cudaErrorMemoryAllocation) {
+                last_reserve_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+            } else {
+                last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            }
+            throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(rc));
+        }
+    }
+
+    template <typename T>
+    void alloc_pass_host(T ** ptr, size_t bytes, const char * operation) {
+        const cudaError_t rc = cudaMallocHost(reinterpret_cast<void **>(ptr), bytes);
+        if (rc != cudaSuccess) {
+            (void) cudaGetLastError();
+            last_reserve_fail = {
+                rc == cudaErrorMemoryAllocation ? SSD_RESERVE_FAIL_RESOURCE : SSD_RESERVE_FAIL_OTHER,
+                false,
+                0,
+                true,
+            };
+            throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(rc));
+        }
+    }
+
     void reserve(int rows_wanted, int routes_wanted) {
+        last_reserve_fail = {};
         if (rows_wanted < 1 || routes_wanted < 1) {
+            last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
             throw std::runtime_error("grouped VRAM engine reserve");
         }
         cuda_check(cudaSetDevice(device), "cudaSetDevice");
+        const int r = std::max(rows_wanted, rows_capacity), n = std::max(routes_wanted, routes_capacity);
+        const size_t row_bytes = size_t(r) * latent * sizeof(float);
+        const size_t route_bytes = size_t(n) * sizeof(int32_t);
+        const size_t weight_bytes = size_t(n) * sizeof(float);
+        const size_t pass_dev_bytes = (rows_wanted <= rows_capacity && routes_wanted <= routes_capacity)
+            ? 0
+            : (2 * row_bytes + route_bytes + weight_bytes);
         const bool first = !scratch;
-        reserve_fixed();
+        try {
+            reserve_fixed(pass_dev_bytes);
+        } catch (...) {
+            if (last_reserve_fail.cause == SSD_RESERVE_FAIL_NONE) {
+                last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            }
+            throw;
+        }
         if (first) {
             std::string names;
             for (const auto & f : formats) {
@@ -375,26 +436,30 @@ struct group_engine {
             return;
         }
         cuda_check(cudaStreamSynchronize(stream), "grouped engine drain");
-        const int r = std::max(rows_wanted, rows_capacity), n = std::max(routes_wanted, routes_capacity);
         free_pass();
-        const size_t row_bytes = size_t(r) * latent * sizeof(float);
         try {
-            device_alloc(device, &input, row_bytes, "cudaMalloc grouped input");
-            device_alloc(device, &accumulator, row_bytes, "cudaMalloc grouped accumulator");
-            device_alloc(device, &route_rows, size_t(n) * sizeof(int32_t), "cudaMalloc grouped routes");
-            device_alloc(device, &route_weights, size_t(n) * sizeof(float), "cudaMalloc grouped weights");
-            cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_input), row_bytes), "cudaMallocHost grouped input");
-            cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_output), row_bytes), "cudaMallocHost grouped output");
-            cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_rows), size_t(n) * sizeof(int32_t)), "cudaMallocHost grouped routes");
-            cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_weights), size_t(n) * sizeof(float)), "cudaMallocHost grouped weights");
+            // Fixed scratch stays retained on failure; each device allocation's admission deficit already
+            // reflects scratch + prior pass buffers, so adding only unallocated device pass buffers counts
+            // every retained and pending buffer exactly once. Pinned host failures report host_pool=true.
+            alloc_pass_device(&input, row_bytes, row_bytes + route_bytes + weight_bytes, "cudaMalloc grouped input");
+            alloc_pass_device(&accumulator, row_bytes, route_bytes + weight_bytes, "cudaMalloc grouped accumulator");
+            alloc_pass_device(&route_rows, route_bytes, weight_bytes, "cudaMalloc grouped routes");
+            alloc_pass_device(&route_weights, weight_bytes, 0, "cudaMalloc grouped weights");
+            alloc_pass_host(&host_input, row_bytes, "cudaMallocHost grouped input");
+            alloc_pass_host(&host_output, row_bytes, "cudaMallocHost grouped output");
+            alloc_pass_host(&host_rows, route_bytes, "cudaMallocHost grouped routes");
+            alloc_pass_host(&host_weights, weight_bytes, "cudaMallocHost grouped weights");
             cuda_check(cudaMemsetAsync(input, 0, row_bytes, stream), "grouped input prefault");
             cuda_check(cudaMemsetAsync(accumulator, 0, row_bytes, stream), "grouped accumulator prefault");
-            cuda_check(cudaMemsetAsync(route_rows, 0, size_t(n) * sizeof(int32_t), stream), "grouped routes prefault");
-            cuda_check(cudaMemsetAsync(route_weights, 0, size_t(n) * sizeof(float), stream), "grouped weights prefault");
+            cuda_check(cudaMemsetAsync(route_rows, 0, route_bytes, stream), "grouped routes prefault");
+            cuda_check(cudaMemsetAsync(route_weights, 0, weight_bytes, stream), "grouped weights prefault");
             std::memset(host_input, 0, row_bytes); std::memset(host_output, 0, row_bytes);
-            std::memset(host_rows, 0, size_t(n) * sizeof(int32_t)); std::memset(host_weights, 0, size_t(n) * sizeof(float));
+            std::memset(host_rows, 0, route_bytes); std::memset(host_weights, 0, weight_bytes);
             cuda_check(cudaStreamSynchronize(stream), "grouped pass prefault drain");
         } catch (...) {
+            if (last_reserve_fail.cause == SSD_RESERVE_FAIL_NONE) {
+                last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            }
             free_pass();
             throw;
         }
@@ -729,12 +794,16 @@ void geometry(void * context, vram_group_geometry * g) {
 
 size_t device_bytes(void * context) { return context ? static_cast<group_engine *>(context)->device_bytes() : 0; }
 size_t host_bytes(void * context) { return context ? static_cast<group_engine *>(context)->host_bytes() : 0; }
+void last_reserve_failure(void * context, struct ssd_reserve_failure * out) {
+    if (!out) { return; }
+    *out = context ? static_cast<const group_engine *>(context)->last_reserve_fail : ssd_reserve_failure{};
+}
 } // namespace
 
 extern "C" const vram_group_compute_api * ssd_vram_group_compute_get_api() {
     static const vram_group_compute_api api = {
-        5, sizeof(vram_group_compute_api), create, destroy, reserve, release, input_rows, begin_layer, compute,
-        finish_layer, geometry, device_bytes, host_bytes
+        6, sizeof(vram_group_compute_api), create, destroy, reserve, release, input_rows, begin_layer, compute,
+        finish_layer, geometry, device_bytes, host_bytes, last_reserve_failure
     };
     return &api;
 }

@@ -1126,11 +1126,10 @@ struct ggml_cuda_pool {
     // hold what the largest of them needs until its decode, since the expert caches take memory back only at that
     // boundary and giving it back between the prompt's graphs would take it from them again. Without, it keeps none
     // the graph does not need (a pool without VMM moves to give memory back: base).
-    virtual bool reserve(size_t size, bool hold, size_t * failed_bytes = nullptr, bool * is_oom = nullptr) {
+    virtual bool reserve(size_t size, bool hold, struct ggml_backend_alloc_failure_info * failure = nullptr) {
         GGML_UNUSED(size);
         GGML_UNUSED(hold);
-        if (failed_bytes) { *failed_bytes = 0; }
-        if (is_oom) { *is_oom = false; }
+        if (failure) { *failure = {}; }
         return true;
     }
 
@@ -1471,10 +1470,9 @@ struct ggml_backend_cuda_context {
     size_t pool_reserve_logged = 0;
     // a prompt's graphs are reserved (ggml_backend_pool_hold): the pool keeps what they need until the decode's reserve
     bool pool_hold = false;
-    // cause and exact failed allocation size of the most recent failed ggml_backend_cuda_graph_reserve()
-    bool   last_reserve_fail_is_memory = false;
-    bool   last_reserve_fail_has_bytes = false;
-    size_t last_reserve_fail_bytes     = 0;
+    // structured admission failure of the most recent failed ggml_backend_cuda_graph_reserve()
+    bool                                   has_last_reserve_failure = false;
+    struct ggml_backend_alloc_failure_info last_reserve_failure     = {};
 
 #ifdef USE_CUDA_GRAPH
     // The default key remains first_node_ptr.  Phase-managed schedulers use a

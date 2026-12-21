@@ -351,12 +351,32 @@ extern "C" {
         GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH   = 3,
     };
 
+    // Structured cause, pool, and full deficit reported directly by a backend allocator or
+    // scratch admission owner. Unmeasured failures keep has_deficit = false.
+    struct ggml_backend_alloc_failure_info {
+        bool   is_memory_pressure; // true only for confirmed memory/budget pressure (false for cap/driver/non-OOM)
+        bool   host_pool;          // true when the failed allocation belongs to host/system RAM rather than device VRAM
+        bool   has_deficit;        // true iff deficit_bytes is a confirmed full deficit (including owner reserve/headroom)
+        size_t deficit_bytes;      // exact full deficit when has_deficit is true
+    };
+
+    // Optional registry procedures (queried via ggml_backend_reg_get_proc_address) preserving
+    // the loadable backend interface layout (GGML_BACKEND_API_VERSION).
+    #define GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME    "ggml_backend_get_last_reserve_failure"
+    #define GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME "ggml_backend_buft_get_last_alloc_failure"
+
+    typedef bool (*ggml_backend_get_last_reserve_failure_fn)(
+        ggml_backend_t backend, struct ggml_backend_alloc_failure_info * out);
+    typedef bool (*ggml_backend_buft_get_last_alloc_failure_fn)(
+        ggml_backend_buffer_type_t buft, struct ggml_backend_alloc_failure_info * out);
+
     struct ggml_backend_sched_reserve_failure_info {
         enum ggml_backend_sched_reserve_failure kind;
         int    failed_backend_id;
-        bool   is_memory_pressure; // true for confirmed allocation OOM; false for placement, buffer cap, or driver error
-        bool   has_required_bytes; // true iff required_bytes is the exact failed allocation size against current free memory
-        size_t required_bytes;     // exact failed allocation size when has_required_bytes is true
+        bool   is_memory_pressure; // true for confirmed memory/budget pressure; false for placement, buffer cap, or driver error
+        bool   host_pool;          // true when the failed allocation belongs to host/system RAM
+        bool   has_deficit;        // true iff deficit_bytes is a confirmed full deficit from the admission/allocator owner
+        size_t deficit_bytes;      // exact full deficit (including owner reserve/headroom) when has_deficit is true
     };
 
     GGML_API bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);

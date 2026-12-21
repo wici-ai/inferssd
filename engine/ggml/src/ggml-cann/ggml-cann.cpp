@@ -2763,7 +2763,6 @@ static const ggml_backend_i ggml_backend_cann_interface = {
     /* .event_wait              = */ ggml_backend_cann_event_wait,
     /* .graph_optimize          = */ NULL,
     /* .graph_reserve           = */ NULL,
-    /* .graph_reserve_last_failure = */ NULL,
 };
 
 /**

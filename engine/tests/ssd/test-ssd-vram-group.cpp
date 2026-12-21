@@ -54,7 +54,7 @@ void cuda(cudaError_t rc, const char * what) {
 
 const vram_group_compute_api * engine_api() {
     const auto * api = ssd_vram_group_compute_get_api();
-    require(api && api->version == 5 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
+    require(api && api->version == 6 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
     return api;
 }
 

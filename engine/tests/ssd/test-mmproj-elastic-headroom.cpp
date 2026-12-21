@@ -203,7 +203,6 @@ static ggml_backend_t mock_dev_init(ggml_backend_dev_t dev, const char *) {
         /* .event_wait          = */ nullptr,
         /* .graph_optimize      = */ nullptr,
         /* .graph_reserve       = */ nullptr,
-        /* .graph_reserve_last_failure = */ nullptr,
     };
     auto * be = new ggml_backend{};
     be->guid    = nullptr;

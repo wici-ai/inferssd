@@ -1478,23 +1478,42 @@ struct vk_tier {
             }
         } guard{ this, prev_armed };
 
-        prefill_work_buf = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
-        prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
-        if (!prefill_work_buf || !prefill_out_buf) {
-            free_prefill_buffers();
-            const bool exceeds_max = buft_max_size > 0 && (work_need > buft_max_size || out_need > buft_max_size);
-            size_t free_after = 0, total_after = 0;
-            mem_info(&free_after, &total_after);
-            const size_t mand_need = work_need + out_need + (need_cpu_in ? in_need : 0);
-            const size_t safety = elastic_active ? (watermark_low_mib << 20) : 0;
-            const size_t target = mand_need > SIZE_MAX - safety ? SIZE_MAX : mand_need + safety;
-            if (exceeds_max) {
-                last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
-            } else if (total_after > 0 && target > free_after) {
-                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(target - free_after), false };
-            } else {
+        auto capture_dev_alloc_failure = [&](size_t remaining_mandatory_bytes) {
+            last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto get_fail = reg
+                ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
+                      ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
+                : nullptr;
+            ggml_backend_alloc_failure_info info = {};
+            if (!get_fail || !get_fail(dev_buft, &info)) {
                 last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+                return;
             }
+            if (!info.is_memory_pressure) {
+                last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, info.host_pool };
+                return;
+            }
+            if (info.has_deficit && info.deficit_bytes > 0) {
+                const size_t full = info.deficit_bytes > SIZE_MAX - remaining_mandatory_bytes
+                    ? SIZE_MAX
+                    : info.deficit_bytes + remaining_mandatory_bytes;
+                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(full), info.host_pool };
+            } else {
+                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, info.host_pool };
+            }
+        };
+
+        prefill_work_buf = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
+        if (!prefill_work_buf) {
+            capture_dev_alloc_failure(out_need + (need_cpu_in ? in_need : 0));
+            free_prefill_buffers();
+            throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
+        }
+        prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
+        if (!prefill_out_buf) {
+            capture_dev_alloc_failure(need_cpu_in ? in_need : 0);
+            free_prefill_buffers();
             throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
         }
         prefill_work_bytes = work_need;
@@ -1523,20 +1542,8 @@ struct vk_tier {
         if (!prefill_x_buf || ntokens > prefill_x_rows) {
             prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
             if (!prefill_in_buf) {
+                capture_dev_alloc_failure(0);
                 free_prefill_buffers();
-                const bool exceeds_max = buft_max_size > 0 && in_need > buft_max_size;
-                size_t free_after = 0, total_after = 0;
-                mem_info(&free_after, &total_after);
-                const size_t mand_need = work_need + out_need + in_need;
-                const size_t safety = elastic_active ? (watermark_low_mib << 20) : 0;
-                const size_t target = mand_need > SIZE_MAX - safety ? SIZE_MAX : mand_need + safety;
-                if (exceeds_max) {
-                    last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
-                } else if (total_after > 0 && target > free_after) {
-                    last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(target - free_after), false };
-                } else {
-                    last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
-                }
                 throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill input buffer");
             }
             prefill_in_bytes = in_need;

@@ -3115,12 +3115,21 @@ static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t he
 // covers need_bytes, and reject the DEVICE_LOCAL allocation when strict_budget is set and
 // budget remains insufficient so callers can fall back cleanly (e.g. prefill ubatch refit
 // or explicit sysmem fallback).
+static thread_local ggml_backend_buffer_type_t             g_vk_last_alloc_fail_buft = nullptr;
+static thread_local struct ggml_backend_alloc_failure_info g_vk_last_alloc_fail_info = {};
+static thread_local bool                                   g_vk_admit_has_deficit    = false;
+static thread_local size_t                                 g_vk_admit_deficit_bytes  = 0;
+
 static bool ggml_vk_admit_device_local_alloc(
         const vk_device & device,
         uint32_t heap_idx,
         size_t need_bytes,
         bool strict_budget,
-        std::unique_lock<std::recursive_mutex> * device_lock = nullptr) {
+        std::unique_lock<std::recursive_mutex> * device_lock = nullptr,
+        size_t * out_deficit_bytes = nullptr) {
+    if (out_deficit_bytes) {
+        *out_deficit_bytes = 0;
+    }
     size_t free_bytes = 0;
     if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
         return true;
@@ -3162,6 +3171,9 @@ static bool ggml_vk_admit_device_local_alloc(
         return true;
     }
     if (strict_budget) {
+        if (out_deficit_bytes) {
+            *out_deficit_bytes = need_bytes - free_bytes;
+        }
         GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation with %.2f MiB free budget\n",
                       device->idx, heap_idx, need_bytes / 1048576.0, free_bytes / 1048576.0);
         return false;
@@ -3271,6 +3283,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             bool done = false;
             std::exception_ptr last_err;
             uint32_t rejected_heap_mask = 0;
+            bool all_failed_measured = true;
+            bool any_measured_budget = false;
+            size_t min_budget_deficit = SIZE_MAX;
             for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
                 const auto & req_flags = *it;
 
@@ -3288,9 +3303,16 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
                         }
-                        if (!ggml_vk_admit_device_local_alloc(device, heap_idx, mem_req.size, strict_budget)) {
+                        size_t admit_deficit = 0;
+                        if (!ggml_vk_admit_device_local_alloc(device, heap_idx, mem_req.size, strict_budget, nullptr, &admit_deficit)) {
                             if (heap_idx < 32) {
                                 rejected_heap_mask |= (1u << heap_idx);
+                            }
+                            if (admit_deficit > 0) {
+                                any_measured_budget = true;
+                                min_budget_deficit = std::min(min_budget_deficit, admit_deficit);
+                            } else {
+                                all_failed_measured = false;
                             }
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
@@ -3301,6 +3323,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                         done = true;
                         break;
                     } catch (const vk::SystemError& e) {
+                        all_failed_measured = false;
                         last_err = std::current_exception();
                     }
                 }
@@ -3320,6 +3343,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
                 }
+                g_vk_admit_has_deficit   = (any_measured_budget && all_failed_measured &&
+                                            min_budget_deficit > 0 && min_budget_deficit != SIZE_MAX);
+                g_vk_admit_deficit_bytes = g_vk_admit_has_deficit ? min_budget_deficit : 0;
                 device->device.destroyBuffer(buf->buffer);
                 std::rethrow_exception(last_err);
             }
@@ -16161,14 +16187,46 @@ static const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t 
     return ctx->name.c_str();
 }
 
+static bool ggml_backend_vk_buft_get_last_alloc_failure(
+        ggml_backend_buffer_type_t buft,
+        struct ggml_backend_alloc_failure_info * out) {
+    if (!buft || !out || g_vk_last_alloc_fail_buft != buft) {
+        return false;
+    }
+    *out = g_vk_last_alloc_fail_info;
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
+    g_vk_admit_has_deficit    = false;
+    g_vk_admit_deficit_bytes  = 0;
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+
+    if (size > ctx->device->max_buffer_size) {
+        g_vk_last_alloc_fail_buft = buft;
+        g_vk_last_alloc_fail_info = { false, false, false, 0 };
+        return nullptr;
+    }
 
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, /*strict_budget=*/true);
     } catch (const vk::SystemError& e) {
+        const int code = e.code().value();
+        if (g_vk_admit_has_deficit && g_vk_admit_deficit_bytes > 0) {
+            g_vk_last_alloc_fail_info = { true, false, true, g_vk_admit_deficit_bytes };
+        } else if (code == int(vk::Result::eErrorOutOfHostMemory)) {
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        } else if (code == int(vk::Result::eErrorOutOfDeviceMemory)) {
+            const bool no_mem_type = std::strstr(e.what(), "No suitable memory type") != nullptr;
+            g_vk_last_alloc_fail_info = { !no_mem_type, false, false, 0 };
+        } else {
+            g_vk_last_alloc_fail_info = { false, false, false, 0 };
+        }
+        g_vk_last_alloc_fail_buft = buft;
         return nullptr;
     }
 
@@ -16200,12 +16258,16 @@ static size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_typ
 }
 
 static ggml_backend_buffer_t ggml_backend_vk_buffer_type_growable_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_growable(ctx->device, size);
     } catch (const vk::SystemError& e) {
+        g_vk_last_alloc_fail_buft = buft;
+        g_vk_last_alloc_fail_info = { false, false, false, 0 };
         GGML_LOG_ERROR("ggml_vulkan: growable buffer of %.2f MiB failed: %s\n", size/1048576.0, e.what());
         return nullptr;
     }
@@ -16262,6 +16324,8 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
 
 static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
 
     size += 32;  // Behave like the CPU buffer type
     vk_device device = ggml_vk_host_buft_device(buft);
@@ -16271,11 +16335,21 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
         // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        ggml_backend_buffer_t fallback = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        if (!fallback) {
+            g_vk_last_alloc_fail_buft = buft;
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        }
+        return fallback;
     }
     if (ptr == nullptr) {
         // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        ggml_backend_buffer_t fallback = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        if (!fallback) {
+            g_vk_last_alloc_fail_buft = buft;
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        }
+        return fallback;
     }
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
@@ -17820,7 +17894,6 @@ static ggml_backend_i ggml_backend_vk_interface = {
     /* .event_wait              = */ ggml_backend_vk_event_wait_guarded,
     /* .graph_optimize          = */ ggml_vk_graph_optimize,
     /* .graph_reserve           = */ NULL,
-    /* .graph_reserve_last_failure = */ NULL,
 };
 
 static ggml_guid_t ggml_backend_vk_guid() {
@@ -20216,6 +20289,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *) ggml_backend_vk_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buft_get_last_alloc_failure;
     }
     return nullptr;
 }

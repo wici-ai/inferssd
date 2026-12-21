@@ -144,9 +144,6 @@ extern "C" {
         // after another, so that it is neither allocated while they run nor kept unused; returns false if the memory
         // cannot be obtained
         bool                      (*graph_reserve)     (ggml_backend_t backend, struct ggml_cgraph * const * graphs, int n_graphs);
-        // (optional) report cause and exact failed allocation size (against current free memory) of the most recent
-        // failed graph_reserve() call; returns true if details were populated
-        bool                      (*graph_reserve_last_failure)(ggml_backend_t backend, bool * is_memory_pressure, bool * has_required_bytes, size_t * required_bytes);
     };
 
     struct ggml_backend {
