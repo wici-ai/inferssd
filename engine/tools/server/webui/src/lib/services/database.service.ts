@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable } from 'dexie';
-import { findDescendantMessages, uuid, filterByLeafNodeId } from '$lib/utils';
+import { findDescendantMessages, filterByLeafNodeId } from '$lib/utils/branching';
+import { uuid } from '$lib/utils/uuid';
 import type { McpServerOverride } from '$lib/types/database';
 
 class LlamacppDatabase extends Dexie {

@@ -1,12 +1,24 @@
-<!DOCTYPE html>
-<html>
-    <head>
-        <meta http-equiv="refresh" content="5">
-    </head>
-    <body>
-        <div id="loading">
-            The model is loading. Please wait.<br/>
-            The user interface will appear soon.
-        </div>
-    </body>
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta http-equiv="refresh" content="5" />
+		<title>InferSSD · Local Assistant</title>
+		<style>
+			body { margin:0; display:grid; place-items:center; min-height:100dvh;
+				background:#fff; color:#1d1d1f; font:15px/1.6 system-ui,sans-serif; text-align:center; }
+			h1 { font-size:24px; letter-spacing:-.6px; margin:0 0 8px }
+			p { margin:0; color:#6e6e73 }
+			progress { display:block; width:160px; height:6px; margin:22px auto; accent-color:#6664a5 }
+			@media(prefers-color-scheme:dark){body{background:#1b1a24;color:#f5f5f7}p{color:#aaa9b1}}
+		</style>
+	</head>
+	<body>
+		<main role="status">
+			<h1>Local Assistant</h1>
+			<p>InferSSD is loading the model. Chat will open automatically.</p>
+			<progress></progress>
+		</main>
+	</body>
 </html>

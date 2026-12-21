@@ -94,6 +94,8 @@ export interface DatabaseMessage {
 	thinking?: string;
 	/** Reasoning content produced by the model (separate from visible content) */
 	reasoningContent?: string;
+	/** Preserve interrupted replies so they can be continued after a reload. */
+	interrupted?: boolean;
 	/** Serialized JSON array of tool calls made by assistant messages */
 	toolCalls?: string;
 	/** Tool call ID for tool result messages (role: 'tool') */
