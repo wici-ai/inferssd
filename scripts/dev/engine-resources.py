@@ -84,5 +84,14 @@ value = {
         "cpu": args.build / ("bin/inferssd-cpuprobe" + executable),
     }.items() if path.is_file()},
 }
+io_lib_name = {
+    "darwin": "libinferssd_io.dylib",
+    "windows": "inferssd_io.dll",
+}.get(platform, "libinferssd_io.so")
+libraries = {name: str(path.resolve()) for name, path in {
+    "io": args.build / "bin" / io_lib_name,
+}.items() if path.is_file()}
+if libraries:
+    value["libraries"] = libraries
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps(value, indent=2) + "\n")
