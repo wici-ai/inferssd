@@ -170,8 +170,11 @@ def default_policy(state: Path) -> dict[str, object]:
 
 
 def model_options(args: argparse.Namespace) -> int:
+    # JSON is UTF-8 from a file or a pipe alike, whatever text encoding the process gives stdin.
     if args.listing == "-":
-        listing = json.load(sys.stdin)
+        stdin = getattr(sys.stdin, "buffer", None)
+        text = stdin.read().decode("utf-8") if stdin is not None else sys.stdin.read()
+        listing = json.loads(text)
     else:
         listing = json.loads(Path(args.listing).read_text(encoding="utf-8"))
     files = listing.get("files") if isinstance(listing, dict) else None

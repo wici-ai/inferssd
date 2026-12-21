@@ -17,6 +17,9 @@ from inferssd.platform.captured_command import run_captured
 MODELS = {model.repo: model.quantization for model in catalog.MODELS}
 HEADS = {model.repo: model.head for model in catalog.MODELS if model.head}
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+# The quantization after -hf REPO:, the form the engine's model options give their tags in
+# (docs/reference/model-options.md).
+QUANT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 GLOB_LITERAL = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
 
 
@@ -35,7 +38,7 @@ def selection(reference: str) -> tuple[str, str]:
         or any(part.strip(".-") != part for part in repo.split("/"))
     ):
         raise ValueError("-hf requires a Hugging Face repository in owner/name form")
-    if colon and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", quant):
+    if colon and not QUANT.fullmatch(quant):
         raise ValueError("invalid Hugging Face quantization; use -hff to select an exact GGUF path")
     return repo, quant
 
@@ -137,6 +140,7 @@ def native_options(binary: str, names: Sequence[str]) -> dict[str, list[dict[str
         or any(
             not isinstance(option, dict)
             or not isinstance(option.get("quant"), str)
+            or (option["quant"] != "" and not QUANT.fullmatch(option["quant"]))
             or not listed(option.get("model"), True)
             or not listed(option.get("projector"), False)
             for option in options

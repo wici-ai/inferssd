@@ -238,6 +238,25 @@ def test_native_hub_plan_rejects_invalid_returned_paths(monkeypatch, role, path,
         hub.native_plan("engine", names, "", "", True)
 
 
+def test_native_options_tags_select_their_files_through_both_selectors():
+    binary = os.environ.get("INFERSSD_TEST_HUB_SERVER")
+    if not binary:
+        pytest.skip("set INFERSSD_TEST_HUB_SERVER to a built InferSSD server")
+    names = ["Model-Q4_K_M+LoRA.gguf", "Model-Q8_0.gguf"]
+    names += ["Model-UD-Q4_K_XL.gguf", "Model-Q4_K_XL.gguf"]
+    options = hub.native_options(binary, names)["options"]
+    assert [option["quant"] for option in options] == ["", "Q8_0", "UD-Q4_K_XL", "Model-Q4_K_XL"]
+    for option in options:
+        if option["quant"]:
+            # -hf REPO:TAG takes the tag, and the engine's unique plan picks this set with it.
+            reference = f"owner/model:{option['quant']}"
+            assert hub.selection(reference) == ("owner/model", option["quant"])
+            plan = hub.native_plan(binary, names, option["quant"], "", False, require_unique=True)
+        else:
+            plan = hub.native_plan(binary, names, "", option["model"][0], False)
+        assert plan == (option["model"], [])
+
+
 def test_native_hub_selector_on_the_packaged_entry_point():
     binary = os.environ.get("INFERSSD_TEST_HUB_SERVER")
     if not binary:
@@ -351,6 +370,7 @@ OPTION = {"quant": "Q8_0", "model": ["Model-Q8_0.gguf"], "projector": []}
         {"options": [OPTION], "drafts": [{"files": ["missing.gguf"]}]},
         {"options": [OPTION], "drafts": [{"files": []}]},
         {"options": [OPTION]},
+        {"options": [{**OPTION, "quant": "Q8_0+LoRA"}], "drafts": []},
     ],
 )
 def test_native_options_rejects_files_the_listing_does_not_hold(monkeypatch, answer):
@@ -413,6 +433,22 @@ def test_model_options_prints_the_engines_options(ready_app, monkeypatch, tmp_pa
     with pytest.raises(SystemExit) as error:
         main(["model-options", str(listing)])
     assert error.value.code == 2 and '{"files": [NAME, ...]}' in capsys.readouterr().err
+
+
+def test_model_options_reads_utf8_from_a_file_and_a_pipe(ready_app, monkeypatch, tmp_path, capsys):
+    names = ["Café/Modèle-Q8_0.gguf"]
+    query = Mock(return_value={"options": [], "drafts": []})
+    monkeypatch.setattr(command, "native_options", query)
+    text = json.dumps({"files": names}, ensure_ascii=False)
+    listing = tmp_path / "listing.json"
+    listing.write_bytes(text.encode("utf-8"))
+    assert main(["model-options", str(listing)]) == 0
+    # A pipe whose text encoding is a legacy code page still carries UTF-8 JSON.
+    stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8")), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert main(["model-options", "-"]) == 0
+    capsys.readouterr()
+    assert [call.args[1] for call in query.call_args_list] == [names, names]
 
 
 def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):

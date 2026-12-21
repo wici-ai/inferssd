@@ -848,11 +848,18 @@ static bool hf_quant_selects(const hf_cache::hf_files & all, const std::string &
     }
 }
 
+// The tags `-hf REPO:TAG` takes, in the launcher as in the server: a letter or digit, then letters, digits, '_', '.', '-'.
+static bool hf_tag_syntax(const std::string & tag) {
+    static const std::regex syntax("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
+    return std::regex_match(tag, syntax);
+}
+
 // Every complete set of main weights in a listing (one file, or every shard of one split), in listing order, each
-// with the projector the plan pairs with it. Drafts, adapters, projectors and other companion roles are no option.
-// An option's quant is what its name adds to the name every option shares ("UD-Q4_K_XL" from
+// with the projector the plan pairs with it, or none where that projector is a split with a shard missing (a download
+// of it, which completes every set it fetches, refuses it). Drafts, adapters, projectors and other companion roles are
+// no option. An option's quant is what its name adds to the name every option shares ("UD-Q4_K_XL" from
 // "Model-UD-Q4_K_XL" beside "Model-Q8_0"), or the quantization at its end when it is the only option, taken
-// further left a part at a time until it selects that set alone.
+// further left a part at a time until it selects that set alone; empty when no such tag has the `-hf` form.
 static std::vector<hf_option> list_hf_options(const hf_cache::hf_files & all) {
     std::vector<hf_option> options;
     std::vector<std::string> names;
@@ -864,8 +871,10 @@ static std::vector<hf_option> list_hf_options(const hf_cache::hf_files & all) {
         if ((split.count > 1 && split.index != 1) || get_split_files(all, f).empty()) {
             continue;
         }
-        auto plan = plan_hf_files(all, "", f.path, true, common_hf_file_role::model);
-        options.push_back({"", std::move(plan.model_files), std::move(plan.projector_files)});
+        auto model_files = get_split_files(all, f);
+        const auto projector = find_best_mmproj(all, model_files.front().path);
+        auto projector_files = projector.path.empty() ? hf_cache::hf_files{} : get_split_files(all, projector);
+        options.push_back({"", std::move(model_files), std::move(projector_files)});
         const auto slash = split.prefix.rfind('/');
         names.push_back(split.prefix.substr(slash == std::string::npos ? 0 : slash + 1));
     }
@@ -895,7 +904,7 @@ static std::vector<hf_option> list_hf_options(const hf_cache::hf_files & all) {
         }
         for (;;) {
             const auto quant = name.substr(start);
-            if (hf_quant_selects(all, quant, options[i].model_files)) {
+            if (hf_tag_syntax(quant) && hf_quant_selects(all, quant, options[i].model_files)) {
                 options[i].quant = quant;
                 break;
             }

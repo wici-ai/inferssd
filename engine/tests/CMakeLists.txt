@@ -224,6 +224,10 @@ add_test(NAME ssd_query_hub_options_single COMMAND test-ssd-backend-free-query -
     [=[{"files":["Model-UD-Q4_K_XL-00001-of-00002.gguf","Model-UD-Q4_K_XL-00002-of-00002.gguf"]}]=])
 add_test(NAME ssd_query_hub_options_none COMMAND test-ssd-backend-free-query --ssd-hub-options
     [=[{"files":["README.md","mmproj-F16.gguf","mtp-Model-Q4_0.gguf","Model-Q4_0-00001-of-00002.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_tag_syntax COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-Q4_K_M+LoRA.gguf","Model-Q8_0.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_partial_projector COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Good-Q8_0.gguf","vision/Model-Q8_0.gguf","vision/mmproj-Model-F16-00001-of-00002.gguf","mtp-Good-Q8_0.gguf"]}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
@@ -241,12 +245,19 @@ set_tests_properties(ssd_query_hub_options_single PROPERTIES PASS_REGULAR_EXPRES
     [=[{"options":\[{"quant":"Q4_K_XL","model":\["Model-UD-Q4_K_XL-00001-of-00002\.gguf","Model-UD-Q4_K_XL-00002-of-00002\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
 set_tests_properties(ssd_query_hub_options_none PROPERTIES PASS_REGULAR_EXPRESSION
     [=[{"options":\[\],"drafts":\[{"files":\["mtp-Model-Q4_0\.gguf"\]}\]}]=])
+# a tag `-hf REPO:TAG` cannot take is left empty: that set is selected by its first file
+set_tests_properties(ssd_query_hub_options_tag_syntax PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"","model":\["Model-Q4_K_M\+LoRA\.gguf"\],"projector":\[\]},{"quant":"Q8_0","model":\["Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+# a projector split with a shard missing leaves its option without a projector, and every other result standing
+set_tests_properties(ssd_query_hub_options_partial_projector PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Good-Q8_0","model":\["Good-Q8_0\.gguf"\],"projector":\[\]},{"quant":"Model-Q8_0","model":\["vision/Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[{"files":\["mtp-Good-Q8_0\.gguf"\]}\]}]=])
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
     ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
-    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_version PROPERTIES
+    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
+    ssd_query_hub_options_partial_projector ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
@@ -257,7 +268,8 @@ inferssd_ci_test(test-ssd-backend-free-query
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
     ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
-    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_version
+    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
+    ssd_query_hub_options_partial_projector ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)
