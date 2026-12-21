@@ -549,24 +549,37 @@ def test_storage_profile_derives_io_policy_across_frozen_machines() -> None:
     )
 
 
-def test_isolated_read_cli_with_machine_profile(
+def test_isolated_read_cli_with_machine_profile_and_mismatched_drive(
     checkpoint: tuple[Path, int, int, bytes],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import inferssd.diffusion.config as cfg_mod
+    from inferssd.diffusion import DEFAULT_REQUEST_BYTES, DEFAULT_RING_DEPTH, load_storage_profile
+
     path, _, _, _ = checkpoint
     mock_direct_descriptors(monkeypatch, path)
     profile = Path(__file__).resolve().parent / "fixtures" / "machine" / "macos-m5.json"
+    mac_drive_key = load_storage_profile(profile)["drive_key"]
+
+    # Unmatched drive raises ValueError instead of silently using storage[0].
+    monkeypatch.setattr(cfg_mod, "model_drive_key", lambda paths: "linux:nvme:other-drive")
+    with pytest.raises(ValueError, match="no measurement of the drive"):
+        load_storage_profile(profile, model_paths=[str(path)])
+
+    # Default unprofiled isolated-read uses conservative depth=4 and 1-wave (16 MiB) window.
+    assert diffusion_main(["isolated-read", str(path), "--io-backend", "python"]) == 0
+    unprofiled_rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(unprofiled_rows) == 1
+    assert unprofiled_rows[0]["ring_depth"] == DEFAULT_RING_DEPTH
+    assert unprofiled_rows[0]["chunk_bytes"] == DEFAULT_REQUEST_BYTES
+    assert unprofiled_rows[0]["window_bytes"] == DEFAULT_REQUEST_BYTES * DEFAULT_RING_DEPTH
+
+    # Matched drive loads profile knee/qd_cap and sizes default window to one ring wave.
+    monkeypatch.setattr(cfg_mod, "model_drive_key", lambda paths: mac_drive_key)
     assert (
         diffusion_main(
-            [
-                "isolated-read",
-                str(path),
-                "--profile",
-                str(profile),
-                "--io-backend",
-                "python",
-            ]
+            ["isolated-read", str(path), "--profile", str(profile), "--io-backend", "python"]
         )
         == 0
     )
@@ -574,3 +587,11 @@ def test_isolated_read_cli_with_machine_profile(
     assert len(rows) == 1
     assert rows[0]["ring_depth"] <= 8
     assert rows[0]["chunk_bytes"] in {1 * MIB, 4 * MIB, 16 * MIB}
+    assert rows[0]["window_bytes"] == rows[0]["chunk_bytes"] * rows[0]["ring_depth"]
+
+
+def test_gpu_csv_parser_multi_value_mask() -> None:
+    csv_text = "0, 2280, 14001, 362.3, 67, 93, 7118, 0x10, 0x02\n"
+    (sample,) = parse_nvidia_smi_csv(csv_text, timestamp_s=1.0)
+    assert sample.clocks_event_reasons_active == (0x10 | 0x02)
+    assert sample.clocks_event_reasons_raw == "0x10,0x02"

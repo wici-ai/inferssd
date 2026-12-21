@@ -43,6 +43,7 @@ class GPUSample:
     utilization_pct: Optional[int]
     memory_used_mib: Optional[int]
     clocks_event_reasons_active: Optional[int]
+    clocks_event_reasons_raw: Optional[str] = None
 
     @property
     def sw_power_cap(self) -> Optional[bool]:
@@ -80,11 +81,26 @@ def parse_nvidia_smi_csv(csv_text: str, *, timestamp_s: Optional[float] = None) 
             continue
         if len(row) == len(_FIELDS) - 1:
             row = ["", *row]
+        elif len(row) > len(_FIELDS):
+            # Preserve comma-separated multi-value throttle/event masks in the trailing field.
+            tail = ",".join(part.strip() for part in row[len(_FIELDS) - 1 :])
+            row = [*row[: len(_FIELDS) - 1], tail]
         if len(row) != len(_FIELDS):
             raise ValueError(
                 f"expected seven GPU fields and an optional index, got {len(row)} columns"
             )
-        index, sm, mem, power, temp, util, used, mask = map(_value, row)
+        index, sm, mem, power, temp, util, used = map(_value, row[:7])
+        raw_mask_cell = row[7].strip()
+        mask_parts = [_value(part) for part in raw_mask_cell.split(",")]
+        parsed_parts = [
+            int(part, 16 if part.lower().startswith("0x") else 10)
+            for part in mask_parts
+            if part is not None
+        ]
+        combined_mask: Optional[int] = None
+        for bits in parsed_parts:
+            combined_mask = bits if combined_mask is None else (combined_mask | bits)
+        raw_mask = ",".join(part for part in mask_parts if part is not None) or None
         samples.append(
             GPUSample(
                 timestamp_s=timestamp_s,
@@ -95,9 +111,8 @@ def parse_nvidia_smi_csv(csv_text: str, *, timestamp_s: Optional[float] = None) 
                 temperature_c=None if temp is None else int(temp),
                 utilization_pct=None if util is None else int(util),
                 memory_used_mib=None if used is None else int(used),
-                clocks_event_reasons_active=(
-                    None if mask is None else int(mask, 16 if mask.lower().startswith("0x") else 10)
-                ),
+                clocks_event_reasons_active=combined_mask,
+                clocks_event_reasons_raw=raw_mask,
             )
         )
     return samples

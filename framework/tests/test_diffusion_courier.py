@@ -753,45 +753,97 @@ def test_live_cuda_courier_nvme_roundtrip(
     torch.cuda.synchronize()
 
 
-def test_courier_enforces_host_and_device_staging_budgets() -> None:
+def test_courier_enforces_host_and_device_staging_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inferssd.diffusion.courier as courier_mod
     from inferssd.diffusion import check_staging_budget
     from inferssd.strategy.inputs import GPUState, RuntimeFacts
 
-    tight_host = RuntimeFacts(
+    # F2 (CPU): two concurrently live 1 MiB layers need 2*(host_slot + dst_bytearray) > 4 MiB.
+    # A 3 MiB host budget fits 1 destination + 2 staging slots, NOT 2 live destinations.
+    one_dest_cpu_facts = RuntimeFacts(
         cpus=(0, 1),
-        gpus=(GPUState("GPU-0", free_bytes=16 * MIB, processes=0, backend="CUDA"),),
-        available_bytes=2 * MIB,
-        memory_budget_bytes=2 * MIB,
+        gpus=(),
+        available_bytes=3 * MIB,
+        memory_budget_bytes=3 * MIB,
     )
-    cfg = CourierConfig(
-        slot_bytes=2 * MIB,
+    cpu_cfg = CourierConfig(
+        slot_bytes=1 * MIB,
         num_slots=2,
         device="cpu",
         direct_io=DirectIOConfig(io_backend="python"),
     )
     with pytest.raises(MemoryError, match="host staging"):
-        check_staging_budget(cfg, runtime_facts=tight_host)
-
-    # Rejects before allocating host slots when invoked through Courier.__init__.
+        check_staging_budget(cpu_cfg, runtime_facts=one_dest_cpu_facts)
     with pytest.raises(MemoryError, match="host staging"):
-        Courier(cfg, runtime_facts=tight_host)
+        Courier(cpu_cfg, runtime_facts=one_dest_cpu_facts)
 
-    # Device budget check enforces GPU free VRAM before preallocating device slots.
-    tight_gpu = RuntimeFacts(
+    # F2 (CUDA on-demand): preallocate_gpu_slots=False still allows 2 concurrently live
+    # 1 MiB layers (active + lookahead), so a 1.5 MiB VRAM budget must be rejected.
+    one_dest_gpu_facts = RuntimeFacts(
         cpus=(0, 1),
-        gpus=(GPUState("GPU-0", free_bytes=3 * MIB, processes=0, backend="CUDA"),),
+        gpus=(GPUState("GPU-0", free_bytes=1536 * 1024, processes=0, backend="CUDA"),),
         available_bytes=64 * MIB,
         memory_budget_bytes=64 * MIB,
+        cuda_uuids=("GPU-0",),
     )
-    gpu_cfg = CourierConfig(
-        slot_bytes=2 * MIB,
+    ondemand_gpu_cfg = CourierConfig(
+        slot_bytes=1 * MIB,
         num_slots=2,
-        preallocate_gpu_slots=True,
+        preallocate_gpu_slots=False,
         device="cuda:0",
         direct_io=DirectIOConfig(io_backend="python"),
     )
     with pytest.raises(MemoryError, match="device staging"):
-        check_staging_budget(gpu_cfg, runtime_facts=tight_gpu)
+        check_staging_budget(ondemand_gpu_cfg, runtime_facts=one_dest_gpu_facts)
+
+    # F3 (reordered management GPU readings & nonzero resolved stream device):
+    # Management lists GPU-B then GPU-A, while native CUDA order is GPU-A (cuda:0), GPU-B (cuda:1).
+    reordered = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=(
+            GPUState("GPU-B", free_bytes=1536 * 1024, processes=0, backend="CUDA"),
+            GPUState("GPU-A", free_bytes=16 * MIB, processes=0, backend="CUDA"),
+        ),
+        available_bytes=64 * MIB,
+        memory_budget_bytes=64 * MIB,
+        cuda_uuids=("GPU-A", "GPU-B"),
+    )
+
+    class _StreamOnCuda1(CPUBackend):
+        def device_index(self) -> int:
+            return 1
+
+    # On cuda:0 (GPU-A, 16 MiB free), 2 MiB fits; on cuda:1 (GPU-B, 1.5 MiB free), 2 MiB fails.
+    ok_cuda0 = check_staging_budget(ondemand_gpu_cfg, runtime_facts=reordered)
+    assert ok_cuda0.device_staging_bytes == 2 * MIB
+    assert ok_cuda0.device_budget_bytes == 16 * MIB
+    default_cuda_cfg = CourierConfig(
+        slot_bytes=1 * MIB,
+        num_slots=2,
+        device="cuda",
+        direct_io=DirectIOConfig(io_backend="python"),
+    )
+    with pytest.raises(MemoryError, match="cuda:1"):
+        check_staging_budget(default_cuda_cfg, backend=_StreamOnCuda1(), runtime_facts=reordered)
+
+    # F3 (unavailable runtime facts): enforcement surfaces RuntimeError instead of skipping.
+    def _boom(**kwargs: Any) -> RuntimeFacts:
+        raise OSError("proc unavailable")
+
+    monkeypatch.setattr(courier_mod, "read_runtime", _boom)
+    with pytest.raises(RuntimeError, match="cannot establish diffusion host memory budget"):
+        check_staging_budget(cpu_cfg)
+
+    missing_gpu = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=None,
+        available_bytes=64 * MIB,
+        memory_budget_bytes=64 * MIB,
+    )
+    with pytest.raises(RuntimeError, match="cannot establish diffusion device memory budget"):
+        check_staging_budget(ondemand_gpu_cfg, runtime_facts=missing_gpu)
 
     # Succeeds and records exact StagingBudget when host and device budgets suffice.
     ample = RuntimeFacts(
@@ -799,13 +851,9 @@ def test_courier_enforces_host_and_device_staging_budgets() -> None:
         gpus=(GPUState("GPU-0", free_bytes=16 * MIB, processes=0, backend="CUDA"),),
         available_bytes=64 * MIB,
         memory_budget_bytes=64 * MIB,
+        cuda_uuids=("GPU-0",),
     )
-    budget = check_staging_budget(gpu_cfg, runtime_facts=ample)
-    assert budget.host_staging_bytes >= 4 * MIB
-    assert budget.device_staging_bytes == 4 * MIB
-    assert budget.host_budget_bytes == 64 * MIB
-    assert budget.device_budget_bytes == 16 * MIB
-    with Courier(cfg, runtime_facts=ample) as courier:
+    with Courier(cpu_cfg, runtime_facts=ample) as courier:
         assert courier.staging_budget.host_staging_bytes >= 4 * MIB
         assert courier.staging_budget.device_staging_bytes == 0
 

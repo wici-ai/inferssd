@@ -173,8 +173,8 @@ def add_diffusion_command(
     read.add_argument(
         "--window-mib",
         type=int,
-        default=64,
-        help="maximum logical bytes per read window in MiB",
+        default=None,
+        help="maximum logical bytes per read window in MiB (default: one ring wave)",
     )
     read.add_argument("--offset", type=int, default=0, help="starting file byte offset")
     read.add_argument("--bytes", type=int, dest="nbytes", help="number of logical bytes to scan")
@@ -220,10 +220,11 @@ def run(args: argparse.Namespace) -> int:
             if args.profile is not None
             else None
         )
+        explicit_window = None if args.window_mib is None else args.window_mib * MIB
         for workers in args.workers:
             derived = derive_direct_io_config(
                 storage,
-                workload_span_bytes=args.window_mib * MIB,
+                workload_span_bytes=explicit_window,
                 strict_direct=not args.allow_fallback,
                 io_backend=args.io_backend,
                 native_lib_path=args.native_lib_path,
@@ -240,12 +241,19 @@ def run(args: argparse.Namespace) -> int:
                 io_backend=derived.io_backend,
                 native_lib_path=derived.native_lib_path,
             )
+            chunk = config.chunk_bytes
+            assert chunk is not None
+            window_bytes = (
+                explicit_window
+                if explicit_window is not None
+                else chunk * config.effective_ring_depth
+            )
             result = isolated_read(
                 args.path,
                 config,
                 offset=args.offset,
                 nbytes=args.nbytes,
-                window_bytes=args.window_mib * MIB,
+                window_bytes=window_bytes,
             )
             print(json.dumps(result, sort_keys=True))
         return 0

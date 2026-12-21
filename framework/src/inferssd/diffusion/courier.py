@@ -127,6 +127,9 @@ class CPUBackend:
 
     timed_copies = False
 
+    def device_index(self) -> Optional[int]:
+        return None
+
     def copy_scope(self) -> AbstractContextManager[Any]:
         return nullcontext()
 
@@ -172,6 +175,9 @@ class _TorchBackend:
         self._device = torch.device(device)
         self._stream = torch.cuda.Stream(device=self._device)
         self._device = self._stream.device
+
+    def device_index(self) -> Optional[int]:
+        return int(self._device.index)
 
     @contextmanager
     def copy_scope(self) -> Iterator[None]:
@@ -370,25 +376,65 @@ class LayerTransfer:
         self.release()
 
 
-def _cuda_device_index(device: str) -> Optional[int]:
-    if device == "cuda":
-        return 0
-    if device.startswith("cuda:"):
-        index = device.split(":", 1)[1]
+def _resolve_cuda_index(config: CourierConfig, backend: Optional[CourierBackend]) -> Optional[int]:
+    """Return the resolved native CUDA ordinal for allocation, or None for CPU."""
+    if backend is not None:
+        device_index_fn = getattr(backend, "device_index", None)
+        if callable(device_index_fn):
+            idx = device_index_fn()
+            return None if idx is None else int(idx)
+        if isinstance(backend, CPUBackend):
+            return None
+        if config.device == "auto":
+            return None
+    if config.device == "cpu":
+        return None
+    if config.device.startswith("cuda:"):
+        index = config.device.split(":", 1)[1]
         if index.isdigit():
             return int(index)
+        raise ValueError(f"invalid CUDA device ordinal: {config.device!r}")
+    if config.device in ("cuda", "auto"):
+        try:
+            torch: Any = importlib.import_module("torch")
+            if torch.cuda.is_available():
+                return int(torch.cuda.current_device())
+        except ModuleNotFoundError as error:
+            if error.name != "torch":
+                raise
+        if config.device == "cuda":
+            return 0
     return None
 
 
-def _target_cuda_index(config: CourierConfig, backend: CourierBackend) -> Optional[int]:
-    if isinstance(backend, CPUBackend):
-        return None
-    if config.device == "cpu":
-        return None
-    explicit = _cuda_device_index(config.device)
-    if explicit is not None:
-        return explicit
-    return 0
+def _resolve_cuda_free_bytes(
+    facts: RuntimeFacts, cuda_index: int
+) -> tuple[Optional[int], Optional[str]]:
+    """Map native CUDA ordinal CUDA_INDEX to management free_bytes via RuntimeFacts.cuda_uuids."""
+    if facts.gpus is None:
+        return None, "GPU runtime facts are unavailable"
+    cuda_gpus = [gpu for gpu in facts.gpus if gpu.backend == "CUDA"]
+    by_uuid = {gpu.uuid: gpu for gpu in cuda_gpus}
+    if facts.cuda_uuids is not None:
+        if not (0 <= cuda_index < len(facts.cuda_uuids)):
+            return (
+                None,
+                f"native cuda:{cuda_index} out of range for {len(facts.cuda_uuids)} CUDA devices",
+            )
+        target_uuid = facts.cuda_uuids[cuda_index]
+        target = by_uuid.get(target_uuid)
+        if target is None:
+            return None, f"no management reading for native cuda:{cuda_index} ({target_uuid})"
+    elif len(cuda_gpus) == 1 and cuda_index == 0:
+        target = cuda_gpus[0]
+    else:
+        return (
+            None,
+            f"cannot map native cuda:{cuda_index} without RuntimeFacts.cuda_uuids ordering",
+        )
+    if target.free_bytes is None:
+        return None, f"free VRAM is unavailable for cuda:{cuda_index} ({target.uuid})"
+    return target.free_bytes, None
 
 
 def check_staging_budget(
@@ -397,35 +443,40 @@ def check_staging_budget(
     backend: Optional[CourierBackend] = None,
     runtime_facts: Optional[RuntimeFacts] = None,
 ) -> StagingBudget:
-    """Account for Courier host and device staging bytes against available memory budgets.
+    """Account for all concurrently live Courier staging allocations (ADR 0003).
 
-    Uses ``inferssd.strategy.inputs.RuntimeFacts`` (available host RAM bounded by any
-    Linux cgroup v2 memory.max, caller memory_budget_bytes, and visible CUDA free VRAM).
-    Raises ``MemoryError`` before allocating slots when staging exceeds the usable budget.
+    Charges the full active + lookahead set (``config.num_slots``) in the actual memory
+    pool holding each buffer:
+    - CPU backend: host staging ring PLUS destination bytearrays in host RAM.
+    - CUDA backend (preallocated or on-demand): host pinned staging ring in host RAM and
+      all ``num_slots`` concurrently live layer tensors in the resolved CUDA device's VRAM.
+
+    Uses ``inferssd.strategy.inputs.read_runtime(native_cuda=...)`` and ``cuda_uuids``
+    mapping. When ``config.enforce_memory_budget`` is true, unavailable host or device
+    bounds fail admission explicitly rather than silently skipping enforcement.
     """
     align = config.direct_io.alignment_bytes
     per_host_slot = align_up(config.slot_bytes + align - 1, align)
-    host_staging = config.num_slots * per_host_slot
-
-    cuda_index = (
-        _target_cuda_index(config, backend)
-        if backend is not None
-        else _cuda_device_index(config.device)
-    )
+    cuda_index = _resolve_cuda_index(config, backend)
     if cuda_index is not None:
-        device_staging = (
-            config.num_slots * config.slot_bytes
-            if config.preallocate_gpu_slots
-            else config.slot_bytes
-        )
+        host_staging = config.num_slots * per_host_slot
+        device_staging = config.num_slots * config.slot_bytes
     else:
+        # CPUBackend.allocate_device allocates a destination bytearray in host RAM for
+        # each concurrently live active/lookahead transfer alongside the staging ring.
+        host_staging = config.num_slots * (per_host_slot + config.slot_bytes)
         device_staging = 0
 
     facts = runtime_facts
+    facts_error: Optional[str] = None
     if facts is None and config.enforce_memory_budget:
         try:
-            facts = read_runtime(memory_budget_bytes=config.memory_budget_bytes)
-        except (OSError, RuntimeError, ValueError):
+            facts = read_runtime(
+                memory_budget_bytes=config.memory_budget_bytes,
+                native_cuda=cuda_index is not None,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            facts_error = str(error)
             facts = None
 
     host_candidates = [
@@ -442,12 +493,14 @@ def check_staging_budget(
     )
 
     device_budget: Optional[int] = None
-    if cuda_index is not None and facts is not None and facts.gpus is not None:
-        cuda_gpus = [gpu for gpu in facts.gpus if gpu.backend == "CUDA"]
-        if cuda_index < len(cuda_gpus) and cuda_gpus[cuda_index].free_bytes is not None:
-            free_vram = cuda_gpus[cuda_index].free_bytes
-            assert free_vram is not None
-            device_budget = max(0, free_vram - config.device_reserve_bytes)
+    device_error: Optional[str] = None
+    if cuda_index is not None:
+        if facts is None:
+            device_error = facts_error or "runtime facts are unavailable"
+        else:
+            free_vram, device_error = _resolve_cuda_free_bytes(facts, cuda_index)
+            if free_vram is not None:
+                device_budget = max(0, free_vram - config.device_reserve_bytes)
 
     budget = StagingBudget(
         host_staging_bytes=host_staging,
@@ -456,17 +509,27 @@ def check_staging_budget(
         device_budget_bytes=device_budget,
     )
     if config.enforce_memory_budget:
-        if host_budget is not None and host_staging > host_budget:
+        if host_budget is None:
+            detail = f": {facts_error}" if facts_error else ""
+            raise RuntimeError(f"cannot establish diffusion host memory budget{detail}")
+        if host_staging > host_budget:
             raise MemoryError(
                 f"diffusion host staging needs {host_staging} bytes "
-                f"({config.num_slots} slots x {per_host_slot} bytes), "
+                f"({config.num_slots} concurrently live slots), "
                 f"exceeding usable host budget {host_budget} bytes"
             )
-        if device_budget is not None and device_staging > device_budget:
-            raise MemoryError(
-                f"diffusion device staging needs {device_staging} bytes on cuda:{cuda_index}, "
-                f"exceeding usable device budget {device_budget} bytes"
-            )
+        if cuda_index is not None:
+            if device_budget is None:
+                raise RuntimeError(
+                    f"cannot establish diffusion device memory budget for cuda:{cuda_index}: "
+                    f"{device_error or 'unknown error'}"
+                )
+            if device_staging > device_budget:
+                raise MemoryError(
+                    f"diffusion device staging needs {device_staging} bytes "
+                    f"({config.num_slots} concurrently live slots) on cuda:{cuda_index}, "
+                    f"exceeding usable device budget {device_budget} bytes"
+                )
     return budget
 
 

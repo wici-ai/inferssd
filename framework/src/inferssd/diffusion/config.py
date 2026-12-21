@@ -23,10 +23,12 @@ from inferssd.strategy.inputs import model_drive_key
 ALIGNMENT = 4096
 MIB = 1 << 20
 
-# Fallback request size and queue depth used only when no measured Storage profile is
-# supplied. 4 MiB is the middle request size measured by inferssd-ssdprobe and matches
-# typical NVMe MDTS / Linux block-layer max_sectors_kb direct-I/O transfers; queue depth
-# 4 keeps one transfer wave active without exceeding macOS pool_ring::max_readers (8).
+# Conservative fallback request size and queue depth used only when no measured Storage
+# profile is supplied. 4 MiB is the middle request size measured by inferssd-ssdprobe and
+# matches typical NVMe MDTS / Linux max_sectors_kb direct-I/O transfers. Queue depth 4 keeps
+# four concurrent direct reads in flight to hide NVMe submission latency while bounding worker
+# thread creation on macOS pool_ring (pool_ring::max_readers = 32; pool_ring spawns
+# min(depth, 32) persistent reader threads) and avoiding oversubscribing entry-level SSDs.
 DEFAULT_REQUEST_BYTES = 4 * MIB
 DEFAULT_RING_DEPTH = 4
 
@@ -164,17 +166,27 @@ def select_storage_entry(
     drive_key: Optional[str] = None,
     model_paths: Optional[Sequence[str]] = None,
 ) -> Storage:
-    """Pick the measured Storage entry matching DRIVE_KEY or MODEL_PATHS (else the first)."""
+    """Pick the measured Storage entry matching DRIVE_KEY or MODEL_PATHS.
+
+    Follows strategy/derive.py's drive-matching contract: when a drive is named via
+    DRIVE_KEY or resolved from MODEL_PATHS and no profile entry matches, raises
+    ValueError rather than silently substituting another drive's measurements.
+    """
     if not storage_entries:
         raise ValueError("machine profile contains no storage measurements")
     key = drive_key
-    if key is None and model_paths:
+    if key is None and model_paths is not None:
         key = model_drive_key(model_paths)
+        if key is None:
+            raise ValueError("the drive holding the model is not known")
     if key is not None:
         for entry in storage_entries:
             if entry["drive_key"] == key:
                 return entry
-    return storage_entries[0]
+        raise ValueError(f"no measurement of the drive {key}; run inferssd profile --model <model>")
+    if len(storage_entries) == 1:
+        return storage_entries[0]
+    raise ValueError("machine profile contains multiple drives; specify drive_key or model_paths")
 
 
 def load_storage_profile(
@@ -219,10 +231,12 @@ def derive_direct_io_config(
         chunk = DEFAULT_REQUEST_BYTES
         if workload_span_bytes is not None and workload_span_bytes < chunk:
             chunk = _align_up(workload_span_bytes, align)
+        # Keep the documented conservative queue depth (DEFAULT_RING_DEPTH = 4) when
+        # unprofiled, clamped down when a single smaller workload span needs fewer chunks.
         ring_depth = DEFAULT_RING_DEPTH
         if workload_span_bytes is not None:
             needed = max(1, math.ceil(workload_span_bytes / chunk))
-            ring_depth = max(DEFAULT_RING_DEPTH, min(needed, DEFAULT_RING_DEPTH * 4))
+            ring_depth = min(DEFAULT_RING_DEPTH, needed)
         return DirectIOConfig(
             num_workers=num_workers,
             chunk_bytes=chunk,
