@@ -3235,8 +3235,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return false;
     }
 
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // we only support fusion for ncols_dst = 1, and mmvf maps ne12/ne13 directly to gridDim.y/z (max 65535)
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] != 1 || src1->ne[2] > UINT16_MAX || src1->ne[3] > UINT16_MAX)) {
         return false;
     }
 
@@ -3269,8 +3269,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // we only support fusion for ncols_dst = 1, and mmvq maps ne12/ne13 directly to gridDim.y/z (max 65535)
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] != 1 || src1->ne[2] > UINT16_MAX || src1->ne[3] > UINT16_MAX)) {
         return false;
     }
 
@@ -3369,23 +3369,32 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     bool use_batched_cublas_bf16 = src0->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc);
     bool use_batched_cublas_f32  = src0->type == GGML_TYPE_F32;
 
+    // Batched custom kernels map ne12/ne13 (or ne12*ne13 for non-stream-k MMQ) directly to gridDim.y/z,
+    // which are bounded by UINT16_MAX (65535) on CUDA/HIP. Larger broadcast batches fall through to
+    // batched cuBLAS/hipBLAS or sliced ggml_cuda_op_mul_mat.
+    const bool batch_fits_grid = src1->ne[2] <= UINT16_MAX && src1->ne[3] <= UINT16_MAX;
+    const bool mmq_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
+        GGML_CUDA_CC_IS_CDNA(cc);
+    const bool batch_fits_mmq = batch_fits_grid && (mmq_stream_k || src1->ne[2]*src1->ne[3] <= UINT16_MAX);
+    const bool batch_fits_batched_cublas = (src1->ne[2] + 15) / 16 <= UINT16_MAX && src1->ne[2] <= INT32_MAX / src1->ne[3];
+
     if (!split && use_mul_mat_vec_f && ggml_cuda_should_use_mmvf_f16_cpu(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_F16_CPU;
     } else if (!split && use_mul_mat_vec_f && ggml_cuda_should_use_mmvf_f32_cpu(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_F32_CPU;
-    } else if (!split && use_mul_mat_vec_f) {
+    } else if (!split && batch_fits_grid && use_mul_mat_vec_f) {
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         return GGML_CUDA_MUL_MAT_VEC_F;
-    } else if (!split && use_mul_mat_f) {
+    } else if (!split && batch_fits_grid && use_mul_mat_f) {
         return GGML_CUDA_MUL_MAT_F;
     } else if (!split && use_mul_mat_vec_q && ggml_cuda_should_use_mmvq_q8k(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K;
-    } else if (!split && use_mul_mat_vec_q) {
+    } else if (!split && batch_fits_grid && use_mul_mat_vec_q) {
         return GGML_CUDA_MUL_MAT_VEC_Q;
-    } else if (!split && use_mul_mat_q) {
+    } else if (!split && batch_fits_mmq && use_mul_mat_q) {
         return GGML_CUDA_MUL_MAT_Q;
-    } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
+    } else if (!split && batch_fits_batched_cublas && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
         // general KQ + KQV multi-batch without FlashAttention
         return GGML_CUDA_MUL_MAT_BATCHED_CUBLAS;
