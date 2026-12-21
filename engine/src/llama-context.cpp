@@ -2836,7 +2836,8 @@ void llama_context::sched_reserve() {
                 if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
                     const uint64_t reclaimable = memory->reclaimable_device_f16_bytes(dev);
                     if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
-                        compressed = memory->compress_one_device_f16_layer(dev);
+                        size_t freed = 0;
+                        compressed = memory->compress_one_device_f16_layer(dev, &freed) && freed > 0;
                     }
                 } else if (last_reserve_failure.host_constrained && kv_spill_budget) {
                     uint64_t reclaimable = 0;
@@ -2848,7 +2849,8 @@ void llama_context::sched_reserve() {
                     }
                     if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
                         for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
-                            if (is_shared && memory->compress_one_device_f16_layer(dev)) {
+                            size_t freed = 0;
+                            if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                                 compressed = true;
                                 break;
                             }
@@ -6915,14 +6917,16 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         bool compressed = false;
         for (const auto & [dev, need] : shared_bytes) {
             (void) need;
-            if (memory->compress_one_device_f16_layer(dev)) {
+            size_t freed = 0;
+            if (memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                 compressed = true;
                 break;
             }
         }
         if (!compressed && kv_spill_budget) {
             for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
-                if (is_shared && memory->compress_one_device_f16_layer(dev)) {
+                size_t freed = 0;
+                if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
                     compressed = true;
                     break;
                 }
@@ -6996,20 +7000,17 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                         compressed = try_compress_shared_kv(true, pass_fail.deficit_bytes);
                     } else if (failed_pass_exec_dev != nullptr && !kv_pinned_tuner_reserving_alt && memory) {
                         uint64_t remaining_deficit = pass_fail.deficit_bytes;
-                        uint64_t reclaimable       = memory->reclaimable_device_f16_bytes(failed_pass_exec_dev);
-                        if (reclaimable >= remaining_deficit) {
-                            while (remaining_deficit > 0 && reclaimable >= remaining_deficit) {
-                                const uint64_t before = reclaimable;
-                                if (!memory->compress_one_device_f16_layer(failed_pass_exec_dev)) {
+                        if (memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
+                            while (remaining_deficit > 0 &&
+                                    memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
+                                size_t freed = 0;
+                                if (!memory->compress_one_device_f16_layer(failed_pass_exec_dev, &freed) || freed == 0) {
                                     break;
                                 }
                                 compressed = true;
-                                reclaimable = memory->reclaimable_device_f16_bytes(failed_pass_exec_dev);
-                                const uint64_t freed = before > reclaimable ? before - reclaimable : 0;
-                                if (freed == 0) {
-                                    break;
-                                }
-                                remaining_deficit = freed >= remaining_deficit ? 0 : remaining_deficit - freed;
+                                remaining_deficit = uint64_t(freed) >= remaining_deficit
+                                    ? 0
+                                    : remaining_deficit - uint64_t(freed);
                             }
                         }
                         if (compressed) {
@@ -7135,8 +7136,11 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
                 bool compressed_any = false;
                 while (bytes > avail &&
-                        memory->reclaimable_device_f16_bytes(dev) >= shortfall &&
-                        memory->compress_one_device_f16_layer(dev)) {
+                        memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
+                    size_t freed = 0;
+                    if (!memory->compress_one_device_f16_layer(dev, &freed) || freed == 0) {
+                        break;
+                    }
                     compressed_any = true;
                     ggml_backend_dev_memory(dev, &free, &total);
                     if (total > 0 && free > total) { free = 0; }
@@ -7231,20 +7235,17 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             bool compressed = false;
             if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
                 uint64_t remaining_deficit = last_reserve_failure.shortfall_bytes;
-                uint64_t reclaimable       = memory->reclaimable_device_f16_bytes(dev);
-                if (reclaimable >= remaining_deficit) {
-                    while (remaining_deficit > 0 && reclaimable >= remaining_deficit) {
-                        const uint64_t before = reclaimable;
-                        if (!memory->compress_one_device_f16_layer(dev)) {
+                if (memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
+                    while (remaining_deficit > 0 &&
+                            memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
+                        size_t freed = 0;
+                        if (!memory->compress_one_device_f16_layer(dev, &freed) || freed == 0) {
                             break;
                         }
                         compressed = true;
-                        reclaimable = memory->reclaimable_device_f16_bytes(dev);
-                        const uint64_t freed = before > reclaimable ? before - reclaimable : 0;
-                        if (freed == 0) {
-                            break;
-                        }
-                        remaining_deficit = freed >= remaining_deficit ? 0 : remaining_deficit - freed;
+                        remaining_deficit = uint64_t(freed) >= remaining_deficit
+                            ? 0
+                            : remaining_deficit - uint64_t(freed);
                     }
                 }
                 if (!compressed) {

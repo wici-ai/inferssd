@@ -203,7 +203,7 @@ public:
     bool can_spill() const override { return get_can_grow(); }
     bool has_compressible_device_f16_layers() const override;
     size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const override;
-    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) override;
+    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, size_t * out_freed_bytes = nullptr) override;
     bool spill_one_device_layer() override;
     bool get_can_grow() const override;
     bool cells_short(uint32_t n_tokens) const override;
@@ -668,6 +668,7 @@ private:
     int64_t dynamic_nrot_v() const;
     size_t layer_q8_row_bytes(const kv_layer & layer) const;
     size_t layer_f16_row_bytes(const kv_layer & layer) const;
+    size_t layer_releasable_f16_device_bytes(const kv_layer & layer) const;
     void ensure_attn_rot(bool want_k, bool want_v);
     void release_attn_rot();
     size_t layer_device_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;

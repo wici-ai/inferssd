@@ -7,6 +7,7 @@
 // through a dedicated Vulkan ggml_backend_t so every quant format supported by
 // ggml-vulkan runs natively without per-quant custom shaders.
 #include "vulkan-vram-tier.h"
+#include "vulkan-admission.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1478,41 +1479,34 @@ struct vk_tier {
             }
         } guard{ this, prev_armed };
 
-        auto capture_dev_alloc_failure = [&](size_t remaining_mandatory_bytes) {
-            last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+        const auto input_req = ssd::gpu::vk_prefill_min_input_requirement(
+            gpu_prefill_gather_ok, ntokens, x_rows, x_need, idx_need, in_need, buft_max_size);
+        const bool out_possible = (buft_max_size == 0 || out_need <= buft_max_size);
+
+        auto capture_dev_alloc_failure = [&](bool remaining_possible, size_t remaining_mandatory_bytes) {
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
             auto get_fail = reg
                 ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
                       ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
                 : nullptr;
             ggml_backend_alloc_failure_info info = {};
-            if (!get_fail || !get_fail(dev_buft, &info)) {
-                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
-                return;
-            }
-            if (!info.is_memory_pressure) {
-                last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, info.host_pool };
-                return;
-            }
-            if (info.has_deficit && info.deficit_bytes > 0) {
-                const size_t full = info.deficit_bytes > SIZE_MAX - remaining_mandatory_bytes
-                    ? SIZE_MAX
-                    : info.deficit_bytes + remaining_mandatory_bytes;
-                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(full), info.host_pool };
-            } else {
-                last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, info.host_pool };
-            }
+            const bool have_info = get_fail != nullptr && get_fail(dev_buft, &info);
+            last_pass_fail = ssd::gpu::vk_prefill_pass_failure(
+                info, have_info, remaining_possible, remaining_mandatory_bytes);
         };
 
         prefill_work_buf = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
         if (!prefill_work_buf) {
-            capture_dev_alloc_failure(out_need + (need_cpu_in ? in_need : 0));
+            const size_t rem = out_need > SIZE_MAX - input_req.min_bytes
+                ? SIZE_MAX
+                : out_need + input_req.min_bytes;
+            capture_dev_alloc_failure(out_possible && input_req.possible, rem);
             free_prefill_buffers();
             throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
         }
         prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
         if (!prefill_out_buf) {
-            capture_dev_alloc_failure(need_cpu_in ? in_need : 0);
+            capture_dev_alloc_failure(input_req.possible, input_req.min_bytes);
             free_prefill_buffers();
             throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
         }
@@ -1542,7 +1536,7 @@ struct vk_tier {
         if (!prefill_x_buf || ntokens > prefill_x_rows) {
             prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
             if (!prefill_in_buf) {
-                capture_dev_alloc_failure(0);
+                capture_dev_alloc_failure(true, 0);
                 free_prefill_buffers();
                 throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill input buffer");
             }

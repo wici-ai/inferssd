@@ -487,13 +487,22 @@ struct llama_memory_i {
     // Whether at least one resident GPU F16 layer can currently compress in-place to Q8_0 (+Hadamard).
     virtual bool has_compressible_device_f16_layers() const { return false; }
 
-    // Total net device bytes reclaimable by compressing all currently resident GPU F16 KV layers
-    // in-place to RESIDENT Q8_0 (+Hadamard). When `dev` is non-null, restricts sum to `dev`.
+    // Total net releasable device bytes (under each buffer's backing commitment rounding rules)
+    // from compressing currently resident GPU F16 KV layers in-place to RESIDENT Q8_0 (+Hadamard).
+    // When `dev` is non-null, restricts sum to `dev`.
     virtual size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const { (void) dev; return 0; }
 
     // Compress one resident GPU F16 KV layer in-place to RESIDENT Q8_0 (+Hadamard) without spilling off-device.
     // When `dev` is non-null, restricts selection to layers whose home device is `dev`.
-    virtual bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr) { (void) dev; return false; }
+    // When `out_freed_bytes` is non-null, only selects resident layers whose commitment rounding actually
+    // releases > 0 device bytes and writes the actual committed device bytes freed.
+    virtual bool compress_one_device_f16_layer(
+            ggml_backend_dev_t dev = nullptr,
+            size_t * out_freed_bytes = nullptr) {
+        (void) dev;
+        if (out_freed_bytes) { *out_freed_bytes = 0; }
+        return false;
+    }
 
     // Spill one resident GPU KV layer to Host RAM or SSD to free device VRAM for compute/staging reservation.
     virtual bool spill_one_device_layer() { return false; }

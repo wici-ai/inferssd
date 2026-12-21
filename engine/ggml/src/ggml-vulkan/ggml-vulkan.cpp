@@ -1,4 +1,5 @@
 #include "ggml-vulkan.h"
+#include "vulkan-admission.h"
 #include "ggml-attn-sparse.h"
 #include "gpu/graph-lane.h"
 #include "vulkan-vram-tier.h"
@@ -3080,7 +3081,11 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
-static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t heap_idx, size_t * free_bytes) {
+static bool ggml_vk_device_local_heap_budget(
+        const vk_device & device,
+        uint32_t heap_idx,
+        uint64_t * budget_bytes,
+        uint64_t * usage_bytes) {
     if (!device || device->uma ||
         device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[device->idx]) {
@@ -3101,9 +3106,8 @@ static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t he
         return false;
     }
 
-    *free_bytes = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
-        ? static_cast<size_t>(budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
-        : 0;
+    *budget_bytes = budget_props.heapBudget[heap_idx];
+    *usage_bytes  = budget_props.heapUsage[heap_idx];
     return true;
 }
 
@@ -3112,9 +3116,9 @@ static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t he
 // DEVICE_LOCAL allocations with host system memory (GTT / shared GPU memory) instead of
 // returning VK_ERROR_OUT_OF_DEVICE_MEMORY, bypassing the reactive OOM reclaimer and
 // overcommitting host RAM. Reclaim elastic VRAM blocks proactively until the heap budget
-// covers need_bytes, and reject the DEVICE_LOCAL allocation when strict_budget is set and
-// budget remains insufficient so callers can fall back cleanly (e.g. prefill ubatch refit
-// or explicit sysmem fallback).
+// covers need_bytes (including any pre-existing heap overage), and reject the DEVICE_LOCAL
+// allocation when strict_budget is set and budget remains insufficient so callers can fall
+// back cleanly (e.g. prefill ubatch refit or explicit sysmem fallback).
 static thread_local ggml_backend_buffer_type_t             g_vk_last_alloc_fail_buft = nullptr;
 static thread_local struct ggml_backend_alloc_failure_info g_vk_last_alloc_fail_info = {};
 static thread_local bool                                   g_vk_admit_has_deficit    = false;
@@ -3130,23 +3134,26 @@ static bool ggml_vk_admit_device_local_alloc(
     if (out_deficit_bytes) {
         *out_deficit_bytes = 0;
     }
-    size_t free_bytes = 0;
-    if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+    uint64_t budget_bytes = 0;
+    uint64_t usage_bytes  = 0;
+    if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
         return true;
     }
-    if (free_bytes >= need_bytes) {
+    size_t deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
+    if (deficit == 0) {
         return true;
     }
 
-    const size_t initial_free = free_bytes;
+    const size_t initial_deficit = deficit;
     size_t total_freed = 0;
-    while (free_bytes < need_bytes) {
-        const size_t prev_free = free_bytes;
+    while (deficit > 0) {
+        const uint64_t prev_budget = budget_bytes;
+        const uint64_t prev_usage  = usage_bytes;
         size_t freed = 0;
         if (device_lock) {
             device_lock->unlock();
         }
-        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, need_bytes, &freed);
+        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, deficit, &freed);
         if (device_lock) {
             device_lock->lock();
         }
@@ -3154,28 +3161,30 @@ static bool ggml_vk_admit_device_local_alloc(
             break;
         }
         total_freed += freed;
-        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (free was %.2f MiB)\n",
-                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, prev_free / 1048576.0);
-        if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB)\n",
+                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, deficit / 1048576.0);
+        if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
             return true;
         }
+        deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
         // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
-        // if reported free is unchanged despite freeing bytes, stop once reclaimed bytes cover
-        // the initial deficit and let vkAllocateMemory arbitrate.
-        if (free_bytes == prev_free && total_freed >= need_bytes - initial_free) {
+        // if reported budget/usage are unchanged despite freeing bytes, stop once reclaimed
+        // bytes cover the full initial deficit (including any overage) and let vkAllocateMemory arbitrate.
+        if (usage_bytes == prev_usage && budget_bytes == prev_budget && total_freed >= initial_deficit) {
             return true;
         }
     }
 
-    if (free_bytes >= need_bytes) {
+    if (deficit == 0) {
         return true;
     }
     if (strict_budget) {
         if (out_deficit_bytes) {
-            *out_deficit_bytes = need_bytes - free_bytes;
+            *out_deficit_bytes = deficit;
         }
-        GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation with %.2f MiB free budget\n",
-                      device->idx, heap_idx, need_bytes / 1048576.0, free_bytes / 1048576.0);
+        GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation (usage %.2f / budget %.2f MiB, deficit %.2f MiB)\n",
+                      device->idx, heap_idx, need_bytes / 1048576.0,
+                      usage_bytes / 1048576.0, budget_bytes / 1048576.0, deficit / 1048576.0);
         return false;
     }
     return true;
@@ -19219,6 +19228,14 @@ static size_t ggml_backend_vk_buffer_get_committed(ggml_backend_buffer_t buffer)
     return ctx->dev_buffer->sparse ? ctx->dev_buffer->committed : ggml_backend_buffer_get_size(buffer);
 }
 
+// ggml_backend_buffer_get_commit_granularity: sparse block granularity of a growable buffer
+static size_t ggml_backend_vk_buffer_get_commit_granularity(ggml_backend_buffer_t buffer) {
+    ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    return (ctx->dev_buffer->sparse && ctx->dev_buffer->sparse_block > 0)
+        ? ctx->dev_buffer->sparse_block
+        : size_t(1);
+}
+
 static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return ssd::gpu::graph_lane_provider();
@@ -20289,6 +20306,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *) ggml_backend_vk_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buffer_get_commit_granularity;
     }
     if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_buft_get_last_alloc_failure;

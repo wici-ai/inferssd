@@ -697,6 +697,12 @@ static size_t ggml_backend_cpu_buffer_get_committed(ggml_backend_buffer_t buffer
         ((ggml_backend_cpu_growable *) buffer->context)->committed : ggml_backend_buffer_get_size(buffer);
 }
 
+// ggml_backend_buffer_get_commit_granularity: page commitment granularity of a growable host buffer
+static size_t ggml_backend_cpu_buffer_get_commit_granularity(ggml_backend_buffer_t buffer) {
+    return buffer->iface.free_buffer == ggml_backend_cpu_growable_free_buffer ?
+        ggml_backend_cpu_growable_page() : size_t(1);
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
 
@@ -1040,6 +1046,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_cpu_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cpu_buffer_get_commit_granularity;
     }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;

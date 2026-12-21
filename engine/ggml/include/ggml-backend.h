@@ -362,13 +362,16 @@ extern "C" {
 
     // Optional registry procedures (queried via ggml_backend_reg_get_proc_address) preserving
     // the loadable backend interface layout (GGML_BACKEND_API_VERSION).
-    #define GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME    "ggml_backend_get_last_reserve_failure"
-    #define GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME "ggml_backend_buft_get_last_alloc_failure"
+    #define GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME      "ggml_backend_get_last_reserve_failure"
+    #define GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME   "ggml_backend_buft_get_last_alloc_failure"
+    #define GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME "ggml_backend_buffer_get_commit_granularity"
 
     typedef bool (*ggml_backend_get_last_reserve_failure_fn)(
         ggml_backend_t backend, struct ggml_backend_alloc_failure_info * out);
     typedef bool (*ggml_backend_buft_get_last_alloc_failure_fn)(
         ggml_backend_buffer_type_t buft, struct ggml_backend_alloc_failure_info * out);
+    typedef size_t (*ggml_backend_buffer_get_commit_granularity_fn)(
+        ggml_backend_buffer_t buffer);
 
     struct ggml_backend_sched_reserve_failure_info {
         enum ggml_backend_sched_reserve_failure kind;

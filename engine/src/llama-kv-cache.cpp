@@ -341,6 +341,46 @@ static size_t llama_kv_committed(ggml_backend_buffer_t buf) {
     return get ? get(buf) : ggml_backend_buffer_get_size(buf);
 }
 
+// commitment rounding granularity of a KV buffer:
+// - for growable buffers, queries the backend's optional proc (returning 0 when unknown so
+//   callers never assume unrounded savings on a VMM/sparse buffer);
+// - for non-growable reallocated buffers, uses the proc when exported or the buffer type's alignment.
+static size_t llama_kv_commit_granularity(ggml_backend_buffer_t buf, bool realloc_backed) {
+    if (!buf) {
+        return 0;
+    }
+    ggml_backend_reg_t reg = llama_kv_buffer_reg(buf);
+    auto * get_gran = reg ? (ggml_backend_buffer_get_commit_granularity_fn)
+        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) : nullptr;
+    if (get_gran) {
+        return get_gran(buf);
+    }
+    if (realloc_backed) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        const size_t align = buft ? ggml_backend_buft_get_alignment(buft) : 1;
+        return align > 0 ? align : 1;
+    }
+    return 0;
+}
+
+static size_t llama_kv_rounded_commit_bytes(size_t bytes, size_t gran) {
+    if (bytes == 0 || gran <= 1) {
+        return bytes;
+    }
+    const size_t rem = bytes % gran;
+    if (rem == 0) {
+        return bytes;
+    }
+    const size_t add = gran - rem;
+    return bytes > SIZE_MAX - add ? SIZE_MAX : bytes + add;
+}
+
+static size_t llama_kv_backing_bytes(ggml_backend_buffer_t buf, bool realloc_backed) {
+    const size_t gran      = llama_kv_commit_granularity(buf, realloc_backed);
+    const size_t committed = llama_kv_committed(buf);
+    return gran > 0 ? llama_kv_rounded_commit_bytes(committed, gran) : committed;
+}
+
 //
 // llama_kv_cache
 //
@@ -4012,31 +4052,52 @@ bool llama_kv_cache::has_compressible_device_f16_layers() const {
     return false;
 }
 
+size_t llama_kv_cache::layer_releasable_f16_device_bytes(const kv_layer & l) const {
+    if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+        return 0;
+    }
+    const size_t gran_k = llama_kv_commit_granularity(l.k_store.buf.get(), l.home_realloc);
+    const size_t gran_v = llama_kv_commit_granularity(l.v_store.buf.get(), l.home_realloc);
+    if (gran_k == 0 || gran_v == 0) {
+        return 0;
+    }
+    const uint32_t cells = l.home_realloc ? std::max<uint32_t>(l.n_committed, 1u) : l.n_committed;
+    const size_t cur_k = llama_kv_rounded_commit_bytes(llama_kv_committed(l.k_store.buf.get()), gran_k);
+    const size_t cur_v = llama_kv_rounded_commit_bytes(llama_kv_committed(l.v_store.buf.get()), gran_v);
+    const size_t new_k = llama_kv_rounded_commit_bytes(
+        ggml_row_size(GGML_TYPE_Q8_0, l.k_store.ne0) * size_t(cells), gran_k);
+    const size_t new_v = llama_kv_rounded_commit_bytes(
+        ggml_row_size(GGML_TYPE_Q8_0, l.v_store.ne0) * size_t(cells), gran_v);
+    const size_t cur_total = cur_v > SIZE_MAX - cur_k ? SIZE_MAX : cur_k + cur_v;
+    const size_t new_total = new_v > SIZE_MAX - new_k ? SIZE_MAX : new_k + new_v;
+    return cur_total > new_total ? cur_total - new_total : 0;
+}
+
 size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) const {
     if (!can_dynamic_q8() || layers.empty()) {
         return 0;
     }
     size_t total_saved = 0;
     for (const auto & l : layers) {
-        if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
-            continue;
-        }
         if (dev != nullptr && l.home_dev != dev) {
             continue;
         }
-        const size_t new_row = layer_q8_row_bytes(l);
-        if (l.row_bytes > new_row) {
-            const size_t saved = (l.row_bytes - new_row) * size_t(l.n_committed);
+        const size_t saved = layer_releasable_f16_device_bytes(l);
+        if (saved > 0) {
             total_saved = saved > SIZE_MAX - total_saved ? SIZE_MAX : total_saved + saved;
         }
     }
     return total_saved;
 }
 
-bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev) {
+bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev, size_t * out_freed_bytes) {
+    if (out_freed_bytes) {
+        *out_freed_bytes = 0;
+    }
     if (!can_dynamic_q8() || layers.empty()) {
         return false;
     }
+    const bool require_release = (out_freed_bytes != nullptr);
     size_t best = SIZE_MAX;
     for (size_t i = 0; i < layers.size(); ++i) {
         const kv_layer & l = layers[i];
@@ -4046,14 +4107,55 @@ bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev) {
         if (dev != nullptr && l.home_dev != dev) {
             continue;
         }
+        if (layer_releasable_f16_device_bytes(l) == 0) {
+            continue;
+        }
         if (best == SIZE_MAX ||
             l.reuse_count < layers[best].reuse_count ||
             (l.reuse_count == layers[best].reuse_count && i > best)) {
             best = i;
         }
     }
+    if (best == SIZE_MAX && !require_release) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const kv_layer & l = layers[i];
+            if (l.tier != kv_tier::RESIDENT || l.quantized || l.home_is_host || !l.k_store.buf || !l.v_store.buf) {
+                continue;
+            }
+            if (dev != nullptr && l.home_dev != dev) {
+                continue;
+            }
+            if (best == SIZE_MAX ||
+                l.reuse_count < layers[best].reuse_count ||
+                (l.reuse_count == layers[best].reuse_count && i > best)) {
+                best = i;
+            }
+        }
+    }
     if (best != SIZE_MAX) {
-        return compress_layers_to_q8({best}, /*restoring=*/false);
+        const size_t before_k = llama_kv_backing_bytes(layers[best].k_store.buf.get(), layers[best].home_realloc);
+        const size_t before_v = llama_kv_backing_bytes(layers[best].v_store.buf.get(), layers[best].home_realloc);
+        const size_t before   = before_v > SIZE_MAX - before_k ? SIZE_MAX : before_k + before_v;
+        if (!compress_layers_to_q8({best}, /*restoring=*/false)) {
+            return false;
+        }
+        if (out_freed_bytes) {
+            size_t after = 0;
+            const bool still_in_pool = layers[best].tier == kv_tier::RESIDENT ||
+                (layers[best].tier == kv_tier::HOST && layer_is_shared(layers[best]));
+            if (still_in_pool && layers[best].k_store.buf && layers[best].v_store.buf) {
+                const bool after_realloc_k = layers[best].k_store.realloc_backed;
+                const bool after_realloc_v = layers[best].v_store.realloc_backed;
+                const size_t after_k = llama_kv_backing_bytes(layers[best].k_store.buf.get(), after_realloc_k);
+                const size_t after_v = llama_kv_backing_bytes(layers[best].v_store.buf.get(), after_realloc_v);
+                after = after_v > SIZE_MAX - after_k ? SIZE_MAX : after_k + after_v;
+            }
+            *out_freed_bytes = before > after ? before - after : 0;
+        }
+        return true;
+    }
+    if (require_release) {
+        return false;
     }
     // If all resident device layers are already Q8_0 (or none remain resident), compress any
     // spilled F16 layer (SSD first, then HOST) to shrink GPU kv_stream staging slot_stride.
