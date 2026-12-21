@@ -299,6 +299,8 @@ class LaunchSpec:
     # External paired draft GGUF (DSpark / DFlash2 / DFlash), "off" to suppress auto-drafting,
     # or None for automatic discovery.
     draft_model: Optional[str] = None
+    # Multimodal projector GGUF passed to the server with --mmproj.
+    mmproj: Optional[str] = None
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -587,6 +589,19 @@ def _resolve(
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
     model = s.text("resolved_path", spec.model)
+    mmproj: Optional[str] = None
+    if spec.mmproj is not None:
+        if not spec.mmproj.strip():
+            raise ValueError("--mmproj requires a GGUF file path")
+        for extra_item in s.inputs.extra:
+            extra_name = extra_item.split("=", 1)[0]
+            if extra_name.startswith("--"):
+                extra_name = extra_name.replace("_", "-")
+            if extra_name in ("-mm", "--mmproj"):
+                raise ValueError("--mmproj cannot be set both directly and after --")
+        mmproj = s.text("resolved_path", spec.mmproj)
+        if not s.value("is_file", mmproj):
+            raise ValueError("missing mmproj GGUF file: " + mmproj)
     if spec.draft_model is not None:
         if spec.draft_model.lower() == "off":
             draft_override: tuple[str, ...] = ("--spec-type", "none")
@@ -775,6 +790,8 @@ def _resolve(
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
+        if mmproj is not None:
+            command += ["--mmproj", mmproj]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")

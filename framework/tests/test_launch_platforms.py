@@ -128,3 +128,99 @@ def test_windows_owned_execution_reaches_the_owned_runtime(tmp_path, monkeypatch
     command += ["--runtime-policy", "policy.json", "--output-dir", "run"]
     assert typed_command.main(command) == 0
     assert calls == ["windows"] and not list(tmp_path.iterdir())
+
+
+def _resolve_case(case, *, mmproj=None, extra=(), extra_files=()):
+    files = set(case["files"]) | set(extra_files)
+    written = {}
+
+    def observe(fact):
+        name, arguments = fact.name, fact.arguments
+        if name == "resolved_path":
+            return Reply(arguments[0])
+        if name in ("is_file", "is_executable"):
+            return Reply(arguments[0] in files)
+        if name == "read_text":
+            return Reply(case["settings"])
+        if name == "mkdir":
+            return Reply()
+        if name == "write_exclusive":
+            written[arguments[0]] = arguments[1]
+            return Reply()
+        if name == "engine_gpu_backends":
+            return Reply(case["host"].get(name))
+        return Reply(case["host"][name])
+
+    pools = case["threads"]
+    spec = LaunchSpec(
+        case["model"],
+        8080,
+        case["settings_file"],
+        tuple((key, value) for key, value in case["overrides"]),
+        threads=Threads(pools.get("decode"), pools.get("batch"), tuple(pools.get("cpus", ()))),
+        mmproj=mmproj,
+    )
+    return prepare(
+        LaunchInput(case["repo"], (), tuple(extra), case["profile"]),
+        resolver=partial(
+            resolve_typed,
+            spec=spec,
+            platform=case["platform"],
+            directory=case["directory"],
+            memory=16 << 30,
+        ),
+        observe=observe,
+        emit=lambda _: None,
+    )
+
+
+def test_mmproj_is_forwarded_to_server_and_validated():
+    expected = golden("windows-qwen4exp")
+    case = expected["case"]
+    projector = "C:\\inferssd\\models\\mmproj-F16.gguf"
+
+    result = _resolve_case(case, mmproj=projector, extra_files=[projector])
+    assert result.code == 0
+    argv = list(result.argv)
+    idx = argv.index("--mmproj")
+    assert argv[idx + 1] == projector
+    assert argv[:idx] + argv[idx + 2 :] == expected["argv"]
+
+    with pytest.raises(ValueError, match="missing mmproj GGUF file"):
+        _resolve_case(case, mmproj=projector)
+
+    with pytest.raises(ValueError, match="--mmproj requires a GGUF file path"):
+        _resolve_case(case, mmproj="   ")
+
+    for duplicate in (("--mmproj", projector), (f"--mmproj={projector}",)):
+        with pytest.raises(ValueError, match="cannot be set both directly and after --"):
+            _resolve_case(case, mmproj=projector, extra=duplicate, extra_files=[projector])
+
+    with pytest.raises(ValueError, match="explicit typed launch options"):
+        _resolve_case(case, mmproj=projector, extra=("-mm", projector), extra_files=[projector])
+
+    legacy = _resolve_case(case, extra=("--mmproj", projector))
+    assert legacy.code == 0 and list(legacy.argv)[-2:] == ["--mmproj", projector]
+
+
+@pytest.mark.parametrize("option", ["--mmproj", "-mm"])
+def test_typed_command_parses_mmproj_into_launch_spec(tmp_path, option):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command")
+    typed_command.add_command(commands)
+    model = tmp_path / "model.gguf"
+    projector = tmp_path / "mmproj-F16.gguf"
+    args = parser.parse_args(
+        [
+            "launch",
+            "--dry-run",
+            "--model",
+            str(model),
+            option,
+            str(projector),
+            "--runtime-policy",
+            str(tmp_path / "policy.json"),
+        ]
+    )
+    spec = typed_command.specification(args)
+    assert spec.mmproj == str(projector.resolve())

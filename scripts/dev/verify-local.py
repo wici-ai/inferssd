@@ -2123,7 +2123,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
     for s in extra_sets or ():
         launch_argv += ["--set", s]
     if mmproj:
-        launch_argv += ["--", "--mmproj", str(Path(mmproj).resolve())]
+        launch_argv += ["--mmproj", str(Path(mmproj).resolve())]
 
     overall_timeout = max(timeout * 4, 2400)
     saved = BENCH.launch(

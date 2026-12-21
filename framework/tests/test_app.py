@@ -616,3 +616,39 @@ def test_extra_shards_reach_owned_launch(ready_app, monkeypatch, mode, option):
     assert main([mode, "-m", str(ready_app), option, table, option, "a.gguf,b.gguf"]) == 0
     args = launch.call_args.args[0]
     assert args.shards == [table, "a.gguf,b.gguf"]
+
+
+@pytest.mark.parametrize("mode", ["serve", "cli"])
+@pytest.mark.parametrize("option", ["--mmproj", "-mm"])
+def test_mmproj_reaches_owned_launch(ready_app, monkeypatch, mode, option):
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    monkeypatch.setattr(engine_command, "run_native", launch)
+    monkeypatch.chdir(ready_app.parent)
+    projector = ready_app.with_name("mmproj with spaces.gguf")
+    projector.write_bytes(b"GGUF")
+    assert main([mode, "-m", str(ready_app), option, "mmproj with spaces.gguf"]) == 0
+    args = launch.call_args.args[0]
+    assert args.mmproj == projector.absolute()
+
+
+def test_mmproj_works_with_hf_and_fails_before_download_when_missing(
+    ready_app, monkeypatch, capsys
+):
+    download = Mock(return_value=hub.Download(ready_app))
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command, "download", download)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    missing = ready_app.with_name("missing-mmproj.gguf")
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "-hf", "owner/model", "--mmproj", str(missing)])
+    assert error.value.code == 2
+    assert "mmproj file does not exist" in capsys.readouterr().err
+    download.assert_not_called()
+    launch.assert_not_called()
+
+    projector = ready_app.with_name("mmproj-F16.gguf")
+    projector.write_bytes(b"GGUF")
+    assert main(["serve", "-hf", "owner/model", "--mmproj", str(projector)]) == 0
+    assert download.call_args.kwargs["auto_projector"] is False
+    assert launch.call_args.args[0].mmproj == projector.absolute()

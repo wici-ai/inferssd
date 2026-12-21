@@ -67,6 +67,13 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
         "repeatable (a per-layer embedding table kept apart from the model, say)",
     )
     launch.add_argument(
+        "-mm",
+        "--mmproj",
+        type=Path,
+        metavar="PATH",
+        help="multimodal projector GGUF for image or audio input",
+    )
+    launch.add_argument(
         "--draft-model",
         metavar="PATH|off",
         help=(
@@ -219,6 +226,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
         draft_model=args.draft_model,
+        mmproj=str(args.mmproj.resolve()) if args.mmproj else None,
     )
 
 
