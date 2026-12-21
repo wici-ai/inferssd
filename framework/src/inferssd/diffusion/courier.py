@@ -18,10 +18,17 @@ from time import perf_counter
 from types import MappingProxyType
 from typing import Any, Optional, Protocol, Union
 
-from inferssd.machine.characteristics import Characteristics
-from inferssd.strategy.inputs import RuntimeFacts, read_runtime
+from inferssd.machine.characteristics import GPU, Characteristics
+from inferssd.strategy.inputs import GPUState, RuntimeFacts, read_runtime
 
-from .config import ALIGNMENT, CourierConfig, ReadStats, StagingBudget, TelemetrySummary
+from .config import (
+    ALIGNMENT,
+    CourierConfig,
+    ReadStats,
+    StagingBudget,
+    TelemetrySummary,
+    effective_alignment,
+)
 from .direct_reader import (
     DirectReader,
     ReadSpan,
@@ -60,11 +67,13 @@ def required_slot_bytes(
     *,
     coalesce: bool = False,
     max_span_bytes: Optional[int] = None,
+    alignment: int = ALIGNMENT,
 ) -> int:
     """Return the slot capacity needed for a layer's aligned host and device buffers."""
+    align = effective_alignment(alignment)
     if not coalesce:
-        return sum(spec.source.span for spec in weights.values())
-    spans = plan_direct_spans(weights, max_span_bytes=max_span_bytes)
+        return sum(spec.source.span_for(align) for spec in weights.values())
+    spans = plan_direct_spans(weights, max_span_bytes=max_span_bytes, alignment=align)
     host_bytes = max((span.slot_offset + span.span_bytes for span in spans), default=0)
     gpu_bytes = sum(align_up(spec.source.nbytes, _GPU_ALIGN) for spec in weights.values())
     return max(host_bytes, gpu_bytes)
@@ -414,10 +423,10 @@ def _resolve_cuda_index(config: CourierConfig, backend: Optional[CourierBackend]
     return None
 
 
-def _resolve_cuda_free_bytes(
+def _resolve_cuda_gpu(
     facts: RuntimeFacts, cuda_index: int
-) -> tuple[Optional[int], Optional[str]]:
-    """Map native CUDA ordinal CUDA_INDEX to management free_bytes via RuntimeFacts.cuda_uuids."""
+) -> tuple[Optional[GPUState], Optional[str]]:
+    """Map native CUDA ordinal CUDA_INDEX to its management GPUState via RuntimeFacts.cuda_uuids."""
     if facts.gpus is None:
         return None, "GPU runtime facts are unavailable"
     cuda_gpus = [gpu for gpu in facts.gpus if gpu.backend == "CUDA"]
@@ -439,49 +448,49 @@ def _resolve_cuda_free_bytes(
             None,
             f"cannot map native cuda:{cuda_index} without RuntimeFacts.cuda_uuids ordering",
         )
-    if target.free_bytes is None:
-        return None, f"free VRAM is unavailable for cuda:{cuda_index} ({target.uuid})"
-    return target.free_bytes, None
+    return target, None
+
+
+def _match_characteristics_gpu(
+    characteristics: Optional[Characteristics], gpu_uuid: Optional[str]
+) -> Optional[GPU]:
+    """Find the machine characteristics GPU row positively matching GPU_UUID."""
+    if characteristics is None or gpu_uuid is None:
+        return None
+    for gpu_row in characteristics["gpus"]:
+        if gpu_row["uuid"] == gpu_uuid:
+            return gpu_row
+    return None
 
 
 def _resolve_unified_memory(
     config: CourierConfig,
     backend: Optional[CourierBackend],
     cuda_index: Optional[int],
-    facts: Optional[RuntimeFacts],
+    target_gpu: Optional[GPUState],
     characteristics: Optional[Characteristics],
 ) -> bool:
-    """Determine whether the selected CUDA device shares the host memory pool (ADR 0003)."""
+    """Determine whether the positively identified CUDA device shares host memory (ADR 0003)."""
     if cuda_index is None:
         return False
     if config.unified_memory is not None:
         return config.unified_memory
-    if characteristics is not None:
-        if characteristics["memory"]["unified"]:
+    if target_gpu is not None and characteristics is not None:
+        matched = _match_characteristics_gpu(characteristics, target_gpu.uuid)
+        if matched is not None:
+            return bool(characteristics["memory"]["unified"] or matched["integrated"])
+        if not characteristics["gpus"] and characteristics["memory"]["unified"]:
             return True
-        target_uuid: Optional[str] = None
-        if facts is not None and facts.cuda_uuids is not None:
-            if 0 <= cuda_index < len(facts.cuda_uuids):
-                target_uuid = facts.cuda_uuids[cuda_index]
-        elif facts is not None and facts.gpus is not None:
-            cuda_gpus = [gpu for gpu in facts.gpus if gpu.backend == "CUDA"]
-            if len(cuda_gpus) == 1 and cuda_index == 0:
-                target_uuid = cuda_gpus[0].uuid
-        for gpu_row in characteristics["gpus"]:
-            if target_uuid is not None and gpu_row["uuid"] == target_uuid:
-                return bool(gpu_row["integrated"])
-            if target_uuid is None and gpu_row["index"] == cuda_index:
-                return bool(gpu_row["integrated"])
     if backend is not None:
         unified_fn = getattr(backend, "is_unified_memory", None)
         if callable(unified_fn):
             return bool(unified_fn())
     try:
         torch: Any = importlib.import_module("torch")
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and 0 <= cuda_index < int(torch.cuda.device_count()):
             props = torch.cuda.get_device_properties(cuda_index)
             return bool(getattr(props, "is_integrated", False))
-    except (ModuleNotFoundError, RuntimeError):
+    except (ModuleNotFoundError, RuntimeError, AssertionError):
         pass
     return False
 
@@ -501,13 +510,14 @@ def check_staging_budget(
     - Discrete CUDA backend (preallocated or on-demand): host pinned staging ring in host RAM
       and all ``num_slots`` concurrently live layer tensors in the resolved CUDA device's VRAM.
     - Unified/integrated CUDA backend (e.g. GB10): combined host staging ring PLUS CUDA
-      destinations charged against host RAM room, while also respecting any device VRAM limit.
+      destinations charged against host RAM room, following ``strategy/estimate.py``'s unified
+      capacity contract when ``free_bytes`` is unavailable on a positively identified shared GPU.
 
     Uses ``inferssd.strategy.inputs.read_runtime(native_cuda=...)`` and ``cuda_uuids``
     mapping. When ``config.enforce_memory_budget`` is true, unavailable host or device
-    bounds fail admission explicitly rather than silently skipping enforcement.
+    bounds, missing or ambiguous device mappings, and unknown discrete VRAM fail closed.
     """
-    align = config.direct_io.alignment_bytes
+    align = config.direct_io.effective_alignment_bytes
     per_host_slot = align_up(config.slot_bytes + align - 1, align)
     cuda_index = _resolve_cuda_index(config, backend)
     if cuda_index is not None:
@@ -531,7 +541,15 @@ def check_staging_budget(
             facts_error = str(error)
             facts = None
 
-    unified = _resolve_unified_memory(config, backend, cuda_index, facts, characteristics)
+    target_gpu: Optional[GPUState] = None
+    device_error: Optional[str] = None
+    if cuda_index is not None:
+        if facts is None:
+            device_error = facts_error or "runtime facts are unavailable"
+        else:
+            target_gpu, device_error = _resolve_cuda_gpu(facts, cuda_index)
+
+    unified = _resolve_unified_memory(config, backend, cuda_index, target_gpu, characteristics)
     effective_host_staging = host_staging + device_staging if unified else host_staging
 
     host_candidates = [
@@ -548,14 +566,35 @@ def check_staging_budget(
     )
 
     device_budget: Optional[int] = None
-    device_error: Optional[str] = None
-    if cuda_index is not None:
-        if facts is None:
-            device_error = facts_error or "runtime facts are unavailable"
+    if cuda_index is not None and target_gpu is not None:
+        matched_gpu = _match_characteristics_gpu(characteristics, target_gpu.uuid)
+        vram_total = int(matched_gpu["vram_total_bytes"]) if matched_gpu is not None else 0
+        free_vram = target_gpu.free_bytes
+        if unified:
+            # Follow strategy/estimate.py:_unified_gpu for a positively identified shared GPU:
+            # bound device capacity by host room, reported device limits, and reserves.
+            if host_budget is None:
+                device_error = facts_error or "host memory room is unavailable for unified CUDA"
+            else:
+                device_cap = host_budget
+                if free_vram is not None and vram_total > 0:
+                    device_cap = min(
+                        device_cap,
+                        max(0, min(free_vram, vram_total) - config.device_reserve_bytes),
+                    )
+                elif free_vram is not None:
+                    device_cap = min(device_cap, max(0, free_vram - config.device_reserve_bytes))
+                elif vram_total > 0:
+                    device_cap = min(device_cap, max(0, vram_total - config.device_reserve_bytes))
+                else:
+                    device_cap = max(0, device_cap - config.device_reserve_bytes)
+                device_budget = device_cap
         else:
-            free_vram, device_error = _resolve_cuda_free_bytes(facts, cuda_index)
-            if free_vram is not None:
-                device_budget = max(0, free_vram - config.device_reserve_bytes)
+            if free_vram is None:
+                device_error = f"free VRAM is unavailable for cuda:{cuda_index} ({target_gpu.uuid})"
+            else:
+                avail = min(free_vram, vram_total) if vram_total > 0 else free_vram
+                device_budget = max(0, avail - config.device_reserve_bytes)
 
     budget = StagingBudget(
         host_staging_bytes=effective_host_staging,
@@ -602,6 +641,7 @@ class Courier:
         characteristics: Optional[Characteristics] = None,
     ) -> None:
         self.config = config
+        self._alignment = config.direct_io.effective_alignment_bytes
         self._backend = backend if backend is not None else _select_backend(config.device)
         self._staging_budget = check_staging_budget(
             config,
@@ -627,9 +667,9 @@ class Courier:
             )
             with self._backend.copy_scope():
                 for _ in range(config.num_slots):
-                    host = self._backend.allocate_host(config.slot_bytes + ALIGNMENT - 1)
+                    host = self._backend.allocate_host(config.slot_bytes + self._alignment - 1)
                     cleanup.callback(host.raw.release)
-                    slot = _Slot(host, buffer_skew(host.raw))
+                    slot = _Slot(host, buffer_skew(host.raw, self._alignment))
                     self._slots.append(slot)
                     if config.preallocate_gpu_slots:
                         slot.gpu = self._backend.allocate_device(config.slot_bytes)
@@ -669,7 +709,7 @@ class Courier:
         cursor = 0
         for name, spec, dtype in validated:
             windows.append(_Window(name, spec, dtype, cursor, cursor))
-            cursor += spec.source.span
+            cursor += spec.source.span_for(self._alignment)
         if cursor > self.config.slot_bytes:
             raise ValueError(
                 f"layer needs {cursor} bytes, slot capacity is {self.config.slot_bytes}"
@@ -684,7 +724,7 @@ class Courier:
         spans = plan_direct_spans(
             weights,
             max_span_bytes=self.config.effective_coalesce_max_bytes,
-            alignment=self.config.direct_io.alignment_bytes,
+            alignment=self._alignment,
         )
         host_offsets: dict[str, int] = {}
         for span in spans:
@@ -710,7 +750,7 @@ class Courier:
         start = perf_counter()
         source = row.spec.source
         cursor = slot.base + row.host_offset
-        with slot.host.raw[cursor : cursor + source.span] as target:
+        with slot.host.raw[cursor : cursor + source.span_for(self._alignment)] as target:
             stats = self._reader.read_aligned_into(source, target)
         return stats, perf_counter() - start
 
@@ -915,7 +955,9 @@ class Courier:
                         assert self._disk is not None
                         pending = self._disk.submit(self._fill_window, slot, windows[position + 1])
 
-                host_offset = slot.base + row.host_offset + row.spec.source.skew
+                host_offset = (
+                    slot.base + row.host_offset + row.spec.source.skew_for(self._alignment)
+                )
                 row_alloc, row_issue = self._copy_row(slot, row, host_offset, tensors, timings)
                 alloc_time += row_alloc
                 issue_time += row_issue

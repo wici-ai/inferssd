@@ -46,6 +46,13 @@ def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+def effective_alignment(alignment: int = ALIGNMENT) -> int:
+    """Return active direct-I/O alignment, respecting the 4 KiB ABI floor and larger drives."""
+    if type(alignment) is not int or alignment < 512 or not _is_power_of_two(alignment):
+        raise ValueError("alignment must be a power of two of at least 512")
+    return max(ALIGNMENT, alignment)
+
+
 @dataclass(frozen=True)
 class DirectIOConfig:
     """Configuration for direct-I/O file reading.
@@ -74,12 +81,13 @@ class DirectIOConfig:
             or not _is_power_of_two(self.alignment_bytes)
         ):
             raise ValueError("alignment_bytes must be a power of two of at least 512")
+        eff_align = max(ALIGNMENT, self.alignment_bytes)
         chunk = self.chunk_bytes
         if chunk is None:
-            chunk = _align_up(DEFAULT_REQUEST_BYTES, self.alignment_bytes)
+            chunk = _align_up(DEFAULT_REQUEST_BYTES, eff_align)
             object.__setattr__(self, "chunk_bytes", chunk)
-        if type(chunk) is not int or chunk <= 0 or chunk % self.alignment_bytes:
-            raise ValueError(f"chunk_bytes must be a positive multiple of {self.alignment_bytes}")
+        if type(chunk) is not int or chunk <= 0 or chunk % eff_align:
+            raise ValueError(f"chunk_bytes must be a positive multiple of {eff_align}")
         if self.ring_depth is not None and (
             type(self.ring_depth) is not int or self.ring_depth < 1
         ):
@@ -88,6 +96,11 @@ class DirectIOConfig:
             raise ValueError("io_backend must be native or python")
         if self.native_lib_path is not None and not self.native_lib_path:
             raise ValueError("native_lib_path must be a nonempty path when set")
+
+    @property
+    def effective_alignment_bytes(self) -> int:
+        """Active alignment respecting both the 4 KiB ABI minimum and larger drive sectors."""
+        return max(ALIGNMENT, self.alignment_bytes)
 
     @property
     def effective_ring_depth(self) -> int:
@@ -130,14 +143,14 @@ class CourierConfig:
             raise ValueError("mode must be block or tensor_pipeline")
         if self.device not in ("auto", "cpu", "cuda") and not self.device.startswith("cuda:"):
             raise ValueError("device must be auto, cpu, cuda, or cuda:<index>")
-        align = self.direct_io.alignment_bytes
+        align = self.direct_io.effective_alignment_bytes
         if self.coalesce_max_bytes is not None and (
             type(self.coalesce_max_bytes) is not int
             or self.coalesce_max_bytes <= 0
             or self.coalesce_max_bytes % align
         ):
             raise ValueError(
-                f"coalesce_max_bytes must be a positive multiple of alignment_bytes ({align})"
+                f"coalesce_max_bytes must be a positive multiple of effective alignment ({align})"
             )
         if self.memory_budget_bytes is not None and (
             type(self.memory_budget_bytes) is not int or self.memory_budget_bytes <= 0
@@ -153,7 +166,7 @@ class CourierConfig:
         """Maximum coalesced span size: explicit value, else one bounded ring wave within a slot."""
         if self.coalesce_max_bytes is not None:
             return self.coalesce_max_bytes
-        align = self.direct_io.alignment_bytes
+        align = self.direct_io.effective_alignment_bytes
         chunk = self.direct_io.chunk_bytes
         assert chunk is not None
         slot_aligned = _align_up(self.slot_bytes, align)

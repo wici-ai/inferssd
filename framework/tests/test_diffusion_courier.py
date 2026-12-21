@@ -11,6 +11,7 @@ import errno
 import json
 import mmap
 import os
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from threading import Event, current_thread, get_ident
@@ -846,6 +847,23 @@ def test_courier_enforces_host_and_device_staging_budgets(
         check_staging_budget(ondemand_gpu_cfg, runtime_facts=missing_gpu)
 
     # Succeeds and records exact StagingBudget when host and device budgets suffice.
+    # Stub DirectReader so constructor budget enforcement runs on Windows without os.preadv.
+    class _StubDirectReader:
+        active_backend = "stub:direct"
+
+        def __init__(self, config: DirectIOConfig) -> None:
+            self.config = config
+
+        def __enter__(self) -> _StubDirectReader:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.close()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(courier_mod, "DirectReader", _StubDirectReader)
     ample = RuntimeFacts(
         cpus=(0, 1),
         gpus=(GPUState("GPU-0", free_bytes=16 * MIB, processes=0, backend="CUDA"),),
@@ -935,12 +953,13 @@ def test_ondemand_delayed_consumer_bounds_live_destinations_to_num_slots(
     weights = parse_safetensors(path)
     slot_bytes = required_slot_bytes(weights, coalesce=True)
 
-    # Simulate a CUDA allocator where handed-off tensors stay live until their compute_done
-    # event is synchronized on the host (matching PyTorch record_stream lifetime semantics).
+    # Simulate a CUDA allocator where handed-off tensors stay live until their own transfer's
+    # compute_done event is synchronized on the host (matching PyTorch record_stream semantics).
     live_bytes = 0
     peak_live_bytes = 0
-    pending_by_event: dict[int, list[int]] = {}
-    handed_off_sizes: list[int] = []
+    layer_bytes = sum(spec.source.nbytes for spec in weights.values())
+    tensor_sizes: dict[int, int] = {}
+    pending_for_stream: dict[Any, list[int]] = {}
 
     class _DelayedEvent:
         def __init__(self, tracked_sizes: list[int]) -> None:
@@ -971,17 +990,28 @@ def test_ondemand_delayed_consumer_bounds_live_destinations_to_num_slots(
             nonlocal live_bytes, peak_live_bytes
             live_bytes += size
             peak_live_bytes = max(peak_live_bytes, live_bytes)
-            handed_off_sizes.append(size)
             return super().allocate_device(size)
+
+        def tensor_view(
+            self, buffer: memoryview, offset: int, spec: TensorSpec, dtype: str
+        ) -> memoryview:
+            view = super().tensor_view(buffer, offset, spec, dtype)
+            tensor_sizes[id(view)] = spec.source.nbytes
+            return view
+
+        def handoff(self, stream: Any, event: Any, tensors: Mapping[str, Any]) -> None:
+            super().handoff(stream, event, tensors)
+            # Bind ONLY this transfer's handed-off allocations to the upcoming compute fence.
+            owned = pending_for_stream.setdefault(stream, [])
+            for view in tensors.values():
+                size = tensor_sizes.pop(id(view), 0)
+                if size:
+                    owned.append(size)
 
         def record(self, stream: Any = None, *, timing: bool = False) -> Any:
             if stream is not None:
-                # Attach all currently un-fenced allocations to this consumer compute fence.
-                owned = list(handed_off_sizes)
-                handed_off_sizes.clear()
-                ev = _DelayedEvent(owned)
-                pending_by_event[id(ev)] = owned
-                return ev
+                owned = pending_for_stream.pop(stream, [])
+                return _DelayedEvent(owned)
             return super().record(stream, timing=timing)
 
     facts = RuntimeFacts(
@@ -1003,16 +1033,20 @@ def test_ondemand_delayed_consumer_bounds_live_destinations_to_num_slots(
     with Courier(cfg, backend=backend, runtime_facts=facts) as courier:
         t0 = courier.prefetch("layer0", weights)
         t1 = courier.prefetch("layer1", weights)
-        t0.wait(stream="consumer-stream")
+        assert live_bytes == 2 * layer_bytes
+        t0.wait(compute_stream="consumer-stream")
         t0.release()
-        # Cycling layer2 into slot 0 must synchronize layer0's compute_done before allocating
-        # layer2's destination so peak live destinations never exceed 2 * slot_bytes.
+        # Cycling layer2 into slot 0 must synchronize layer0's compute_done (freeing ONLY
+        # layer0 while keeping layer1 live) before allocating layer2's destination.
         t2 = courier.prefetch("layer2", weights)
-        t1.wait(stream="consumer-stream")
+        assert live_bytes == 2 * layer_bytes
+        t1.wait(compute_stream="consumer-stream")
         t1.release()
-        t2.wait(stream="consumer-stream")
+        t2.wait(compute_stream="consumer-stream")
         t2.release()
 
+    assert live_bytes == 0
+    assert peak_live_bytes == 2 * layer_bytes
     assert peak_live_bytes <= 2 * slot_bytes
 
 
@@ -1080,3 +1114,253 @@ def test_direct_isolated_read_window_and_explicit_native_ring_depth(
 
     with pytest.raises(TypeError):
         NativeIOBackend("/nonexistent.so")  # type: ignore[call-arg]
+
+
+def test_effective_alignment_512_admission_matches_allocated_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6 (512-byte sector config): effective 4096 alignment prevents admission undercharging."""
+    import inferssd.diffusion.courier as courier_mod
+    from inferssd.diffusion import check_staging_budget
+    from inferssd.strategy.inputs import RuntimeFacts
+
+    direct_cfg = DirectIOConfig(alignment_bytes=512, io_backend="python")
+    assert direct_cfg.effective_alignment_bytes == ALIGNMENT
+    with pytest.raises(ValueError, match="4096"):
+        DirectIOConfig(alignment_bytes=512, chunk_bytes=512, io_backend="python")
+
+    cfg = CourierConfig(
+        slot_bytes=4096,
+        num_slots=2,
+        device="cpu",
+        direct_io=direct_cfg,
+    )
+    # Actual requested host+CPU destination buffers: 2 * ((4096 + 4095) + 4096) = 24,574 bytes.
+    under_budget = RuntimeFacts(
+        cpus=(0, 1), gpus=(), available_bytes=20_000, memory_budget_bytes=20_000
+    )
+    with pytest.raises(MemoryError, match="diffusion host staging"):
+        check_staging_budget(cfg, runtime_facts=under_budget)
+
+    ample = RuntimeFacts(cpus=(0, 1), gpus=(), available_bytes=32_768, memory_budget_bytes=32_768)
+    budget = check_staging_budget(cfg, runtime_facts=ample)
+    assert budget.host_staging_bytes >= 24_574
+
+    requested_host_bytes = 0
+
+    class _CountingCPUBackend(CPUBackend):
+        def allocate_host(self, size: int) -> Any:
+            nonlocal requested_host_bytes
+            requested_host_bytes += size
+            return super().allocate_host(size)
+
+    class _StubDirectReader:
+        active_backend = "stub:direct"
+
+        def __init__(self, config: DirectIOConfig) -> None:
+            self.config = config
+
+        def __enter__(self) -> _StubDirectReader:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(courier_mod, "DirectReader", _StubDirectReader)
+    with Courier(cfg, backend=_CountingCPUBackend(), runtime_facts=ample) as courier:
+        assert requested_host_bytes + 2 * 4096 == 24_574
+        assert courier.staging_budget.host_staging_bytes >= requested_host_bytes + 2 * 4096
+
+
+@pytest.mark.parametrize("coalesce_reads", [True, False])
+def test_alignment_8192_sizing_planning_and_staging_both_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    coalesce_reads: bool,
+) -> None:
+    """F6 (8192-byte drive alignment): sizing, allocation, and reads agree in both modes."""
+    import ctypes
+
+    import inferssd.diffusion.direct_reader as dr_mod
+    from inferssd.diffusion import (
+        FileRange,
+        NativeCompletion,
+        NativeFileIdentity,
+        NativeReadRequest,
+    )
+    from inferssd.strategy.inputs import RuntimeFacts
+
+    align = 8192
+    raw_file = bytes((i * 29 + 3) % 251 for i in range(2 * align))
+    shard = tmp_path / "aligned8k.bin"
+    shard.write_bytes(raw_file)
+    spec = TensorSpec(FileRange(shard, 32, 500), (500,), "U8")
+    weights = {"w": spec}
+
+    assert required_slot_bytes(weights, coalesce=coalesce_reads, alignment=align) == align
+
+    submitted: list[NativeReadRequest] = []
+
+    class _RecordingNativeBackend:
+        backend_name = "stub_8k"
+        library_path = "/stub/libinferssd_io"
+
+        def __init__(self, path: str, *, ring_depth: int) -> None:
+            self._files: dict[int, bytes] = {}
+            self._next_fd = 10
+
+        def open_direct(self, path: Any) -> int:
+            fd = self._next_fd
+            self._next_fd += 1
+            self._files[fd] = Path(path).read_bytes()
+            return fd
+
+        def open_buffered(self, path: Any) -> int:
+            return self.open_direct(path)
+
+        def close_fd(self, fd: int) -> None:
+            self._files.pop(fd, None)
+
+        def close_ring(self) -> None:
+            pass
+
+        def file_identity(self, fd: int) -> NativeFileIdentity:
+            return NativeFileIdentity(1, fd, 0, len(self._files[fd]), 0, 0)
+
+        def read_batch(self, requests: Sequence[NativeReadRequest]) -> list[NativeCompletion]:
+            completions: list[NativeCompletion] = []
+            for req in requests:
+                submitted.append(req)
+                assert req.offset % align == 0
+                assert req.nbytes % align == 0
+                assert req.dst_addr % align == 0
+                data = self._files[req.fd][req.offset : req.offset + req.nbytes]
+                ctypes.memmove(req.dst_addr, data, len(data))
+                completions.append(NativeCompletion(req.user_data, len(data), 0))
+            return completions
+
+    monkeypatch.setattr(dr_mod, "discover_native_io_library", lambda explicit=None: "/stub/io.so")
+    monkeypatch.setattr(dr_mod, "NativeIOBackend", _RecordingNativeBackend)
+
+    slot_bytes = required_slot_bytes(weights, coalesce=coalesce_reads, alignment=align)
+    cfg = CourierConfig(
+        slot_bytes=slot_bytes,
+        num_slots=2,
+        device="cpu",
+        background_thread=False,
+        coalesce_reads=coalesce_reads,
+        direct_io=DirectIOConfig(alignment_bytes=align, chunk_bytes=align, io_backend="native"),
+    )
+    facts = RuntimeFacts(
+        cpus=(0, 1), gpus=(), available_bytes=64 * MIB, memory_budget_bytes=64 * MIB
+    )
+    with Courier(cfg, runtime_facts=facts) as courier:
+        transfer = courier.prefetch("layer0", weights)
+        got = transfer.wait()
+        assert bytes(got["w"]) == raw_file[32:532]
+        transfer.release()
+
+    assert len(submitted) == 1
+    assert submitted[0].offset == 0
+    assert submitted[0].nbytes == align
+
+
+def test_unified_cuda_free_bytes_none_capacity_contract() -> None:
+    """F7: Unified CUDA with free_bytes=None follows estimate.py; discrete/ambiguous fail closed."""
+    import copy
+    import json
+
+    from inferssd.diffusion import check_staging_budget
+    from inferssd.machine.characteristics import validate as validate_characteristics
+    from inferssd.strategy.inputs import GPUState, RuntimeFacts
+
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "machine"
+    gb10 = validate_characteristics(json.loads((fixtures / "linux-arm-gb10.json").read_text()))
+    rtx5090 = validate_characteristics(
+        json.loads((fixtures / "linux-x86-rtx5090.json").read_text())
+    )
+    gb10_uuid = gb10["gpus"][0]["uuid"]
+    rtx_uuid = rtx5090["gpus"][0]["uuid"]
+
+    cfg = CourierConfig(
+        slot_bytes=1 * MIB,
+        num_slots=2,
+        preallocate_gpu_slots=True,
+        device="cuda:0",
+        direct_io=DirectIOConfig(io_backend="python"),
+    )
+
+    # 1. Positively identified GB10 with free_bytes=None and 64 GiB host room succeeds.
+    gb10_ample = RuntimeFacts(
+        cpus=tuple(range(20)),
+        gpus=(GPUState(gb10_uuid, free_bytes=None, processes=0, backend="CUDA"),),
+        available_bytes=64 * 1024 * MIB,
+        memory_budget_bytes=64 * 1024 * MIB,
+    )
+    budget = check_staging_budget(cfg, runtime_facts=gb10_ample, characteristics=gb10)
+    assert budget.unified_memory is True
+    assert budget.host_staging_bytes == 4_202_496
+    assert budget.device_staging_bytes == 2 * MIB
+    assert budget.device_budget_bytes is not None and budget.device_budget_bytes >= 2 * MIB
+
+    # 2. Insufficient shared host room with free_bytes=None raises MemoryError.
+    gb10_tight = RuntimeFacts(
+        cpus=tuple(range(20)),
+        gpus=(GPUState(gb10_uuid, free_bytes=None, processes=0, backend="CUDA"),),
+        available_bytes=3 * MIB,
+        memory_budget_bytes=3 * MIB,
+    )
+    with pytest.raises(MemoryError, match="unified host\\+CUDA pool"):
+        check_staging_budget(cfg, runtime_facts=gb10_tight, characteristics=gb10)
+
+    # 3. Reported device limit + reserve tighter than host room is enforced with free_bytes=None.
+    gb10_small_vram = copy.deepcopy(gb10)
+    gb10_small_vram["gpus"][0]["vram_total_bytes"] = 3 * MIB
+    cfg_reserved = CourierConfig(
+        slot_bytes=1 * MIB,
+        num_slots=2,
+        device="cuda:0",
+        device_reserve_bytes=2 * MIB,
+        direct_io=DirectIOConfig(io_backend="python"),
+    )
+    with pytest.raises(MemoryError, match="diffusion device staging"):
+        check_staging_budget(
+            cfg_reserved, runtime_facts=gb10_ample, characteristics=gb10_small_vram
+        )
+
+    # 4. Discrete CUDA with free_bytes=None still fails closed with RuntimeError.
+    rtx_unknown = RuntimeFacts(
+        cpus=(0, 1),
+        gpus=(GPUState(rtx_uuid, free_bytes=None, processes=0, backend="CUDA"),),
+        available_bytes=64 * 1024 * MIB,
+        memory_budget_bytes=64 * 1024 * MIB,
+        cuda_uuids=(rtx_uuid,),
+    )
+    with pytest.raises(RuntimeError, match="free VRAM is unavailable"):
+        check_staging_budget(cfg, runtime_facts=rtx_unknown, characteristics=rtx5090)
+
+    # 5. Missing GPU facts or ambiguous multi-GPU mapping stay fail-closed even on unified profile.
+    missing_gpus = RuntimeFacts(
+        cpus=tuple(range(20)),
+        gpus=None,
+        available_bytes=64 * 1024 * MIB,
+        memory_budget_bytes=64 * 1024 * MIB,
+    )
+    with pytest.raises(RuntimeError, match="GPU runtime facts are unavailable"):
+        check_staging_budget(cfg, runtime_facts=missing_gpus, characteristics=gb10)
+
+    ambiguous_gpus = RuntimeFacts(
+        cpus=tuple(range(20)),
+        gpus=(
+            GPUState(gb10_uuid, free_bytes=None, processes=0, backend="CUDA"),
+            GPUState("GPU-OTHER", free_bytes=None, processes=0, backend="CUDA"),
+        ),
+        available_bytes=64 * 1024 * MIB,
+        memory_budget_bytes=64 * 1024 * MIB,
+        cuda_uuids=None,
+    )
+    with pytest.raises(RuntimeError, match="without RuntimeFacts.cuda_uuids"):
+        check_staging_budget(cfg, runtime_facts=ambiguous_gpus, characteristics=gb10)

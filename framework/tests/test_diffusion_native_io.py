@@ -40,6 +40,11 @@ from inferssd.launch.resources import (
 
 
 def _find_built_native_io_lib() -> Optional[Path]:
+    env_override = os.environ.get("INFERSSD_IO_LIB")
+    if env_override:
+        candidate = Path(env_override)
+        if candidate.is_file():
+            return candidate
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
         repo_root / "build-ssd" / "bin" / "libinferssd_io.so",
@@ -457,3 +462,212 @@ def test_native_io_live_cuda_courier(tmp_path: Path) -> None:
             assert stats.h2d_gpu_ms is not None and stats.h2d_gpu_ms > 0.0
             courier.release(layer)
     torch.cuda.synchronize()
+
+
+def test_read_spans_into_rejects_invalid_bounds_without_issuing_native_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: Invalid ReadSpan offsets/lengths/payload intervals fail before any native request."""
+    import inferssd.diffusion.direct_reader as dr_mod
+    from inferssd.diffusion import ReadSpan, buffer_skew
+
+    calls: list[str] = []
+
+    class _RecordingNativeBackend:
+        backend_name = "recording"
+        library_path = "/stub/libinferssd_io"
+
+        def __init__(self, path: str, *, ring_depth: int) -> None:
+            pass
+
+        def open_direct(self, path: Any) -> int:
+            calls.append("open_direct")
+            return 10
+
+        def open_buffered(self, path: Any) -> int:
+            calls.append("open_buffered")
+            return 11
+
+        def close_fd(self, fd: int) -> None:
+            pass
+
+        def close_ring(self) -> None:
+            pass
+
+        def read_batch(self, requests: Any) -> list[Any]:
+            calls.append("read_batch")
+            return []
+
+        def pread_some(self, fd: int, dst: Any, nbytes: int, offset: int) -> int:
+            calls.append("pread_some")
+            return 0
+
+    monkeypatch.setattr(dr_mod, "discover_native_io_library", lambda explicit=None: "/stub/io.so")
+    monkeypatch.setattr(dr_mod, "NativeIOBackend", _RecordingNativeBackend)
+
+    target_path = str(tmp_path / "dummy.bin")
+    raw = bytearray(3 * ALIGNMENT)
+    mem = memoryview(raw)
+    skew = buffer_skew(mem, ALIGNMENT)
+    aligned = mem[skew : skew + ALIGNMENT]
+
+    invalid_spans = [
+        # Negative aligned slot_offset (previously escaped max(slot_offset + span_bytes) <= len)
+        ReadSpan(target_path, 0, ALIGNMENT, -ALIGNMENT, 0, ALIGNMENT),
+        # Negative file_offset
+        ReadSpan(target_path, -ALIGNMENT, ALIGNMENT, 0, 0, ALIGNMENT),
+        # Negative span_bytes
+        ReadSpan(target_path, 0, -ALIGNMENT, 0, 0, 0),
+        # Invalid payload interval: negative start, inverted, or beyond span_bytes
+        ReadSpan(target_path, 0, ALIGNMENT, 0, -1, 100),
+        ReadSpan(target_path, 0, ALIGNMENT, 0, 200, 100),
+        ReadSpan(target_path, 0, ALIGNMENT, 0, 0, ALIGNMENT + 1),
+        # Overflowing destination end
+        ReadSpan(target_path, 0, 2 * ALIGNMENT, 0, 0, ALIGNMENT),
+        # Misaligned offset
+        ReadSpan(target_path, 512, ALIGNMENT, 0, 0, ALIGNMENT),
+    ]
+
+    with DirectReader(DirectIOConfig(io_backend="native")) as reader:
+        for bad in invalid_spans:
+            with pytest.raises(ValueError):
+                reader.read_spans_into([bad], aligned)
+        # Readonly and non-contiguous destinations also fail before any native call.
+        valid = ReadSpan(target_path, 0, ALIGNMENT, 0, 0, ALIGNMENT)
+        with pytest.raises(ValueError):
+            reader.read_spans_into([valid], aligned.toreadonly())
+        with pytest.raises(ValueError):
+            reader.read_spans_into([valid], mem[skew : skew + 2 * ALIGNMENT : 2])
+
+    assert calls == []
+
+
+def test_native_pread_some_rejects_short_readonly_and_strided_memoryviews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: NativeIOBackend.pread_some validates writable contiguous capacity before C ABI call."""
+    fake_lib = tmp_path / "fake.so"
+    fake_lib.write_bytes(b"")
+    abi_calls: list[tuple[Any, ...]] = []
+
+    class _FakeFunc:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __init__(self, value: Any = 0, *, record: bool = False) -> None:
+            self._value = value
+            self._record = record
+
+        def __call__(self, *args: Any) -> Any:
+            if self._record:
+                abi_calls.append(args)
+            return self._value
+
+    class _FakeCDLL:
+        def __init__(self, path: str) -> None:
+            self.inferssd_io_abi_version = _FakeFunc(INFERSSD_IO_ABI_VERSION)
+            self.inferssd_io_ring_create = _FakeFunc(0x1234)
+            self.inferssd_io_backend_name = _FakeFunc(b"stub")
+            self.inferssd_io_pread_some = _FakeFunc(8, record=True)
+            for name in (
+                "inferssd_io_open_direct",
+                "inferssd_io_open_buffered",
+                "inferssd_io_close",
+                "inferssd_io_is_direct",
+                "inferssd_io_direct_alignment",
+                "inferssd_io_file_identity_get",
+                "inferssd_io_ring_destroy",
+                "inferssd_io_ring_read_batch",
+            ):
+                setattr(self, name, _FakeFunc(0))
+
+    monkeypatch.setattr(ctypes, "CDLL", _FakeCDLL)
+    with NativeIOBackend(str(fake_lib), ring_depth=4) as backend:
+        # 16-byte read into an 8-byte memoryview must fail with zero ABI calls.
+        with pytest.raises(ValueError, match="too small"):
+            backend.pread_some(3, memoryview(bytearray(8)), 16, 0)
+        # Readonly memoryview must fail with zero ABI calls.
+        with pytest.raises(ValueError, match="writable"):
+            backend.pread_some(3, memoryview(b"01234567"), 8, 0)
+        # Non-contiguous strided memoryview must fail with zero ABI calls.
+        with pytest.raises(ValueError, match="C-contiguous"):
+            backend.pread_some(3, memoryview(bytearray(32))[::2], 8, 0)
+        assert abi_calls == []
+        # Valid 8-byte read into an 8-byte writable contiguous memoryview succeeds.
+        assert backend.pread_some(3, memoryview(bytearray(8)), 8, 0) == 8
+        assert len(abi_calls) == 1
+
+
+def test_native_file_identity_128bit_windows_matching_and_stale_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F8: NativeFileIdentity compares full 128-bit Windows file IDs and catches high-word drift."""
+    import inferssd.diffusion.direct_reader as dr_mod
+    from inferssd.diffusion import NativeCompletion, NativeFileIdentity
+
+    dev = 42
+    full_ino = (1 << 64) | 123
+    same = NativeFileIdentity(
+        device=dev, id_lo=123, id_hi=1, size=ALIGNMENT, mtime_ns=0, ctime_ns=0
+    )
+    changed_hi = NativeFileIdentity(
+        device=dev, id_lo=123, id_hi=2, size=ALIGNMENT, mtime_ns=0, ctime_ns=0
+    )
+    changed_lo = NativeFileIdentity(
+        device=dev, id_lo=124, id_hi=1, size=ALIGNMENT, mtime_ns=0, ctime_ns=0
+    )
+    assert same.matches_posix((dev, full_ino)) is True
+    assert changed_hi.matches_posix((dev, full_ino)) is False
+    assert changed_lo.matches_posix((dev, full_ino)) is False
+
+    # End-to-end DirectReader check: unchanged 128-bit manifest passes; changed id_hi raises ESTALE.
+    current_identity = same
+    payload = bytes((i * 7) % 251 for i in range(ALIGNMENT))
+    shard = tmp_path / "win128.bin"
+    shard.write_bytes(payload)
+
+    class _Win128NativeBackend:
+        backend_name = "ioring"
+        library_path = "/stub/inferssd_io.dll"
+
+        def __init__(self, path: str, *, ring_depth: int) -> None:
+            pass
+
+        def open_direct(self, path: Any) -> int:
+            return 7
+
+        def open_buffered(self, path: Any) -> int:
+            return 8
+
+        def close_fd(self, fd: int) -> None:
+            pass
+
+        def close_ring(self) -> None:
+            pass
+
+        def file_identity(self, fd: int) -> NativeFileIdentity:
+            return current_identity
+
+        def read_batch(self, requests: Any) -> list[NativeCompletion]:
+            out: list[NativeCompletion] = []
+            for req in requests:
+                ctypes.memmove(
+                    req.dst_addr, payload[req.offset : req.offset + req.nbytes], req.nbytes
+                )
+                out.append(NativeCompletion(req.user_data, req.nbytes, 0))
+            return out
+
+    monkeypatch.setattr(dr_mod, "discover_native_io_library", lambda explicit=None: "/stub/io.dll")
+    monkeypatch.setattr(dr_mod, "NativeIOBackend", _Win128NativeBackend)
+
+    out = bytearray(128)
+    fr = FileRange(shard, 16, 128, _identity=(dev, full_ino))
+    with DirectReader(DirectIOConfig(io_backend="native")) as reader:
+        stats = reader.read_into(fr, out)
+        assert stats.logical_bytes == 128
+        assert bytes(out) == payload[16:144]
+
+        current_identity = changed_hi
+        with pytest.raises(OSError) as err:
+            reader.read_into(fr, out)
+        assert err.value.errno == errno.ESTALE

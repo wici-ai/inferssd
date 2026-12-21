@@ -33,7 +33,8 @@ class NativeFileIdentity:
     ctime_ns: int
 
     def matches_posix(self, identity: tuple[int, int]) -> bool:
-        return self.device == identity[0] and self.id_lo == identity[1] and self.id_hi == 0
+        full_id = (self.id_hi << 64) | self.id_lo
+        return self.device == identity[0] and full_id == identity[1]
 
     def key(self) -> tuple[int, int, int]:
         return (self.device, self.id_lo, self.id_hi)
@@ -90,12 +91,21 @@ class _CompletionC(ctypes.Structure):
     ]
 
 
-def _buffer_address(target: Union[int, memoryview]) -> int:
+def _buffer_address(target: Union[int, memoryview], nbytes: Optional[int] = None) -> int:
     if isinstance(target, int):
+        if target <= 0 and (nbytes is None or nbytes > 0):
+            raise ValueError("destination address must be positive")
         return target
+    if not isinstance(target, memoryview):
+        raise TypeError("destination must be a writable C-contiguous memoryview or address")
     if target.readonly:
         raise ValueError("destination buffer must be writable")
-    return ctypes.addressof(ctypes.c_char.from_buffer(target))
+    if not target.c_contiguous:
+        raise ValueError("destination buffer must be C-contiguous")
+    if nbytes is not None and nbytes > target.nbytes:
+        raise ValueError(f"destination buffer too small: need {nbytes} bytes, got {target.nbytes}")
+    with target.cast("B") as byte_view:
+        return ctypes.addressof(ctypes.c_char.from_buffer(byte_view))
 
 
 def _os_error(code: int, message: str, path: Optional[str] = None) -> OSError:
@@ -279,11 +289,22 @@ class NativeIOBackend:
         )
 
     def pread_some(self, fd: int, dst: Union[int, memoryview], nbytes: int, offset: int) -> int:
-        if nbytes < 0 or offset < 0:
-            raise ValueError("pread_some offset and nbytes must be nonnegative")
+        if type(nbytes) is not int or type(offset) is not int or nbytes < 0 or offset < 0:
+            raise ValueError("pread_some offset and nbytes must be nonnegative integers")
+        if isinstance(dst, memoryview):
+            if dst.readonly:
+                raise ValueError("destination buffer must be writable")
+            if not dst.c_contiguous:
+                raise ValueError("destination buffer must be C-contiguous")
+            if nbytes > dst.nbytes:
+                raise ValueError(
+                    f"destination buffer too small: need {nbytes} bytes, got {dst.nbytes}"
+                )
+        elif not isinstance(dst, int):
+            raise TypeError("destination must be a writable C-contiguous memoryview or address")
         if nbytes == 0:
             return 0
-        addr = _buffer_address(dst)
+        addr = _buffer_address(dst, nbytes)
         res = int(
             self._lib.inferssd_io_pread_some(
                 int(fd), ctypes.c_void_p(addr), int(nbytes), int(offset)
@@ -302,6 +323,10 @@ class NativeIOBackend:
             return []
         req_array = (_ReadReqC * count)()
         for index, req in enumerate(requests):
+            if req.offset < 0 or req.nbytes < 0:
+                raise ValueError("native read request offset and nbytes must be nonnegative")
+            if req.nbytes > 0 and req.dst_addr <= 0:
+                raise ValueError("native read request destination address must be positive")
             req_array[index].fd = int(req.fd)
             req_array[index]._pad = 0
             req_array[index].offset = int(req.offset)

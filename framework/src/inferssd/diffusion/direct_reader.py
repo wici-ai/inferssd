@@ -20,7 +20,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Optional, Protocol, Union
 
-from .config import ALIGNMENT, DirectIOConfig, ReadStats
+from .config import ALIGNMENT, DirectIOConfig, ReadStats, effective_alignment
 from .native_io import (
     NativeFileIdentity,
     NativeIOBackend,
@@ -43,7 +43,10 @@ def buffer_skew(buffer: memoryview, alignment: int = ALIGNMENT) -> int:
     """Return the number of bytes to skip to reach an aligned address boundary."""
     if alignment <= 0:
         raise ValueError("alignment must be positive")
-    address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+    if not buffer.c_contiguous:
+        raise ValueError("buffer must be C-contiguous")
+    with buffer.cast("B") as byte_view:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(byte_view))
     return (-address) % alignment
 
 
@@ -60,17 +63,28 @@ class FileRange:
         if self.offset < 0 or self.nbytes < 0:
             raise ValueError("file offsets and lengths must be nonnegative")
 
+    def aligned_offset_for(self, alignment: int = ALIGNMENT) -> int:
+        align = effective_alignment(alignment)
+        return self.offset // align * align
+
+    def skew_for(self, alignment: int = ALIGNMENT) -> int:
+        return self.offset - self.aligned_offset_for(alignment)
+
+    def span_for(self, alignment: int = ALIGNMENT) -> int:
+        align = effective_alignment(alignment)
+        return align_up(self.skew_for(align) + self.nbytes, align) if self.nbytes else 0
+
     @property
     def aligned_offset(self) -> int:
-        return self.offset // ALIGNMENT * ALIGNMENT
+        return self.aligned_offset_for(ALIGNMENT)
 
     @property
     def skew(self) -> int:
-        return self.offset - self.aligned_offset
+        return self.skew_for(ALIGNMENT)
 
     @property
     def span(self) -> int:
-        return align_up(self.skew + self.nbytes) if self.nbytes else 0
+        return self.span_for(ALIGNMENT)
 
 
 RangeLike = Union[FileRange, tuple[Union[str, os.PathLike[str]], int, int]]
@@ -186,10 +200,11 @@ def plan_direct_spans(
     multiple ReadSpans of at most max_span_bytes (or one full run when None).
     Empty (0-byte) ranges are omitted.
     """
+    align = effective_alignment(alignment)
     if max_span_bytes is not None and (
-        type(max_span_bytes) is not int or max_span_bytes <= 0 or max_span_bytes % alignment
+        type(max_span_bytes) is not int or max_span_bytes <= 0 or max_span_bytes % align
     ):
-        raise ValueError(f"max_span_bytes must be a positive multiple of {alignment}")
+        raise ValueError(f"max_span_bytes must be a positive multiple of {align}")
 
     items: list[tuple[str, str, FileRange]] = []
     if isinstance(ranges, Mapping):
@@ -227,9 +242,9 @@ def plan_direct_spans(
         first_path = run[0][1]
         first_range = run[0][2]
         last_range = run[-1][2]
-        run_start = (first_range.offset // alignment) * alignment
+        run_start = (first_range.offset // align) * align
         run_end = last_range.offset + last_range.nbytes
-        run_aligned_end = align_up(run_end, alignment)
+        run_aligned_end = align_up(run_end, align)
         run_identity = next((entry[2]._identity for entry in run if entry[2]._identity), None)
         step = run_aligned_end - run_start if max_span_bytes is None else max_span_bytes
 
@@ -344,6 +359,7 @@ class DirectReader:
 
     def __init__(self, config: DirectIOConfig = DirectIOConfig()) -> None:
         self.config = config
+        self._alignment = config.effective_alignment_bytes
         chunk = config.chunk_bytes
         assert chunk is not None
         self._chunk = chunk
@@ -374,6 +390,10 @@ class DirectReader:
                 raise OSError(errno.ENOSYS, "preadv is unavailable")
             if config.num_workers > 1:
                 self._pool = ThreadPoolExecutor(config.num_workers, thread_name_prefix="ssd-preadv")
+
+    @property
+    def effective_alignment(self) -> int:
+        return self._alignment
 
     @property
     def active_backend(self) -> str:
@@ -444,7 +464,7 @@ class DirectReader:
                         raise
                     break
                 received += count
-                if received >= payload_end or not count or received % ALIGNMENT:
+                if received >= payload_end or not count or received % self._alignment:
                     break
         logical = payload_end - payload_start
         direct = max(0, min(payload_end, received) - payload_start)
@@ -481,14 +501,45 @@ class DirectReader:
             raise OSError(errno.EIO, "extent exceeds end of file", path)
         return ident
 
+    def _validate_spans(self, spans: Sequence[ReadSpan], buffer: memoryview) -> None:
+        align = self._alignment
+        if buffer.readonly or not buffer.c_contiguous:
+            raise ValueError("destination must be writable, C-contiguous, and aligned")
+        has_nonzero_span = False
+        for span in spans:
+            if (
+                type(span.file_offset) is not int
+                or type(span.span_bytes) is not int
+                or type(span.slot_offset) is not int
+                or type(span.payload_start) is not int
+                or type(span.payload_end) is not int
+            ):
+                raise ValueError("ReadSpan offsets and lengths must be integers")
+            if span.file_offset < 0 or span.span_bytes < 0 or span.slot_offset < 0:
+                raise ValueError("ReadSpan offsets and lengths must be nonnegative")
+            if (
+                span.payload_start < 0
+                or span.payload_end < span.payload_start
+                or span.payload_end > span.span_bytes
+            ):
+                raise ValueError("ReadSpan payload interval must lie within [0, span_bytes]")
+            if span.file_offset % align or span.span_bytes % align or span.slot_offset % align:
+                raise ValueError(f"ReadSpan offsets and lengths must be {align}-byte aligned")
+            if span.slot_offset + span.span_bytes > len(buffer):
+                raise ValueError("destination must be writable, aligned, and large enough")
+            if span.span_bytes > 0:
+                has_nonzero_span = True
+        if has_nonzero_span and buffer_skew(buffer, align):
+            raise ValueError("destination must be writable, aligned, and large enough")
+
     def read_aligned_into(
         self,
         source: RangeLike,
         destination: Union[memoryview, bytearray, mmap.mmap],
     ) -> ReadStats:
-        """Read into a 4 KiB-aligned byte buffer of at least source.span bytes.
+        """Read into an aligned byte buffer of at least source.span_for(alignment) bytes.
 
-        The payload starts at source.skew. Alignment padding is unspecified.
+        The payload starts at source.skew_for(alignment). Alignment padding is unspecified.
         """
         if not isinstance(source, FileRange):
             source = FileRange(*source)
@@ -497,43 +548,43 @@ class DirectReader:
                 raise RuntimeError("direct reader is closed")
             if not source.nbytes:
                 return ReadStats()
-            with memoryview(destination).cast("B") as buffer:
-                if buffer.readonly or len(buffer) < source.span or buffer_skew(buffer):
+            align = self._alignment
+            span_bytes = source.span_for(align)
+            skew = source.skew_for(align)
+            with memoryview(destination) as raw:
+                if not raw.c_contiguous:
                     raise ValueError("destination must be writable, aligned, and large enough")
-                span = ReadSpan(
-                    path=os.path.abspath(os.fspath(source.path)),
-                    file_offset=source.aligned_offset,
-                    span_bytes=source.span,
-                    slot_offset=0,
-                    payload_start=source.skew,
-                    payload_end=source.skew + source.nbytes,
-                    identity=source._identity,
-                )
-                return self._read_spans((span,), buffer)
+                with raw.cast("B") as buffer:
+                    if buffer.readonly or len(buffer) < span_bytes or buffer_skew(buffer, align):
+                        raise ValueError("destination must be writable, aligned, and large enough")
+                    span = ReadSpan(
+                        path=os.path.abspath(os.fspath(source.path)),
+                        file_offset=source.aligned_offset_for(align),
+                        span_bytes=span_bytes,
+                        slot_offset=0,
+                        payload_start=skew,
+                        payload_end=skew + source.nbytes,
+                        identity=source._identity,
+                    )
+                    return self._read_spans((span,), buffer)
 
     def read_spans_into(
         self,
         spans: Sequence[ReadSpan],
         destination: Union[memoryview, bytearray, mmap.mmap],
     ) -> ReadStats:
-        """Read one or more coalesced ReadSpans into a single 4 KiB-aligned buffer."""
+        """Read one or more coalesced ReadSpans into a single aligned buffer."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("direct reader is closed")
             if not spans:
                 return ReadStats()
-            with memoryview(destination).cast("B") as buffer:
-                required = max(span.slot_offset + span.span_bytes for span in spans)
-                if buffer.readonly or len(buffer) < required or buffer_skew(buffer):
+            with memoryview(destination) as raw:
+                if not raw.c_contiguous:
                     raise ValueError("destination must be writable, aligned, and large enough")
-                for span in spans:
-                    if (
-                        span.file_offset % ALIGNMENT
-                        or span.span_bytes % ALIGNMENT
-                        or span.slot_offset % ALIGNMENT
-                    ):
-                        raise ValueError("ReadSpan offsets and lengths must be 4096-byte aligned")
-                return self._read_spans(spans, buffer)
+                with raw.cast("B") as buffer:
+                    self._validate_spans(spans, buffer)
+                    return self._read_spans(spans, buffer)
 
     def _read_spans(self, spans: Sequence[ReadSpan], buffer: memoryview) -> ReadStats:
         if self._native is not None:
@@ -605,7 +656,7 @@ class DirectReader:
                 count = comp.res
                 received_per_job[idx] += count
                 got = received_per_job[idx]
-                if got < job.payload_end and count > 0 and got % ALIGNMENT == 0:
+                if got < job.payload_end and count > 0 and got % self._alignment == 0:
                     next_active.append(idx)
             active = next_active
 
@@ -741,15 +792,23 @@ class DirectReader:
         """Copy only the requested bytes into an ordinary writable buffer."""
         if not isinstance(source, FileRange):
             source = FileRange(*source)
-        with memoryview(destination).cast("B") as buffer:
-            if buffer.readonly or len(buffer) < source.nbytes:
-                raise ValueError("destination must be writable and large enough")
-            if not source.nbytes:
-                return self.read_aligned_into(source, buffer)
-            with mmap.mmap(-1, source.span) as scratch, memoryview(scratch) as aligned:
-                stats = self.read_aligned_into(source, aligned)
-                buffer[: source.nbytes] = aligned[source.skew : source.skew + source.nbytes]
-                return stats
+        with memoryview(destination) as raw:
+            if not raw.c_contiguous:
+                raise ValueError("destination must be writable, C-contiguous, and large enough")
+            with raw.cast("B") as buffer:
+                if buffer.readonly or len(buffer) < source.nbytes:
+                    raise ValueError("destination must be writable and large enough")
+                if not source.nbytes:
+                    return self.read_aligned_into(source, buffer)
+                align = self._alignment
+                span_bytes = source.span_for(align)
+                skew = source.skew_for(align)
+                with mmap.mmap(-1, span_bytes + align - 1) as scratch, memoryview(scratch) as mem:
+                    start = buffer_skew(mem, align)
+                    with mem[start : start + span_bytes] as aligned:
+                        stats = self.read_aligned_into(source, aligned)
+                        buffer[: source.nbytes] = aligned[skew : skew + source.nbytes]
+                        return stats
 
     def close(self) -> None:
         with self._lock:

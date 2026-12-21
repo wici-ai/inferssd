@@ -27,7 +27,7 @@ from .config import (
     derive_direct_io_config,
     load_storage_profile,
 )
-from .direct_reader import DirectReader, FileRange
+from .direct_reader import DirectReader, FileRange, buffer_skew
 from .native_io import NativeIOBackend, discover_native_io_library
 
 
@@ -49,22 +49,25 @@ def isolated_read(
         chunk = config.chunk_bytes
         assert chunk is not None
         window_bytes = chunk * config.effective_ring_depth
-    if window_bytes <= 0 or window_bytes % config.alignment_bytes:
-        raise ValueError(f"window_bytes must be a positive multiple of {config.alignment_bytes}")
+    align = config.effective_alignment_bytes
+    if window_bytes <= 0 or window_bytes % align:
+        raise ValueError(f"window_bytes must be a positive multiple of {align}")
 
-    capacity = FileRange(path, offset, min(nbytes, window_bytes)).span
+    capacity = FileRange(path, offset, min(nbytes, window_bytes)).span_for(align)
     counts = ReadStats()
     with (
         DirectReader(config) as reader,
-        mmap.mmap(-1, capacity) as scratch,
+        mmap.mmap(-1, capacity + align - 1) as scratch,
         memoryview(scratch) as raw,
     ):
-        active_backend = reader.active_backend
-        start = perf_counter()
-        for relative in range(0, nbytes, window_bytes):
-            source = FileRange(path, offset + relative, min(window_bytes, nbytes - relative))
-            counts += reader.read_aligned_into(source, raw)
-        elapsed = perf_counter() - start
+        skew = buffer_skew(raw, align)
+        with raw[skew : skew + capacity] as aligned:
+            active_backend = reader.active_backend
+            start = perf_counter()
+            for relative in range(0, nbytes, window_bytes):
+                source = FileRange(path, offset + relative, min(window_bytes, nbytes - relative))
+                counts += reader.read_aligned_into(source, aligned)
+            elapsed = perf_counter() - start
     return {
         "path": str(path),
         "offset": offset,

@@ -20,6 +20,7 @@ from .config import (
     TelemetrySummary,
     derive_courier_config,
     derive_direct_io_config,
+    effective_alignment,
     load_storage_profile,
     select_storage_entry,
 )
@@ -102,6 +103,7 @@ __all__ = [
     "derive_courier_config",
     "derive_direct_io_config",
     "discover_native_io_library",
+    "effective_alignment",
     "load_storage_profile",
     "locate_tensor",
     "parse_nvidia_smi_csv",
