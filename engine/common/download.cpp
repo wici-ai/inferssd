@@ -908,6 +908,26 @@ static std::vector<hf_option> list_hf_options(const hf_cache::hf_files & all) {
     return options;
 }
 
+// Every complete draft-role set in a listing (MTP heads, draft models, DFlash and the like), one GGUF or every shard
+// of one split, in listing order. Which of them a launch drafts with is the launch's to decide.
+static std::vector<hf_cache::hf_files> list_hf_drafts(const hf_cache::hf_files & all) {
+    std::vector<hf_cache::hf_files> drafts;
+    for (const auto & f : all) {
+        if (!gguf_filename_is_model(f.path) || gguf_filename_role(f.path) != common_hf_file_role::draft) {
+            continue;
+        }
+        const auto split = get_gguf_split_info(f.path);
+        if (split.count > 1 && split.index != 1) {
+            continue;
+        }
+        auto shards = get_split_files(all, f);
+        if (!shards.empty()) {
+            drafts.push_back(std::move(shards));
+        }
+    }
+    return drafts;
+}
+
 static hf_plan get_hf_plan(const common_params_model & model,
                            const common_download_opts & opts,
                            bool download_mmproj) {
@@ -980,7 +1000,11 @@ bool common_print_hf_options() {
             options.push_back({{"quant", option.quant}, {"model", paths(option.model_files)},
                 {"projector", paths(option.projector_files)}});
         }
-        std::cout << json{{"options", options}}.dump(-1, ' ', true) << '\n';
+        auto drafts = json::array();
+        for (const auto & draft : list_hf_drafts(files)) {
+            drafts.push_back({{"files", paths(draft)}});
+        }
+        std::cout << json{{"options", options}, {"drafts", drafts}}.dump(-1, ' ', true) << '\n';
         return true;
     } catch (const std::exception & error) {
         fprintf(stderr, "error: %s\n", error.what());

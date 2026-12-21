@@ -327,27 +327,34 @@ def test_native_hub_selector_on_the_packaged_entry_point():
 
 def test_native_options_sends_the_listing_to_the_engine_query(monkeypatch):
     names = ["Model-Q8_0.gguf", "mmproj-F16.gguf", "mtp-Model-Q8_0.gguf"]
-    options = [{"quant": "Q8_0", "model": [names[0]], "projector": [names[1]]}]
-    runner = Mock(
-        return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"options": options}))
-    )
+    answer = {
+        "options": [{"quant": "Q8_0", "model": [names[0]], "projector": [names[1]]}],
+        "drafts": [{"files": [names[2]]}],
+    }
+    runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(answer)))
     monkeypatch.setattr(hub, "run_captured", runner)
-    assert hub.native_options("engine", names) == options
+    assert hub.native_options("engine", names) == answer
     assert runner.call_args.args == (["engine", "--ssd-hub-options"],)
     assert json.loads(runner.call_args.kwargs["input_text"]) == {"files": names}
 
 
+OPTION = {"quant": "Q8_0", "model": ["Model-Q8_0.gguf"], "projector": []}
+
+
 @pytest.mark.parametrize(
-    "option",
+    "answer",
     [
-        {"quant": "Q8_0", "model": ["missing.gguf"], "projector": []},
-        {"quant": "Q8_0", "model": [], "projector": []},
-        {"quant": "Q8_0", "model": ["Model-Q8_0.gguf"], "projector": ["missing.gguf"]},
-        {"model": ["Model-Q8_0.gguf"], "projector": []},
+        {"options": [{**OPTION, "model": ["missing.gguf"]}], "drafts": []},
+        {"options": [{**OPTION, "model": []}], "drafts": []},
+        {"options": [{**OPTION, "projector": ["missing.gguf"]}], "drafts": []},
+        {"options": [{"model": ["Model-Q8_0.gguf"], "projector": []}], "drafts": []},
+        {"options": [OPTION], "drafts": [{"files": ["missing.gguf"]}]},
+        {"options": [OPTION], "drafts": [{"files": []}]},
+        {"options": [OPTION]},
     ],
 )
-def test_native_options_rejects_files_the_listing_does_not_hold(monkeypatch, option):
-    reply = SimpleNamespace(returncode=0, stdout=json.dumps({"options": [option]}))
+def test_native_options_rejects_files_the_listing_does_not_hold(monkeypatch, answer):
+    reply = SimpleNamespace(returncode=0, stdout=json.dumps(answer))
     monkeypatch.setattr(hub, "run_captured", Mock(return_value=reply))
     with pytest.raises(ValueError, match="invalid engine model options"):
         hub.native_options("engine", ["Model-Q8_0.gguf"])
@@ -387,18 +394,21 @@ def ready_app(tmp_path, monkeypatch):
 
 
 def test_model_options_prints_the_engines_options(ready_app, monkeypatch, tmp_path, capsys):
-    names = ["Model-Q8_0.gguf", "README.md"]
-    options = [{"quant": "Q8_0", "model": names[:1], "projector": []}]
-    query = Mock(return_value=options)
+    names = ["Model-Q8_0.gguf", "mtp-Model-Q8_0.gguf", "README.md"]
+    answer = {
+        "options": [{"quant": "Q8_0", "model": names[:1], "projector": []}],
+        "drafts": [{"files": names[1:2]}],
+    }
+    query = Mock(return_value=answer)
     monkeypatch.setattr(command, "native_options", query)
     listing = tmp_path / "listing.json"
     listing.write_text(json.dumps({"files": names}))
     assert main(["model-options", str(listing)]) == 0
-    assert capsys.readouterr().out == json.dumps({"options": options}, separators=(",", ":")) + "\n"
+    assert capsys.readouterr().out == json.dumps(answer, separators=(",", ":")) + "\n"
     assert query.call_args.args == (str(tmp_path / "server"), names)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"files": names})))
     assert main(["model-options", "-"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"options": options}
+    assert json.loads(capsys.readouterr().out) == answer
     listing.write_text(json.dumps(names))
     with pytest.raises(SystemExit) as error:
         main(["model-options", str(listing)])

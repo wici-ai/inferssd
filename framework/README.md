@@ -18,7 +18,7 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 | `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
 | `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
 | `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/reference/machine-profile.md) |
-| `inferssd model-options` | The file names of a folder or a Hugging Face repository, as JSON | Each model they hold, with its files, the tag that selects it and its vision projector; see [models in a file listing](../docs/reference/model-options.md) |
+| `inferssd model-options` | The file names of a folder or a Hugging Face repository, as JSON | Each model they hold, with its files, the tag that selects it and its vision projector, and their draft-role files; see [models in a file listing](../docs/reference/model-options.md) |
 
 ## Settings and launch choices
 

@@ -4,7 +4,8 @@
 
 A desktop app that lets a person add a model, from a folder on their computer or from a Hugging Face
 repository, needs to know which files make up a model: which GGUFs are main weights, how shards group into one
-set, which quantizations there are and which vision projector goes with each. The engine already decides this
+set, which quantizations there are, which vision projector goes with each, and which files are draft or
+multi-token-prediction heads a person may download with them. The engine already decides this
 when it downloads with `-hf`, so it answers the question for a host too, from a list of file names, and the host
 keeps no copy of the rules.
 
@@ -26,7 +27,8 @@ The command prints one line of JSON and exits 0:
 
 ```json
 {"options":[{"quant":"Q8_0","model":["Model-Q8_0.gguf"],"projector":["mmproj-Model-F16.gguf"]},
-            {"quant":"Q4_0","model":["Q4_0/Model-Q4_0-00001-of-00002.gguf","Q4_0/Model-Q4_0-00002-of-00002.gguf"],"projector":["mmproj-Model-F16.gguf"]}]}
+            {"quant":"Q4_0","model":["Q4_0/Model-Q4_0-00001-of-00002.gguf","Q4_0/Model-Q4_0-00002-of-00002.gguf"],"projector":["mmproj-Model-F16.gguf"]}],
+ "drafts":[{"files":["mtp-Model-Q4_0.gguf"]}]}
 ```
 
 It reads no file and makes no network request: a host lists a folder or a repository itself and gives the names.
@@ -58,4 +60,15 @@ Attachments are left out of the options on purpose: the engine loads an Engram o
 when the launch names it with `--shard`/`--ple`, never by finding it beside the model, so a host that adds a
 model from its options gets the model the engine would load from `-m` alone.
 
-A listing with no main weights gives `{"options":[]}`.
+## Drafts
+
+`drafts` lists every complete set of draft-role files in the listing, one GGUF or every shard of one split, in
+the order the listing gives their first files, each as `{"files": [...]}` with the first shard first. A file has
+the draft role by the same name rules as above (`mtp-`, `draft-`, `dspark`, `dflash`, `dflash2`, `eagle3`,
+`lilicorr`, a `gemma-4-…-assistant-` file), the role the downloader selects from a `--spec-draft-hf` repository.
+
+The list belongs to the listing, not to an option: the query does not say which draft goes with which
+quantization, nor whether one will make decoding faster. A host that downloads drafts keeps each at its path in
+the listing, beside the model's own files, and the launch decides which of the drafts it finds it uses.
+
+A listing with no main weights gives `"options":[]`, and one with no draft-role files `"drafts":[]`.

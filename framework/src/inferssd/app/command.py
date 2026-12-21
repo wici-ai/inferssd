@@ -110,8 +110,8 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         "model-options",
         help="list the models a folder's or repository's GGUF files hold, as JSON",
         description="Read the names of one folder's or repository's files and print each model "
-        "they hold: its files, the tag that selects it and its vision projector (see "
-        "docs/reference/model-options.md).",
+        "they hold, with its files, the tag that selects it and its vision projector, and their "
+        "draft-role files (see docs/reference/model-options.md).",
     )
     options.add_argument(
         "listing",
@@ -180,8 +180,8 @@ def model_options(args: argparse.Namespace) -> int:
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError("engine not installed; run the installer or pass --resources FILE")
-    options = native_options(read_resources(resources).binary, files)
-    print(json.dumps({"options": options}, separators=(",", ":")))
+    answer = native_options(read_resources(resources).binary, files)
+    print(json.dumps(answer, separators=(",", ":")))
     return 0
 
 

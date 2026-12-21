@@ -102,8 +102,8 @@ def native_plan(
     return model, projector
 
 
-def native_options(binary: str, names: Sequence[str]) -> list[dict[str, object]]:
-    """Ask the installed engine which models the files NAMES hold.
+def native_options(binary: str, names: Sequence[str]) -> dict[str, list[dict[str, object]]]:
+    """Ask the installed engine which models and draft-role files the files NAMES hold.
 
     See docs/reference/model-options.md.
     """
@@ -121,22 +121,32 @@ def native_options(binary: str, names: Sequence[str]) -> list[dict[str, object]]
         )
     value = json.loads(result.stdout)
     options = value.get("options") if isinstance(value, dict) else None
-    if not isinstance(options, list):
-        raise ValueError("invalid engine model options")
+    drafts = value.get("drafts") if isinstance(value, dict) else None
     available = set(names)
-    for option in options:
-        if (
+
+    def listed(files: object, nonempty: bool) -> bool:
+        return (
+            isinstance(files, list)
+            and (bool(files) or not nonempty)
+            and all(isinstance(name, str) and name in available for name in files)
+        )
+
+    if (
+        not isinstance(options, list)
+        or not isinstance(drafts, list)
+        or any(
             not isinstance(option, dict)
             or not isinstance(option.get("quant"), str)
-            or not option.get("model")
-            or any(
-                not isinstance(files, list)
-                or any(not isinstance(name, str) or name not in available for name in files)
-                for files in (option.get("model"), option.get("projector"))
-            )
-        ):
-            raise ValueError("invalid engine model options")
-    return options
+            or not listed(option.get("model"), True)
+            or not listed(option.get("projector"), False)
+            for option in options
+        )
+        or any(
+            not isinstance(draft, dict) or not listed(draft.get("files"), True) for draft in drafts
+        )
+    ):
+        raise ValueError("invalid engine model options")
+    return {"options": options, "drafts": drafts}
 
 
 def download(
