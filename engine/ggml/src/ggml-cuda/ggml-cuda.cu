@@ -2685,9 +2685,17 @@ static void ggml_cuda_op_mul_mat(
         if (ne00 % MATRIX_ROW_PADDING != 0 && ggml_is_quantized(src0->type) && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE && src0->view_src == nullptr) {
             GGML_ASSERT(ggml_is_contiguously_allocated(src0));
             GGML_ASSERT(!src0->view_src);
-            const size_t nbytes_data    = ggml_row_size(src0->type, (dev[id].row_high - dev[id].row_low)*ne00);
             const size_t nbytes_padding = ggml_row_size(src0->type, MATRIX_ROW_PADDING - ne00 % MATRIX_ROW_PADDING);
-            CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, nbytes_padding, stream));
+            if (split) {
+                const size_t nbytes_data = ggml_row_size(src0->type, (dev[id].row_high - dev[id].row_low)*ne00);
+                CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, nbytes_padding, stream));
+            } else if (src0_is_contiguous) {
+                const size_t nbytes_data = ggml_nbytes(src0);
+                const size_t size_alloc  = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
+                if (size_alloc > nbytes_data) {
+                    CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, std::min(nbytes_padding, size_alloc - nbytes_data), stream));
+                }
+            }
         }
 
         if (src1_on_device && src1_is_contiguous) {
