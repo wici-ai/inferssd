@@ -84,6 +84,8 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+
+    float swiglu_clamp = 0.0f;
     std::unordered_set<int32_t> vision_feature_layer;
     int32_t attn_window_size = 0;
     int32_t n_wa_pattern = 0;
@@ -132,6 +134,17 @@ struct clip_hparams {
         image_min_pixels = static_cast<int32_t>(static_cast<uint64_t>(min_tok) * patch_area);
         image_max_pixels = static_cast<int32_t>(static_cast<uint64_t>(max_tok) * patch_area);
         warmup_image_size = static_cast<int32_t>(std::sqrt(image_max_pixels));
+    }
+
+    // used by longest_edge preprocessor (no model-specific value for min/max tokens)
+    void set_limit_image_tokens() {
+        const int patch_area = patch_size * patch_size * n_merge * n_merge;
+        if (custom_image_min_tokens > 0) {
+            image_min_pixels = custom_image_min_tokens * patch_area;
+        }
+        if (custom_image_max_tokens > 0) {
+            image_max_pixels = custom_image_max_tokens * patch_area;
+        }
     }
 
     void set_warmup_n_tokens(int n_tokens) {
