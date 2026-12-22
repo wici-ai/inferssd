@@ -874,8 +874,10 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::
         if (!bmp.ptr) {
             throw std::runtime_error("Failed to load image or audio file");
         }
-        // calculate bitmap hash (for KV caching)
-        std::string hash = fnv_hash(bmp.data(), bmp.n_bytes());
+        // calculate bitmap hash (for KV caching); the size is part of it, as images of other sizes can hold the
+        // same bytes (one color, say) and give as many tokens
+        std::string hash = fnv_hash(bmp.data(), bmp.n_bytes()) + ":" + std::to_string(bmp.nx()) + "x" +
+                std::to_string(bmp.ny());
         bmp.set_id(hash.c_str());
         bitmaps.entries.push_back(std::move(bmp));
     }

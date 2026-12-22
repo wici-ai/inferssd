@@ -1752,11 +1752,11 @@ static void write_mlp_projector(const fs::path & path, int n_embd) {
     require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "could not write the projector fixture");
 }
 
-// A 2 x 2 image of one shade, as a binary PPM file.
-static raw_buffer gray_image(uint8_t shade) {
-    const std::string header = "P6\n2 2\n255\n";
+// An image of one shade, 2 x 2 unless given, as a binary PPM file.
+static raw_buffer gray_image(uint8_t shade, int nx = 2, int ny = 2) {
+    const std::string header = "P6\n" + std::to_string(nx) + " " + std::to_string(ny) + "\n255\n";
     raw_buffer image(header.begin(), header.end());
-    image.insert(image.end(), 2 * 2 * 3, shade);
+    image.insert(image.end(), (size_t) nx * ny * 3, shade);
     return image;
 }
 
@@ -1771,6 +1771,7 @@ static void test_image_prompt_states(const fs::path & work) {
     constexpr int n_shared = 64;
     server_tokens first_image;
     server_tokens other_image;
+    server_tokens wide_image; // the same pixel bytes as first_image's, 4 x 1
     {
         llama_model_ptr model = make_dsv41_model(model_path);
         write_mlp_projector(mmproj_path, llama_model_n_embd_inp(model.get()));
@@ -1783,6 +1784,7 @@ static void test_image_prompt_states(const fs::path & work) {
         const std::string text = std::string(150, 'a') + mtmd_default_marker() + std::string(12, 'q');
         first_image = process_mtmd_prompt(mctx.get(), text, { gray_image(40) });
         other_image = process_mtmd_prompt(mctx.get(), text, { gray_image(200) });
+        wide_image  = process_mtmd_prompt(mctx.get(), text, { gray_image(40, 4, 1) });
     }
     const int n_prompt = (int) first_image.size();
     int n_image = 0;
@@ -1796,6 +1798,9 @@ static void test_image_prompt_states(const fs::path & work) {
     require(first_image.has_mtmd && n_image > n_shared && n_after > n_image && n_after < n_prompt &&
             (int) other_image.size() == n_prompt && (int) first_image.get_common_prefix(other_image) == n_image,
             "the prompts must be text, one image and text, and part at the image");
+    // an image of another size is another image, even with the same bytes and as many tokens
+    require((int) wide_image.size() == n_prompt && (int) first_image.get_common_prefix(wide_image) == n_image,
+            "an image of other dimensions with the same pixel bytes must not match the first image");
 
     common_params params;
     params.model.path = model_path.string();
