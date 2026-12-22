@@ -2368,6 +2368,15 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src        = tmpl.source();
+    if (inferssd::chat::is_inkling_template(src)) {
+        // renders the media marker parts as text parts, so this call does not come back here
+        auto media = inferssd::chat::inkling_media(inputs, [tmpls](const common_chat_templates_inputs & text_inputs) {
+            return common_chat_templates_apply_jinja(tmpls, text_inputs);
+        });
+        if (media) {
+            return *media;
+        }
+    }
     const auto & caps       = tmpl.original_caps();
     params.messages         = render_message_to_json(inputs.messages, tmpl.original_caps());
     params.tool_choice      = inputs.tool_choice;

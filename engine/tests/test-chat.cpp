@@ -5087,6 +5087,70 @@ static void test_reka_edge_common_path() {
     }
 }
 
+// Inkling gives each image a message block of its own, <|message_user|><|content_image|>...<|end_message|>: the prompt
+// holds <|message_user|>, the media marker and <|end_message|>, and mtmd puts <|content_image|> before the image. Text
+// parts keep a <|content_text|> block each.
+static void test_inkling_media_blocks() {
+    printf("[%s]\n", __func__);
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling-2-Mini.jinja");
+    const std::string M = "<__media_test__>";
+    const std::string U = "<|message_user|>";
+    const std::string T = "<|content_text|>";
+    const std::string E = "<|end_message|>";
+
+    const auto render = [&](const std::vector<std::pair<std::string, std::string>> & parts, bool prompt_only) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            common_chat_msg_content_part part;
+            part.type = type;
+            part.text = text;
+            msg.content_parts.push_back(part);
+        }
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg };
+        inputs.prompt_only = prompt_only;
+        return common_chat_templates_apply(tmpls.get(), inputs);
+    };
+    const auto assert_span_at = [](const common_chat_params & params, const std::string & text) {
+        const size_t pos = params.prompt.find(text);
+        const bool found = pos != std::string::npos && std::any_of(params.prompt_input_spans.begin(),
+            params.prompt_input_spans.end(), [&](const llama_tokenize_input_span & span) {
+                return size_t(span.offset) == pos && size_t(span.length) == text.size();
+            });
+        if (!found) {
+            throw std::runtime_error("no input span for '" + text + "' in: " + params.prompt);
+        }
+    };
+
+    const std::vector<std::pair<std::string, std::string>> with_images = {
+        { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } };
+    const auto full = render(with_images, false);
+    const std::string blocks = U + T + "Describe" + E + U + M + E + U + M + E + U + T + "briefly" + E;
+    if (full.prompt.find(blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling image blocks: expected " + blocks + " in: " + full.prompt);
+    }
+    assert_span_at(full, "Describe");
+    assert_span_at(full, M);
+    assert_span_at(full, "briefly");
+
+    // the prompt-only render of the prefix cache gives the same prompt and spans
+    const auto probe = render(with_images, true);
+    assert_equals(full.prompt, probe.prompt);
+    assert_equals(full.prompt_input_spans.size(), probe.prompt_input_spans.size());
+    for (size_t i = 0; i < full.prompt_input_spans.size(); ++i) {
+        assert_equals(full.prompt_input_spans[i].offset, probe.prompt_input_spans[i].offset);
+        assert_equals(full.prompt_input_spans[i].length, probe.prompt_input_spans[i].length);
+    }
+
+    // a text-only request keeps one block per part
+    const auto text_only = render({ { "text", "Describe" }, { "text", "briefly" } }, false);
+    const std::string text_blocks = U + T + "Describe" + E + U + T + "briefly" + E;
+    if (text_only.prompt.find(text_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling text blocks: expected " + text_blocks + " in: " + text_only.prompt);
+    }
+}
+
 // Test the developer role to system workaround with a simple mock template
 static void test_developer_role_to_system_workaround() {
     LOG_DBG("%s\n", __func__);
@@ -5573,6 +5637,7 @@ int main(int argc, char ** argv) {
         test_responses_user_context();
         test_anthropic_system_messages();
         test_reka_edge_common_path();
+        test_inkling_media_blocks();
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();

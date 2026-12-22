@@ -27,4 +27,9 @@ common_chat_params deepseek(const common_chat_template &, const autoparser::gene
     bool v41, services);
 common_chat_params muse(const common_chat_template &, const autoparser::generation_params &, services);
 common_chat_params inkling(const common_chat_template &, const autoparser::generation_params &, services);
+// Inkling gives an image its own message block, <|message_user|><|content_image|>...<|end_message|>, and its template
+// raises on a media marker part. Render each media marker part as a text part, which makes it a block of its own, and
+// drop the <|content_text|> that opens that block: mtmd puts <|content_image|> there. nullopt without media markers.
+std::optional<common_chat_params> inkling_media(const common_chat_templates_inputs & inputs,
+    const std::function<common_chat_params(const common_chat_templates_inputs &)> & apply);
 }} // namespace inferssd::chat
