@@ -135,7 +135,8 @@ static const std::array<llama_token, 2> DSV41_ENGRAM_DEAD_TOKENS = { 5, 70 };
 
 // n_nextn NextN blocks follow the model's blocks in the file, which counts them in block_count and
 // sizes its per-block metadata for them too.
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_ctx = 128, const uint32_t n_nextn = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_ctx = 128, const uint32_t n_nextn = 0,
+        const bool uniform_ssd_experts = false) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
 
@@ -222,7 +223,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         n_embd  = 128;
         n_head  = 4;
-        n_ff    = 24;
+        // SSD expert fixtures quantize weights to Q8_0 (block size 32); keep the default 24 for non-SSD tests.
+        n_ff    = uniform_ssd_experts ? 32 : 24;
         n_layer = 3;
     }
 
@@ -628,11 +630,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (moe) {
         if (arch == LLM_ARCH_ERGO) {
             std::vector<uint32_t> expert_widths(n_block, n_ff);
-            expert_widths[1] = n_ff / 2;
+            if (!uniform_ssd_experts) {
+                expert_widths[1] = n_ff / 2;
+            }
             ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
         } else if (arch == LLM_ARCH_MAION_CODER) {
-            std::vector<uint32_t> expert_widths = {n_ff, n_ff / 2, n_ff, n_ff};
-            expert_widths.resize(n_block, n_ff);
+            std::vector<uint32_t> expert_widths(n_block, n_ff);
+            if (!uniform_ssd_experts && expert_widths.size() > 1) {
+                expert_widths[1] = n_ff / 2;
+            }
             ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
         } else {
             ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
@@ -5055,11 +5061,14 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             const std::string & path;
             ~remove_file() { std::remove(path.c_str()); }
         } cleanup{path};
-        gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true);
+        gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true, /* n_ctx */ 128, /* n_nextn */ 0,
+            /* uniform_ssd_experts */ true);
         auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
         // The model with its routed experts as Q8_0 (the SSD path serves quantized ones), strong enough that the logits
         // show any difference in them, or (idle) without a down projection: what the others are told from.
+        bool unquantized_experts = false;
         const auto write = [&](bool idle) {
+            if (!idle) { unquantized_experts = false; }
             gguf_context_ptr out(gguf_init_empty());
             gguf_set_kv(out.get(), kv.get());
             size_t bytes = 0;
@@ -5081,6 +5090,9 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
                         v = zero ? 0.0f : experts ? 100.0f*v : 1.0f + 20.0f*v;
                     }
                     const bool q8 = experts && t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
+                    if (experts && !q8 && !idle) {
+                        unquantized_experts = true;
+                    }
                     ggml_tensor * c = ggml_new_tensor(changed.get(), q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32, GGML_MAX_DIMS, t->ne);
                     ggml_set_name(c, named.first.c_str());
                     if (q8) {
@@ -5097,9 +5109,20 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             }
         };
         int slots = 0, on_cpu = 0;
-        enum class run_status { ok, non_causal, not_deferred, failed };
+        enum class run_status { ok, non_causal, not_deferred, load_failed, context_failed, decode_failed };
+        const auto status_name = [](run_status s) -> const char * {
+            switch (s) {
+                case run_status::ok:             return "ok";
+                case run_status::non_causal:     return "non_causal";
+                case run_status::not_deferred:   return "not_deferred";
+                case run_status::load_failed:    return "load_failed";
+                case run_status::context_failed: return "context_failed";
+                case run_status::decode_failed:  return "decode_failed";
+            }
+            return "unknown";
+        };
         const auto run = [&](bool ssd, run_status & status) -> std::vector<float> {
-            status = run_status::failed;
+            status = run_status::load_failed;
             llama_model_params mparams = llama_model_default_params();
             mparams.progress_callback = silent_model_load_progress;
             ggml_backend_dev_t devices[] = { device, nullptr };
@@ -5139,6 +5162,7 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
                     throw std::runtime_error(std::string("failed to create SSD options: ") + error);
                 }
             }
+            status = run_status::context_failed;
             llama_context_params cparams = get_ctx_params(false);
             cparams.n_threads = cparams.n_threads_batch = 4;
             cparams.ssd_options = options.get();
@@ -5157,6 +5181,7 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             if (!c) {
                 return {};
             }
+            status = run_status::decode_failed;
             std::vector<float> logits;
             size_t at = 0;
             for (const step & s : steps) {
@@ -5178,10 +5203,10 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
                     throw std::runtime_error("failed to end a prompt");
                 }
             }
-            status = logits.empty() ? run_status::failed : run_status::ok;
+            status = logits.empty() ? run_status::decode_failed : run_status::ok;
             return logits;
         };
-        run_status idle_status = run_status::failed, expected_status = run_status::failed, got_status = run_status::failed;
+        run_status idle_status = run_status::load_failed, expected_status = run_status::load_failed, got_status = run_status::load_failed;
         write(/* idle */ true);
         const std::vector<float> idle = run(false, idle_status);
         if (idle_status == run_status::non_causal) {
@@ -5197,8 +5222,9 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             continue;
         }
         if (idle_status != run_status::ok || expected_status != run_status::ok || got_status != run_status::ok) {
-            printf("%s: %s: unexpected failure (idle=%d expected=%d ssd=%d) -> FAIL\n", __func__,
-                llm_arch_name(arch), int(idle_status), int(expected_status), int(got_status));
+            printf("%s: %s: unexpected failure (idle=%s expected=%s ssd=%s unquantized_experts=%d) -> FAIL\n", __func__,
+                llm_arch_name(arch), status_name(idle_status), status_name(expected_status), status_name(got_status),
+                int(unquantized_experts));
             ++failures;
             continue;
         }
