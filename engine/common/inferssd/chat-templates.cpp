@@ -619,4 +619,29 @@ std::optional<common_chat_params> inkling_media(const common_chat_templates_inpu
     return data;
 }
 
+void inkling_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
+        const std::string & marker) {
+    if (marker.empty() || !is_inkling_template(common_chat_templates_source(tmpls))) {
+        return;
+    }
+    for (auto & msg : msgs) {
+        if (msg.content.find(marker) == std::string::npos) {
+            continue;
+        }
+        const std::string content = std::move(msg.content);
+        msg.content.clear();
+        size_t begin = 0;
+        for (size_t pos = content.find(marker); pos != std::string::npos; pos = content.find(marker, begin)) {
+            if (pos > begin) {
+                msg.content_parts.push_back({ "text", content.substr(begin, pos - begin) });
+            }
+            msg.content_parts.push_back({ "media_marker", marker });
+            begin = pos + marker.size();
+        }
+        if (begin < content.size()) {
+            msg.content_parts.push_back({ "text", content.substr(begin) });
+        }
+    }
+}
+
 }} // namespace inferssd::chat

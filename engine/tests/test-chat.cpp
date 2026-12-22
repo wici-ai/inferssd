@@ -13,6 +13,7 @@
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
+#include "inferssd/chat-templates.h"
 #include "log.h"
 
 #include <algorithm>
@@ -5153,6 +5154,29 @@ static void test_inkling_media_blocks() {
         throw std::runtime_error("Inkling text blocks: expected " + text_blocks + " in: " + text_only.prompt);
     }
 
+    // llama-cli writes the media marker and the text of its message into one string: the image gets the block a
+    // server request gives it, and the caption a block of its own
+    const auto cli = [&](const common_chat_templates * t, const std::string & content) {
+        common_chat_msg msg;
+        msg.role    = "user";
+        msg.content = content;
+        std::vector<common_chat_msg> msgs = { msg };
+        inferssd::chat::inkling_media_parts(t, msgs, M);
+        return msgs;
+    };
+    common_chat_templates_inputs cli_inputs;
+    cli_inputs.messages = cli(tmpls.get(), M + "caption");
+    const auto from_cli = common_chat_templates_apply(tmpls.get(), cli_inputs);
+    const std::string cli_blocks = U + M + E + U + T + "caption" + E;
+    if (from_cli.prompt.find(cli_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling CLI image blocks: expected " + cli_blocks + " in: " + from_cli.prompt);
+    }
+    assert_same_render(render({ { "media_marker", M }, { "text", "caption" } }, false), from_cli);
+
+    // a CLI message without a marker keeps its string, and so does a message for another template
+    assert_equals(std::string("caption"), cli(tmpls.get(), "caption").at(0).content);
+    auto deepseek = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
+    assert_equals(M + "caption", cli(deepseek.get(), M + "caption").at(0).content);
 }
 
 // DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
