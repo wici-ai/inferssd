@@ -5355,11 +5355,10 @@ static void test_prompt_only() {
     }
 }
 
-// Every template the repository ships takes the requests coding agents send and builds the grammar their tools ask
-// for: Claude Code's tool-result turn (/v1/messages: 12 tools, tool_use and tool_result history) and Codex CLI's
-// (/v1/responses: a function call and its output), from the end-to-end suite's versioned traces. A template the
-// engine's Jinja cannot run, or a tool schema the grammar cannot express (Claude Code's Workflow tool asks for a
-// 524288-character string), fails here without a model. Templates without tool support are left out.
+// Render the end-to-end suite's tool-result turns on bundled templates and parse any tool grammar the server emits.
+// Claude Code sends 12 tools with tool_use and tool_result history to /v1/messages. Codex CLI sends a function call
+// and its output to /v1/responses. This catches Jinja errors and unparseable grammars without a model, including
+// regressions on the 524288-character limit in Claude Code's Workflow schema. Skip templates without tool support.
 //
 // The pairs below fail today, each for the reason given, and are to be fixed: each must still fail with its reason,
 // so that another failure does not hide behind it, and a pair that passes must be removed from the list.
@@ -5406,8 +5405,13 @@ static void test_bundled_templates_take_client_traces() {
         { "Codex CLI", server_chat_convert_responses_to_chatcmpl(codex_body, codex_agent) },
     };
 
+    // Match read_file when running the executable from a build directory directly under engine.
+    std::filesystem::path template_dir = "models/templates";
+    if (!std::filesystem::is_directory(template_dir)) {
+        template_dir = ".." / template_dir;
+    }
     std::vector<std::filesystem::path> paths;
-    for (const auto & entry : std::filesystem::directory_iterator("models/templates")) {
+    for (const auto & entry : std::filesystem::directory_iterator(template_dir)) {
         if (entry.path().extension() == ".jinja") {
             paths.push_back(entry.path());
         }
@@ -5418,7 +5422,7 @@ static void test_bundled_templates_take_client_traces() {
                                  std::to_string(paths.size()));
     }
 
-    // The error a template gives for a client's request, or "" when it renders and its grammar parses.
+    // Automatic tool choice can omit the grammar when the parser finds no trigger marker.
     const auto failure_of = [](const server_chat_params & opt, const json & request) -> std::string {
         json                    body = request;
         std::vector<raw_buffer> files;
@@ -5435,7 +5439,7 @@ static void test_bundled_templates_take_client_traces() {
     size_t with_tools = 0;
     size_t known      = 0;
     for (const auto & [file, reason] : slow_trace_templates) {
-        if (std::find(paths.begin(), paths.end(), std::filesystem::path("models/templates") / file) == paths.end()) {
+        if (std::find(paths.begin(), paths.end(), template_dir / file) == paths.end()) {
             throw std::runtime_error(std::string(file) + " is in slow_trace_templates but not in models/templates");
         }
     }
@@ -5481,8 +5485,8 @@ static void test_bundled_templates_take_client_traces() {
     if (known != std::size(known_trace_failures)) {
         throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
     }
-    std::cout << "[chat] " << with_tools << " templates with tools take the Claude Code and Codex CLI traces, "
-              << known << " known failures, " << std::size(slow_trace_templates) << " left out as slow\n";
+    std::cout << "[chat] Checked " << with_tools << " templates against Claude Code and Codex CLI traces, "
+              << known << " known template/client failures, " << std::size(slow_trace_templates) << " left out as slow\n";
 }
 
 int main(int argc, char ** argv) {
