@@ -831,13 +831,18 @@ def _validate_responses_stream(
     require_cache_hit=False,
     min_cached_tokens=None,
     require_streamed_text_match=False,
+    allow_token_limit=False,
 ):
-    """Validate a complete OpenAI /v1/responses SSE stream: response.created/deltas/response.completed and usage."""
+    """Validate a complete OpenAI /v1/responses SSE stream: response.created/deltas/response.completed and usage.
+
+    A turn that caps its output (allow_token_limit) may instead end in response.incomplete with
+    incomplete_details.reason max_output_tokens, as the Responses API reports a reply cut off there."""
     if not events:
         raise RuntimeError(f"{label} returned zero SSE events")
     stream_id = None
     saw_created = False
     completed = None
+    terminal = None
     saw_output = False
     delta_text_parts = []
     message_item_ids = set()
@@ -861,7 +866,7 @@ def _validate_responses_stream(
             elif stream_id != rid:
                 raise RuntimeError(f"{label} mixed response IDs within one stream: {stream_id!r} vs {rid!r}")
             saw_created = True
-        elif ev_type in ("response.in_progress", "response.completed"):
+        elif ev_type in ("response.in_progress", "response.completed", "response.incomplete"):
             if not saw_created:
                 raise RuntimeError(f"{label} received {ev_type} before response.created")
             resp_obj = chunk.get("response")
@@ -872,8 +877,9 @@ def _validate_responses_stream(
                 raise RuntimeError(f"{label} {ev_type} omitted valid response id: {rid!r}")
             if rid != stream_id:
                 raise RuntimeError(f"{label} mixed response IDs within one stream: {stream_id!r} vs {rid!r}")
-            if ev_type == "response.completed":
+            if ev_type in ("response.completed", "response.incomplete"):
                 completed = resp_obj
+                terminal = ev_type
         elif ev_type == "response.output_item.added":
             if not saw_created:
                 raise RuntimeError(f"{label} received {ev_type} before response.created")
@@ -908,8 +914,11 @@ def _validate_responses_stream(
     if not isinstance(completed, dict):
         raise RuntimeError(f"{label} ended before receiving response.completed")
     status = completed.get("status")
-    if status != "completed":
-        raise RuntimeError(f"{label} ended with non-completed status {status!r}")
+    reason = (completed.get("incomplete_details") or {}).get("reason")
+    cut_at_token_limit = (allow_token_limit and terminal == "response.incomplete" and status == "incomplete"
+                          and reason == "max_output_tokens")
+    if not cut_at_token_limit and (terminal != "response.completed" or status != "completed"):
+        raise RuntimeError(f"{label} ended in {terminal} with status {status!r} (incomplete reason {reason!r})")
     output_items = completed.get("output") if isinstance(completed.get("output"), list) else []
     text_parts = []
     has_tool_call = False
@@ -1144,7 +1153,7 @@ def _e2e_codex_cli_trace(cfg):
     t1_body["temperature"] = 0
     t1_body["max_output_tokens"] = n_out
     t1_events, _ = _http_post_sse_events(base_url, endpoint, t1_body, timeout, headers=headers)
-    t1 = _validate_responses_stream(t1_events, label="codex_cli turn1")
+    t1 = _validate_responses_stream(t1_events, label="codex_cli turn1", allow_token_limit=True)
 
     cx_prefix_floor = _prefix_cache_floor(t1["input_tokens"], label="codex_cli turn2")
 
@@ -1158,6 +1167,7 @@ def _e2e_codex_cli_trace(cfg):
         label="codex_cli turn2",
         require_cache_hit=True,
         min_cached_tokens=cx_prefix_floor,
+        allow_token_limit=True,
     )
 
     # Turn 3: real `codex exec --output-schema` (/v1/responses text.format json_schema with \d, \s escapes).
@@ -1626,6 +1636,7 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
         ref_stream = _validate_responses_stream(
             ref_events,
             label="concurrent reference codex_cli turn2",
+            allow_token_limit=True,
         )
         cx_expected_tokens = ref_stream["input_tokens"]
     if cc_t1_tokens is not None and cc_t1_tokens == cx_expected_tokens:
@@ -1677,6 +1688,7 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
                 events,
                 label="concurrent queued codex_cli turn2",
                 expected_input_tokens=cx_expected_tokens,
+                allow_token_limit=True,
             )
         except Exception as exc:
             peer_error["err"] = exc

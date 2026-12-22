@@ -48,6 +48,30 @@ class VerifyLocalTests(unittest.TestCase):
                 verify_local.main(["--candidate-build", ".", "--model", "model", "--only-e2e-scenario", *extra])
             self.assertIn("--only-e2e-scenario requires", err.getvalue())
 
+    def test_responses_stream_accepts_a_token_limit_only_where_a_turn_caps_its_output(self):
+        def stream(terminal, status, reason):
+            response = {"id": "resp-1", "status": status, "output": [
+                {"type": "message", "id": "msg-1", "role": "assistant", "status": status,
+                 "content": [{"type": "output_text", "text": "{\"a\":"}]}],
+                "usage": {"input_tokens": 20, "output_tokens": 16, "total_tokens": 36}}
+            if reason:
+                response["incomplete_details"] = {"reason": reason}
+            return [("response.created", {"type": "response.created", "response": {"id": "resp-1", "status": "in_progress"}}),
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "{\"a\":"}),
+                    (terminal, {"type": terminal, "response": response})]
+        cut = stream("response.incomplete", "incomplete", "max_output_tokens")
+        self.assertEqual(verify_local._validate_responses_stream(cut, label="t", allow_token_limit=True)["status"], "incomplete")
+        with self.assertRaisesRegex(RuntimeError, "response.incomplete with status 'incomplete'"):
+            verify_local._validate_responses_stream(cut, label="t")
+        with self.assertRaisesRegex(RuntimeError, "incomplete reason 'time_limit'"):
+            verify_local._validate_responses_stream(stream("response.incomplete", "incomplete", "time_limit"),
+                                                    label="t", allow_token_limit=True)
+        with self.assertRaisesRegex(RuntimeError, "json_schema structured output did not complete"):
+            verify_local._validate_codex_schema_response(
+                verify_local._validate_responses_stream(cut, label="t", allow_token_limit=True))
+        done = stream("response.completed", "completed", None)
+        self.assertEqual(verify_local._validate_responses_stream(done, label="t", allow_token_limit=True)["status"], "completed")
+
     def test_tool_stream_rejects_incomplete_mixed_and_miscounted_turns(self):
         def read(chunks, done=True):
             return verify_local._read_tool_call([("", c) for c in chunks], done)
