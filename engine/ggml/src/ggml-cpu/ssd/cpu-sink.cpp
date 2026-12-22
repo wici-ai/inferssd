@@ -7340,13 +7340,22 @@ extern "C" int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu
     }
     ++sink->slot_token;
     const int layers = std::min(n, int(sink->layout.n_layers));
-    // On a large RAM cache (> 256 MiB), Token 1 already runs on CPU-sink: measure Token 1's actual
-    // miss/overlap costs before calling settle() and wiring multi-GB Metal buffers so miss-heavy
-    // I/O-bound workloads never pay ~150 ms of wasted page wiring and unwiring.
-    constexpr uint64_t defer_wire_threshold_bytes = 256ULL << 20;
+    // On Token 1, defer settle() and multi-GB Metal page wiring only when deferred experts exceed
+    // resident cache bytes (capacity misses are possible) and speculative wiring costs more than one
+    // graph dispatch pass: Token 1 already runs on CPU-sink, so measure its miss/overlap costs first.
     if (finished_token == 0 && sink->slot_policy.n_layers() > 0 && !sink->slot_policy.initial_evaluated && !cache.mapped()) {
-        if (cache.stats.committed_bytes > defer_wire_threshold_bytes) {
-            sink->slot_policy.initial_deferred = true;
+        uint64_t deferred_expert_bytes = 0;
+        for (int i = 0; i < sink->layout.n_layers; ++i) {
+            const int32_t lid = sink->layout.layers[i].id;
+            const auto cl = std::find_if(cache.layers.begin(), cache.layers.end(),
+                [&](const auto & l) { return l.id == lid; });
+            if (cl != cache.layers.end() && cl->homed) { continue; }
+            const auto & fmt = sink->layout.formats[sink->layout.layers[i].format];
+            const uint64_t expert_bytes = fmt.role[0].bytes + fmt.role[1].bytes + fmt.role[2].bytes;
+            deferred_expert_bytes += expert_bytes * uint64_t(std::max(0, sink->layout.experts));
+        }
+        if (sink->slot_policy.should_defer_initial(cache.stats.committed_bytes, deferred_expert_bytes)) {
+            sink->slot_policy.defer_initial();
             for (int i = 0; i < layers; ++i) {
                 out[i] = {};
                 out[i].prefer_mapped = sink->slot_policy.prefer_mapped(size_t(i), 1);
