@@ -1,4 +1,4 @@
-#include "mtmd-image.h"
+#include "test-mtmd-image-ctx.h"
 
 #include <cmath>
 #include <cstdio>
@@ -6,9 +6,6 @@
 bool test_nemochonk_pixtral_vision();
 
 // Minimal stubs so mtmd-image.cpp can be unit-tested across all platforms (including Windows DLL builds).
-struct clip_ctx {
-    clip_hparams hparams;
-};
 
 struct clip_logger_state g_logger_state = { clip_log_callback_default, nullptr };
 

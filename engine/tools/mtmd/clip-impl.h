@@ -411,6 +411,8 @@ struct dsv4_block_layout {
     int pad_last; // trailing pads
     int n_out;    // total block size, including lead pads and the start/end sentinels
 };
+// up to COMPRESS_PAD_TO - 1 lead pads precede the block (COMPRESS_PAD_TO = 4, see mtmd_tokenizer::add_media)
+static constexpr int dsv4_max_lead_pad = 4 - 1;
 static inline dsv4_block_layout dsv4_get_block_layout(int n_llm_w, int n_llm_h, int lead_pad) {
     dsv4_block_layout bl;
     bl.rows     = n_llm_h + (n_llm_h % 2);

@@ -132,7 +132,9 @@ add_test(NAME qwen4_tokenizer COMMAND test-qwen4-tokenizer)
 set_property(TEST qwen4_tokenizer PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-tokenizer qwen4_tokenizer)
 
-add_executable(test-nemochonk-support test-nemochonk-support.cpp test-nemochonk-support-vision.cpp ../tools/mtmd/mtmd-image.cpp)
+# test-mtmd-image-limits.cpp checks the image token limits of the glm5v, deepseek4v, deepseek41v and inkling2v preprocessors
+add_executable(test-nemochonk-support test-nemochonk-support.cpp test-nemochonk-support-vision.cpp test-mtmd-image-limits.cpp
+               ../tools/mtmd/mtmd-image.cpp)
 target_include_directories(test-nemochonk-support PRIVATE ../tools/mtmd)
 target_link_libraries(test-nemochonk-support PRIVATE llama llama-common ggml-base)
 add_test(NAME nemochonk_support COMMAND test-nemochonk-support)

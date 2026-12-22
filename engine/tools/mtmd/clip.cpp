@@ -1381,23 +1381,9 @@ struct clip_model_loader {
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
-                        hparams.dsv4_max_n_token  = 384;
                         hparams.dsv4_max_wh_ratio = 8;
-                        const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
-                        // handle min/max token counts from CLI
-                        if (hparams.custom_image_min_tokens > 0) {
-                            hparams.image_min_pixels = hparams.custom_image_min_tokens * patch_area;
-                        }
-                        if (hparams.custom_image_max_tokens > 0) {
-                            // the cap is on the whole token block, keep some room for the resize solver
-                            hparams.dsv4_max_n_token = std::max(hparams.custom_image_max_tokens, 16);
-                        }
-                        hparams.image_max_pixels = hparams.dsv4_max_n_token * patch_area;
-                        // a small custom max token count also lowers the min-pixel upscale threshold
-                        hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
-                        // avoid OOM on warmup
-                        const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
-                        hparams.set_warmup_n_tokens(warmup_side * warmup_side);
+                        // a one-cell grid takes 2 rows, start, end and the reserved lead pads
+                        hparams.set_limit_dsv4_tokens(384, dsv4_get_block_layout(1, 1, dsv4_max_lead_pad).n_out);
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK41V:
                     {
@@ -1409,20 +1395,9 @@ struct clip_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
                         // vision_max_n_token = 1024, vision_max_wh_ratio = null (converter asserts both)
-                        hparams.dsv4_max_n_token  = 1024;
                         hparams.dsv4_max_wh_ratio = 0;
-                        const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
-                        if (hparams.custom_image_min_tokens > 0) {
-                            hparams.image_min_pixels = hparams.custom_image_min_tokens * patch_area;
-                        }
-                        if (hparams.custom_image_max_tokens > 0) {
-                            // the cap is on the whole token block (newlines + start/end included)
-                            hparams.dsv4_max_n_token = std::max(hparams.custom_image_max_tokens, 16);
-                        }
-                        hparams.image_max_pixels = hparams.dsv4_max_n_token * patch_area;
-                        hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
-                        const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
-                        hparams.set_warmup_n_tokens(warmup_side * warmup_side);
+                        // the cap is on the whole token block (newlines + start/end included)
+                        hparams.set_limit_dsv4_tokens(1024, dsv41_n_block_tokens(1, 1));
                     } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {

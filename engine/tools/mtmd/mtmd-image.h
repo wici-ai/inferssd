@@ -103,9 +103,12 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
 };
 
 // GLM 5.3 flash, similar to dyn_size, but each edge is aligned up to patch_size*n_merge, and max budget is met by a search over the height with the width scaled proportionally
+// a canvas that still misses a limit takes the aligned grid within both
 struct mtmd_image_preprocessor_glm5v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_glm5v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // padded canvas size (multiples of patch_size*n_merge) for an image of the given size, exposed for tests
+    static clip_image_size get_canvas_size(const clip_hparams & hparams, const clip_image_size & img_size);
 };
 
 // similar to mtmd_image_preprocessor_dyn_size, but resize the image to have longest edge equal to hparams.image_longest_edge, while preserving aspect ratio
@@ -119,6 +122,8 @@ struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
 struct mtmd_image_preprocessor_deepseek4v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseek4v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & orig);
 
 private:
     struct grid_info {
@@ -210,8 +215,10 @@ struct mtmd_image_preprocessor_youtuvl : mtmd_image_preprocessor {
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
-// pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels
+// pad bottom-right to a multiple of patch_size*n_merge; resize only if that padded grid is outside the pixel limits
 struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
     using mtmd_image_preprocessor::mtmd_image_preprocessor;
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // size the image is resized to before the padding (the input size when no resize is needed), exposed for tests
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & input);
 };

@@ -4,6 +4,7 @@
 #include "clip.h"
 #include "clip-impl.h"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <unordered_set>
@@ -120,7 +121,8 @@ struct clip_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
-    void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
+    // pixels of n_tokens merged patches; an --image-*-tokens override can be any int, so the product is checked
+    int32_t image_tokens_to_pixels(int64_t n_tokens) const {
         const uint64_t cur_merge = n_merge <= 0 ? 1u : static_cast<uint64_t>(n_merge);
         const uint64_t patch_step = patch_size > 0 ? static_cast<uint64_t>(patch_size) * cur_merge : 0u;
         const uint64_t max_int = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
@@ -128,27 +130,57 @@ struct clip_hparams {
             throw std::runtime_error("vision patch area overflows int32");
         }
         const uint64_t patch_area = patch_step * patch_step;
-        const int64_t min_tok = custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min;
-        const int64_t max_tok = custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max;
-        if (min_tok < 0 || max_tok < 0 ||
-                static_cast<uint64_t>(min_tok) > max_int / patch_area ||
-                static_cast<uint64_t>(max_tok) > max_int / patch_area) {
-            throw std::runtime_error("vision image pixel limit overflows int32");
+        if (n_tokens < 0 || static_cast<uint64_t>(n_tokens) > max_int / patch_area) {
+            throw std::runtime_error(string_format(
+                "vision image token limit %lld is out of range: at most %llu tokens of %llu pixels fit an int32 pixel count",
+                static_cast<long long>(n_tokens), static_cast<unsigned long long>(max_int / patch_area),
+                static_cast<unsigned long long>(patch_area)));
         }
-        image_min_pixels = static_cast<int32_t>(static_cast<uint64_t>(min_tok) * patch_area);
-        image_max_pixels = static_cast<int32_t>(static_cast<uint64_t>(max_tok) * patch_area);
+        return static_cast<int32_t>(static_cast<uint64_t>(n_tokens) * patch_area);
+    }
+
+    void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
+        const int32_t min_pixels = image_tokens_to_pixels(custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min);
+        const int32_t max_pixels = image_tokens_to_pixels(custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max);
+        image_min_pixels = min_pixels;
+        image_max_pixels = max_pixels;
         warmup_image_size = static_cast<int32_t>(std::sqrt(image_max_pixels));
     }
 
     // used by longest_edge preprocessor (no model-specific value for min/max tokens)
     void set_limit_image_tokens() {
-        const int patch_area = patch_size * patch_size * n_merge * n_merge;
         if (custom_image_min_tokens > 0) {
-            image_min_pixels = custom_image_min_tokens * patch_area;
+            image_min_pixels = image_tokens_to_pixels(custom_image_min_tokens);
         }
         if (custom_image_max_tokens > 0) {
-            image_max_pixels = custom_image_max_tokens * patch_area;
+            image_max_pixels = image_tokens_to_pixels(custom_image_max_tokens);
         }
+    }
+
+    // deepseek4v / deepseek41v: the token cap is on the whole LLM token block, so an explicit cap below
+    // min_block_tokens, the block of a one-cell grid in that layout, fits no image; the minimum stays an upscale
+    // threshold in pixels
+    void set_limit_dsv4_tokens(int32_t default_max_tokens, int32_t min_block_tokens) {
+        dsv4_max_n_token = default_max_tokens;
+        if (custom_image_max_tokens > 0) {
+            if (custom_image_max_tokens < min_block_tokens) {
+                throw std::runtime_error(string_format(
+                    "--image-max-tokens %d is below %d, the token block of the smallest image (one grid cell with its "
+                    "sentinel tokens)", custom_image_max_tokens, min_block_tokens));
+            }
+            dsv4_max_n_token = custom_image_max_tokens;
+        }
+        if (custom_image_min_tokens > 0) {
+            image_min_pixels = image_tokens_to_pixels(custom_image_min_tokens);
+        }
+        image_max_pixels = image_tokens_to_pixels(dsv4_max_n_token);
+        if (custom_image_min_tokens <= 0) {
+            // a small max token count also lowers the model's min-pixel upscale threshold
+            image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        }
+        // avoid OOM on warmup
+        const int warmup_side = static_cast<int>(std::sqrt(static_cast<double>(std::min(256, dsv4_max_n_token))));
+        set_warmup_n_tokens(warmup_side * warmup_side);
     }
 
     void set_warmup_n_tokens(int n_tokens) {

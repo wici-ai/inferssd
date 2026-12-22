@@ -8,6 +8,7 @@
 #include <vector>
 
 bool test_nemochonk_pixtral_vision();
+bool test_mtmd_image_token_limits();
 
 static bool test_tekken_num3() {
     auto run_case = [](const char * pre, const char * text, const std::vector<std::string> & expected_pieces) -> bool {
@@ -197,6 +198,7 @@ int main() {
     llama_backend_init();
     const bool ok = test_tekken_num3() &&
                     test_nemochonk_pixtral_vision() &&
+                    test_mtmd_image_token_limits() &&
                     test_chat_template_model_settings();
     llama_backend_free();
     if (ok) {
