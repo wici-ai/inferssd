@@ -4749,7 +4749,14 @@ private:
                         }
                     }
 
-                    if ((checkpoint_after_decode || slot.prompt.n_tokens() == persist_at) && n_tokens_cur > 0 && !has_mtmd) {
+                    // checkpoint_decoded_prompt() names the states it saves inside these rows by their token count,
+                    // which the memory takes as the positions before them (llama_state_seq_get_data_at), and a slot
+                    // resumes from one at that count. Media decoded in this pass ahead of the rows is part of each
+                    // such state like the text before it, but the count names the state only while every media chunk
+                    // of the prompt takes as many positions as tokens (an M-RoPE image takes fewer).
+                    const bool media_in_step = !has_mtmd || slot.prompt.tokens.pos_next() == slot.prompt.n_tokens();
+                    if ((checkpoint_after_decode || slot.prompt.n_tokens() == persist_at) && n_tokens_cur > 0 &&
+                            media_in_step) {
                         slot.prompt_batch.n0      = slot.prompt.n_tokens() - n_tokens_cur;
                         slot.prompt_batch.n1      = slot.prompt.n_tokens();
                         slot.prompt_batch.row_end = batch.n_tokens;

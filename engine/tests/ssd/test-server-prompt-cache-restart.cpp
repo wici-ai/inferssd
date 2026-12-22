@@ -3,14 +3,17 @@
 #include "inferssd/prompt-cache.h"
 #include "llama-memory.h"
 #include "gguf.h"
+#include "mtmd.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -1503,11 +1506,11 @@ static void test_ssd_streamed_short_chats_persist_shared_prefix(const common_par
 }
 
 // A prompt's cached count after a completion of n_predict tokens, whose output stays in the slot's state.
-static int completion_cached(server_context & server, const llama_tokens & prompt, int n_predict, int n_shared) {
+static int completion_cached(server_context & server, const server_tokens & prompt, int n_predict, int n_shared) {
     auto reader = server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id = reader.get_new_id();
-    task.tokens = server_tokens(prompt, false);
+    task.tokens = prompt.clone();
     task.points.n_shared = n_shared;
     task.params.n_predict = n_predict;
     task.params.stream = false;
@@ -1517,6 +1520,10 @@ static int completion_cached(server_context & server, const llama_tokens & promp
     const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
     require(done != nullptr, "the request did not complete");
     return done->n_prompt_tokens_cache;
+}
+
+static int completion_cached(server_context & server, const llama_tokens & prompt, int n_predict, int n_shared) {
+    return completion_cached(server, server_tokens(prompt, false), n_predict, n_shared);
 }
 
 static llama_tokens tokens_of(std::initializer_list<std::pair<int, llama_token>> runs) {
@@ -1592,6 +1599,235 @@ static void test_swa_conversation_states(const fs::path & work) {
                 ("a conversation left for another must go on from its own state, cached " + std::to_string(cached) +
                  " of " + std::to_string(n_first)).c_str());
     }
+}
+
+// A small DeepSeek-V4.1 model with a byte vocabulary. Its window-only, ratio-2 and ratio-1 layers give a compressed
+// cache that cannot be cut back and saves earlier states at multiples of 2 tokens (llama_state_seq_at_align). The
+// model makes its tensors from the metadata (llama_model_init_from_user); they are written with it as a GGUF file.
+static llama_model_ptr make_dsv41_model(const fs::path & path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(gguf_init_empty(), gguf_free);
+    require(meta != nullptr, "could not create the DeepSeek-V4.1 fixture");
+    gguf_context * gguf = meta.get();
+    const auto key = [](const char * name) { return std::string("deepseek41.") + name; };
+    const auto u32 = [&](const char * name, uint32_t value) { gguf_set_val_u32(gguf, key(name).c_str(), value); };
+    const auto f32 = [&](const char * name, float value) { gguf_set_val_f32(gguf, key(name).c_str(), value); };
+    gguf_set_val_str(gguf, "general.architecture", "deepseek41");
+    u32("context_length", 512);
+    u32("embedding_length", 256);
+    u32("block_count", 6);
+    u32("leading_dense_block_count", 1);
+    u32("feed_forward_length", 256);
+    u32("attention.head_count", 4);
+    u32("attention.head_count_kv", 1);
+    u32("attention.key_length", 64);
+    u32("attention.value_length", 64);
+    u32("rope.dimension_count", 32);
+    u32("attention.q_lora_rank", 64);
+    u32("attention.output_group_count", 4);
+    u32("attention.output_lora_rank", 32);
+    u32("attention.sliding_window", 256);
+    const uint32_t compress_ratios[] = { 0, 0, 2, 2, 1, 1 };
+    gguf_set_arr_data(gguf, key("attention.compress_ratios").c_str(), GGUF_TYPE_UINT32, compress_ratios, 6);
+    f32("attention.compress_rope_freq_base", 160000.0f);
+    u32("attention.indexer.head_count", 1);
+    u32("attention.indexer.key_length", 64);
+    u32("attention.indexer.top_k", 8);
+    f32("attention.layer_norm_rms_epsilon", 1e-5f);
+    u32("hyper_connection.count", 4);
+    u32("hyper_connection.sinkhorn_iterations", 2);
+    f32("hyper_connection.epsilon", 1e-6f);
+    u32("hash_layer_count", 0);
+    f32("swiglu_clamp_exp", 10.0f);
+    u32("expert_feed_forward_length", 256);
+    u32("expert_count", 2);
+    u32("expert_used_count", 1);
+    u32("expert_shared_count", 1);
+    u32("expert_gating_func", 4); // sqrtsoftplus
+    f32("expert_weights_scale", 1.0f);
+    gguf_set_val_bool(gguf, key("expert_weights_norm").c_str(), true);
+
+    std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+    for (unsigned i = 0; i < 256; ++i) {
+        char word[7];
+        std::snprintf(word, sizeof(word), "<0x%02X>", i);
+        words.emplace_back(word);
+    }
+
+    // one Engram layer with two heads for each of the 2- and 3-grams
+    const uint32_t engram_layers[] = { 1 };
+    const uint64_t multipliers[]   = { 76632096046245ull, 4839876093313ull, 35959672319349ull };
+    const uint64_t primes[]        = { 101, 103, 107, 109 };
+    const uint64_t offsets[]       = { 0, 101, 204, 311 };
+    std::vector<int32_t> token_map(words.size());
+    for (size_t i = 0; i < token_map.size(); ++i) {
+        token_map[i] = int32_t(i % 31);
+    }
+    gguf_set_arr_data(gguf, key("engram.layer_ids").c_str(), GGUF_TYPE_UINT32, engram_layers, 1);
+    u32("engram.head_count", 2);
+    u32("engram.key_length", 64);
+    u32("engram.max_ngram_size", 3);
+    u32("engram.pad_id", 2);
+    gguf_set_arr_data(gguf, key("engram.multipliers").c_str(), GGUF_TYPE_UINT64, multipliers, 3);
+    gguf_set_arr_data(gguf, key("engram.primes").c_str(), GGUF_TYPE_UINT64, primes, 4);
+    gguf_set_arr_data(gguf, key("engram.offsets").c_str(), GGUF_TYPE_UINT64, offsets, 4);
+    gguf_set_arr_data(gguf, key("engram.token_map").c_str(), GGUF_TYPE_INT32, token_map.data(), token_map.size());
+
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(gguf, "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_u32(gguf, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_bool(gguf, "tokenizer.ggml.add_bos_token", false);
+    std::vector<const char *> tokens;
+    for (const auto & word : words) {
+        tokens.push_back(word.c_str());
+    }
+    std::vector<int32_t> types(words.size(), 6);
+    types[0] = 2;
+    types[1] = types[2] = 3;
+    const std::vector<float> scores(words.size(), 0.0f);
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    mparams.devices = no_devices;
+    mparams.n_gpu_layers = 0;
+    std::vector<ggml_tensor *> made;
+    llama_model_ptr model(llama_model_init_from_user(gguf, [](ggml_tensor * tensor, void * data) {
+        std::mt19937 gen(std::hash<std::string>{}(tensor->name));
+        std::normal_distribution<float> value(0.0f, 0.01f);
+        std::vector<float> values(tensor->type == GGML_TYPE_F32 ? ggml_nelements(tensor) : 0);
+        for (float & v : values) {
+            v = value(gen);
+        }
+        std::vector<uint8_t> bytes(ggml_nbytes(tensor));
+        std::memcpy(bytes.data(), values.data(), values.size() * sizeof(float));
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+        static_cast<std::vector<ggml_tensor *> *>(data)->push_back(tensor);
+    }, &made, mparams));
+    require(model != nullptr, "could not create the DeepSeek-V4.1 fixture model");
+    for (ggml_tensor * tensor : made) {
+        if (gguf_find_tensor(gguf, tensor->name) < 0) {
+            gguf_add_tensor(gguf, tensor);
+        }
+    }
+    require(gguf_write_to_file(gguf, path.string().c_str(), false), "could not write the DeepSeek-V4.1 fixture");
+    return model;
+}
+
+// A CLIP projector without layers for a text model of n_embd: an image becomes 4 tokens.
+static void write_mlp_projector(const fs::path & path, int n_embd) {
+    constexpr int width = 8, image_size = 4, patch_size = 2;
+    constexpr int n_patches = (image_size / patch_size) * (image_size / patch_size);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({4u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+    require(weights && gguf, "could not create the projector fixture");
+    gguf_set_val_str(gguf.get(), "general.architecture", "clip");
+    gguf_set_val_bool(gguf.get(), "clip.has_vision_encoder", true);
+    gguf_set_val_str(gguf.get(), "clip.projector_type", "mlp");
+    gguf_set_val_u32(gguf.get(), "clip.vision.embedding_length", width);
+    gguf_set_val_u32(gguf.get(), "clip.vision.feed_forward_length", width);
+    gguf_set_val_u32(gguf.get(), "clip.vision.block_count", 0);
+    gguf_set_val_u32(gguf.get(), "clip.vision.projection_dim", n_embd);
+    gguf_set_val_u32(gguf.get(), "clip.vision.attention.head_count", 1);
+    gguf_set_val_f32(gguf.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "clip.vision.image_size", image_size);
+    gguf_set_val_u32(gguf.get(), "clip.vision.patch_size", patch_size);
+    const float mean[3] = { 0.0f, 0.0f, 0.0f };
+    const float stdv[3] = { 1.0f, 1.0f, 1.0f };
+    gguf_set_arr_data(gguf.get(), "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean, 3);
+    gguf_set_arr_data(gguf.get(), "clip.vision.image_std", GGUF_TYPE_FLOAT32, stdv, 3);
+    const auto add = [&](ggml_tensor * tensor, const char * name) {
+        ggml_set_name(tensor, name);
+        std::memset(tensor->data, 0, ggml_nbytes(tensor));
+        gguf_add_tensor(gguf.get(), tensor);
+    };
+    add(ggml_new_tensor_4d(weights.get(), GGML_TYPE_F32, patch_size, patch_size, 3, width), "v.patch_embd.weight");
+    add(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, width, n_patches), "v.position_embd.weight");
+    add(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, width, n_embd), "mm.0.weight");
+    add(ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n_embd), "mm.0.bias");
+    add(ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n_embd, n_embd), "mm.2.weight");
+    add(ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n_embd), "mm.2.bias");
+    require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "could not write the projector fixture");
+}
+
+// A 2 x 2 image of one shade, as a binary PPM file.
+static raw_buffer gray_image(uint8_t shade) {
+    const std::string header = "P6\n2 2\n255\n";
+    raw_buffer image(header.begin(), header.end());
+    image.insert(image.end(), 2 * 2 * 3, shade);
+    return image;
+}
+
+// DeepSeek-V4.1's compressed cache cannot be cut back, so a slot resumes only from a state it saved; it saves them
+// after each prompt batch, at the prompt's points and 4 tokens before its end (llama_state_seq_at_align). In a prompt
+// of text, an image and more text, the image is decoded in the same pass as the text after it, and the state before
+// the end, after the image, holds it. The same request again resumes from there, also after another prompt took the
+// slot (the prompt cache finds the image by its pixels); a request with another image resumes before the image.
+static void test_image_prompt_states(const fs::path & work) {
+    const fs::path model_path  = work / "deepseek41.gguf";
+    const fs::path mmproj_path = work / "deepseek41-mmproj.gguf";
+    constexpr int n_shared = 64;
+    server_tokens first_image;
+    server_tokens other_image;
+    {
+        llama_model_ptr model = make_dsv41_model(model_path);
+        write_mlp_projector(mmproj_path, llama_model_n_embd_inp(model.get()));
+        mtmd_context_params mparams = mtmd_context_params_default();
+        mparams.use_gpu = false;
+        mparams.warmup  = false;
+        std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mctx(
+                mtmd_init_from_file(mmproj_path.string().c_str(), model.get(), mparams), mtmd_free);
+        require(mctx != nullptr, "could not load the projector fixture");
+        const std::string text = std::string(150, 'a') + mtmd_default_marker() + std::string(12, 'q');
+        first_image = process_mtmd_prompt(mctx.get(), text, { gray_image(40) });
+        other_image = process_mtmd_prompt(mctx.get(), text, { gray_image(200) });
+    }
+    const int n_prompt = (int) first_image.size();
+    int n_image = 0;
+    while (n_image < n_prompt && first_image[n_image] != LLAMA_TOKEN_NULL) {
+        ++n_image;
+    }
+    int n_after = n_image;
+    while (n_after < n_prompt && first_image[n_after] == LLAMA_TOKEN_NULL) {
+        ++n_after;
+    }
+    require(first_image.has_mtmd && n_image > n_shared && n_after > n_image && n_after < n_prompt &&
+            (int) other_image.size() == n_prompt && (int) first_image.get_common_prefix(other_image) == n_image,
+            "the prompts must be text, one image and text, and part at the image");
+
+    common_params params;
+    params.model.path = model_path.string();
+    params.mmproj.path = mmproj_path.string();
+    params.mmproj_use_gpu = false;
+    params.n_ctx = 512;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_parallel = 1;
+    params.n_gpu_layers = 0;
+    params.devices = { nullptr };
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx_checkpoints = 8;
+    params.cache_ram_mib = 16;
+    params.warmup = false;
+    params.fit_params = false;
+    server_run run(params);
+    const int align = (int) llama_state_seq_at_align(run.server.get_llama_context());
+    require(align > 1, "the fixture's cache must save earlier states at multiples of tokens");
+    // the state 4 tokens before the end, rounded down to where the cache saves one: it is at none of the prompt's
+    // points, so it is kept only more than 64 tokens after the state at n_shared
+    const int n_end = (n_prompt - 4) - (n_prompt - 4) % align;
+    require(n_end > n_after && n_end > n_shared + 64, "the state before the end must follow the image");
+
+    const auto check = [&](const server_tokens & prompt, int expected, const char * what) {
+        const int cached = completion_cached(run.server, prompt, 8, n_shared);
+        require(cached == expected, (std::string(what) + ", cached " + std::to_string(cached) + " of " +
+                std::to_string(n_prompt) + ", expected " + std::to_string(expected)).c_str());
+    };
+    check(first_image, 0, "the image prompt starts cold");
+    check(first_image, n_end, "the same image prompt must resume from the state after the image");
+    check(other_image, n_shared, "a prompt with another image must resume before the image");
+    check(first_image, n_end, "the first image prompt must resume from its state in the prompt cache");
 }
 
 // When the server stops it keeps the slots' states in the prompt cache on disk, but not the state of a background
@@ -1698,6 +1934,7 @@ static void test_restart(const fs::path & work) {
     test_context_shift_and_cache_reuse_moved_rows(params, work);
     test_swa_full_restores_compact_swa_cache(work);
     test_swa_conversation_states(work);
+    test_image_prompt_states(work);
     test_shutdown_keeps_only_foreground_states(work);
     test_settings_binding_and_writable_replacement(params, work);
     test_cross_build_writable_restart(params, work);
