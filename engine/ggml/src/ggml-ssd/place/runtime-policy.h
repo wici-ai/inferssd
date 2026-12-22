@@ -776,21 +776,19 @@ inline uint64_t elastic_full_fit_safety_bytes(
 // `ssd_place_layer`). Because both share `placed.drive`, mapped decode wins on a layer when its
 // exposed post-read cost is smaller than the CPU-sink's exposed post-read compute.
 //
-// `mapped_out_us` is measured directly from paired adjacent-token inter-layer wall gaps
+// `mapped_out_us` is estimated from paired inter-layer wall gaps up to four tokens apart
 // (`gap_mapped - gap_sink` on the same layer index), cancelling out intervening attention, dense
-// layers, and shared experts. Before gap calibration, mapped GPU weight-read cost is estimated
-// with two unified-memory read priors rather than strict hardware bounds:
-// - Fast-GPU prior (`prior_gpu_lower_us_per_mb = 1.5 us/MB` ~= 667 GB/s, representing high
-//   sustained unified-memory read throughput across Apple Silicon tiers; M3 Ultra's 800 GB/s
-//   peak exceeds this, while M3 Max 400 GB/s and M5 Max 546 GB/s sit below it): used by
-//   `estimated_mapped_exposed_us()` before calibration so clearly I/O-hidden layers stay on CPU
-//   without paying speculative wiring cost.
-// - Conservative-GPU prior (`prior_gpu_upper_us_per_mb = 5.0 us/MB` ~= 200 GB/s, matching
-//   `graph-lane.cpp`'s Metal unified-memory read prior): used by `decide()` as the warm-probe
-//   cutoff. For an uncalibrated I/O-overlapped layer that is currently preferred for mapped decode,
-//   `decide()` spends one warm CPU-sink probe token to measure `mapped_out_us` when
-//   `ema_sink_exposed_us <= prior_mapped_upper_us`, skipping the probe when CPU-sink exposed time
-//   already exceeds that conservative Metal read prior.
+// layers, and shared experts. Before calibration, two unified-memory read priors estimate GPU
+// weight-read cost. Actual bandwidth can fall outside this range.
+// - `estimated_mapped_exposed_us()` uses the fast prior (1.5 us/MB ~= 667 GB/s) so layers
+//   whose CPU work is largely hidden by I/O can stay on CPU without speculative page wiring.
+//   This rate exceeds the peak bandwidth of M3 Max (400 GB/s) and M5 Max (614 GB/s) but
+//   falls below that of M3 Ultra (819 GB/s).
+// - `decide()` uses the conservative prior (5.0 us/MB ~= 200 GB/s, as in the Metal path in
+//   `graph-lane.cpp`) to select warm-probe candidates. A sampled, I/O-overlapped layer that
+//   currently prefers mapped decode qualifies if `ema_sink_exposed_us <= prior_mapped_upper_us`.
+//   In uncalibrated single-row decode with a current mapped gap, the candidates share one
+//   CPU-sink probe token if their combined hidden CPU time covers the graph rebuild cost.
 //
 // Hysteresis, switch amortization, and deferral derive directly from measured runtime data:
 // - Per-layer deadband: measured EMA mean absolute deviation (`ema_sink_dev_us`) of `sink_exposed`,
@@ -807,8 +805,7 @@ inline uint64_t elastic_full_fit_safety_bytes(
 struct mapped_decode_policy {
     // Measured two-thread Metal host-memory page-wiring rate (0.16 s / 40 GB = 4000 us/GB).
     static constexpr double wire_us_per_gb = 4000.0;
-    // Unified-memory GPU read priors: fast-GPU ~667 GB/s prior, conservative ~200 GB/s prior
-    // (the 5.0 us/MB prior matches graph-lane.cpp's Metal unified-memory read prior).
+    // Unified-memory GPU read time per decimal MB, before gap calibration.
     static constexpr double prior_gpu_lower_us_per_mb = 1.5;
     static constexpr double prior_gpu_upper_us_per_mb = 5.0;
 
@@ -997,8 +994,7 @@ struct mapped_decode_policy {
         return resolve_overhead_count > 0 ? resolve_overhead_us : last_fixed_us;
     }
 
-    // Fast-GPU (~667 GB/s) and conservative (~200 GB/s, matching graph-lane.cpp) unified-memory read
-    // priors for mapped GPU exposed time on layer `i` before gap calibration.
+    // Both estimates include the cost of resolving the layer's active experts.
     double prior_mapped_exposed_us(size_t layer_index, const layer_state & ls) const noexcept {
         return resolve_est_us() + prior_gpu_lower_us_per_mb * active_mb(layer_index, ls);
     }
@@ -1239,9 +1235,8 @@ struct mapped_decode_policy {
             return apply_immediate_placement(m, rebuild_us);
         }
 
-        // Trigger a 1-token warm CPU-sink probe when uncalibrated single-row mapped decode has recorded a
-        // warm mapped gap and an I/O-overlapped preferred layer has `ema_sink_exposed_us` at or below the
-        // conservative 200 GB/s GPU read prior, so device-specific measurement decides the winner.
+        // Uncalibrated single-row decode needs a mapped gap from this token to pair with
+        // the next token's CPU-sink gaps. Probe only if the candidates justify a rebuild.
         if (mode == 0 && !calibrated && m.evaluated) {
             bool has_warm_mapped_gap = false;
             for (const auto & mg : mapped_gap) {
