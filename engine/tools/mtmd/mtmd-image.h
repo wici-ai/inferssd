@@ -141,7 +141,7 @@ struct mtmd_image_preprocessor_deepseek41v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseek41v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
     // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
-    static void plan_grid(int width, int height, int p, int r, int max_n_token, int min_pixels,
+    static void plan_grid(int width, int height, int p, int r, int max_n_token, int min_n_token, int min_pixels,
                           int & best_width, int & best_height);
 };
 

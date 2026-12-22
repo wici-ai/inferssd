@@ -1382,8 +1382,7 @@ struct clip_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
                         hparams.dsv4_max_wh_ratio = 8;
-                        // a one-cell grid takes 2 rows, start, end and the reserved lead pads
-                        hparams.set_limit_dsv4_tokens(384, dsv4_get_block_layout(1, 1, dsv4_max_lead_pad).n_out);
+                        hparams.set_limit_dsv4_tokens(PROJECTOR_TYPE_DEEPSEEK4V, 384);
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK41V:
                     {
@@ -1397,7 +1396,7 @@ struct clip_model_loader {
                         // vision_max_n_token = 1024, vision_max_wh_ratio = null (converter asserts both)
                         hparams.dsv4_max_wh_ratio = 0;
                         // the cap is on the whole token block (newlines + start/end included)
-                        hparams.set_limit_dsv4_tokens(1024, dsv41_n_block_tokens(1, 1));
+                        hparams.set_limit_dsv4_tokens(PROJECTOR_TYPE_DEEPSEEK41V, 1024);
                     } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {

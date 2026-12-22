@@ -1509,6 +1509,15 @@ clip_image_size mtmd_image_preprocessor_deepseek4v::get_target_size(const clip_h
     int best_width  = CLIP_ALIGN(width,  p);
     int best_height = CLIP_ALIGN(height, p);
     safe_resize(height, width, best_height, best_width, p, r, max_n_token);
+    if (hparams.dsv4_min_n_token > 0 && grid_tokens(best_height, best_width, p, r).n_tokens < hparams.dsv4_min_n_token) {
+        // an explicit minimum bounds the final block too, which the solver can cut below it to meet the maximum
+        int n_llm_w = 0;
+        int n_llm_h = 0;
+        GGML_ASSERT(dsv_find_grid(PROJECTOR_TYPE_DEEPSEEK4V, (double) width / height, hparams.dsv4_min_n_token,
+                                  max_n_token, n_llm_w, n_llm_h));
+        best_width  = n_llm_w * p * r;
+        best_height = n_llm_h * p * r;
+    }
     return {best_width, best_height};
 }
 
@@ -1543,13 +1552,14 @@ bool mtmd_image_preprocessor_deepseek4v::preprocess(const clip_image_u8 & img, c
 // differs from deepseek4v: block = h * (w + 1) + 2 tokens, no even-row rounding, a single solve, no stretch path
 //
 
-void mtmd_image_preprocessor_deepseek41v::plan_grid(int width, int height, int p, int r, int max_n_token, int min_pixels,
-                                                    int & best_width, int & best_height) {
+void mtmd_image_preprocessor_deepseek41v::plan_grid(int width, int height, int p, int r, int max_n_token, int min_n_token,
+                                                    int min_pixels, int & best_width, int & best_height) {
     auto n_tokens = [&](int bh, int bw) {
         const int n_llm_h = ((bh / p) + r - 1) / r;
         const int n_llm_w = ((bw / p) + r - 1) / r;
         return n_llm_h * (n_llm_w + 1) + 2;
     };
+    const double aspect = (double) width / height;
     if (min_pixels > 0 && (int64_t) width * height > 0 && (int64_t) width * height < min_pixels) {
         // python: ratio = (min_pixels / (w * h)) ** 0.5; int(w * ratio)
         const double ratio = std::sqrt((double) min_pixels / ((double) width * (double) height));
@@ -1577,14 +1587,22 @@ void mtmd_image_preprocessor_deepseek41v::plan_grid(int width, int height, int p
         }
         GGML_ASSERT(n_tokens(best_height, best_width) <= max_n_token);
     }
+    if (min_n_token > 0 && n_tokens(best_height, best_width) < min_n_token) {
+        // an explicit minimum bounds the final block too, which the solver can cut below it to meet the maximum
+        int n_llm_w = 0;
+        int n_llm_h = 0;
+        GGML_ASSERT(dsv_find_grid(PROJECTOR_TYPE_DEEPSEEK41V, aspect, min_n_token, max_n_token, n_llm_w, n_llm_h));
+        best_width  = n_llm_w * p * r;
+        best_height = n_llm_h * p * r;
+    }
 }
 
 bool mtmd_image_preprocessor_deepseek41v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
     const int p = hparams.patch_size;
     const clip_image_size orig = {img.nx, img.ny};
     int best_width = 0, best_height = 0;
-    plan_grid(orig.width, orig.height, p, hparams.n_merge, hparams.dsv4_max_n_token, hparams.image_min_pixels,
-              best_width, best_height);
+    plan_grid(orig.width, orig.height, p, hparams.n_merge, hparams.dsv4_max_n_token, hparams.dsv4_min_n_token,
+              hparams.image_min_pixels, best_width, best_height);
 
     // PIL ImageOps.pad(color=127): ImageOps.contain then a centered paste; python round is half to even
     auto round_half_even = [](double x) { return (int) std::nearbyint(x); };

@@ -1,7 +1,7 @@
 // Image token limits of the glm5v, deepseek4v, deepseek41v and inkling2v preprocessors, checked on the sizes they
 // compute (no model): without overrides test-1.jpeg (640x488) keeps its sizes, and --image-min-tokens /
-// --image-max-tokens hold on the final grid, or fail at load when no grid of the layout meets them or their pixel
-// count does not fit int32.
+// --image-max-tokens hold on the final grid (for every deepseek4v lead pad count), or fail at load when no grid of the
+// layout meets them or their pixel count does not fit int32.
 
 #include "test-mtmd-image-ctx.h"
 
@@ -69,10 +69,10 @@ clip_hparams deepseek_hparams(projector_type proj, int min_tok, int max_tok) {
     hp.custom_image_max_tokens = max_tok;
     if (proj == PROJECTOR_TYPE_DEEPSEEK4V) {
         hp.dsv4_max_wh_ratio = 8;
-        hp.set_limit_dsv4_tokens(384, dsv4_get_block_layout(1, 1, dsv4_max_lead_pad).n_out);
+        hp.set_limit_dsv4_tokens(proj, 384);
     } else {
         hp.dsv4_max_wh_ratio = 0;
-        hp.set_limit_dsv4_tokens(1024, dsv41_n_block_tokens(1, 1));
+        hp.set_limit_dsv4_tokens(proj, 1024);
     }
     return hp;
 }
@@ -101,15 +101,33 @@ dsv_grid deepseek_grid(const clip_hparams & hp, const clip_image_size & target) 
 clip_image_size deepseek41v_target(const clip_hparams & hp, const clip_image_size & input) {
     clip_image_size target{0, 0};
     mtmd_image_preprocessor_deepseek41v::plan_grid(input.width, input.height, hp.patch_size, hp.n_merge,
-                                                   hp.dsv4_max_n_token, hp.image_min_pixels,
+                                                   hp.dsv4_max_n_token, hp.dsv4_min_n_token, hp.image_min_pixels,
                                                    target.width, target.height);
     return target;
 }
 
-// token block of an image, with the most lead pads deepseek4v can put before it
-int deepseek_block(projector_type proj, const dsv_grid & g) {
-    return proj == PROJECTOR_TYPE_DEEPSEEK4V ? dsv4_get_block_layout(g.w, g.h, dsv4_max_lead_pad).n_out
+clip_image_size deepseek_target(projector_type proj, const clip_hparams & hp, const clip_image_size & input) {
+    return proj == PROJECTOR_TYPE_DEEPSEEK4V ? mtmd_image_preprocessor_deepseek4v::get_target_size(hp, input)
+                                              : deepseek41v_target(hp, input);
+}
+
+// token block of an image, after lead_pad lead pads for deepseek4v (0 to 3, from the image's position in the prompt)
+int deepseek_block(projector_type proj, const dsv_grid & g, int lead_pad = dsv4_max_lead_pad) {
+    return proj == PROJECTOR_TYPE_DEEPSEEK4V ? dsv4_get_block_layout(g.w, g.h, lead_pad).n_out
                                               : dsv41_n_block_tokens(g.w, g.h);
+}
+
+const char * deepseek_name(projector_type proj) {
+    return proj == PROJECTOR_TYPE_DEEPSEEK4V ? "deepseek4v" : "deepseek41v";
+}
+
+// image sizes of the DeepSeek sweeps: squares, wide and tall images, strips and the 8:1 stretch limit of deepseek4v
+const std::vector<clip_image_size> & deepseek_sweep_sizes() {
+    static const std::vector<clip_image_size> sizes = {
+        {1, 1}, {10, 10}, {42, 42}, {84, 56}, {224, 224}, {640, 488}, {488, 640}, {1000, 120}, {120, 1000},
+        {2000, 2000}, {3000, 10}, {10, 3000}, {4000, 300}, {300, 4000}, {1999, 1501}, {12557, 279},
+    };
+    return sizes;
 }
 
 template <typename F>
@@ -205,18 +223,12 @@ bool test_deepseek_limits() {
                 "deepseek4v accepts --image-max-tokens 8");
 
     // every cap the loader accepts is met by a grid of at least one cell (the first miss of each layout is reported)
-    const std::vector<clip_image_size> sizes = {
-        {1, 1}, {10, 10}, {42, 42}, {84, 56}, {224, 224}, {640, 488}, {488, 640}, {1000, 120}, {120, 1000},
-        {2000, 2000}, {3000, 10}, {10, 3000}, {4000, 300}, {300, 4000}, {1999, 1501}, {12557, 279},
-    };
-    auto caps_met = [&sizes](projector_type proj, int min_cap) {
-        const char * name = proj == PROJECTOR_TYPE_DEEPSEEK4V ? "deepseek4v" : "deepseek41v";
+    auto caps_met = [](projector_type proj, int min_cap) {
+        const char * name = deepseek_name(proj);
         for (int cap = min_cap; cap <= 64; ++cap) {
             const clip_hparams hp = deepseek_hparams(proj, -1, cap);
-            for (const clip_image_size & s : sizes) {
-                const clip_image_size t = proj == PROJECTOR_TYPE_DEEPSEEK4V
-                    ? mtmd_image_preprocessor_deepseek4v::get_target_size(hp, s)
-                    : deepseek41v_target(hp, s);
+            for (const clip_image_size & s : deepseek_sweep_sizes()) {
+                const clip_image_size t = deepseek_target(proj, hp, s);
                 const dsv_grid gs = deepseek_grid(hp, t);
                 const int block = deepseek_block(proj, gs);
                 if (!check(gs.w >= 1 && gs.h >= 1 && block <= cap,
@@ -232,11 +244,89 @@ bool test_deepseek_limits() {
     ok &= caps_met(PROJECTOR_TYPE_DEEPSEEK4V, 9);
     ok &= caps_met(PROJECTOR_TYPE_DEEPSEEK41V, 4);
 
-    // an explicit minimum is not lowered to the cap; the loader rejects a minimum above the maximum
-    const clip_hparams v41_min = deepseek_hparams(PROJECTOR_TYPE_DEEPSEEK41V, 200, 100);
-    ok &= check(v41_min.image_min_pixels == 200 * 1764 && v41_min.image_max_pixels == 100 * 1764,
-                "deepseek41v --image-min-tokens 200 --image-max-tokens 100 gives pixel limits " +
-                std::to_string(v41_min.image_min_pixels) + "-" + std::to_string(v41_min.image_max_pixels));
+    return ok;
+}
+
+// an explicit minimum bounds the final block like the maximum, with every deepseek4v lead pad count
+bool test_deepseek_min_and_max() {
+    bool ok = true;
+    // 2000x2000 with limits 60-66: the solver alone gives a 6x6 grid for V4 (46 to 49 tokens) and 7x7 for V4.1 (58)
+    for (projector_type proj : {PROJECTOR_TYPE_DEEPSEEK4V, PROJECTOR_TYPE_DEEPSEEK41V}) {
+        const clip_hparams hp = deepseek_hparams(proj, 60, 66);
+        const dsv_grid g = deepseek_grid(hp, deepseek_target(proj, hp, {2000, 2000}));
+        const int n_lead = proj == PROJECTOR_TYPE_DEEPSEEK4V ? dsv4_max_lead_pad : 0;
+        for (int lead = 0; lead <= n_lead; ++lead) {
+            const int n = deepseek_block(proj, g, lead);
+            ok &= check(n >= 60 && n <= 66,
+                        std::string(deepseek_name(proj)) + " 2000x2000 with limits 60-66 gives a " +
+                        std::to_string(g.w) + "x" + std::to_string(g.h) + " grid of " + std::to_string(n) +
+                        " tokens with " + std::to_string(lead) + " lead pads");
+        }
+    }
+
+    // every pair of limits is either met by each image for every lead pad count or rejected at load, as the grids of
+    // the layout decide (the first miss of each layout is reported)
+    auto pairs_met = [](projector_type proj) {
+        const char * name = deepseek_name(proj);
+        const int min_cap = proj == PROJECTOR_TYPE_DEEPSEEK4V ? 9 : 4;
+        for (int max_tok = min_cap; max_tok <= 96; ++max_tok) {
+            for (int min_tok = 1; min_tok <= 80; ++min_tok) {
+                bool feasible = false;
+                for (int h = 1; !feasible && deepseek_block(proj, {1, h}) <= max_tok; ++h) {
+                    for (int w = 1; deepseek_block(proj, {w, h}) <= max_tok; ++w) {
+                        if (deepseek_block(proj, {w, h}, 0) >= min_tok) {
+                            feasible = true;
+                            break;
+                        }
+                    }
+                }
+                const std::string limits = std::to_string(min_tok) + "-" + std::to_string(max_tok);
+                if (!feasible) {
+                    const bool rejected =
+                        throws_runtime_error([&] { deepseek_hparams(proj, min_tok, max_tok); }, "admit no image");
+                    if (!check(rejected, std::string(name) + " accepts limits " + limits + ", which no block fits")) {
+                        return false;
+                    }
+                    continue;
+                }
+                clip_hparams hp;
+                try {
+                    hp = deepseek_hparams(proj, min_tok, max_tok);
+                } catch (const std::runtime_error & e) {
+                    return check(false, std::string(name) + " rejects limits " + limits + ": " + e.what());
+                }
+                for (const clip_image_size & s : deepseek_sweep_sizes()) {
+                    const dsv_grid g = deepseek_grid(hp, deepseek_target(proj, hp, s));
+                    const int lo = deepseek_block(proj, g, 0);
+                    const int hi = deepseek_block(proj, g);
+                    if (!check(g.w >= 1 && g.h >= 1 && lo >= min_tok && hi <= max_tok,
+                               std::string(name) + " " + size_str(s) + " with limits " + limits + " gives a " +
+                               std::to_string(g.w) + "x" + std::to_string(g.h) + " grid of " + std::to_string(lo) +
+                               " to " + std::to_string(hi) + " tokens")) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    ok &= pairs_met(PROJECTOR_TYPE_DEEPSEEK4V);
+    ok &= pairs_met(PROJECTOR_TYPE_DEEPSEEK41V);
+
+    // V4 blocks take 4k + 2 tokens and 0 to 3 lead pads, so 60-64 holds none of 58-61 and 62-65; for V4.1 the minimum
+    // above the maximum is what no block fits
+    ok &= check(throws_runtime_error([] { deepseek_hparams(PROJECTOR_TYPE_DEEPSEEK4V, 60, 64); },
+                                     "--image-min-tokens 60 and a maximum of 64 image tokens admit no image: the "
+                                     "nearest blocks take 58-61 and 62-65 tokens"),
+                "deepseek4v accepts limits 60-64");
+    ok &= check(throws_runtime_error([] { deepseek_hparams(PROJECTOR_TYPE_DEEPSEEK41V, 200, 100); },
+                                     "--image-min-tokens 200 and a maximum of 100 image tokens admit no image: the "
+                                     "nearest blocks take 100 and 200 tokens"),
+                "deepseek41v accepts limits 200-100");
+    // the model's maximum applies when only the minimum is explicit
+    ok &= check(throws_runtime_error([] { deepseek_hparams(PROJECTOR_TYPE_DEEPSEEK41V, 2000, -1); },
+                                     "a maximum of 1024 image tokens admit no image"),
+                "deepseek41v accepts --image-min-tokens 2000 under its maximum of 1024");
     return ok;
 }
 
@@ -307,6 +397,7 @@ bool test_mtmd_image_token_limits() {
     ok &= test_inkling2v_limits();
     ok &= test_glm5v_limits();
     ok &= test_deepseek_limits();
+    ok &= test_deepseek_min_and_max();
     ok &= test_deepseek_thin_strips();
     ok &= test_oversized_overrides();
     return ok;
