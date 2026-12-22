@@ -118,6 +118,7 @@ static void test(const std::string & test_desc, const std::string & grammar_str,
     fflush(stderr);
 
     auto * grammar = build_grammar(grammar_str);
+    assert(grammar != nullptr);
 
     // Save the original grammar stacks so that we can reset after every new string we want to test
     const llama_grammar_stacks stacks_org = llama_grammar_get_stacks(grammar); // copy
@@ -770,6 +771,12 @@ static void test_quantifiers() {
         }
     );
     test_grammar(
+        "maximum at the repetition limit stays finite",
+        R"""(root ::= "a"{1999,2000})""",
+        {std::string(1999, 'a'), std::string(2000, 'a')},
+        {std::string(2001, 'a')}
+    );
+    test_grammar(
         "min / max repetition",
         // Grammar
         R"""(
@@ -1070,8 +1077,7 @@ static void test_json_schema() {
 
     test_schema(
         "string w/ max length above the grammar's repetition limit",
-        // Schema: a 512 KiB bound, as a client tool's script parameter has; the bound is beyond what the grammar
-        // expands, so the string is unbounded, and the grammar still builds
+        // A client tool's script parameter allows 524288 characters.
         R"""({
             "type": "string",
             "maxLength": 524288
@@ -1085,6 +1091,13 @@ static void test_json_schema() {
         {
             R"""(foo)""",
         }
+    );
+
+    test_schema(
+        "string w/ max length below min length uses the minimum for both",
+        R"""({"type": "string", "minLength": 2, "maxLength": 1})""",
+        {R"""("ab")"""},
+        {R"""("a")""", R"""("abc")"""}
     );
 
     test_schema(

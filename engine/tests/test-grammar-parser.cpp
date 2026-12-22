@@ -200,6 +200,10 @@ int main()
         {LLAMA_GRETYPE_END, 0},
     });
 
+    verify_failure(R"""(
+        root ::= "a"{2,1}
+    )""");
+
     verify_parsing(R"""(
         root  ::= "a"
     )""", {
