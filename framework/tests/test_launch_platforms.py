@@ -101,8 +101,7 @@ def test_windows_passes_cli_settings_and_pins_threads():
     argv = golden("windows-dsv")["argv"]
     assert argv[argv.index("--ssd-host-budget-mib") + 1] == "14336"
     assert argv[argv.index("-C") + 1] == argv[argv.index("-Cb") + 1] == "0xf"
-    template = argv[argv.index("--chat-template-file") + 1]
-    assert template == "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
+    assert "--chat-template-file" not in argv  # DeepSeek-V4.1 too renders with its GGUF's template
 
 
 def test_linux_qwen4exp_keeps_the_linux_launch():

@@ -19,8 +19,7 @@ to a new run directory. Settings are optional. See the
 [quick start](quickstart.md#prepare-a-launch).
 
 The engine indexes routed experts from the GGUF headers without copying model weights.
-The `dsv` and `muse` profiles use chat templates from the deployment resources.
-Other profiles keep the chat template embedded in the GGUF.
+Every model uses the chat template embedded in its GGUF.
 
 Metal computes the dense layers. The CPU sink streams and caches routed experts within
 the [host memory budget](../reference/configuration.md), and decode computes them

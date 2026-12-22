@@ -229,9 +229,6 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("engine resources target a different platform")
     if not Path(deployment.binary).is_file() or not os.access(deployment.binary, os.X_OK):
         raise ValueError("engine server is missing or not executable; rerun the installer")
-    for _, template in deployment.templates:
-        if not Path(template).is_file():
-            raise ValueError("engine chat template is missing; rerun the installer")
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")

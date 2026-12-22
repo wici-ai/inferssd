@@ -78,7 +78,6 @@ def resource_descriptor(tmp_path, build):
                 "schema": "inferssd-engine 1",
                 "binary": str(build / "bin/inferssd-server"),
                 "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
-                "templates": {"muse": str(build / "chat.jinja")},
                 "probes": {
                     name: str(build / "bin" / executable)
                     for name, executable in (

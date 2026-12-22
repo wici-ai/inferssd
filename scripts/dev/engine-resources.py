@@ -21,10 +21,6 @@ platform = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, "linux")
 executable = ".exe" if platform == "windows" else ""
 binary = (args.build / ("bin/inferssd-server" + executable)).resolve(strict=True)
 engine = args.engine.resolve(strict=True)
-templates = {
-    "dsv": (engine / "models/templates/deepseek-ai-DeepSeek-V4.1.jinja").resolve(strict=True),
-    "muse": (engine / "models/templates/muse-spark.jinja").resolve(strict=True),
-}
 # The standalone --ssd-schema query exits before loading compute backends.
 # Keep it standalone: mixed argument lists use normal backend-aware parsing.
 subprocess.run([str(binary), "--ssd-schema"], check=True, stdout=subprocess.DEVNULL)
@@ -76,7 +72,6 @@ value = {
         "gpu_backends": list(cmake_gpu_backends(
             (args.build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace"))),
     },
-    "templates": {name: str(path) for name, path in templates.items()},
     "probes": {name: str(path.resolve()) for name, path in {
         "io": args.build / ("bin/inferssd-ioreplay" + executable),
         "memory": args.build / ("bin/inferssd-memprobe" + executable),

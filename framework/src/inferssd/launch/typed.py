@@ -284,10 +284,8 @@ ROUTED_ONLY = (
     "zaya1",
 )
 SSD_ARCHITECTURES = {**ARCHITECTURES, **{arch: arch for arch in ROUTED_ONLY}}
-# Only these two profiles replace the chat template embedded in the GGUF.
-PROFILES: dict[str, Optional[str]] = dict.fromkeys(SSD_ARCHITECTURES.values())
-PROFILES["dsv"] = "deepseek-ai-DeepSeek-V4.1.jinja"
-PROFILES["muse"] = "muse-spark.jinja"
+# Every model renders with the chat template its GGUF carries; --template names another file.
+PROFILES: tuple[str, ...] = tuple(dict.fromkeys(SSD_ARCHITECTURES.values()))
 # The server's default sampling for each profile, from the model's own
 # generation config where the GGUF carries none; a request's values win.
 SAMPLING: dict[str, tuple[str, ...]] = {
@@ -397,8 +395,8 @@ BATCH = 512
 # The disk prompt cache's size limit per model, unless the launch names one. A cache holds the
 # conversations someone may go on with; the least recently used are dropped past the limit.
 PROMPT_CACHE_MIB = 4096
-# DeepSeek-V4.1's template drops earlier turns' thinking by default, so a
-# history rendered again differs from the cached prompt; keep it.
+# DeepSeek-V4.1's chat templates, in its GGUFs as in its maker's repository, drop earlier
+# turns' thinking by default, so a history rendered again differs from the cached prompt; keep it.
 DSV_TEMPLATE_KWARGS = '{"drop_thinking": false}'
 
 
@@ -680,15 +678,7 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
     fit_layers = profile == "kimi-k3" and bool(gpu_backends)
-    bundled = PROFILES[profile] if profile else None
-    template_path = spec.template
-    if not template_path and profile and bundled:
-        template_path = resources.template(profile) if resources else None
-        if not template_path and s.inputs.repo:
-            template_path = os_path.join(s.inputs.repo, "engine", "models", "templates", bundled)
-        if not template_path:
-            raise ValueError("provide --template or an engine resource descriptor")
-    template = s.text("resolved_path", template_path) if template_path else None
+    template = s.text("resolved_path", spec.template) if spec.template else None
     if template is not None and not s.value("is_file", template):
         raise ValueError("missing chat template: " + template)
     if configured is None:

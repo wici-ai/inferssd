@@ -145,7 +145,7 @@ def numeric_context_for(prompt_tier, prompt_text, output_tokens, explicit=None):
 
 
 def resolve_side_engine_dir(build_dir, framework_src, explicit_engine=None):
-    """The engine/ source directory a build came from, so its revision and chat templates are its own."""
+    """The engine/ source directory a build came from, so its revision is its own."""
     if explicit_engine:
         return Path(explicit_engine).resolve()
     cache = Path(build_dir) / "CMakeCache.txt"

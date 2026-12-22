@@ -24,7 +24,6 @@ inferssd-<version>-macos-arm64/
   bin/inferssd-server        the engine, its libraries beside it
   bin/inferssd-cpuprobe, bin/inferssd-ssdprobe
   python/                    CPython 3.12 with the framework and Hugging Face support
-  templates/                 the models' chat templates
   engine-resources.json      the engine descriptor, with paths relative to it
   activate                   makes this directory the installed engine
   licenses/

@@ -54,7 +54,7 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     )
     launch.add_argument("--repo", type=Path, help="optional development checkout adapter")
     launch.add_argument("--resources", type=Path, help="inferssd-engine 1 deployment descriptor")
-    launch.add_argument("--template", type=Path, help="explicit chat template, overrides resources")
+    launch.add_argument("--template", type=Path, help="a chat template file to use in place of the one in the GGUF")
     launch.add_argument("--model", type=Path, required=True)
     launch.add_argument(
         "--ple",

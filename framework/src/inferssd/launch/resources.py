@@ -92,7 +92,6 @@ def installed_resources(
 @dataclass(frozen=True)
 class EngineResources:
     binary: str
-    templates: tuple[tuple[str, str], ...]
     probes: tuple[tuple[str, str], ...] = ()
     platform: Optional[str] = None
     revision: str = "unknown"
@@ -106,12 +105,6 @@ class EngineResources:
     branch: Optional[str] = None
     libraries: tuple[tuple[str, str], ...] = ()
 
-    def template(self, profile: str) -> str:
-        try:
-            return dict(self.templates)[profile]
-        except KeyError as error:
-            raise ValueError("engine resources have no template for " + profile) from error
-
 
 def read_resources(path: Path) -> EngineResources:
     path = path.resolve(strict=True)
@@ -121,6 +114,7 @@ def read_resources(path: Path) -> EngineResources:
     if set(data) - {
         "schema",
         "binary",
+        # Chat templates, in a descriptor written before every model used its GGUF's own.
         "templates",
         "probes",
         "libraries",
@@ -167,25 +161,24 @@ def read_resources(path: Path) -> EngineResources:
             raise ValueError("engine resource paths must be nonempty strings")
         return str((path.parent / value).resolve())
 
-    def paths(name: str, required: bool) -> tuple[tuple[str, str], ...]:
+    def paths(name: str) -> tuple[tuple[str, str], ...]:
         values = data.get(name, {})
-        if not isinstance(values, dict) or required and not values:
-            raise ValueError(name + " must be a nonempty path map")
+        if not isinstance(values, dict):
+            raise ValueError(name + " must be a path map")
         if any(not isinstance(key, str) or not key for key in values):
             raise ValueError(name + " must have nonempty string keys")
         return tuple((key, filename(value)) for key, value in values.items())
 
     return EngineResources(
         filename(data.get("binary")),
-        paths("templates", True),
-        paths("probes", False),
+        paths("probes"),
         platform,
         revision,
         None if backends is None else tuple(backends),
         build,
         data.get("date"),
         data.get("branch"),
-        paths("libraries", False),
+        paths("libraries"),
     )
 
 

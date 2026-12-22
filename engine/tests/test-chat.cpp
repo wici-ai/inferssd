@@ -4941,8 +4941,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
-// What the chat template inferssd serve runs for each supported model offers for thinking: the models' own templates
-// for DeepSeek and Muse, which replace the GGUF's, and the template in Qwen3.6's GGUF.
+// What the chat template inferssd serve runs for each supported model offers for thinking: the template in the model's
+// GGUF, here DeepSeek-V4.1's in unsloth's and ISTA-DASLab's GGUFs, Muse's (its maker's) and Qwen3.6's.
 static void test_template_reasoning() {
     printf("[%s]\n", __func__);
     struct expected {
@@ -4952,7 +4952,9 @@ static void test_template_reasoning() {
         std::string              default_effort;
     };
     const std::vector<expected> cases = {
-        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",       true,  { "low", "medium", "high", "max" },            "high"  },
+        { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",     true, { "low", "medium", "high", "max" }, "high" },
+        // ISTA-DASLab's template takes no "medium"; a request's medium runs as its low (resolve_reasoning_effort).
+        { "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja", true, { "low", "high", "max" },           "high" },
         { "models/templates/muse-spark.jinja",                      false, { "low", "medium", "high", "xhigh" },          "xhigh" },
         { "models/templates/thinkingmachines-Inkling-2-Mini.jinja", true,  { "minimal", "low", "medium", "high", "xhigh" }, "high" },
         { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja",         true,  {},                                            ""      },
