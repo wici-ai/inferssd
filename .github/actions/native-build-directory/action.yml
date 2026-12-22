@@ -168,7 +168,7 @@ runs:
               echo "Low disk space (${avail_kb} KiB free < ${min_free_kb} KiB reserve); pruning inactive cached build directories."
               if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
                 while IFS= read -r candidate; do
-                  [[ "$(basename "$candidate")" =~ ^iv-[0-9a-f]{16}$ ]] || continue
+                  is_managed_sibling "$candidate" || continue
                   is_inactive_slot "$candidate" && rm -rf "$candidate" 2>/dev/null || true
                 done < <(find "$cache_root" -maxdepth 1 -mindepth 1 -type d -name 'iv-*' 2>/dev/null || true)
               fi
