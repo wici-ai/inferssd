@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -5354,6 +5355,136 @@ static void test_prompt_only() {
     }
 }
 
+// Every template the repository ships takes the requests coding agents send and builds the grammar their tools ask
+// for: Claude Code's tool-result turn (/v1/messages: 12 tools, tool_use and tool_result history) and Codex CLI's
+// (/v1/responses: a function call and its output), from the end-to-end suite's versioned traces. A template the
+// engine's Jinja cannot run, or a tool schema the grammar cannot express (Claude Code's Workflow tool asks for a
+// 524288-character string), fails here without a model. Templates without tool support are left out.
+//
+// The pairs below fail today, each for the reason given, and are to be fixed: each must still fail with its reason,
+// so that another failure does not hide behind it, and a pair that passes must be removed from the list.
+struct known_trace_failure {
+    const char * template_file;
+    const char * client;
+    const char * reason;  // a part of the error the pair gives
+};
+
+static const known_trace_failure known_trace_failures[] = {
+    { "Apertus-8B-Instruct.jinja", "Codex CLI", "Invalid message role" },
+    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Claude Code", "Function has no builtins" },
+    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Codex CLI", "Function has no builtins" },
+    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
+    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
+    { "Qwen-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "Qwen3.5-4B.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "bartowski-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
+    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
+    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
+};
+
+// Templates left out of this test, with the reason, to be fixed: Reka-Edge takes about 15 s to render each trace on
+// a fast x86-64 CPU (most templates take under 0.3 s), which would add half a minute to every CI run.
+static const std::pair<const char *, const char *> slow_trace_templates[] = {
+    { "Reka-Edge.jinja", "renders each trace in about 15 s" },
+};
+
+static void test_bundled_templates_take_client_traces() {
+    const auto turn_of = [](const std::string & file, const std::string & turn) {
+        json trace = json::parse(read_file("../scripts/dev/traces/" + file));
+        for (const auto & entry : trace.at("turns")) {
+            if (entry.at("name") == turn) {
+                return std::make_pair(entry.at("body"), trace.at("headers").value("user-agent", std::string()));
+            }
+        }
+        throw std::runtime_error(file + " has no " + turn);
+    };
+    const auto [claude_body, claude_agent] = turn_of("claude-code-multiturn.json", "turn2_tool_result");
+    const auto [codex_body, codex_agent]   = turn_of("codex-cli-multiturn.json", "turn2_tool_result");
+    const std::vector<std::pair<std::string, json>> requests = {
+        { "Claude Code", server_chat_convert_anthropic_to_oai(claude_body, claude_agent) },
+        { "Codex CLI", server_chat_convert_responses_to_chatcmpl(codex_body, codex_agent) },
+    };
+
+    std::vector<std::filesystem::path> paths;
+    for (const auto & entry : std::filesystem::directory_iterator("models/templates")) {
+        if (entry.path().extension() == ".jinja") {
+            paths.push_back(entry.path());
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+    if (paths.size() < 60) {
+        throw std::runtime_error("expected the repository's templates in models/templates, found " +
+                                 std::to_string(paths.size()));
+    }
+
+    // The error a template gives for a client's request, or "" when it renders and its grammar parses.
+    const auto failure_of = [](const server_chat_params & opt, const json & request) -> std::string {
+        json                    body = request;
+        std::vector<raw_buffer> files;
+        json                    params;
+        try {
+            params = oaicompat_chat_params_parse(body, opt, files);
+        } catch (const std::exception & e) {
+            return e.what();
+        }
+        const std::string grammar = params.value("grammar", std::string());
+        return grammar.empty() || build_grammar(grammar) ? "" : "the grammar for its tools does not parse";
+    };
+
+    size_t with_tools = 0;
+    size_t known      = 0;
+    for (const auto & [file, reason] : slow_trace_templates) {
+        if (std::find(paths.begin(), paths.end(), std::filesystem::path("models/templates") / file) == paths.end()) {
+            throw std::runtime_error(std::string(file) + " is in slow_trace_templates but not in models/templates");
+        }
+    }
+    for (const auto & path : paths) {
+        const std::string file = path.filename().string();
+        if (std::any_of(std::begin(slow_trace_templates), std::end(slow_trace_templates),
+                        [&](const auto & slow) { return file == slow.first; })) {
+            continue;
+        }
+        server_chat_params opt{};
+        opt.use_jinja         = true;
+        opt.prefill_assistant = true;
+        opt.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls             = read_templates(path.generic_string());
+        opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
+        const auto caps       = common_chat_templates_get_caps(opt.tmpls.get());
+        if (!caps.at("supports_tools") || !caps.at("supports_tool_calls")) {
+            continue;
+        }
+        ++with_tools;
+        for (const auto & [client, request] : requests) {
+            const known_trace_failure * expected = nullptr;
+            for (const auto & k : known_trace_failures) {
+                if (file == k.template_file && client == k.client) {
+                    expected = &k;
+                }
+            }
+            const std::string error = failure_of(opt, request);
+            if (expected == nullptr && !error.empty()) {
+                throw std::runtime_error(file + " cannot take " + client + "'s tool-result turn: " + error);
+            }
+            if (expected != nullptr && error.empty()) {
+                throw std::runtime_error(file + " now takes " + client +
+                                         "'s tool-result turn: remove it from known_trace_failures");
+            }
+            if (expected != nullptr && error.find(expected->reason) == std::string::npos) {
+                throw std::runtime_error(file + " fails " + client + "'s tool-result turn for another reason than \"" +
+                                         expected->reason + "\": " + error);
+            }
+            known += expected != nullptr;
+        }
+    }
+    if (known != std::size(known_trace_failures)) {
+        throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
+    }
+    std::cout << "[chat] " << with_tools << " templates with tools take the Claude Code and Codex CLI traces, "
+              << known << " known failures, " << std::size(slow_trace_templates) << " left out as slow\n";
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -5439,6 +5570,7 @@ int main(int argc, char ** argv) {
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();
+        test_bundled_templates_take_client_traces();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
