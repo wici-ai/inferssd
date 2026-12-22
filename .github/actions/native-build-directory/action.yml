@@ -13,6 +13,9 @@ inputs:
   configure-flags:
     description: Explicit CMake configure options that affect cached defaults.
     default: ''
+  retain-count:
+    description: Maximum number of cached build directories to keep per preset on self-hosted runners.
+    default: '2'
 runs:
   using: composite
   steps:
@@ -23,6 +26,8 @@ runs:
         TOOLCHAIN_IMAGE: ${{ inputs.toolchain-image }}
         BUILD_PURPOSE: ${{ inputs.purpose }}
         CONFIGURE_FLAGS: ${{ inputs.configure-flags }}
+        RETAIN_COUNT: ${{ inputs.retain-count }}
+        MIN_FREE_KB: '26214400'
         PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'engine/cmake/**', 'engine/ggml/cmake/**', 'engine/ggml/src/ggml-cpu/cmake/**') }}
       run: |
         set -euo pipefail
@@ -81,6 +86,52 @@ runs:
           while IFS= read -r stale; do
             [[ -n "$stale" && "$stale" != "$build_dir" ]] && rm -rf "$stale" 2>/dev/null || true
           done < <(find "$prune_parent" -maxdepth 1 -mindepth 1 -type d -name "$prune_glob" -mtime +7 2>/dev/null || true)
+
+          # Keep at most RETAIN_COUNT newest directories per preset (protecting recent active builds).
+          retain_limit=${RETAIN_COUNT:-2}
+          if [[ "$retain_limit" =~ ^[0-9]+$ && "$retain_limit" -ge 1 ]]; then
+            shopt -s nullglob
+            siblings=()
+            for entry in "$prune_parent"/$prune_glob; do
+              [[ -d "$entry" ]] && siblings+=("$entry")
+            done
+            shopt -u nullglob
+            if (( ${#siblings[@]} > retain_limit )); then
+              kept=0
+              while IFS= read -r candidate; do
+                [[ -n "$candidate" ]] || continue
+                kept=$((kept + 1))
+                if (( kept > retain_limit )) && [[ "$candidate" != "$build_dir" ]]; then
+                  if find "$candidate" -maxdepth 0 -mmin +90 2>/dev/null | grep -q .; then
+                    rm -rf "$candidate" 2>/dev/null || true
+                  fi
+                fi
+              done < <(ls -1dt -- "${siblings[@]}" 2>/dev/null || true)
+            fi
+          fi
+
+          # If free disk space drops below MIN_FREE_KB (25 GiB), purge other inactive build caches.
+          avail_kb=$(df -Pk "$prune_parent" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}' || true)
+          if [[ -n "$avail_kb" && "$avail_kb" -lt "${MIN_FREE_KB:-26214400}" ]]; then
+            echo "Low disk space (${avail_kb} KiB free); pruning inactive cached build directories."
+            if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+              while IFS= read -r candidate; do
+                [[ -n "$candidate" && "$candidate" != "$build_dir" ]] || continue
+                if find "$candidate" -maxdepth 0 -mmin +90 2>/dev/null | grep -q .; then
+                  rm -rf "$candidate" 2>/dev/null || true
+                fi
+              done < <(find "$cache_root" -maxdepth 1 -mindepth 1 -type d -name 'iv-*' 2>/dev/null || true)
+            fi
+            purge_root="$cache_root/inferssd-build"
+            if [[ -d "$purge_root" ]]; then
+              while IFS= read -r candidate; do
+                [[ -n "$candidate" && "$candidate" != "$build_dir" && "$candidate" != "$prune_parent" ]] || continue
+                if find "$candidate" -maxdepth 0 -mmin +90 2>/dev/null | grep -q .; then
+                  rm -rf "$candidate" 2>/dev/null || true
+                fi
+              done < <(find "$purge_root" -maxdepth 2 -mindepth 1 -type d -name '*-*' 2>/dev/null || true)
+            fi
+          fi
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")

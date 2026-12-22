@@ -491,10 +491,15 @@ def test_native_build_directory_hashes_cmakelists_and_configure_flags():
     assert "engine/ggml/src/ggml-cpu/cmake/**" in text
     assert "configure-flags:" in text
     assert "$CONFIGURE_FLAGS" in text
+    assert "retain-count:" in text
+    assert "MIN_FREE_KB" in text
     win_cache = (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(
         encoding="utf-8"
     )
     assert "SCCACHE_SERVER_PORT=" in win_cache
+    native_build = (ROOT / ".github/workflows/ci-native-build.yml").read_text(encoding="utf-8")
+    assert 'rm -f "$RUNNER_TEMP/linux-ci-bundle.tar"' in native_build
+    assert "windows-ci-bundle.zip" in native_build and "Remove-Item" in native_build
 
 
 def test_ci_macos_shards_stay_within_org_concurrency_budget():
