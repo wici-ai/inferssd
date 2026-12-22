@@ -753,21 +753,23 @@ static void mapped_decode_policy_contract() {
     // recovery in both modes without any single-row mapped gap.
     {
         constexpr size_t N = 16;
-        // (a) Deferral decision derives from capacity misses and wiring cost vs switch_cost_us().
+        // (a) Deferral decision derives purely from committed pages & slot capacity coverage (no startup constant).
         mapped_decode_policy io_heavy;
         io_heavy.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
-        check(!io_heavy.should_defer_initial(4ULL << 20, 40ULL << 20),
-            "tiny cache whose wiring cost (16 us) <= switch_cost_us (800 us) must not defer");
-        check(!io_heavy.should_defer_initial(32ULL << 30, 32ULL << 30),
-            "fully cached model with zero capacity misses must not defer");
-        check(io_heavy.should_defer_initial(32ULL << 30, 180ULL << 30),
-            "large partially cached model (wiring ~137 ms >> switch_cost) must defer Token 1");
+        check(!io_heavy.should_defer_initial(0, 12, 16),
+            "fresh cache with zero committed pages must not defer");
+        check(!io_heavy.should_defer_initial(10ULL << 20, 128, 128),
+            "fully cached model (enabled_slots >= total_deferred_experts) must not defer");
+        check(io_heavy.should_defer_initial(32ULL << 30, 2000, 12096),
+            "partially cached model with committed pages and no decode samples yet must defer Token 1 wiring");
 
         // I/O-bound Token 1 (zero residual: total == placed_time == 3120, drive == 3000 -> sink_exposed == 120 < prior 229.8).
         io_heavy.defer_initial();
         for (size_t i = 0; i < N; ++i) {
             io_heavy.observe_layer(i, 1, 8, 8, false, 3120.0, 3000.0, 1150.0, 45.0, 3120.0, 3000.0, true, false);
         }
+        check(!io_heavy.should_defer_initial(32ULL << 30, 2000, 12096),
+            "once decode layers have been observed, initial deferral is no longer needed");
         check(near(io_heavy.sink_tail_io_us, 0.0), "zero residual keeps sink_tail_io_us at 0");
         check(io_heavy.decide(1, 1, 32ULL << 30) && io_heavy.mapped_count(1) == 0 && !io_heavy.any_mapped_active(),
             "deferred initial eval must demote I/O-hidden single-row workload before wiring 32 GiB");

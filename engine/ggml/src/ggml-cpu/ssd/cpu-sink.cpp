@@ -7340,21 +7340,20 @@ extern "C" int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu
     }
     ++sink->slot_token;
     const int layers = std::min(n, int(sink->layout.n_layers));
-    // On Token 1, defer settle() and multi-GB Metal page wiring only when deferred experts exceed
-    // resident cache bytes (capacity misses are possible) and speculative wiring costs more than one
-    // graph dispatch pass: Token 1 already runs on CPU-sink, so measure its miss/overlap costs first.
+    // On Token 1, defer settle() and Metal page wiring whenever resident cache pages exist and enabled
+    // cache slots hold fewer than all deferred experts (capacity misses are possible): Token 1 already
+    // runs on CPU-sink, so measure its miss/overlap costs before wiring.
     if (finished_token == 0 && sink->slot_policy.n_layers() > 0 && !sink->slot_policy.initial_evaluated && !cache.mapped()) {
-        uint64_t deferred_expert_bytes = 0;
+        uint64_t total_deferred_experts = 0;
         for (int i = 0; i < sink->layout.n_layers; ++i) {
             const int32_t lid = sink->layout.layers[i].id;
             const auto cl = std::find_if(cache.layers.begin(), cache.layers.end(),
                 [&](const auto & l) { return l.id == lid; });
             if (cl != cache.layers.end() && cl->homed) { continue; }
-            const auto & fmt = sink->layout.formats[sink->layout.layers[i].format];
-            const uint64_t expert_bytes = fmt.role[0].bytes + fmt.role[1].bytes + fmt.role[2].bytes;
-            deferred_expert_bytes += expert_bytes * uint64_t(std::max(0, sink->layout.experts));
+            total_deferred_experts += uint64_t(std::max(0, sink->layout.experts));
         }
-        if (sink->slot_policy.should_defer_initial(cache.stats.committed_bytes, deferred_expert_bytes)) {
+        if (sink->slot_policy.should_defer_initial(cache.stats.committed_bytes,
+                uint64_t(cache.enabled_slots()), total_deferred_experts)) {
             sink->slot_policy.defer_initial();
             for (int i = 0; i < layers; ++i) {
                 out[i] = {};
