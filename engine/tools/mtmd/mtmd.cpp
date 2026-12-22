@@ -425,6 +425,16 @@ struct mtmd_context {
                     img_end = "<|im_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_longest_edge>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_DEEPSEEK4V:
+                {
+                    // no vocab tokens are added; the start/end/newline markers are learned embeddings emitted by the encoder
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek4v>(ctx_v);
+                } break;
+            case PROJECTOR_TYPE_DEEPSEEK41V:
+                {
+                    // as deepseek4v: markers come from the encoder, the block is decoded causally
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek41v>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_DOTS_OCR:
                 {
                     // <|img|> ... (image embeddings) ... <|endofimg|>
@@ -846,6 +856,18 @@ struct mtmd_tokenizer {
                 }
 
             } else {
+                if (ctx->proj_type_v() == PROJECTOR_TYPE_DEEPSEEK4V) {
+                    // the text model perceives input in blocks of N tokens (N = COMPRESS_PAD_TO = 4, same as the CSA compress ratio)
+                    // image need to be aligned to block size, while adding IMAGE_PAD embeddings to the beginning
+                    // TODO @ngxson : maybe refactor this in the future
+                    constexpr int32_t align = 4;
+                    size_t n_past = 0;
+                    for (const auto & e : cur.entries) {
+                        n_past += mtmd_input_chunk_get_n_tokens(&e);
+                    }
+                    batch_f32.entries[0]->lead_pad = align - 1 - (int32_t)(n_past % align);
+                }
+
                 size_t n_tokens = 0;
                 for (const auto & entry : batch_f32.entries) {
                     n_tokens += clip_n_output_tokens(ctx->ctx_v, entry.get());
