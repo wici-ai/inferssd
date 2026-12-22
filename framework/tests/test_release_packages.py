@@ -1,10 +1,13 @@
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -520,6 +523,189 @@ def test_native_build_directory_hashes_cmakelists_and_configure_flags():
     native_build = (ROOT / ".github/workflows/ci-native-build.yml").read_text(encoding="utf-8")
     assert 'rm -f "$RUNNER_TEMP/linux-ci-bundle.tar"' in native_build
     assert "windows-ci-bundle.zip" in native_build and "Remove-Item" in native_build
+
+
+def test_native_build_directory_preserves_unrelated_iv_tool_and_evicts_vulkan_slots(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Exercises Linux bash execution of native-build-directory")
+    action_text = (ROOT / ".github/actions/native-build-directory/action.yml").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"(?ms)^      run: \|\n(?P<body>(?:        .*|\n)+)\Z", action_text)
+    assert match is not None
+    script = textwrap.dedent(match.group("body"))
+
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    for tool in ("cmake", "ninja", "cc", "c++", "glslc"):
+        p = stub_bin / tool
+        p.write_text("#!/usr/bin/env bash\necho stub-1.0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    def make_df_shim(avail_kb: int) -> None:
+        df_shim = stub_bin / "df"
+        df_shim.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+            f"echo '/dev/root 200000000 50000000 {avail_kb} 25% /'\n",
+            encoding="utf-8",
+        )
+        df_shim.chmod(0o755)
+
+    now = time.time()
+    old_500m = now - 500 * 60
+    old_8d = now - 8 * 86400
+    active_120m = now - 120 * 60
+
+    def run_action(cache_root: Path, avail_kb: int, preset_inputs: str) -> Path:
+        make_df_shim(avail_kb)
+        gh_env = tmp_path / f"github-env-{preset_inputs}"
+        gh_env.write_text("", encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{stub_bin}:{env.get('PATH', '')}",
+                "GITHUB_REPOSITORY": "wici-ai/inferssd",
+                "GITHUB_ENV": str(gh_env),
+                "RUNNER_OS": "Linux",
+                "RUNNER_ENVIRONMENT": "self-hosted",
+                "RUNNER_TOOL_CACHE": str(cache_root),
+                "PRESET": "linux-vulkan",
+                "TOOLCHAIN_IMAGE": "",
+                "BUILD_PURPOSE": "package-vulkan",
+                "CONFIGURE_FLAGS": "",
+                "RETAIN_COUNT": "2",
+                "ACTIVE_PROTECTION_MINUTES": "255",
+                "MIN_FREE_GIB": "25",
+                "PRESET_INPUTS": preset_inputs,
+            }
+        )
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        for line in gh_env.read_text(encoding="utf-8").splitlines():
+            if line.startswith("INFERSSD_BUILD_DIR="):
+                return Path(line.split("=", 1)[1])
+        raise AssertionError("INFERSSD_BUILD_DIR not written")
+
+    # 1. Normal free space (100 GiB): 7-day sweep and retain-count=2 evict eligible iv-<16 hex>
+    # slots while neither counting nor removing unrelated iv-* directories (both old and recent).
+    cache_normal = tmp_path / "cache-normal"
+    unrelated = cache_normal / "iv-other-tool"
+    unrelated.mkdir(parents=True)
+    marker = unrelated / "marker"
+    marker.write_text("keep", encoding="utf-8")
+    os.utime(unrelated, (old_8d, old_8d))
+
+    unrelated_recent = cache_normal / "iv-recent-tool"
+    unrelated_recent.mkdir(parents=True)
+    marker_recent = unrelated_recent / "marker"
+    marker_recent.write_text("keep-recent", encoding="utf-8")
+    os.utime(unrelated_recent, (now - 600, now - 600))
+
+    slot_8d = cache_normal / "iv-1111111111111111"
+    slot_old = cache_normal / "iv-2222222222222222"
+    slot_keep = cache_normal / "iv-3333333333333333"
+    for d, ts in (
+        (slot_8d, old_8d),
+        (slot_old, old_500m - 600),
+        (slot_keep, old_500m),
+    ):
+        d.mkdir(parents=True)
+        os.utime(d, (ts, ts))
+
+    selected_normal = run_action(cache_normal, avail_kb=100 * 1048576, preset_inputs="normal")
+    assert selected_normal.is_dir()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert marker_recent.read_text(encoding="utf-8") == "keep-recent"
+    assert not slot_8d.exists()
+    assert not slot_old.exists()
+    # slot_keep is the 2nd newest managed Vulkan slot (unrelated_recent was not counted)
+    assert slot_keep.is_dir()
+
+    # 2. Low free space (1 GiB < 25 GiB): purges inactive iv-<16 hex> and inactive cross-preset
+    # 40-hex build slots while still preserving iv-other-tool, active slots, and unrelated tools.
+    cache_low = tmp_path / "cache-low"
+    unrelated_low = cache_low / "iv-other-tool"
+    unrelated_low.mkdir(parents=True)
+    marker_low = unrelated_low / "marker"
+    marker_low.write_text("keep", encoding="utf-8")
+    os.utime(unrelated_low, (old_500m, old_500m))
+
+    slot_low_evict = cache_low / "iv-5555555555555555"
+    slot_low_active = cache_low / "iv-6666666666666666"
+    rocm_evict = cache_low / "inferssd-build" / ("linux-rocm-" + "a" * 40)
+    nested_parent = cache_low / "inferssd-build" / "package-custom"
+    nested_active = nested_parent / ("windows-cuda-" + "b" * 40)
+    sccache_tool = cache_low / "sccache" / "0.21.0"
+    for d in (slot_low_evict, slot_low_active, rocm_evict, nested_active, sccache_tool):
+        d.mkdir(parents=True)
+    os.utime(slot_low_evict, (old_500m, old_500m))
+    os.utime(slot_low_active, (active_120m, active_120m))
+    os.utime(rocm_evict, (old_500m, old_500m))
+    os.utime(nested_parent, (old_500m, old_500m))
+    os.utime(nested_active, (active_120m, active_120m))
+    os.utime(sccache_tool, (old_500m, old_500m))
+
+    selected_low = run_action(cache_low, avail_kb=1024 * 1024, preset_inputs="low")
+    assert selected_low.is_dir()
+    assert marker_low.read_text(encoding="utf-8") == "keep"
+    assert not slot_low_evict.exists()
+    assert slot_low_active.is_dir()
+    assert not rocm_evict.exists()
+    assert nested_active.is_dir()
+    assert sccache_tool.is_dir()
+
+
+def test_ci_native_build_temp_bundle_cleanup_executes_in_target_shell(tmp_path):
+    wf_text = (ROOT / ".github/workflows/ci-native-build.yml").read_text(encoding="utf-8")
+    matches = re.findall(
+        r"(?m)^      - name: Remove temporary bundle archive\n"
+        r"        if: always\(\)\n"
+        r"        shell: (?P<shell>bash|pwsh)\n"
+        r"        run: (?P<cmd>.+)$",
+        wf_text,
+    )
+    cmds = dict(matches)
+    assert set(cmds) == {"bash", "pwsh"}
+
+    env = os.environ.copy()
+    env["RUNNER_TEMP"] = str(tmp_path)
+
+    if sys.platform.startswith("linux"):
+        cmd = cmds["bash"]
+        bundle = tmp_path / "linux-ci-bundle.tar"
+        bundle.write_bytes(b"tar-payload")
+        res_present = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cmd], env=env, capture_output=True, text=True
+        )
+        assert res_present.returncode == 0, res_present.stderr
+        assert not bundle.exists()
+        res_absent = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cmd], env=env, capture_output=True, text=True
+        )
+        assert res_absent.returncode == 0, res_absent.stderr
+    elif sys.platform == "win32":
+        cmd = cmds["pwsh"]
+        bundle = tmp_path / "windows-ci-bundle.zip"
+        bundle.write_bytes(b"zip-payload")
+        res_present = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", cmd], env=env, capture_output=True, text=True
+        )
+        assert res_present.returncode == 0, res_present.stderr
+        assert not bundle.exists()
+        res_absent = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", cmd], env=env, capture_output=True, text=True
+        )
+        assert res_absent.returncode == 0, res_absent.stderr
+    else:
+        pytest.skip("Executed on Linux and Windows CI runners")
 
 
 def test_ci_macos_shards_stay_within_org_concurrency_budget():
