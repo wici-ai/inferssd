@@ -144,9 +144,14 @@ struct llama_ssd_cpu_sink_runtime {
     // slot_generation counts the mappings made and dropped, as a graph built before holds tensors in them; slots_used:
     // the graph of this step is of them (map_slots, until leave_slots). When that step began (ggml_time_us, 0 after
     // another graph), how long the last mapping took and how long decode has run since.
+    // Leaf mutex guarding slot_maps, slot_generation, slot_drop_count, slots_used, slots_at, slots_map_us,
+    // slots_decode_us, and mapping; never acquired before mutex or sink->run_mutex (drop_maps runs from the host
+    // reclaimer callback under sink->run_mutex).
+    mutable std::mutex maps_mutex;
     ggml_backend_dev_t slot_device = nullptr;
     std::vector<llama_ssd_slot_map> slot_maps;
     uint64_t slot_generation = 0;
+    uint64_t slot_drop_count = 0;
     bool slots_used = false;
     int64_t slots_at = 0, slots_map_us = 0, slots_decode_us = 0;
     // The mappings being made (map_slots, until finish_mapping).
@@ -191,7 +196,6 @@ struct llama_ssd_cpu_sink_runtime {
 
     ~llama_ssd_cpu_sink_runtime() {
         prefill.reset();
-        drop_maps();
         if (sink) {
             GGML_LOG_INFO(
                 "[ssd_cpu_sink_total] calls=%" PRIu64 " read_requests=%" PRIu64
@@ -201,6 +205,7 @@ struct llama_ssd_cpu_sink_runtime {
             print_cache_stats("before_destroy", cache_decode_active, 0);
             destroy(sink);
         }
+        drop_maps();
     }
 
     void bind_provider(ggml_backend_reg_t registry) {
@@ -274,9 +279,10 @@ struct llama_ssd_cpu_sink_runtime {
             ring_experts, cache_budget, cache_max_per_layer, epoch);
     }
 
-    // Drops every mapping whose slots are not now[i] any more (null: every one).
-    void drop_maps(const ssd_cpu_sink_slots * now = nullptr) {
-        finish_mapping();
+    // Requires maps_mutex. Drops every mapping whose slots are not now[i] any more (null: every one).
+    void drop_maps_locked(const ssd_cpu_sink_slots * now = nullptr) {
+        finish_mapping_locked();
+        if (!now) { ++slot_drop_count; }
         for (size_t i = 0; i < slot_maps.size(); ++i) {
             auto & map = slot_maps[i];
             if (now && map.holds(now[i])) { continue; }
@@ -285,37 +291,64 @@ struct llama_ssd_cpu_sink_runtime {
             map.slots = {};
         }
     }
+    void drop_maps(const ssd_cpu_sink_slots * now = nullptr) {
+        std::lock_guard<std::mutex> lock(maps_mutex);
+        drop_maps_locked(now);
+    }
     // For the decode graph about to be built (its token begun in the RAM cache, the GPU idle): the GPU maps each layer's
     // slots, where they changed since the last one. A layer the GPU has no room to map stays on the CPU path until it has.
     // Whether a mapping changed.
     bool map_slots() {
         std::lock_guard<std::mutex> lock(mutex);
         if (!slot_device || !sink) { return false; }
-        slots_used = true;
-        const uint64_t before = slot_generation;
-        finish_mapping();
-        const int64_t start = ggml_time_us();
-        // A cache that takes more slots has most layers mapped again: it does once decode has run ten times as long as the
-        // last mapping took, and not before a reply's first token.
-        if (slots_at) { slots_decode_us += start - slots_at; }
-        const bool first = !slots_at, grow = !first && slots_decode_us >= 10 * slots_map_us;
-        std::vector<ssd_cpu_sink_slots> now(slot_maps.size());
+        uint64_t before = 0;
+        uint64_t drops = 0;
+        int64_t start = 0;
+        bool first = false, grow = false;
+        size_t n_layers = 0;
+        {
+            std::lock_guard<std::mutex> mlock(maps_mutex);
+            slots_used = true;
+            before = slot_generation;
+            finish_mapping_locked();
+            start = ggml_time_us();
+            // A cache that takes more slots has most layers mapped again: it does once decode has run ten times as long as the
+            // last mapping took, and not before a reply's first token.
+            if (slots_at) { slots_decode_us += start - slots_at; }
+            first = !slots_at;
+            grow = !first && slots_decode_us >= 10 * slots_map_us;
+            drops = slot_drop_count;
+            n_layers = slot_maps.size();
+        }
+        std::vector<ssd_cpu_sink_slots> now(n_layers);
         cpu_api->map_slots(sink, now.data(), int(now.size()), grow);
-        drop_maps(now.data());
+        std::lock_guard<std::mutex> mlock(maps_mutex);
+        // If a concurrent reclaimer or cache release dropped mappings while unlocked, `now` may refer to a gone arena.
+        if (slot_drop_count != drops) {
+            slots_at = ggml_time_us();
+            return slot_generation != before;
+        }
+        drop_maps_locked(now.data());
         // The GPU keeps its working set resident beside the other processes' (Metal's recommendedMaxWorkingSetSize is for
         // all of them), and past it every command buffer waits for pages: on a Mac with a limit of 78 GiB decode ran at
         // full speed with 2.5 GiB of it free and at a third with 0.6. So a sixteenth stays free.
         const size_t most = ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(slot_device));
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(slot_device, &free, &total);
-        const size_t keep = total / 16 + size_t(services.gpu_reserve_bytes);
+        const size_t gpu_reserve = services.gpu_reserve_bytes > std::numeric_limits<size_t>::max()
+            ? std::numeric_limits<size_t>::max() : size_t(services.gpu_reserve_bytes);
+        const size_t base_keep = total / 16;
+        const size_t keep = base_keep <= std::numeric_limits<size_t>::max() - gpu_reserve
+            ? base_keep + gpu_reserve : std::numeric_limits<size_t>::max();
         mapping.slots.clear();
         for (size_t i = 0; i < slot_maps.size(); ++i) {
             auto & map = slot_maps[i];
             if (map.holds(now[i]) && (map.buffer || !now[i].count)) { continue; }
             map.slots = now[i];
+            if (now[i].count <= 0 || now[i].stride == 0) { continue; }
+            if (uint64_t(now[i].stride) > std::numeric_limits<size_t>::max() / uint64_t(now[i].count)) { continue; }
             const size_t bytes = size_t(now[i].stride) * size_t(now[i].count);
-            if (bytes == 0 || bytes > most || (total && bytes + keep > free)) { continue; }
+            if (bytes == 0 || bytes > most || (total && (free <= keep || bytes > free - keep))) { continue; }
             free -= total ? bytes : 0;
             mapping.slots.push_back({ i, bytes, nullptr });
         }
@@ -332,13 +365,13 @@ struct llama_ssd_cpu_sink_runtime {
                 mapping.end = ggml_time_us();
             };
             try { for (auto & thread : mapping.threads) { thread = std::thread(run); } } catch (const std::system_error &) { run(); }
-            if (!first) { finish_mapping(); }
+            if (!first) { finish_mapping_locked(); }
         }
         slots_at = ggml_time_us();
         return slot_generation != before;
     }
-    // Waits for the mappings under way: the layers' from here on.
-    void finish_mapping() {
+    // Requires maps_mutex. Waits for the mappings under way: the layers' from here on.
+    void finish_mapping_locked() {
         for (auto & thread : mapping.threads) { if (thread.joinable()) { thread.join(); } }
         if (mapping.slots.empty()) { return; }
         for (auto & m : mapping.slots) {
@@ -351,10 +384,24 @@ struct llama_ssd_cpu_sink_runtime {
         slots_decode_us = 0;
         mapping.slots.clear();
     }
-    // Before any other graph, which computes nothing in the slots. The mappings stay for the next that does, as long as
-    // nothing needs their room.
-    void leave_slots() { slots_used = false; slots_at = 0; }
+    void finish_mapping() {
+        std::lock_guard<std::mutex> lock(maps_mutex);
+        finish_mapping_locked();
+    }
+    // Before any other graph, which computes nothing in the slots. Finish any in-flight mapping threads so they do not
+    // overlap prompt memory checks or execution; the mappings stay for the next that does, as long as nothing needs their room.
+    void leave_slots() {
+        std::lock_guard<std::mutex> lock(maps_mutex);
+        finish_mapping_locked();
+        slots_used = false;
+        slots_at = 0;
+    }
+    uint64_t current_slot_generation() const {
+        std::lock_guard<std::mutex> lock(maps_mutex);
+        return slots_used ? slot_generation : 0;
+    }
     const llama_ssd_slot_map * slots_of(int layer) const {
+        std::lock_guard<std::mutex> lock(maps_mutex);
         const int index = slots_used ? ssd::store::expert_layer_index(*layout.abi(), layer) : -1;
         return index < 0 ? nullptr : &slot_maps[size_t(index)];
     }
@@ -516,6 +563,7 @@ struct llama_ssd_cpu_sink_runtime {
     }
     // Requires mutex.
     void transition(ggml_backend_reg_t registry, uint64_t token, bool decode, llama_seq_id seq, bool request) {
+        if (!decode) { finish_mapping(); }
         const bool observe = services.debug && (services.debug->trace || services.debug->profile);
         if (!cache_budget && !vram_budget && !observe) { return; }
         if (decode) { initialize(registry); }
@@ -925,7 +973,7 @@ struct llama_ssd_executor_group {
     // Of the mappings this step's graph is of: 0 for none.
     uint64_t slot_generation() const {
         uint64_t total = 0;
-        for (const auto & executor : executors) { total += executor->slots_used ? executor->slot_generation : 0; }
+        for (const auto & executor : executors) { total += executor->current_slot_generation(); }
         return total;
     }
     // The slots of physical layer `layer` the GPU maps, when it computes a ubatch of `routes` routes there; else null.

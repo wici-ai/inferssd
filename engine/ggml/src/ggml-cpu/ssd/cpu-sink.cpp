@@ -7154,6 +7154,10 @@ extern "C" int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
     auto & cache = sink->cache;
     if (!out) { cache.unmap_slots(); return 0; }
+    // Ensure no background prefetch, prefill lookahead, or borrowed cross-layer slot is active before compacting slots.
+    sink->prefetch_drain();
+    sink->lookahead_quiesce();
+    cache.return_borrowed(-1);
     try {
         cache.settle(grow, sink_process_cpus());
     } catch (const std::exception & e) {

@@ -1088,6 +1088,66 @@ int main() {
         c.release();
     }
     {
+        // settle() must cap uncommitted enabled slots (e.g. from a fixed budget exceeding free RAM) to available
+        // host headroom and take a ledger ticket rather than blindly populating every enabled slot.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        // Use slots larger than OS/cgroup accounting batch jitter so the surplus window is stable across platforms.
+        const size_t role_sz = std::max<size_t>(c.page_size, 512 * 1024);
+        lay_out(c, 3 * role_sz, role_sz);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        for (size_t i = 0; i < 12; ++i) {
+            c.entries[i].layer_index = i / 6;
+            c.entries[i].enabled = true;
+        }
+        // Two slots per layer are already resident; the remaining four per layer are uncommitted.
+        for (size_t base : { size_t(0), size_t(6) }) {
+            require(c.commit_slots(base, 2));
+            for (size_t k = 0; k < 2; ++k) {
+                auto & e = c.entries[base + k];
+                e.resident = e.valid = true;
+                e.id = int32_t(base + k);
+                e.last_touch = base + k + 1;
+                ssd::host::touch_pages(c.arena + c.offsets[base + k], size_t(c.stride), size_t(c.page_size));
+            }
+        }
+        c.stats.enabled_bytes = 12 * c.stride;
+        c.stats.committed_bytes = c.stats.valid_bytes = 4 * c.stride;
+        c.begin(1, 1, true);
+        c.regrow_due = nullptr;
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            const uint64_t slot_touch = c.layers[0].slot_touch;
+            if (surplus > 3 * slot_touch) {
+                // Leave room for two uncommitted slots with margin against OS jitter, but strictly less than three.
+                c.ledger.set_prefill_pages(surplus - 2 * slot_touch - slot_touch / 2);
+                c.settle(true, 1);
+                require(c.layers[0].device_slots == 3 && c.layers[1].device_slots == 3);
+                require(c.enabled_slots() == 6 && c.stats.committed_bytes == 6 * c.stride);
+                for (const auto & l : c.layers) {
+                    for (size_t i = l.begin; i < l.begin + l.device_slots; ++i) {
+                        require(c.entries[i].enabled && c.entries[i].resident);
+                    }
+                    for (size_t i = l.begin + l.device_slots; i < l.begin + l.count; ++i) {
+                        require(!c.entries[i].enabled && !c.entries[i].resident);
+                    }
+                }
+            }
+        }
+        c.release();
+    }
+    {
         // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
         // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
         const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();

@@ -763,21 +763,99 @@ struct expert_cache {
         discard_returning();
         (void) take_guard(0);
         if (regrow_due && (grow || !mapped())) { regrow(std::exchange(regrow_due, nullptr), regrow_quiet); }
+        // Cap uncommitted enabled slots (for example, an explicit budget larger than free RAM or a drop in room since
+        // geometry/regrow) to current free host headroom before compacting and populating them.
+        const auto disable_uncommitted = [&](size_t idx) {
+            entries[idx].enabled = false;
+            stats.enabled_bytes -= slot_bytes(idx);
+        };
+        bool has_uncommitted = false;
+        for (const auto & l : layers) {
+            if (l.homed) { continue; }
+            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                if (entries[i].enabled && !entries[i].resident) { has_uncommitted = true; break; }
+            }
+            if (has_uncommitted) { break; }
+        }
+        if (has_uncommitted) {
+            uint64_t surplus = 0;
+            const room_state state = check_room(0, nullptr, &surplus, true);
+            uint64_t free_room = state == room_ok
+                ? (surplus == UINT64_MAX ? UINT64_MAX : (surplus > returning_bytes ? surplus - returning_bytes : 0))
+                : 0;
+            if (free_room != UINT64_MAX) {
+                std::vector<size_t> cursor(layers.size(), 0);
+                for (size_t li = 0; li < layers.size(); ++li) { cursor[li] = layers[li].begin; }
+                bool progressed = true;
+                while (progressed) {
+                    progressed = false;
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        const auto & l = layers[li];
+                        if (l.homed) { continue; }
+                        size_t & i = cursor[li];
+                        const size_t end = l.begin + l.count;
+                        while (i < end && (!entries[i].enabled || entries[i].resident)) { ++i; }
+                        if (i >= end) { continue; }
+                        const uint64_t cost = l.slot_touch ? l.slot_touch : slot_cost(slot_bytes(i));
+                        if (cost <= free_room) {
+                            free_room -= cost;
+                            ++i;
+                            progressed = true;
+                        }
+                    }
+                }
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & l = layers[li];
+                    if (l.homed) { continue; }
+                    for (size_t i = cursor[li]; i < l.begin + l.count; ++i) {
+                        if (entries[i].enabled && !entries[i].resident) { disable_uncommitted(i); }
+                    }
+                }
+            }
+        }
         std::vector<std::pair<size_t, size_t>> fresh;
         std::vector<size_t> slots(layers.size(), 0);
+        uint64_t fresh_touch = 0;
         for (size_t li = 0; li < layers.size(); ++li) {
             const auto & l = layers[li];
             if (l.homed) { continue; }
             close_holes(l);
             for (size_t i = l.begin; i < l.begin + l.count && entries[i].enabled; ++i, ++slots[li]) {
                 if (entries[i].resident) { continue; }
+                fresh_touch = add(fresh_touch, l.slot_touch ? l.slot_touch : slot_cost(slot_bytes(i)));
                 if (fresh.empty() || fresh.back().first + fresh.back().second != i) { fresh.emplace_back(i, 0); }
                 ++fresh.back().second;
             }
         }
-        for (const auto & run : fresh) { if (!commit_slots(run.first, run.second)) { return; } }
-        populate(fresh, threads);
-        count_resident(fresh);
+        if (!fresh.empty()) {
+            stats.last_guard_extra_bytes = fresh_touch;
+            stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, fresh_touch);
+            auto ticket = ledger.client->try_take_free(fresh_touch, 0, ssd::host::requester::ram_cache, true,
+                ssd::host::allocation_class::tracked);
+            last_room = ticket.value.observation();
+            bool ok = bool(ticket);
+            for (size_t ri = 0; ok && ri < fresh.size(); ++ri) {
+                if (!commit_slots(fresh[ri].first, fresh[ri].second)) { ok = false; }
+            }
+            if (ok) {
+                populate(fresh, threads);
+                count_resident(fresh);
+                ticket.value.commit();
+            } else {
+                for (const auto & run : fresh) {
+                    for (size_t i = run.first; i < run.first + run.second; ++i) { disable_uncommitted(i); }
+                }
+                std::fill(slots.begin(), slots.end(), 0);
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & l = layers[li];
+                    if (l.homed) { continue; }
+                    close_holes(l);
+                    for (size_t i = l.begin; i < l.begin + l.count && entries[i].enabled && entries[i].resident; ++i) {
+                        ++slots[li];
+                    }
+                }
+            }
+        }
         for (size_t li = 0; li < layers.size(); ++li) { layers[li].device_slots = slots[li]; }
     }
     // A slot of layer `l` given back since the device mapped it, taken again: entries.size() when there is none.

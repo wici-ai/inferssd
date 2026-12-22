@@ -3613,7 +3613,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
                 if (total > 0 && cpu_sink_runtime && cpu_sink_runtime->maps_slots() &&
-                        free < needed + prefill_memo.keep_bytes) {
+                        (free < prefill_memo.keep_bytes || free - prefill_memo.keep_bytes < needed)) {
                     cpu_sink_runtime->release_host_imports(); // the RAM cache's slots the GPU maps for decode
                     ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
                 }
