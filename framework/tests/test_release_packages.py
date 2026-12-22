@@ -484,7 +484,9 @@ def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
 
 
 def test_native_build_directory_hashes_cmakelists_and_configure_flags():
-    text = (ROOT / ".github/actions/native-build-directory/action.yml").read_text(encoding="utf-8")
+    yaml = pytest.importorskip("yaml")
+    action_path = ROOT / ".github/actions/native-build-directory/action.yml"
+    text = action_path.read_text(encoding="utf-8")
     assert "CMakeLists.txt" in text
     assert "engine/**/CMakeLists.txt" in text
     assert "engine/ggml/cmake/**" in text
@@ -492,7 +494,25 @@ def test_native_build_directory_hashes_cmakelists_and_configure_flags():
     assert "configure-flags:" in text
     assert "$CONFIGURE_FLAGS" in text
     assert "retain-count:" in text
-    assert "MIN_FREE_KB" in text
+    assert "active-protection-minutes:" in text
+    assert "min-free-gib:" in text
+
+    action = yaml.load(text, Loader=yaml.BaseLoader)
+    protection_minutes = int(action["inputs"]["active-protection-minutes"]["default"])
+    max_caller_timeout = 0
+    for wf_path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        wf_text = wf_path.read_text(encoding="utf-8")
+        if "native-build-directory" not in wf_text:
+            continue
+        wf = yaml.load(wf_text, Loader=yaml.BaseLoader)
+        for job in (wf.get("jobs") or {}).values():
+            steps = job.get("steps") or []
+            if any("native-build-directory" in str(step.get("uses", "")) for step in steps):
+                timeout = int(job.get("timeout-minutes", 360))
+                max_caller_timeout = max(max_caller_timeout, timeout)
+    assert max_caller_timeout > 0
+    assert protection_minutes > max_caller_timeout
+
     win_cache = (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(
         encoding="utf-8"
     )
