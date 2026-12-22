@@ -1935,3 +1935,42 @@ bool mtmd_image_preprocessor_youtuvl::preprocess(const clip_image_u8 & img, clip
     output.entries.push_back(std::move(img_f32));
     return true;
 }
+
+//
+// mtmd_image_preprocessor_inkling2v
+//
+
+bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input, clip_image_f32_batch & output) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    clip_image_size size{input.nx, input.ny};
+    clip_image_u8 resized;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        size = img_tool::calc_size_preserved_ratio(size, align, 0, hparams.image_max_pixels);
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, false);
+    }
+    const clip_image_u8 & img = too_large ? resized : input;
+    const int width  = CLIP_ALIGN(size.width,  align);
+    const int height = CLIP_ALIGN(size.height, align);
+    clip_image_f32_ptr padded(clip_image_f32_init());
+    padded->nx = width;
+    padded->ny = height;
+    padded->buf.assign(size_t(width) * height * 3, -1.0f);
+    for (int y = 0; y < size.height; ++y) {
+        std::copy_n(img.buf.begin() + size_t(y) * size.width * 3, size_t(size.width) * 3, padded->buf.begin() + size_t(y) * width * 3);
+    }
+    // Match the reference's fused rescale and normalization, including negative padding.
+    float mean[3], std[3];
+    for (int c = 0; c < 3; ++c) {
+        mean[c] = hparams.image_mean[c] * 255.0f;
+        std[c] = hparams.image_std[c] * 255.0f;
+    }
+    for (size_t i = 0; i < padded->buf.size(); ++i) {
+        const int c = i % 3;
+        padded->buf[i] = (padded->buf[i] - mean[c]) / std[c];
+    }
+    output.entries.push_back(std::move(padded));
+    return true;
+}

@@ -176,3 +176,8 @@ struct clip_graph_kimik25 : clip_graph {
 
     ggml_tensor * resize_position_embeddings_3d(uint32_t interpolation_mode);
 };
+
+struct clip_graph_inkling2v : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+};
