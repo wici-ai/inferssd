@@ -173,7 +173,7 @@ static void test_chat_tool_stream_and_usage() {
     require(usage.at("prompt_tokens") == 50 && usage.at("completion_tokens") == 9 &&
             usage.at("total_tokens") == 59 && usage.at("prompt_tokens_details").at("cached_tokens") == 30,
             "cached tokens count once in total usage");
-    final.stop = STOP_TYPE_LIMIT;
+    final.stop = STOP_TYPE_LIMIT_TOKEN;
     final.oaicompat_msg.tool_calls.back().arguments = "{";
     final.include_usage = false;
     const auto cut = final.to_json_oaicompat_chat_stream();

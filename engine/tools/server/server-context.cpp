@@ -2461,9 +2461,9 @@ private:
         if (result.text_to_send.find('\n') != std::string::npos) {
             slot.has_new_line = true;
 
-            if (slot.task->params.t_max_predict_ms > 0 &&
+            if (slot.stop == STOP_TYPE_NONE && slot.task->params.t_max_predict_ms > 0 &&
                     (ggml_time_us() - slot.t_start_generation > 1000.0f*slot.task->params.t_max_predict_ms)) {
-                slot.stop           = STOP_TYPE_LIMIT;
+                slot.stop           = STOP_TYPE_LIMIT_TIME;
                 slot.has_next_token = false;
 
                 SLT_DBG(slot, "stopped by time limit, n_decoded = %d, t_max_predict_ms = %d ms\n",
@@ -2490,7 +2490,7 @@ private:
         // its last token, not at its first
         if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_later + 1 >= slot.n_ctx) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_decoded = %d, n_ctx = %d\n",
@@ -2499,11 +2499,13 @@ private:
 
         // check the limits
         if (slot.n_decoded > 0 && slot.has_next_token && !slot.has_budget(params_base)) {
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_decoded = %d, n_predict = %d\n", slot.n_decoded, slot.task->params.n_predict);
         }
+
+        const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
@@ -2518,11 +2520,13 @@ private:
                     }
 
                     if (pos < slot.generated_text.size() && n_indent < slot.task->params.n_indent) {
-                        slot.stop           = STOP_TYPE_LIMIT;
+                        // Still trim the line if the token or context limit stopped generation.
+                        if (!hit_token_or_context_limit) {
+                            slot.stop = STOP_TYPE_LIMIT_INDENTATION;
+                            SLT_DBG(slot, "stopped by indentation limit, n_decoded = %d, n_indent = %d\n", slot.n_decoded, n_indent);
+                        }
                         slot.has_next_token = false;
                         slot.generated_text.erase(pos, std::string::npos);
-
-                        SLT_DBG(slot, "stopped by indentation limit, n_decoded = %d, n_indent = %d\n", slot.n_decoded, n_indent);
                     }
                 }
 

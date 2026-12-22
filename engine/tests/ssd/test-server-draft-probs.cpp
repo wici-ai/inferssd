@@ -129,6 +129,7 @@ struct generated {
     int drafted = 0;
     int accepted = 0;
     bool truncated = false;
+    stop_type stop = STOP_TYPE_NONE;
 };
 
 // A greedy completion of C A B A A C A. Its tokens run B C A B ...; the first draft follows the prompt, where A B is
@@ -151,7 +152,8 @@ static generated complete(const common_params & params, bool post_sampling, int 
     require(result && !result->is_error(), "the completion failed");
     const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
     require(done != nullptr, "the completion did not finish");
-    return { done->tokens, done->probs_output, done->timings.draft_n, done->timings.draft_n_accepted, done->truncated };
+    return { done->tokens, done->probs_output, done->timings.draft_n, done->timings.draft_n_accepted, done->truncated,
+             done->stop };
 }
 
 // A completion without a limit runs until the context is full. With drafts, it must stop at the same token: a draft
@@ -168,7 +170,9 @@ static void compare_context_end(common_params params, const fs::path & work) {
         const auto drafts = complete(params, false, -1);
 
         const std::string at = "context of " + std::to_string(n_ctx) + " tokens: ";
-        require(base.truncated && drafts.truncated, at + "the completions must stop at the end of the context");
+        require(base.truncated && drafts.truncated && base.stop == STOP_TYPE_LIMIT_CONTEXT &&
+                    drafts.stop == STOP_TYPE_LIMIT_CONTEXT,
+                at + "the completions must stop at the end of the context");
         require(drafts.accepted > 0, at + "the fixture must accept draft tokens");
         require(drafts.tokens.size() == base.tokens.size(),
                 at + "the completion with drafts stopped at " + std::to_string(drafts.tokens.size()) +
@@ -188,6 +192,8 @@ static void compare(const common_params & params, bool post_sampling) {
             std::string(mode) + ": the fixture must both reject and accept draft tokens");
     require(base.tokens.size() == size_t(n_predict), std::string(mode) + ": the completion without drafts stopped early");
     require(drafts.tokens.size() == base.tokens.size(), std::string(mode) + ": the completion with drafts stopped early");
+    require(base.stop == STOP_TYPE_LIMIT_TOKEN && drafts.stop == STOP_TYPE_LIMIT_TOKEN,
+            std::string(mode) + ": the completions must stop at their limit");
     require(drafts.tokens == base.tokens, std::string(mode) + ": drafts changed the greedy tokens");
     require(base.probs.size() == base.tokens.size() && drafts.probs.size() == drafts.tokens.size(),
             std::string(mode) + ": a token is missing from the probabilities");
