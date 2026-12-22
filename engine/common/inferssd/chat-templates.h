@@ -39,9 +39,10 @@ common_chat_params inkling(const common_chat_template &, const autoparser::gener
 // drop the <|content_text|> that opens that block: mtmd puts <|content_image|> there. nullopt without media markers.
 std::optional<common_chat_params> inkling_media(const common_chat_templates_inputs & inputs,
     const std::function<common_chat_params(const common_chat_templates_inputs &)> & apply);
-// llama-cli writes its media markers into the string content of a message, where inkling_media does not look. For an
-// Inkling template, split such content at each marker into text and media marker parts, the parts a server request
-// gives. Other templates keep the string, and so does a message without the marker.
-void inkling_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
+// llama-cli writes its media markers into the string content of a message, and inkling_media and deepseek_v41_media
+// lay out an image from its media marker part. For an Inkling or DeepSeek V4.1 template, split such content at each
+// marker into text and media marker parts, the parts a server request gives. Other templates keep the string, and so
+// does a message without the marker.
+void cli_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
     const std::string & marker);
 }} // namespace inferssd::chat

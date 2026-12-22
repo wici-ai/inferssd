@@ -5088,6 +5088,17 @@ static void test_reka_edge_common_path() {
     }
 }
 
+// The messages llama-cli renders for one user message with this content: it writes its media markers into the string.
+static std::vector<common_chat_msg> cli_messages(const common_chat_templates * tmpls, const std::string & content,
+                                                 const std::string & marker) {
+    common_chat_msg msg;
+    msg.role    = "user";
+    msg.content = content;
+    std::vector<common_chat_msg> msgs = { msg };
+    inferssd::chat::cli_media_parts(tmpls, msgs, marker);
+    return msgs;
+}
+
 static void assert_same_render(const common_chat_params & expected, const common_chat_params & actual) {
     assert_equals(expected.prompt, actual.prompt);
     assert_equals(expected.prompt_input_spans.size(), actual.prompt_input_spans.size());
@@ -5156,16 +5167,8 @@ static void test_inkling_media_blocks() {
 
     // llama-cli writes the media marker and the text of its message into one string: the image gets the block a
     // server request gives it, and the caption a block of its own
-    const auto cli = [&](const common_chat_templates * t, const std::string & content) {
-        common_chat_msg msg;
-        msg.role    = "user";
-        msg.content = content;
-        std::vector<common_chat_msg> msgs = { msg };
-        inferssd::chat::inkling_media_parts(t, msgs, M);
-        return msgs;
-    };
     common_chat_templates_inputs cli_inputs;
-    cli_inputs.messages = cli(tmpls.get(), M + "caption");
+    cli_inputs.messages = cli_messages(tmpls.get(), M + "caption", M);
     const auto from_cli = common_chat_templates_apply(tmpls.get(), cli_inputs);
     const std::string cli_blocks = U + M + E + U + T + "caption" + E;
     if (from_cli.prompt.find(cli_blocks) == std::string::npos) {
@@ -5174,9 +5177,9 @@ static void test_inkling_media_blocks() {
     assert_same_render(render({ { "media_marker", M }, { "text", "caption" } }, false), from_cli);
 
     // a CLI message without a marker keeps its string, and so does a message for another template
-    assert_equals(std::string("caption"), cli(tmpls.get(), "caption").at(0).content);
-    auto deepseek = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
-    assert_equals(M + "caption", cli(deepseek.get(), M + "caption").at(0).content);
+    assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
+    auto gemma = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+    assert_equals(M + "caption", cli_messages(gemma.get(), M + "caption", M).at(0).content);
 }
 
 // DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
@@ -5245,6 +5248,23 @@ static void test_deepseek_v41_media_blocks() {
         // the prompt-only render of the prefix cache gives the same prompt and spans
         inputs.prompt_only = true;
         assert_same_render(full, common_chat_templates_apply(tmpls.get(), inputs));
+
+        // llama-cli writes its media markers and text into one string: an image given there renders as the same
+        // parts do in a server request, and a CLI message without a marker keeps its string
+        const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cli_cases = {
+            { M + "caption", { { "media_marker", M }, { "text", "caption" } } },
+            { "Describe" + M + M + "caption",
+              { { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "caption" } } },
+        };
+        for (const auto & [content, parts] : cli_cases) {
+            common_chat_templates_inputs cli_inputs;
+            cli_inputs.messages = cli_messages(tmpls.get(), content, M);
+            common_chat_templates_inputs server_inputs;
+            server_inputs.messages = { user(parts) };
+            assert_same_render(common_chat_templates_apply(tmpls.get(), server_inputs),
+                               common_chat_templates_apply(tmpls.get(), cli_inputs));
+        }
+        assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
     }
 }
 

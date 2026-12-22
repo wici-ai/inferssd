@@ -619,9 +619,10 @@ std::optional<common_chat_params> inkling_media(const common_chat_templates_inpu
     return data;
 }
 
-void inkling_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
+void cli_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
         const std::string & marker) {
-    if (marker.empty() || !is_inkling_template(common_chat_templates_source(tmpls))) {
+    const std::string src = common_chat_templates_source(tmpls);
+    if (marker.empty() || !(is_inkling_template(src) || is_deepseek_v41_template(src))) {
         return;
     }
     for (auto & msg : msgs) {
