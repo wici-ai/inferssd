@@ -599,21 +599,18 @@ struct server_slot {
         return task->type == other_slot.task->type && are_lora_equal(lora, other_slot.lora);
     }
 
-    bool has_budget(const common_params & global_params) {
+    int32_t prediction_limit(const common_params & global_params) const {
         GGML_ASSERT(task);
+        return task->params.n_predict == -1 ? global_params.n_predict : task->params.n_predict;
+    }
 
-        if (task->params.n_predict == -1 && global_params.n_predict == -1) {
+    bool has_budget(const common_params & global_params) {
+        const int32_t limit = prediction_limit(global_params);
+        if (limit == -1) {
             return true; // limitless
         }
 
-        n_remaining = -1;
-
-        if (task->params.n_predict != -1) {
-            n_remaining = task->params.n_predict - n_decoded;
-        } else if (global_params.n_predict != -1) {
-            n_remaining = global_params.n_predict - n_decoded;
-        }
-
+        n_remaining = limit - n_decoded;
         return n_remaining > 0; // no budget
     }
 
@@ -2731,6 +2728,9 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+        if (res->res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+            res->generation_params.n_predict = slot.prediction_limit(params_base);
+        }
 
         queue_results.send(std::move(res));
     }

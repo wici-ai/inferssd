@@ -61,6 +61,8 @@ class VerifyLocalTests(unittest.TestCase):
                     (terminal, {"type": terminal, "response": response})]
         cut = stream("response.incomplete", "incomplete", "max_output_tokens")
         self.assertEqual(verify_local._validate_responses_stream(cut, label="t", allow_token_limit=True)["status"], "incomplete")
+        with self.assertRaisesRegex(RuntimeError, "after response.incomplete"):
+            verify_local._validate_responses_stream(cut + [cut[-1]], label="t", allow_token_limit=True)
         with self.assertRaisesRegex(RuntimeError, "response.incomplete with status 'incomplete'"):
             verify_local._validate_responses_stream(cut, label="t")
         with self.assertRaisesRegex(RuntimeError, "incomplete reason 'time_limit'"):

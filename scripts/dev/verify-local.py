@@ -853,7 +853,7 @@ def _validate_responses_stream(
         if ev_type == "error" or chunk.get("error") is not None:
             raise RuntimeError(f"{label} emitted SSE error event: {chunk!r}")
         if completed is not None:
-            raise RuntimeError(f"{label} emitted trailing SSE event {ev_type!r} after response.completed")
+            raise RuntimeError(f"{label} emitted trailing SSE event {ev_type!r} after {terminal}")
         if ev_type == "response.created":
             resp_obj = chunk.get("response")
             if not isinstance(resp_obj, dict):
@@ -912,7 +912,8 @@ def _validate_responses_stream(
     if not saw_created or not stream_id:
         raise RuntimeError(f"{label} never emitted response.created with a valid id")
     if not isinstance(completed, dict):
-        raise RuntimeError(f"{label} ended before receiving response.completed")
+        expected = "response.completed or response.incomplete" if allow_token_limit else "response.completed"
+        raise RuntimeError(f"{label} ended before receiving {expected}")
     status = completed.get("status")
     reason = (completed.get("incomplete_details") or {}).get("reason")
     cut_at_token_limit = (allow_token_limit and terminal == "response.incomplete" and status == "incomplete"
@@ -955,12 +956,12 @@ def _validate_responses_stream(
         if streamed_text != output_text:
             raise RuntimeError(
                 f"{label} streamed output_text deltas ({streamed_text[:120]!r}) did not match "
-                f"response.completed output_text ({output_text[:120]!r})"
+                f"{terminal} output_text ({output_text[:120]!r})"
             )
 
     usage = completed.get("usage")
     if not isinstance(usage, dict):
-        raise RuntimeError(f"{label} omitted usage in response.completed")
+        raise RuntimeError(f"{label} omitted usage in {terminal}")
     in_tokens = usage.get("input_tokens")
     out_tokens = usage.get("output_tokens")
     total_tokens = usage.get("total_tokens")
