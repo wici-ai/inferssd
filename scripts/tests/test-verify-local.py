@@ -42,7 +42,7 @@ class VerifyLocalTests(unittest.TestCase):
     def test_focused_retry_requires_enabled_scenarios(self):
         for extra in (["unknown"], ["vision_prefix"], ["mtp_multiturn"],
                       ["chat_completions", "--mode", "compare"],
-                      ["long_document", "--skip-e2e-scenario", "long_document"]):
+                      ["long_prompt", "--skip-e2e-scenario", "long_prompt"]):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
                     self.assertRaises(SystemExit):
                 verify_local.main(["--candidate-build", ".", "--model", "model", "--only-e2e-scenario", *extra])
@@ -153,7 +153,7 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertGreaterEqual(len(verify_local._trace_turn(cc_trace, "turn1_initial")["tools"]), 10)
         cc_long = verify_local._trace_turn(cc_trace, "turn3_long")
         self.assertGreaterEqual(len(cc_long["messages"]), 6)
-        document = verify_local._long_document(cc_trace)  # the instructions, the system prompt and 8 sources it read
+        document = verify_local._long_document(cc_trace)  # the instructions, the system prompt and the eight source excerpts
         self.assertGreater(len(document), 175000)
         self.assertIn(cc_long["system"] if isinstance(cc_long.get("system"), str) else cc_long["messages"][1]["content"],
                       document)
@@ -854,7 +854,7 @@ class VerifyLocalTests(unittest.TestCase):
                 set(scenarios),
                 {
                     "claude_code_trace", "codex_cli_trace",
-                    "concurrent_cancel_and_cache", "long_document",
+                    "concurrent_cancel_and_cache", "long_prompt",
                     "mtp_multiturn", "vision_prefix", "chat_completions",
                 },
             )
@@ -869,7 +869,7 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(scenarios["codex_cli_trace"]["schema_component"], "KV001")
             self.assertEqual(scenarios["concurrent_cancel_and_cache"]["claude_turn2_cached_tokens"], 16150)
             self.assertEqual(res["actual_n_ctx"], 131072)
-            doc = scenarios["long_document"]
+            doc = scenarios["long_prompt"]
             self.assertEqual((doc["n_ctx"], doc["input_tokens"], doc["cached_tokens"], doc["uncached_tokens"],
                               doc["follow_up_cached_tokens"]), (131072, 62000, 0, 62000, 61000))
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
@@ -880,12 +880,33 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertIn("`claude_code_trace` | PASS", md)
             self.assertIn("`codex_cli_trace` | PASS", md)
             self.assertIn("`concurrent_cancel_and_cache` | PASS", md)
-            self.assertIn("`long_document` | PASS", md)
+            self.assertIn("`long_prompt` | PASS", md)
 
             focused = verify_local._run_e2e_session(dict(cfg, only_scenarios=["chat_completions"]))
             self.assertEqual(list(focused["scenarios"]), ["chat_completions"])
             self.assertEqual(focused["scenarios"]["chat_completions"]["status"], "pass")
             self.assertIn("focused retry", verify_local.format_markdown_summary(e2e=focused))
+
+            # The release check runs the suite without the long prompt (--skip-e2e-scenario long_prompt), then the
+            # long prompt alone on a server of its own (--only-e2e-scenario long_prompt) and reads it from the
+            # report under "long_prompt": the document is sent exactly once, by the second run.
+            self.assertIn("long_prompt", verify_local.E2E_SCENARIOS)
+            state["seen_long_document"] = False
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            regular = verify_local._run_e2e_session(dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False,
+                                                         run_vision=False))
+            self.assertFalse(state["seen_long_document"])
+            self.assertEqual(regular["scenarios"]["long_prompt"]["status"], "skipped")
+            for name, info in regular["scenarios"].items():
+                if name != "long_prompt":
+                    self.assertEqual(info["status"], "pass", f"regular {name} failed: {info}")
+            alone = verify_local._run_e2e_session(dict(cfg, only_scenarios=["long_prompt"], run_mtp=False,
+                                                       run_vision=False))
+            self.assertTrue(state["seen_long_document"])
+            self.assertEqual(list(alone["scenarios"]), ["long_prompt"])
+            self.assertEqual(alone["scenarios"]["long_prompt"]["status"], "pass")
+            self.assertEqual(alone["scenarios"]["long_prompt"]["cached_tokens"], 0)
 
             # Default E2E session (no optional flags) includes the long document.
             state["cc_turn2_calls"] = 0
@@ -895,21 +916,21 @@ class VerifyLocalTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(res_default["scenarios"]),
-                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_document", "chat_completions"},
+                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt", "chat_completions"},
             )
             for name, info in res_default["scenarios"].items():
                 self.assertEqual(info["status"], "pass", f"default {name} failed: {info}")
 
             # Limit the protocol-specific failure cases below to their original traces and drafter.
             cfg["only_scenarios"] = ["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache",
-                                     "long_document", "mtp_multiturn"]
+                                     "long_prompt", "mtp_multiturn"]
 
             # F2 negatives (Anthropic /v1/messages): SSE error, premature EOF, and zero cache_read_input_tokens.
             for sm in ("sse_error", "eof"):
                 with self.subTest(cc_stream_mode=sm):
                     state["cc_stream_mode"] = sm
                     neg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg["scenarios"]["claude_code_trace"]["status"], "fail")
             state["cc_stream_mode"] = "ok"
@@ -920,7 +941,7 @@ class VerifyLocalTests(unittest.TestCase):
                     state["cc_turn2_cached"] = bad_cc
                     state["cc_turn2_calls"] = 0
                     neg_cc_cache = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg_cc_cache["scenarios"]["claude_code_trace"]["status"], "fail")
             state["cc_turn2_cached"] = 15200
@@ -930,7 +951,7 @@ class VerifyLocalTests(unittest.TestCase):
                 with self.subTest(cx_stream_mode=sm):
                     state["cx_stream_mode"] = sm
                     neg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg["scenarios"]["codex_cli_trace"]["status"], "fail")
             state["cx_stream_mode"] = "ok"
@@ -940,7 +961,7 @@ class VerifyLocalTests(unittest.TestCase):
                 with self.subTest(cx_turn2_cached=bad_cx):
                     state["cx_turn2_cached"] = bad_cx
                     neg_cx_cache = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg_cx_cache["scenarios"]["codex_cli_trace"]["status"], "fail")
             state["cx_turn2_cached"] = 14100
@@ -950,7 +971,7 @@ class VerifyLocalTests(unittest.TestCase):
                 with self.subTest(schema_mode=scm):
                     state["schema_mode"] = scm
                     neg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["claude_code_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg["scenarios"]["codex_cli_trace"]["status"], "fail")
             state["schema_mode"] = "ok"
@@ -958,14 +979,14 @@ class VerifyLocalTests(unittest.TestCase):
             # F4 & F9 negatives on concurrent_cancel_and_cache: EOF, coalesced terminal, and lost/template-only cache.
             state["cancel_mode"] = "eof"
             neg_eof = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
             self.assertEqual(neg_eof["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             self.assertIn("non-terminal generation event", neg_eof["scenarios"]["concurrent_cancel_and_cache"]["error"])
 
             state["cancel_mode"] = "coalesced_finish"
             neg_cf = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
             self.assertEqual(neg_cf["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             self.assertIn("terminal message event", neg_cf["scenarios"]["concurrent_cancel_and_cache"]["error"])
@@ -977,7 +998,7 @@ class VerifyLocalTests(unittest.TestCase):
                     state["last_abort_id"] = None
                     state["post_cancel_cc_cached"] = bad_cached
                     neg_fg = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg_fg["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
                     self.assertIn("cache_read_input_tokens", neg_fg["scenarios"]["concurrent_cancel_and_cache"]["error"])
@@ -989,7 +1010,7 @@ class VerifyLocalTests(unittest.TestCase):
             state["cc_turn2_calls"] = 0
             state["last_abort_id"] = None
             neg_both_small = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["long_document"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
             )
             self.assertEqual(neg_both_small["scenarios"]["claude_code_trace"]["status"], "fail")
             self.assertEqual(neg_both_small["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
@@ -999,7 +1020,7 @@ class VerifyLocalTests(unittest.TestCase):
                     state["cc_turn2_calls"] = 1
                     state["last_abort_id"] = None
                     neg_sa = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                        dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
                     )
                     self.assertEqual(neg_sa["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             state["count_tokens_enabled"] = True
@@ -1009,7 +1030,7 @@ class VerifyLocalTests(unittest.TestCase):
             # F5 negative: unavailable/disabled drafter (missing timings.draft_n) must fail mtp_multiturn.
             state["draft_mode"] = "none"
             neg_mtp = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_document"], run_mtp=True, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"], run_mtp=True, run_vision=False)
             )
             self.assertEqual(neg_mtp["scenarios"]["mtp_multiturn"]["status"], "fail")
             self.assertIn("timings.draft_n", neg_mtp["scenarios"]["mtp_multiturn"]["error"])
@@ -1020,7 +1041,7 @@ class VerifyLocalTests(unittest.TestCase):
             state["last_abort_id"] = None
             state["isolation_mode"] = "ok"
             res_targeted = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
             self.assertEqual(res_targeted["scenarios"]["claude_code_trace"]["status"], "pass")
             self.assertEqual(res_targeted["scenarios"]["concurrent_cancel_and_cache"]["status"], "pass")
@@ -1028,7 +1049,7 @@ class VerifyLocalTests(unittest.TestCase):
 
             # F2/F7 negatives: duplicate stream ID, short peer tokens, cancelled-request tokens on peer, and cached > input —
             # both in full runs AND in targeted reruns skipping codex_cli_trace.
-            for skip_list in (["long_document"], ["codex_cli_trace", "long_document"]):
+            for skip_list in (["long_prompt"], ["codex_cli_trace", "long_prompt"]):
                 for im in ("duplicate_concurrent_id", "short_peer_tokens", "peer_gets_abort_tokens", "cached_exceeds_input"):
                     with self.subTest(skip_scenarios=skip_list, isolation_mode=im):
                         state["cc_turn2_calls"] = 0
@@ -1043,7 +1064,7 @@ class VerifyLocalTests(unittest.TestCase):
             # F8 negative 1: active Claude stream finishes before peer arrives.
             state["cancel_mode"] = "finish_early"
             neg_fin = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
             )
             self.assertEqual(neg_fin["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             self.assertIn("before peer submission", neg_fin["scenarios"]["concurrent_cancel_and_cache"]["error"])
@@ -1062,7 +1083,7 @@ class VerifyLocalTests(unittest.TestCase):
             verify_local._http_post_sse_events = delayed_peer_sse
             try:
                 neg_ord = verify_local._run_e2e_session(
-                    dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_document"], run_mtp=False, run_vision=False)
+                    dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
                 )
             finally:
                 verify_local._http_post_sse_events = orig_sse_ev
@@ -1072,21 +1093,21 @@ class VerifyLocalTests(unittest.TestCase):
 
             # Long document negatives: a reused prefix (not a new conversation), too little to prefill at once, a
             # follow-up that prefills the document again, and a context too small (refused before, or by the server).
-            only_doc = dict(cfg, only_scenarios=["long_document"], run_mtp=False, run_vision=False)
+            only_doc = dict(cfg, only_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
             for field, value, message in (("doc_cached_tokens", 20000, "not a new conversation"),
                                           ("doc_prompt_tokens", 30000, "uncached tokens"),
                                           ("doc_follow_up_cached", 100, "the follow-up reused 100")):
                 with self.subTest(**{field: value}):
                     before = state[field]
                     state[field] = value
-                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_document"]
+                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_prompt"]
                     state[field] = before
                     self.assertEqual(neg_doc["status"], "fail")
                     self.assertIn(message, neg_doc["error"])
             for n_ctx, message in ((20000, "actual n_ctx=20000"), (40000, "actual n_ctx=40000 cannot hold the long")):
                 with self.subTest(n_ctx=n_ctx):
                     state["n_ctx"] = n_ctx
-                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_document"]
+                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_prompt"]
                     self.assertEqual(neg_doc["status"], "fail")
                     self.assertIn(message, neg_doc["error"])
             state["n_ctx"] = 131072

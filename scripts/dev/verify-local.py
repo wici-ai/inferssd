@@ -19,8 +19,8 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
   3. `concurrent_cancel_and_cache`, cancelling one session while another runs, then coming back: aborts a Claude
      Code stream mid-generation while a Codex turn is queued, checks that Codex completes on its own stream, then
      replays the Claude Code tool-result turn, whose ~15K-16K prefix must have survived the switch.
-  4. `long_document`, a long document pasted into a new conversation, then a follow-up (`/v1/chat/completions`):
-     every text of the Claude Code trace's `turn3_long` (60K-75K tokens, by tokenizer) with nothing cached, so the
+  4. `long_prompt`, a long document pasted into a new conversation, then a follow-up (`/v1/chat/completions`):
+     every text of the Claude Code trace's `turn3_long` (57K-75K tokens, by tokenizer) with nothing cached, so the
      whole document is prefilled at once (more than 32,768 uncached tokens, at most 1,024 cached), then a short
      question that must reuse it. It reads the server's `n_ctx` from `/props` and fails naming it when the device
      cannot hold the document; no multi-token prefill of the session may fall back to `ubatch<=1`.
@@ -68,8 +68,8 @@ TRACES = {
 }
 # Minimum uncached tokens (total_input - cached) required for the long-turn prefill
 # (strictly > 32,768 across KV alloc, Metal 2 GiB, Vulkan 1 GiB, and CUDA 32K thresholds).
-LONG_DOCUMENT_MIN_TOKENS = 32769  # a long document is prefilled from nothing: more than 32K tokens at once
-LONG_DOCUMENT_MAX_CACHED = 1024  # a new conversation shares at most a template preamble with earlier ones
+LONG_PROMPT_MIN_TOKENS = 32769  # a long document is prefilled from nothing: more than 32K tokens at once
+LONG_PROMPT_MAX_CACHED = 1024  # a new conversation shares at most a template preamble with earlier ones
 
 # One measured run (a fresh owned server, one request, its evidence) and the request's client live in
 # scripts/bench, which both sides of a comparison and the E2E launch use.
@@ -1754,8 +1754,8 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
 
 
 def _long_document(trace):
-    """Every text of the Claude Code trace's turn3_long (its instructions, its system prompt and the eight engine
-    sources it read), in order: a real document of 60K-75K tokens, depending on the tokenizer."""
+    """Every text of the Claude Code trace's turn3_long (its instructions, its system prompt and the eight source
+    excerpts it read from five engine files), in order: a real document of 57K-75K tokens, by tokenizer."""
     body = _trace_turn(trace, "turn3_long")
     texts = []
 
@@ -1776,7 +1776,7 @@ def _long_document(trace):
     return "\n\n".join(t for t in texts if t)
 
 
-def _e2e_long_document(cfg):
+def _e2e_long_prompt(cfg):
     """A long document pasted into a new conversation, then a short follow-up about it. The first request has no
     prefix in the cache, so the whole document is prefilled at once (the prefill plans its batches from nothing);
     the follow-up reuses it as its prefix. The answers are not checked."""
@@ -1784,7 +1784,7 @@ def _e2e_long_document(cfg):
     n_out = cfg["e2e_output_tokens"]
     req_timeout = max(cfg["timeout"], 1200)
     path = "/v1/chat/completions"
-    n_ctx = _check_server_n_ctx(url, LONG_DOCUMENT_MIN_TOKENS, n_out, min(req_timeout, 60), flag_hint="--e2e-context")
+    n_ctx = _check_server_n_ctx(url, LONG_PROMPT_MIN_TOKENS, n_out, min(req_timeout, 60), flag_hint="--e2e-context")
 
     trace = _load_cfg_trace(cfg, "claude_code")
     question = "Read the material below, then answer the question after it.\n\n" + _long_document(trace) + \
@@ -1809,10 +1809,10 @@ def _e2e_long_document(cfg):
     wall_s = round(time.monotonic() - t0, 2)
     prompt = first["usage"]["prompt_tokens"]
     cached = first["usage"]["prompt_tokens_details"]["cached_tokens"]
-    if prompt - cached < LONG_DOCUMENT_MIN_TOKENS:
+    if prompt - cached < LONG_PROMPT_MIN_TOKENS:
         raise ValueError(f"the long document prefilled {prompt - cached} uncached tokens "
-                         f"(< {LONG_DOCUMENT_MIN_TOKENS}): {prompt} prompt, {cached} cached")
-    if cached > LONG_DOCUMENT_MAX_CACHED:
+                         f"(< {LONG_PROMPT_MIN_TOKENS}): {prompt} prompt, {cached} cached")
+    if cached > LONG_PROMPT_MAX_CACHED:
         raise ValueError(f"the long document reused {cached} cached tokens of {prompt}: it is not a new conversation")
 
     body["messages"] = body["messages"] + [
@@ -1820,7 +1820,7 @@ def _e2e_long_document(cfg):
         {"role": "user", "content": "Name one function the material defines."}]
     follow_up = ask()
     reused = follow_up["usage"]["prompt_tokens_details"]["cached_tokens"]
-    floor = _prefix_cache_floor(prompt, label="long_document follow-up")
+    floor = _prefix_cache_floor(prompt, label="long_prompt follow-up")
     if reused <= floor:
         raise RuntimeError(f"the follow-up reused {reused} of the document's {prompt} tokens, "
                            f"not more than the floor {floor}")
@@ -2034,7 +2034,7 @@ def _e2e_vision_prefix(cfg):
 
 
 # The scenarios every Phase 2 run has, in the order they run; --mtp and --mmproj add theirs after them.
-E2E_SCENARIOS = ("claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_document",
+E2E_SCENARIOS = ("claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt",
                  "chat_completions")
 
 
@@ -2051,7 +2051,7 @@ def _run_e2e_session(cfg):
         "claude_code_trace": lambda: _e2e_claude_code_trace(cfg),
         "codex_cli_trace": lambda: _e2e_codex_cli_trace(cfg),
         "concurrent_cancel_and_cache": lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace),
-        "long_document": lambda: _e2e_long_document(cfg),
+        "long_prompt": lambda: _e2e_long_prompt(cfg),
         "chat_completions": lambda: _e2e_chat_completions(cfg),
     }
     plan = [(name, core[name]) for name in E2E_SCENARIOS]
@@ -2180,7 +2180,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
     # Post-session anti-ubatch=1 silent-fallback check across all multi-token prefills.
     bad_ubatch = check_prefill_ubatch_fallback(e2e["prefill_graphs"])
     if bad_ubatch:
-        lp = e2e.get("scenarios", {}).get("long_document")
+        lp = e2e.get("scenarios", {}).get("long_prompt")
         if lp is not None and lp.get("status") == "pass":
             lp["status"] = "fail"
             lp["error"] = f"multi-token prefill silently fell back to ubatch<=1: {bad_ubatch[0]}"
