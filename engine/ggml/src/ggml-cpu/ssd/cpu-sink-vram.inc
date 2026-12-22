@@ -845,9 +845,12 @@ struct sink_vram {
             selected.request_index = int32_t(index);
             selected.source = item.source;
             if (item.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
+                const bool hit_aligned = source[index].cache_hit >= 0
+                    ? cache.entries[size_t(source[index].cache_hit)].aligned_zero
+                    : payload_align_zero;
                 for (int role = 0; role < 3; ++role) {
                     if (!source[index].role[role].nbytes) { continue; }
-                    const size_t offset = payload_align_zero ? size_t(0) : source[index].role[role].data_offset;
+                    const size_t offset = hit_aligned ? size_t(0) : source[index].role[role].data_offset;
                     const char * base = source[index].cache_hit >= 0
                         ? static_cast<const char *>(cache.data(source[index].cache_hit, role))
                         : staging_slot_data(source[index].staging_hit, role);

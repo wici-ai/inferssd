@@ -1002,6 +1002,7 @@ static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
         &ssd_cpu_sink_serve_slots,
         &ssd_cpu_sink_map_slots,
         &ssd_cpu_sink_resolve_rows,
+        &ssd_cpu_sink_observe_slot_gap,
     };
     return &api;
 }

@@ -6966,6 +6966,55 @@ static void slots_tests(fixture_inputs & inputs, int threads, int depth) {
         }
         std::printf("case=slots_refused status=PASS\n");
     }
+
+    // slot placement gap observation and preference reporting in map_slots
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        std::vector<ssd_cpu_sink_slots> mapped(2);
+        begin_cache(sink.get(), 66, 1);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: initial map_slots");
+        require(mapped[0].prefer_mapped && mapped[1].prefer_mapped &&
+                mapped[0].prefer_mapped_multi && mapped[1].prefer_mapped_multi,
+                "slots_place: layers default to mapped before calibration");
+        // Run layer 1 & 2 on CPU-sink (token 1), observe gap, then resolve on token 2 and observe gap.
+        const rows_step l1 = make_rows(1, 2, { 0, 1 });
+        const rows_step l2 = make_rows(2, 2, { 0, 1 });
+        const std::vector<float> in(size_t(f.latent), 0.25f);
+        std::vector<float> out(size_t(f.latent), 0.0f);
+        ssd_cpu_sink_activation act = {};
+        act.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+        act.situ_beta = 1.0f;
+        char error[512] = {};
+        require(ssd_cpu_sink_run_activation(sink.get(), l1.layer, in.data(), l1.ids.data(), l1.weights.data(),
+                l1.nslots, &act, out.data(), nullptr, error, sizeof(error)), "slots_place: token 1 layer 1 cpu");
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, false, 1, 1500.0, true);
+        require(ssd_cpu_sink_run_activation(sink.get(), l2.layer, in.data(), l2.ids.data(), l2.weights.data(),
+                l2.nslots, &act, out.data(), nullptr, error, sizeof(error)), "slots_place: token 1 layer 2 cpu");
+        // Non-routed layer and non-positive gap must be ignored cleanly.
+        ssd_cpu_sink_observe_slot_gap(sink.get(), 99, false, 1, 1500.0, true);
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, false, 1, -1.0, true);
+
+        begin_cache(sink.get(), 66, 2);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: token 2 map_slots");
+        // Token 1 admitted experts 0,1 unaligned via CPU-sink; token 2 resolve_rows must align them to offset 0
+        // on cache hit, and token 3 CPU-sink must still match the exact unaligned token 1 output bit-for-bit.
+        resolve(sink.get(), l1, mapped[0], "slots_place: token 2 layer 1 hit align");
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, true, 1, 1700.0, true);
+        resolve(sink.get(), l2, mapped[1], "slots_place: token 2 layer 2 hit align");
+
+        begin_cache(sink.get(), 66, 3);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: token 3 map_slots");
+        require(mapped[0].prefer_mapped && mapped[1].prefer_mapped,
+            "slots_place: tiny warm fixture remains mapped after calibration");
+        std::vector<float> out_after(size_t(f.latent), 0.0f);
+        require(ssd_cpu_sink_run_activation(sink.get(), l2.layer, in.data(), l2.ids.data(), l2.weights.data(),
+                l2.nslots, &act, out_after.data(), nullptr, error, sizeof(error)), "slots_place: token 3 cpu hit after align");
+        require(out_after == out, "slots_place: CPU-sink output must be bit-identical before and after slot alignment");
+        begin_cache(sink.get(), 0, 0, false);
+        std::printf("case=slots_place status=PASS\n");
+    }
     std::printf("CPU_SINK_SLOTS_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 

@@ -52,6 +52,7 @@ struct api_v2 {
     decltype(&ssd_cpu_sink_serve_slots) serve_slots;
     decltype(&ssd_cpu_sink_map_slots) map_slots;
     decltype(&ssd_cpu_sink_resolve_rows) resolve_rows;
+    decltype(&ssd_cpu_sink_observe_slot_gap) observe_slot_gap;
 };
 using get_api_v2 = const api_v2 * (*)();
 
@@ -82,6 +83,6 @@ inline bool valid(const api_v2 * api) noexcept {
         api->prefill_reserve && api->prefill_release &&
         api->vram_device_bytes && api->vram_release && api->vram_release_pass &&
         api->prefill_last_reserve_failure && api->vram_last_pass_failure &&
-        api->serve_slots && api->map_slots && api->resolve_rows;
+        api->serve_slots && api->map_slots && api->resolve_rows && api->observe_slot_gap;
 }
 } } // namespace ssd::cpu

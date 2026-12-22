@@ -123,6 +123,7 @@ struct expert_cache {
         bool inflight = false;   // a prefetch read writes into the slot; nothing else may take it
         bool lent = false;       // a prefill read-ahead borrowed it for another layer (prefetch_borrow)
         bool returning = false;  // given back while a device maps it: its pages go once no mapping holds them (settle)
+        bool aligned_zero = false; // true: each role's payload starts at offset 0 (ready for GPU mapped slots)
         uint32_t leases = 0;
         uint64_t generation = 0; // cache generation at a prefetch reservation
     };
@@ -313,7 +314,8 @@ struct expert_cache {
     // holds what a short prompt takes, which then leaves the mappings alone (DeepSeek-V4.1 Flash: up to 0.6 GB for 90
     // tokens, 1.7 for 320). A thirty-second of the cache, between 128 MiB and 2 GiB.
     uint64_t resize_band() const {
-        return one_range ? std::clamp<uint64_t>(stats.capacity_bytes / 32, 128ull << 20, 2ull << 30) : 0;
+        return one_range && (device_computes || mapped())
+            ? std::clamp<uint64_t>(stats.capacity_bytes / 32, 128ull << 20, 2ull << 30) : 0;
     }
     bool guard(uint64_t extra) {
         stats.last_guard_extra_bytes = extra;
@@ -684,6 +686,7 @@ struct expert_cache {
         }
         if (e.valid) {
             e.valid = false;
+            e.aligned_zero = false;
             stats.valid_bytes -= bytes;
             ++stats.evictions;
         }
@@ -729,8 +732,10 @@ struct expert_cache {
                 std::copy(from.source, from.source + 3, to.source);
                 to.id = from.id; to.layer_index = from.layer_index; to.last_touch = from.last_touch;
                 to.generation = from.generation; to.prefetched = from.prefetched;
+                to.aligned_zero = from.aligned_zero;
                 to.valid = true;
                 from.valid = false; // it lives on in `to`: no eviction
+                from.aligned_zero = false;
             }
             give_back_slot(end, "CPU sink cache slot discard");
         }
@@ -1602,7 +1607,7 @@ struct expert_cache {
             });
             if ((policy == window && !repeat && (!previous || r == known.end())) ||
                     (r != known.end() && !matches(e, *r))) {
-                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+                e.valid = e.reserved = e.aligned_zero = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
             } else if (batch && r != known.end()) {
                 e.protected_now = true;
             }
@@ -2044,6 +2049,7 @@ struct expert_cache {
         uint64_t generation = 0;
         int32_t layer = -1;
         int32_t expert = -1;
+        bool aligned_zero = false;
     };
     bool begin_demote(const ssd_vram_request & victim, bool payload_align_zero,
             demote_reservation & out, void * dst_roles[3],
@@ -2083,7 +2089,7 @@ struct expert_cache {
         dst_roles[1] = data(dst, 1) + data_off[1];
         dst_roles[2] = data(dst, 2) + data_off[2];
         prefetch_issued(prior);
-        out = { dst, reserved_gen, victim.layer, victim.expert };
+        out = { dst, reserved_gen, victim.layer, victim.expert, payload_align_zero };
         return true;
     }
     bool end_demote(const demote_reservation & res, bool ok) {
@@ -2105,7 +2111,7 @@ struct expert_cache {
                 }
             }
         }
-        prefetch_done(res.slot, res.generation, ok, false);
+        prefetch_done(res.slot, res.generation, ok, false, nullptr, false, res.aligned_zero);
         return ok && same_gen;
     }
     template <class CopyFn>
@@ -2147,6 +2153,7 @@ struct expert_cache {
         evicted(e.prefetched);
         e.id = victim.expert;
         e.prefetched = false;
+        e.aligned_zero = payload_align_zero;
         e.last_touch = ++clock;
         return true;
     }
@@ -2183,7 +2190,7 @@ struct expert_cache {
     // What a slot held when a grouped prefill's read-ahead took it, before its read was issued: a read never issued
     // gives the slot back as it was (prefetch_restore), and only an issued one evicts the entry (prefetch_issued).
     struct prefetch_prior {
-        bool valid = false, prefetched = false;
+        bool valid = false, prefetched = false, aligned_zero = false;
         int32_t id = -1;
         size_t layer_index = 0;
         uint64_t last_touch = 0;
@@ -2364,12 +2371,13 @@ struct expert_cache {
     void take_victim(size_t index, prefetch_prior * prior) {
         entry & e = entries[index];
         if (prior) {
-            prior->valid = e.valid; prior->prefetched = e.prefetched; prior->id = e.id;
+            prior->valid = e.valid; prior->prefetched = e.prefetched; prior->aligned_zero = e.aligned_zero;
+            prior->id = e.id;
             prior->layer_index = e.layer_index; prior->last_touch = e.last_touch;
             for (int role = 0; role < 3; ++role) { prior->source[role] = e.source[role]; }
         }
         if (e.valid) {
-            e.valid = false; stats.valid_bytes -= slot_bytes(index);
+            e.valid = false; e.aligned_zero = false; stats.valid_bytes -= slot_bytes(index);
             if (!prior) { evicted(e.prefetched); }
         }
     }
@@ -2393,9 +2401,10 @@ struct expert_cache {
             lent.erase(std::remove(lent.begin(), lent.end(), size_t(index)), lent.end());
         }
         e.id = prior.id; e.layer_index = prior.layer_index; e.last_touch = prior.last_touch; e.prefetched = prior.prefetched;
+        e.aligned_zero = prior.aligned_zero;
         for (int role = 0; role < 3; ++role) { e.source[role] = prior.source[role]; }
         if (prior.valid && e.enabled && e.resident) { e.valid = true; stats.valid_bytes += slot_bytes(size_t(index)); }
-        else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; }
+        else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; e.aligned_zero = false; }
     }
     static bool lendable_now(const entry & e) {
         return e.enabled && e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
@@ -2472,7 +2481,7 @@ struct expert_cache {
             auto & e = entries[index];
             if ((keep_layer >= 0 && layers[e.layer_index].id == keep_layer) || e.inflight || e.leases) { ++k; continue; }
             if (e.valid) { e.valid = false; stats.valid_bytes -= slot_bytes(index); }
-            e.id = -1; e.prefetched = false; e.lent = false;
+            e.id = -1; e.prefetched = false; e.lent = false; e.aligned_zero = false;
             for (size_t l = 0; l < layers.size(); ++l) {
                 if (index >= layers[l].begin && index < layers[l].begin + layers[l].count) { e.layer_index = l; break; }
             }
@@ -2483,18 +2492,19 @@ struct expert_cache {
     // read-ahead or demand admission publishes an ordinary entry). When `admitted` is provided on a direct cache-fill
     // read, updates admitted_bytes and the pass's cache_admitted counters alongside valid_bytes.
     void prefetch_done(int index, uint64_t reserved_generation, bool ok, bool prefetched = true,
-            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false) {
+            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false, bool aligned = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.generation != reserved_generation) { return; }
         e.inflight = false;
         if (e.valid) { // published early as a hit
-            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            if (!ok) { e.valid = false; e.prefetched = false; e.aligned_zero = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            else if (aligned) { e.aligned_zero = true; }
             return;
         }
         if (ok && e.enabled && e.resident) {
             const uint64_t bytes = slot_bytes(size_t(index));
-            e.valid = true; e.prefetched = prefetched; e.last_touch = cold ? 0 : ++clock;
+            e.valid = true; e.prefetched = prefetched; e.aligned_zero = aligned; e.last_touch = cold ? 0 : ++clock;
             stats.valid_bytes += bytes;
             if (admitted) {
                 stats.admitted_bytes += bytes;
@@ -2505,11 +2515,11 @@ struct expert_cache {
             e.id = -1;
         }
     }
-    bool prefetch_activate(int index, uint64_t reserved_generation) {
+    bool prefetch_activate(int index, uint64_t reserved_generation, bool aligned = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return false; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.valid || e.generation != reserved_generation || !e.enabled || !e.resident) { return false; }
-        e.valid = true; e.prefetched = true; e.last_touch = ++clock;
+        e.valid = true; e.prefetched = true; e.aligned_zero = aligned; e.last_touch = ++clock;
         stats.valid_bytes += slot_bytes(size_t(index));
         return true;
     }
@@ -2671,12 +2681,12 @@ struct expert_cache {
         return generation;
     }
     void commit_prefill_admit(int slot, uint64_t reserved_gen, bool ok, bool count_new_bytes,
-            ssd_cpu_sink_stats * stats_out) {
+            ssd_cpu_sink_stats * stats_out, bool aligned = false) {
         if (slot < 0) { return; }
         if (ok && reserved_gen == generation && size_t(slot) < entries.size() && !entries[size_t(slot)].resident) {
             paged_in(slot, reserved_gen, count_new_bytes && stats_out ? &stats_out->cache_new_slot_bytes : nullptr);
         }
-        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true);
+        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true, aligned);
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
         for (auto & request : requests) {
@@ -2685,14 +2695,14 @@ struct expert_cache {
             request.cache_lease = false;
         }
     }
-    void admit(const expert_request & request, ssd_cpu_sink_stats & current) {
+    void admit(const expert_request & request, ssd_cpu_sink_stats & current, bool aligned = false) {
         if (request.cache_admit < 0) { return; }
         auto & e = entries[request.cache_admit];
         if (!e.enabled || !e.resident) { throw std::runtime_error("CPU sink cache admitted a disabled slot"); }
         // All three reads completed and no compute worker retains this slot.
         // Publication changes metadata only; the expert payload never moves.
         const uint64_t bytes = slot_bytes(size_t(request.cache_admit));
-        e.valid = true; e.reserved = false;
+        e.valid = true; e.reserved = false; e.aligned_zero = aligned;
         stats.valid_bytes += bytes;
         stats.admitted_bytes += bytes;
         ++current.cache_admitted; current.cache_admitted_bytes += bytes;

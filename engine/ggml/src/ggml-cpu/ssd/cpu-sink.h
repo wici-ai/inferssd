@@ -259,6 +259,8 @@ struct ssd_cpu_sink_slots {
     uint64_t role[3];
     int32_t count;
     uint64_t generation;
+    bool prefer_mapped;
+    bool prefer_mapped_multi;
 };
 // Before a decode graph is built, after its ssd_cpu_sink_cache_begin and with the device idle: each routed layer's slots
 // for the device to map, in the layout's order, into out (at least the layout's layers); the number of them. While the
@@ -266,6 +268,10 @@ struct ssd_cpu_sink_slots {
 // device then drops the mappings whose slots changed and maps those slots again; the others stay, across prompts too,
 // until let_go. Without out: the device is to let go of them all, with no graph of them in flight (its memory is needed).
 GGML_BACKEND_API int ssd_cpu_sink_map_slots(struct ssd_cpu_sink * sink, struct ssd_cpu_sink_slots * out, int n, bool grow);
+// Record an observed inter-layer outside-sink wall gap (microseconds from `layer`'s sink exit to the next routed
+// layer's sink entry) so the decode placement policy can compare mapped-GPU decode against overlapping CPU-sink decode.
+GGML_BACKEND_API void ssd_cpu_sink_observe_slot_gap(struct ssd_cpu_sink * sink, int32_t layer, bool mapped,
+        int ntokens, double gap_us, bool clean);
 // The experts a decode ubatch selects of routed layer `layer` (ids as ssd_cpu_sink_run_rows takes them), each in one of
 // the layer's mapped slots when this returns and until the layer's next run: slots[i] is ids[i]'s slot, some slot of the
 // run's for a dropped route (ids[i] < 0), whose weight is zero. The layer needs a mapped slot for each expert selected.

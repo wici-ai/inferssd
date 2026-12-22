@@ -2626,7 +2626,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * exps_ids = selected_experts;
     const llama_ssd_slot_map * slots = cpu_sink_decode && !layer_held_on_gpu && !grovemoe_secondary_chexps &&
         (!loras || loras->empty()) && !gate_up_exps_b ?
-        cpu_sink_runtime->slots_for(physical_layer, ggml_nelements(selected_experts)) : nullptr;
+        cpu_sink_runtime->slots_for(physical_layer, ggml_nelements(selected_experts), int(n_tokens)) : nullptr;
     if (slots) {
         auto node = std::make_unique<llama_ssd_cpu_sink_node>();
         node->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
