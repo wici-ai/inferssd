@@ -627,7 +627,10 @@ ggml_tensor * llm_build_deepseek4::build_csa_lid_attention(
 
         kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
         cb(kq_mask, "csa_lid_kq_mask", il);
-        n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
+        // the window bounds a row's raw cells only in a causal pass: a non-causal pass (an image span, see
+        // llama_hparams::swa_full_non_causal) also sees every raw cell of the span
+        const int64_t n_raw_max = cparams.causal_attn ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) : raw_mask->ne[0];
+        n_kv_max = n_raw_max + top_k->ne[0];
     }
 
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, sinks, nullptr, n_kv_max, kq_scale, il);

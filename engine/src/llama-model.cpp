@@ -2325,6 +2325,9 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
                 hparams.set_swa_pattern(0);
+                // tokens of an image span attend bidirectionally to the whole span, the window only applies to older tokens
+                // ref: get_window_topk_idxs_visible in the reference impl
+                hparams.swa_full_non_causal = true;
                 hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
                 hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
 
