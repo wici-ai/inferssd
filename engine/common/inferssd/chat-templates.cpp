@@ -107,6 +107,28 @@ bool normalize_qwen4_reasoning_effort(std::string & source) {
     return true;
 }
 
+bool is_deepseek_v41_template(const std::string & src) {
+    return src.find("<｜DSML｜ calls>") != std::string::npos;
+}
+
+void deepseek_v41_media(const std::vector<common_chat_msg> & msgs, json & messages) {
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto & parts = msgs[i].content_parts;
+        if (std::none_of(parts.begin(), parts.end(), [](const common_chat_msg_content_part & part) {
+                return part.type == "media_marker";
+            })) {
+            continue;
+        }
+        json blocks = json::array();
+        for (const auto & part : parts) {
+            if (part.type == "text" || part.type == "media_marker") {
+                blocks.push_back({ { "type", "text" }, { "text", part.text } });
+            }
+        }
+        messages.at(i)["content"] = std::move(blocks);
+    }
+}
+
 // DeepSeek DSML tool calls. V3.2 writes <｜DSML｜function_calls>, <｜DSML｜invoke and <｜DSML｜parameter; V4.1 (v41)
 // names the block " calls" and puts a space before every tag name: <｜DSML｜ calls>, <｜DSML｜ invoke, <｜DSML｜ parameter.
 common_chat_params deepseek(const common_chat_template &    tmpl,

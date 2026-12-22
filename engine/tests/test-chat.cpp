@@ -5087,6 +5087,15 @@ static void test_reka_edge_common_path() {
     }
 }
 
+static void assert_same_render(const common_chat_params & expected, const common_chat_params & actual) {
+    assert_equals(expected.prompt, actual.prompt);
+    assert_equals(expected.prompt_input_spans.size(), actual.prompt_input_spans.size());
+    for (size_t i = 0; i < expected.prompt_input_spans.size(); ++i) {
+        assert_equals(expected.prompt_input_spans[i].offset, actual.prompt_input_spans[i].offset);
+        assert_equals(expected.prompt_input_spans[i].length, actual.prompt_input_spans[i].length);
+    }
+}
+
 // Inkling gives each image a message block of its own, <|message_user|><|content_image|>...<|end_message|>: the prompt
 // holds <|message_user|>, the media marker and <|end_message|>, and mtmd puts <|content_image|> before the image. Text
 // parts keep a <|content_text|> block each.
@@ -5135,19 +5144,83 @@ static void test_inkling_media_blocks() {
     assert_span_at(full, "briefly");
 
     // the prompt-only render of the prefix cache gives the same prompt and spans
-    const auto probe = render(with_images, true);
-    assert_equals(full.prompt, probe.prompt);
-    assert_equals(full.prompt_input_spans.size(), probe.prompt_input_spans.size());
-    for (size_t i = 0; i < full.prompt_input_spans.size(); ++i) {
-        assert_equals(full.prompt_input_spans[i].offset, probe.prompt_input_spans[i].offset);
-        assert_equals(full.prompt_input_spans[i].length, probe.prompt_input_spans[i].length);
-    }
+    assert_same_render(full, render(with_images, true));
 
     // a text-only request keeps one block per part
     const auto text_only = render({ { "text", "Describe" }, { "text", "briefly" } }, false);
     const std::string text_blocks = U + T + "Describe" + E + U + T + "briefly" + E;
     if (text_only.prompt.find(text_blocks) == std::string::npos) {
         throw std::runtime_error("Inkling text blocks: expected " + text_blocks + " in: " + text_only.prompt);
+    }
+
+}
+
+// DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
+// in the bundled template and in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
+// layout with the media marker in place of each image (mtmd puts the image there). A message without one keeps its
+// rendering, its text parts joined with one newline.
+static void test_deepseek_v41_media_blocks() {
+    printf("[%s]\n", __func__);
+    const std::string M    = "<__media_test__>";
+    const std::string IMG  = "<｜deepseek_image｜>";
+    const std::string USER = "<｜User｜>";
+    const auto user = [](const std::vector<std::pair<std::string, std::string>> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            msg.content_parts.push_back({ type, text });
+        }
+        return msg;
+    };
+    common_chat_msg answer;
+    answer.role    = "assistant";
+    answer.content = "ok";
+    common_chat_templates_inputs inputs;
+    const auto with_images =
+        user({ { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } });
+    inputs.messages = { user({ { "text", "a" }, { "text", "b" } }), answer, with_images };
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = false;
+    const std::string expected = "<｜begin▁of▁sentence｜>" + USER + "a\nb<｜Assistant｜></think>ok<｜end▁of▁sentence｜>" +
+                                 USER + "Describe\n\n" + M + "\n\n" + M + "\n\nbriefly<｜Assistant｜></think>";
+
+    for (const std::string path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
+                                    "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+                                    "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja" }) {
+        auto tmpls = read_templates(path);
+        inputs.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(expected, full.prompt);
+
+        // the template's own rendering of image blocks, with the marker in place of each
+        common_chat_template          tmpl(read_file(path), "", "");
+        autoparser::generation_params own;
+        own.messages = json::array({
+            { { "role", "user" }, { "content", "a\nb" } },
+            { { "role", "assistant" }, { "content", "ok" } },
+            { { "role", "user" }, { "content", json::array({ { { "type", "text" }, { "text", "Describe" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "text" }, { "text", "briefly" } } }) } },
+        });
+        own.add_generation_prompt = true;
+        own.enable_thinking       = false;
+        std::string own_prompt    = common_chat_template_direct_apply(tmpl, own);
+        string_replace_all(own_prompt, IMG, M);
+        assert_equals(own_prompt, full.prompt);
+
+        // each text part and each marker is message input, the separators between them are the template's
+        std::string inputs_in_turn;
+        for (const auto & span : full.prompt_input_spans) {
+            if (size_t(span.offset) > full.prompt.rfind(USER)) {
+                inputs_in_turn += "[" + full.prompt.substr(span.offset, span.length) + "]";
+            }
+        }
+        assert_equals("[Describe][" + M + "][" + M + "][briefly]", inputs_in_turn);
+
+        // the prompt-only render of the prefix cache gives the same prompt and spans
+        inputs.prompt_only = true;
+        assert_same_render(full, common_chat_templates_apply(tmpls.get(), inputs));
     }
 }
 
@@ -5638,6 +5711,7 @@ int main(int argc, char ** argv) {
         test_anthropic_system_messages();
         test_reka_edge_common_path();
         test_inkling_media_blocks();
+        test_deepseek_v41_media_blocks();
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();

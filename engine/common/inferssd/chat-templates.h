@@ -25,6 +25,13 @@ void keep_history_stable(const std::string & source, json & extra_context);
 bool normalize_qwen4_reasoning_effort(std::string & source);
 common_chat_params deepseek(const common_chat_template &, const autoparser::generation_params &,
     bool v41, services);
+// DeepSeek V4.1 names its DSML tags with a leading space, as the tool instructions of its template show.
+bool is_deepseek_v41_template(const std::string & src);
+// DeepSeek V4.1 joins the content blocks of a message with two newlines, and an image is a block of its own. Its
+// templates read typed blocks, but the capability probe finds only string content, so the parts of a message reach
+// them as one string with the media markers run into the text. Give each message that holds a media marker part to
+// the template as typed text blocks, with the marker as the block of its image. Messages without one keep their JSON.
+void deepseek_v41_media(const std::vector<common_chat_msg> & msgs, json & messages);
 common_chat_params muse(const common_chat_template &, const autoparser::generation_params &, services);
 common_chat_params inkling(const common_chat_template &, const autoparser::generation_params &, services);
 // Inkling gives an image its own message block, <|message_user|><|content_image|>...<|end_message|>, and its template
